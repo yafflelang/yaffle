@@ -565,6 +565,18 @@
       "root": "SelfPointer",
       "bytes": "00 00",
       "json": { "n": { "o": 0, "me": { "$ref": "/n" } } }
+    },
+    {
+      "name": "offset with a parameter addend",
+      "root": "ParamOffset",
+      "bytes": "01 02 02 03aa",
+      "json": { "b": 1, "n": { "start": 2, "len": 2, "data": "03aa" } }
+    },
+    {
+      "name": "offset with a parameter addend derived on write",
+      "root": "ParamOffset",
+      "input": { "b": 1, "n": { "data": "ccdd" } },
+      "bytes": "01 02 02 ccdd"
     }
   ]
 }

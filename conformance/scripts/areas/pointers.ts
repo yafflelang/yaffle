@@ -425,6 +425,19 @@ add(
   })
 );
 
+add(
+  parse("offset with a parameter addend", "ParamOffset", "01 02 02 03aa", {
+    b: 1,
+    n: { start: 2, len: 2, data: "03aa" }
+  }),
+  ser(
+    "offset with a parameter addend derived on write",
+    "ParamOffset",
+    { b: 1, n: { data: "ccdd" } },
+    "01 02 02 ccdd"
+  )
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

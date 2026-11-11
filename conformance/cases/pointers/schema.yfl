@@ -106,3 +106,7 @@ struct SelfAt { u8 k  u8 o  if (k == 1) { SelfAt me at o } }
 export struct SelfTarget { SelfAt n }
 struct SelfPtr { u8 o  SelfPtr *me : u8 @nullable(0xff) }
 export struct SelfPointer { SelfPtr n }
+
+// An `at` offset with a parameter addend: the field is derived (`start = offsetof(data) - base`).
+struct BasedNode(u8 base) { u8 start  u8 len  u8 data[len] at base + start }
+export struct ParamOffset { u8 b  BasedNode(b) n }

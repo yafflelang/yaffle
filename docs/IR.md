@@ -300,8 +300,9 @@ its own placeables, ordered by its struct's `layout` (default: this first, then 
 declaration order, recursively, i.e. pre-order depth-first). A nested `@base` struct's unit is
 self-contained: its placeables are laid out inside its own region.
 
-A placement is `fixed: false` exactly when its offset expression only uses fields that the writer
-computes (derived or computed fields); constants, parameters and input fields make it `fixed`.
+A placement is `fixed: false` exactly when its offset expression uses fields that the writer
+computes (derived or computed fields), and otherwise only constants and parameters (`at base +
+start` with `start` derived); input fields, or parameters alone, make it `fixed`.
 `constraint` comes from derived linear offsets (`at sector * 0x800` → modulus 2048, remainder 0).
 
 ### 4.2 Base region
