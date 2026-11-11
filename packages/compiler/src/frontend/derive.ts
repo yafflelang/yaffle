@@ -210,23 +210,7 @@ function deriveFromSources(
   sources: Source[],
   byName: Map<string, FieldResult[]>
 ): void {
-  for (const raw of sources) {
-    // `at base + start` (`base` a parameter, an outer field or a bound value): the field is
-    // linear once the parameters are moved to the measure's side
-    const split = splitParams(raw.expr);
-    const src: Source = split
-      ? {
-          ...raw,
-          expr: split.fieldPart,
-          measure: {
-            kind: "binary",
-            op: "-",
-            left: raw.measure,
-            right: split.paramPart,
-            type: BIGINT
-          }
-        }
-      : raw;
+  for (const src of sources) {
     const lin = linear(src.expr);
     if (!lin || !lin.x || lin.a === 0n) continue;
     // A name declared in several exclusive branches: each declaration the source can see
@@ -258,48 +242,6 @@ function deriveFromSources(
       if (src.string) src.string.exact = true;
     }
   }
-}
-
-/**
- * An offset `a·x + b + params` split into the part with the field and the part with only
- * parameters (and constants); undefined when there are no parameter terms.
- */
-function splitParams(e: IrExpr): { fieldPart: IrExpr; paramPart: IrExpr } | undefined {
-  const terms: { e: IrExpr; sign: 1 | -1 }[] = [];
-  const flat = (x: IrExpr, sign: 1 | -1): void => {
-    if (x.kind === "binary" && (x.op === "+" || x.op === "-")) {
-      flat(x.left, sign);
-      flat(x.right, x.op === "+" ? sign : sign === 1 ? -1 : 1);
-    } else terms.push({ e: x, sign });
-  };
-  flat(e, 1);
-  const onlyParams = (x: IrExpr): boolean => {
-    let params = false;
-    let other = false;
-    walkExpr(x, y => {
-      if (y.kind === "param") params = true;
-      else if (
-        y.kind === "field" ||
-        y.kind === "builtinValue" ||
-        y.kind === "it" ||
-        y.kind === "call"
-      )
-        other = true;
-    });
-    return params && !other;
-  };
-  const isParam = terms.map(t => onlyParams(t.e));
-  if (!isParam.some(Boolean) || isParam.every(Boolean)) return undefined;
-  const sum = (ts: typeof terms): IrExpr =>
-    ts
-      .map((t): IrExpr =>
-        t.sign === 1 ? t.e : { kind: "unary", op: "-", operand: t.e, type: BIGINT }
-      )
-      .reduce((a, b): IrExpr => ({ kind: "binary", op: "+", left: a, right: b, type: BIGINT }));
-  return {
-    fieldPart: sum(terms.filter((_, i) => !isParam[i])),
-    paramPart: sum(terms.filter((_, i) => isParam[i]))
-  };
 }
 
 /** The declarations of a name that a use in `at` can refer to (not in an exclusive branch). */
@@ -337,9 +279,14 @@ function markFixedPlacements(fields: FieldResult[], byName: Map<string, FieldRes
     if (ir.kind !== "field" || !ir.placement) continue;
     const refs = fieldRefs(ir.placement.offset);
     let usesOther = false;
-    // parameters are known on write: an offset `base + start` with `start` derived isn't fixed
     walkExpr(ir.placement.offset, e => {
-      if (e.kind === "builtinValue" || e.kind === "member" || e.kind === "call") usesOther = true;
+      if (
+        e.kind === "param" ||
+        e.kind === "builtinValue" ||
+        e.kind === "member" ||
+        e.kind === "call"
+      )
+        usesOther = true;
     });
     const allDerived =
       refs.size > 0 &&
