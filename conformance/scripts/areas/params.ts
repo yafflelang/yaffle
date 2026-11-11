@@ -214,6 +214,13 @@ add(
   )
 );
 
+add(
+  parse("argument used as an offset", "ArgAt", "01 aabb", { o: 1, b: { d: "aabb" } }),
+  ser("argument used as an offset on write", "ArgAt", { o: 1, b: { d: "ccdd" } }, "01 ccdd"),
+  parse("argument derived through a from field", "ArgFrom", "02 aabb", { n: 2, b: { d: "aabb" } }),
+  ser("argument derived through a from field on write", "ArgFrom", { b: { d: "ccdd" } }, "02 ccdd")
+);
+
 export default area(
   "params",
   "Positional/named/struct parameters, root parameters, lexical nesting, $bound values and shadowing, $offset/$end/$index.",

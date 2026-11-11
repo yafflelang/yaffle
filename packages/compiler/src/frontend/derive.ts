@@ -60,6 +60,9 @@ const SAMPLES = [
 
 const MEASURES = ["len", "encodedLength", "offsetof", "sizeof", "encodedSize"];
 
+/** Measures of a field's encoding or position (not of its value). */
+const EXTENT_MEASURES = new Set(["offsetof", "sizeof", "encodedSize", "bytesof", "encode"]);
+
 function call(name: IrBuiltinFn, args: IrExpr[], type: IrValueType = BIGINT): IrExpr {
   return { kind: "call", callee: { kind: "builtin", name }, args, type };
 }
@@ -376,7 +379,7 @@ function collectSources(
         describe: `offset of ${f.sym.name}`
       });
     }
-    if (!ir.placement && !ir.from) argumentSources(el, f, ir, fe, out);
+    argumentSources(el, f, ir, fe, out);
   }
   return out;
 }
@@ -420,6 +423,12 @@ function argumentSources(
     const d = callee.paramDerivations.get(p.name);
     if (!arg || !d) return;
     let ok = true;
+    // positions and sizes of the callee's fields can't be measured through a member
+    // (`struct B(u8 o) { u8 d[2] at o }`: `o` stays an input of the caller)
+    walkExpr(d, e => {
+      if (e.kind === "call" && e.callee.kind === "builtin" && EXTENT_MEASURES.has(e.callee.name))
+        ok = false;
+    });
     const measure = mapExpr(d, e => {
       if (e.kind === "field") return { kind: "member", object: fe, name: e.name, type: e.type };
       if (e.kind === "param" || e.kind === "builtinValue") ok = false;

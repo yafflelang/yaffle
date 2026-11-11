@@ -332,6 +332,30 @@
       "root": "ArgInSwitch",
       "input": { "k": 1, "n": 1, "img": { "a": [{ "v": 1 }] } },
       "bytes": "01 01 01"
+    },
+    {
+      "name": "argument used as an offset",
+      "root": "ArgAt",
+      "bytes": "01 aabb",
+      "json": { "o": 1, "b": { "d": "aabb" } }
+    },
+    {
+      "name": "argument used as an offset on write",
+      "root": "ArgAt",
+      "input": { "o": 1, "b": { "d": "ccdd" } },
+      "bytes": "01 ccdd"
+    },
+    {
+      "name": "argument derived through a from field",
+      "root": "ArgFrom",
+      "bytes": "02 aabb",
+      "json": { "n": 2, "b": { "d": "aabb" } }
+    },
+    {
+      "name": "argument derived through a from field on write",
+      "root": "ArgFrom",
+      "input": { "b": { "d": "ccdd" } },
+      "bytes": "02 ccdd"
     }
   ]
 }

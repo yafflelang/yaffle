@@ -105,3 +105,10 @@ struct SwImg(u8 k, u8 n) {
   }
 }
 export struct ArgInSwitch { u8 k  u8 n  SwImg(k, n) img }
+
+// An argument used as an offset inside the struct stays an input; one used as a length is derived,
+// also through a `from` field.
+struct AtArg(u8 o) { u8 d[2] at o }
+export struct ArgAt { u8 o  AtArg(o) b }
+struct FromArg(u8 n) { u8 d[n] }
+export struct ArgFrom { u8 n  u8 raw[2] @hidden  FromArg(n) b from raw }
