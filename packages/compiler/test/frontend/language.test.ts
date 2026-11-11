@@ -153,6 +153,18 @@ struct G { u8 a  u8 x = a == 0 || b > 1 ? 1 : 2  u8 y = !(a != 0) ? 0 : b  if (a
   });
 });
 
+describe("derivation through branches", () => {
+  it("a parameter the branch condition reads isn't derived through the argument", () => {
+    const s = struct(
+      ok(`struct Desc(u32 count) { if (count > 0) { char16 text[count - 1]  u16 nul = 0 } }
+export struct S { u32 n  Desc(n) d }`),
+      "S"
+    );
+    expect(field(s, "n").derive).toBeUndefined();
+    expect(field(s, "n").input).toBe("required");
+  });
+});
+
 describe("syntax confirmations", () => {
   it("multi-value cases, Enum.Member, @open enums, bits @bitorder, struct params with attributes", () => {
     const p = ok(`export enum K : u8 @open { Sys = 0, Gpu = 1 }

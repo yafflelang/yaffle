@@ -116,7 +116,10 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
     }
     // used only in branches: the measure of the branch taken
     const d = branchDerivation(result, uses);
-    if (d) result.paramDerivations.set(p.name, d);
+    // a condition on the parameter itself (`if (count > 0) { u8 d[count - 1] }`): not derived
+    let self = false;
+    if (d) walkExpr(d, e => (self ||= e.kind === "param" && e.name === p.name));
+    if (d && !self) result.paramDerivations.set(p.name, d);
   }
 }
 
