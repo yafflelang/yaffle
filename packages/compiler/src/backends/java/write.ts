@@ -13,6 +13,7 @@ import type {
   IrCheck,
   IrExpr,
   IrField,
+  IrFrom,
   IrLayer,
   IrLayoutItem,
   IrMember,
@@ -1487,7 +1488,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         sources.set(st.field, [...(sources.get(st.field) ?? []), { bytes: enc, taken }]);
         continue;
       }
-      this.streamTargets(st, enc, s, ctx, fld.from.split?.policy);
+      this.streamTargets(st, enc, s, ctx, fld.from.split);
     }
     // Where no reader is taken, the stream's field is the input's value.
     for (const [name, encs] of sources) {
@@ -1588,7 +1589,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     bytes: string,
     s: IrStruct,
     ctx: WCtx,
-    policy: string | undefined
+    policy: IrFrom["split"]
   ): void {
     if (st.kind === "field") {
       this.st.overrides.set(st.field, bytes);
@@ -1641,7 +1642,8 @@ export class WriteEmitter extends Emitter<WCtx> {
     });
     pieces.line("}");
     let fit = "null";
-    if (policy === "fit" && el.elementPlacement) {
+    if (policy?.policy === "every") fit = `${S}.Fit.every(${policy.every})`;
+    if (policy?.policy === "fit" && el.elementPlacement) {
       const kk = c.fresh("$kk");
       const off = this.num(el.elementPlacement, { ...ctx, index: `(long) ${kk}` });
       const ee = c.fresh("$ee");

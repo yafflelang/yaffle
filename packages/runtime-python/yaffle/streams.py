@@ -104,15 +104,16 @@ def split_stream(
     attr: str,
     data: bytes,
     size_attr: str | None,
-    fit: tuple[Callable[[int], int], Callable[[Any], int]] | None,
+    fit: tuple[Callable[[int], int], Callable[[Any], int]] | int | None,
     make: Callable[[], Any],
 ) -> list[Any]:
     """Write side of ``T x from arr[*].field``: the encoded stream split into the elements.
 
     Piece sizes given in the input (``size_attr`` of every element) win; otherwise the ``fit``
     policy picks, for element k, the longest piece whose encoded element fits before element
-    k+1's offset (the elements may then be omitted from the input). ``make`` creates an element
-    for pieces beyond the given ones.
+    k+1's offset (the elements may then be omitted from the input). An int ``fit`` is the
+    ``every`` policy: pieces of that many bytes, the last one shorter. ``make`` creates an
+    element for pieces beyond the given ones.
     """
     els = None if elements is None else array_value(elements)
     if els is not None and size_attr is not None:
@@ -122,7 +123,6 @@ def split_stream(
             return [_with_piece(e, attr, p) for e, p in zip(els, parts)]
     if fit is None:
         fail("INPUT", "cannot split the stream: give every piece's size in the input")
-    offset_of, size_of = fit
     out: list[Any] = []
     pos = 0
     k = 0
@@ -130,6 +130,13 @@ def split_stream(
         base = copy.copy(els[k]) if els is not None and k < len(els) else make()
         if size_attr is not None:
             setattr(base, size_attr, None)
+        if isinstance(fit, int):
+            n = min(len(data) - pos, fit)
+            out.append(_with_piece(base, attr, data[pos : pos + n]))
+            pos += n
+            k += 1
+            continue
+        offset_of, size_of = fit
         cap = offset_of(k + 1) - offset_of(k)
         left = len(data) - pos
 

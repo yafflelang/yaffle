@@ -116,9 +116,11 @@ public static class StreamSplit
         Func<T> create,
         Func<T, T> clone,
         Func<long, long>? fitOffset,
-        Func<T, long>? fitSize) where T : class
+        Func<T, long>? fitSize,
+        long every = 0) where T : class
     {
-        bool fit = fitOffset is not null && fitSize is not null;
+        // `every`: pieces of a fixed size (the last one shorter), as many elements as they take
+        bool fit = (fitOffset is not null && fitSize is not null) || every > 0;
         if (elements is not null && getSize is not null)
         {
             var sizes = GivenSizes(elements, getSize);
@@ -136,8 +138,8 @@ public static class StreamSplit
                 clearSize?.Invoke(b);
                 return b;
             }
-            long cap = fitOffset!(k + 1) - fitOffset(k);
             int left = data.Length - pos;
+            long cap = every > 0 ? every : fitOffset!(k + 1) - fitOffset(k);
             bool Fits(int n)
             {
                 try
@@ -153,7 +155,8 @@ public static class StreamSplit
                 }
             }
             int n;
-            if (Fits(left)) n = left;
+            if (every > 0) n = (int)Math.Min(left, every);
+            else if (Fits(left)) n = left;
             else
             {
                 int lo = 0, hi = left;

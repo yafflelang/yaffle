@@ -12,6 +12,7 @@ import type {
   IrCheck,
   IrExpr,
   IrField,
+  IrFrom,
   IrLayer,
   IrLayoutItem,
   IrLiteral,
@@ -1422,7 +1423,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       ok: string | undefined;
       start: string;
       end: string;
-      policy: string | undefined;
+      policy: IrFrom["split"];
     }
     const roots = new Map<string, { stream: RootStream; parts: Part[]; sliced: boolean }>();
     for (const f of this.model.fields(s)) {
@@ -1480,7 +1481,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         ok,
         start: starts.length ? starts.join(" + ") : "0",
         end,
-        policy: fld.from.split?.policy
+        policy: fld.from.split
       });
     }
     for (const { stream, parts, sliced } of roots.values()) {
@@ -1602,7 +1603,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     bytes: string,
     s: IrStruct,
     ctx: WCtx,
-    policy: string | undefined
+    policy: IrFrom["split"]
   ): void {
     const c = this.code;
     if (st.kind === "field") {
@@ -1643,7 +1644,8 @@ export class WriteEmitter extends Emitter<WCtx> {
     } else if (sg) {
       spec.push(["Size", `func(e *${en}) (int, bool) { return int(e.${sg.go}), true }`]);
     }
-    if (policy === "fit" && at.elementPlacement) {
+    if (policy?.policy === "every") spec.push(["Every", String(policy.every)]);
+    if (policy?.policy === "fit" && at.elementPlacement) {
       const off = this.num(at.elementPlacement, { ...ctx, index: "k" });
       const call = this.entryClosure(() =>
         this.write(at.element, "e", { ...ctx, index: "-1", fieldName: st.array, idx: [] })

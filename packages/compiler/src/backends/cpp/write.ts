@@ -12,6 +12,7 @@ import type {
   IrCheck,
   IrExpr,
   IrField,
+  IrFrom,
   IrLayer,
   IrLayoutItem,
   IrLiteral,
@@ -1489,7 +1490,7 @@ export class WriteEmitter extends Emitter<WCtx> {
           ? `yaffle::val(self->${this.model.member(slot)}, ${str(st.field)})`
           : `self->${this.model.member(slot)}`;
       };
-      const policy = group.find(g => g.from!.split)?.from!.split?.policy;
+      const policy = group.find(g => g.from!.split)?.from!.split;
       if (group.length === 1 && fld.from!.stream.kind !== "slice") {
         const src = fld.from!.stream;
         const bytes = encode(fld);
@@ -1602,7 +1603,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     bytes: string,
     s: IrStruct,
     ctx: WCtx,
-    policy: string | undefined
+    policy: IrFrom["split"]
   ): void {
     const c = this.code;
     if (st.kind === "field") {
@@ -1639,7 +1640,9 @@ export class WriteEmitter extends Emitter<WCtx> {
     const local = c.fresh("els");
     const fit = c.fresh("fit");
     c.line(`std::optional<yaffle::FitPolicy<${E}>> ${fit};`);
-    if (policy === "fit" && el.elementPlacement) {
+    if (policy?.policy === "every")
+      c.line(`${fit} = yaffle::FitPolicy<${E}>{{}, {}, ${policy.every}};`);
+    if (policy?.policy === "fit" && el.elementPlacement) {
       const off = this.x.asOffset(this.expr(el.elementPlacement, { ...ctx, index: "k_" }));
       const body = this.lambdaBody(() =>
         this.write(el.element, "e_", { ...ctx, index: "-1", fieldName: st.array })

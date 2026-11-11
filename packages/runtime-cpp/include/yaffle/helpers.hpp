@@ -201,6 +201,8 @@ struct FitPolicy {
   std::function<std::int64_t(std::int64_t)> offset;
   /// Encoded size of an element on its own.
   std::function<std::int64_t(const E&)> size;
+  /// `@split(every: n)`: pieces of n bytes (the last one shorter); `offset`/`size` unused.
+  std::int64_t every = 0;
 };
 
 /// Write side of `T x from arr[*].piece`: splits the encoded stream into the elements' pieces.
@@ -248,6 +250,13 @@ std::vector<E> split_stream(const std::vector<E>& els, BytesView data, bool has_
   std::size_t pos = 0;
   for (std::int64_t k = 0; pos < data.size(); k++) {
     E base = static_cast<std::size_t>(k) < els.size() ? els[static_cast<std::size_t>(k)] : E{};
+    if (fit->every > 0) {
+      std::size_t n = std::min(data.size() - pos, static_cast<std::size_t>(fit->every));
+      BytesView piece = data.subspan(pos, n);
+      out.push_back(with_piece(base, Bytes(piece.begin(), piece.end()), true));
+      pos += n;
+      continue;
+    }
     std::int64_t cap = fit->offset(k + 1) - fit->offset(k);
     std::size_t left = data.size() - pos;
     auto fits = [&](std::size_t n) {

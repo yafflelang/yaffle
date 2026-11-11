@@ -12,6 +12,7 @@ import type {
   IrCheck,
   IrExpr,
   IrField,
+  IrFrom,
   IrLayer,
   IrLayoutItem,
   IrMember,
@@ -1341,7 +1342,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         // formulas of other structs read it with `written(v.field)`
         c.line(`_w.record(_v, ${pyStr(st.field)}, ${local})`);
       } else if (st.kind === "each") {
-        this.splitStream(st, enc, s, ctx, fld.from.split?.policy);
+        this.splitStream(st, enc, s, ctx, fld.from.split);
       }
     }
     // Each carrier is assembled from its slices: zero-filled, every slice's encoding at its start.
@@ -1412,7 +1413,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     bytes: string,
     s: IrStruct,
     ctx: WCtx,
-    policy: string | undefined
+    policy: IrFrom["split"]
   ): void {
     const c = this.code;
     const arr = this.model.field(s, st.array)?.field;
@@ -1426,7 +1427,8 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     const sizeField = piece ? innerSizeField(piece.type) : undefined;
     const local = c.fresh("els");
     let fit = "None";
-    if (policy === "fit" && el.elementPlacement) {
+    if (policy?.policy === "every") fit = String(policy.every);
+    if (policy?.policy === "fit" && el.elementPlacement) {
       const off = this.num(el.elementPlacement, { ...ctx, index: "_k" });
       const elemT = el.element;
       const size = this.closure(

@@ -34,8 +34,19 @@ public final class Streams {
    *
    * @param offset element k's offset
    * @param size encoded size of an element
+   * @param every {@code @split(every: n)}: pieces of n bytes, the last one shorter (offset and
+   *     size unused); 0 for fit
    */
-  public record Fit<E>(IntUnaryOperator offset, ToIntFunction<E> size) {}
+  public record Fit<E>(IntUnaryOperator offset, ToIntFunction<E> size, int every) {
+    public Fit(IntUnaryOperator offset, ToIntFunction<E> size) {
+      this(offset, size, 0);
+    }
+
+    /** {@code @split(every: n)}. */
+    public static <E> Fit<E> every(int n) {
+      return new Fit<>(null, null, n);
+    }
+  }
 
   public static byte[] join(List<byte[]> pieces) {
     if (pieces.size() == 1) return pieces.get(0);
@@ -111,6 +122,12 @@ public final class Streams {
     int pos = 0;
     for (int k = 0; pos < data.length; k++) {
       E base = els != null && k < els.size() ? els.get(k) : null;
+      if (fit.every() > 0) {
+        int n = Math.min(data.length - pos, fit.every());
+        out.add(withPiece(base, Arrays.copyOfRange(data, pos, pos + n), pieces, true));
+        pos += n;
+        continue;
+      }
       int cap = fit.offset().applyAsInt(k + 1) - fit.offset().applyAsInt(k);
       int at = pos;
       IntPredicate fits =

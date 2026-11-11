@@ -484,7 +484,9 @@ export class WriteGen {
         this.emit(`w.push_pieces(${this.m.streamId(this.sm.ir.id, st.field)}, vec![${bytes}]);`);
       } else if (st.kind === "each") {
         const fit = group.some(g => g.from!.split?.policy === "fit");
-        this.eachStream(st.array, st.field, bytes, env, fit);
+        const split = group.find(g => g.from!.split)?.from!.split;
+        const every = split?.policy === "every" ? split.every : undefined;
+        this.eachStream(st.array, st.field, bytes, env, fit, every);
       }
     }
   }
@@ -564,7 +566,9 @@ export class WriteGen {
     field: string,
     sx: string,
     env: WEnv,
-    fitPolicy: boolean
+    fitPolicy: boolean,
+    /** `@split(every: n)`: pieces of n bytes, the last one shorter. */
+    every?: number
   ): void {
     const arrDecl = allFields(this.sm.ir.members).find(f => f.name === arrName);
     const arr = this.sm.fields.get(arrName);
@@ -622,7 +626,9 @@ export class WriteGen {
         ? `{ let mut __t: ${elemTy} = ${aplace}.get(${k}).cloned().unwrap_or_default(); ${clearSize} __t }`
         : `{ let mut __t: ${elemTy} = ${elemTy}::default(); ${clearSize} __t }`;
     let fit: string;
-    if (!fitPolicy) {
+    if (every !== undefined) {
+      fit = `${sx}.chunks(${every}).map(|__c| __c.to_vec()).collect::<Vec<Vec<u8>>>()`;
+    } else if (!fitPolicy) {
       fit = `if ${sx}.is_empty() { Vec::new() } else { return Err(yr::YaffleError::input(${strLit(`the piece sizes of ${arrName}[*].${field} are required`)})) }`;
     } else if (at.elementPlacement) {
       const off = asInt(compile(ctx, at.elementPlacement));

@@ -169,6 +169,8 @@ type SplitSpec[E any] struct {
 	Offset  func(k int) int
 	Measure func(e E) int
 	New     func() E
+	// Every: the piece size of the every policy (0 otherwise); New makes the extra elements.
+	Every int
 }
 
 // SplitStream splits the encoded stream data into the elements' pieces. Piece sizes given in the
@@ -194,7 +196,7 @@ func SplitStream[E any](els []E, data []byte, spec SplitSpec[E]) []E {
 			}
 			sizes[i] = n
 		}
-		if all || spec.Offset == nil {
+		if all || (spec.Offset == nil && spec.Every == 0) {
 			if !all {
 				Fail(INPUT, "split policy \"sizes\" needs every piece's size in the input")
 			}
@@ -206,7 +208,7 @@ func SplitStream[E any](els []E, data []byte, spec SplitSpec[E]) []E {
 			return out
 		}
 	}
-	if spec.Offset == nil {
+	if spec.Offset == nil && spec.Every == 0 {
 		Fail(INPUT, "cannot split the stream: give every piece's size in the input")
 	}
 	var out []E
@@ -221,6 +223,12 @@ func SplitStream[E any](els []E, data []byte, spec SplitSpec[E]) []E {
 		}
 		if spec.ClearSize != nil {
 			base = spec.ClearSize(base)
+		}
+		if spec.Every > 0 {
+			n := min(len(data)-pos, spec.Every)
+			out = append(out, keep(base, data[pos:pos+n:pos+n], has))
+			pos += n
+			continue
 		}
 		capacity := spec.Offset(k+1) - spec.Offset(k)
 		fits := func(n int) bool {

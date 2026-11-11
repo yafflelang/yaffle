@@ -13,6 +13,7 @@ import type {
   IrCheck,
   IrExpr,
   IrField,
+  IrFrom,
   IrLayer,
   IrLayoutItem,
   IrMember,
@@ -1512,7 +1513,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       );
       for (const g of group) done.add(g.name);
       const conditional = group.some(g => taken.get(g) !== undefined);
-      const policy = group.find(g => g.from!.split)?.from!.split?.policy;
+      const policy = group.find(g => g.from!.split)?.from!.split;
       if (group.length === 1 && fld.from!.stream.kind !== "slice") {
         const bytes = encode(fld);
         const src = fld.from!.stream;
@@ -1633,7 +1634,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     bytes: string,
     s: IrStruct,
     ctx: WCtx,
-    policy: string | undefined
+    policy: IrFrom["split"]
   ): void {
     const c = this.code;
     if (st.kind === "field") {
@@ -1656,7 +1657,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     const local = c.fresh("els");
     let fitOffset = "null";
     let fitSize = "null";
-    if (policy === "fit" && el.elementPlacement) {
+    if (policy?.policy === "fit" && el.elementPlacement) {
       const k = c.fresh("k");
       fitOffset = `(long ${k}) => ${this.num(el.elementPlacement, { ...ctx, index: k })}`;
       const e = c.fresh("fe");
@@ -1680,7 +1681,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       : "null";
     c.line(
       `var ${local} = Rt.StreamSplit.Split<${elemCls}>(${arrValue}, ${bytes}, (${elemCls} ${pe}) => ${pe}.${pieceMember}, (${elemCls} ${pe}, byte[] ${pd}) => ${pe}.${pieceMember} = ${pd}, ` +
-        `${getSize}, ${clearSize}, () => new ${elemCls}(), (${elemCls} ${pe}) => ${pe}.__Clone(), ${fitOffset}, ${fitSize});`
+        `${getSize}, ${clearSize}, () => new ${elemCls}(), (${elemCls} ${pe}) => ${pe}.__Clone(), ${fitOffset}, ${fitSize}${policy?.policy === "every" ? `, ${policy.every}` : ""});`
     );
     this.st.overrides.set(st.array, { code: local, cs: `List<${elemCls}>` });
   }
