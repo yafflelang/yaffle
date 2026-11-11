@@ -198,6 +198,15 @@ add(
   })
 );
 
+add(
+  parse("min, max and sum of a byte array", "BytesAggregate", "010301 00000000 01 0500", {
+    order: "010301",
+    data: "00000000",
+    lo: 1,
+    total: 5
+  })
+);
+
 export default area(
   "formulas",
   "Computed fields: sizeof, offsetof, crc32, adler32, encode, min/max, extern fn, later fields, chosen formulas for non-derivable fields.",

@@ -101,3 +101,11 @@ export struct NormCrc { Hdr h  u32 crc = h.a == 1 ? crc32(encode(h)) : it  u8 d[
 
 // The size of a placed field measured inside its own size layer: the content size.
 export struct SizeOfPlaced { u8 ofs = it  u8 size = sizeof(data)  u8 data[] at ofs @size(size) }
+
+// min/max/sum over a byte array.
+export struct BytesAggregate {
+  u8  order[3]
+  u8  data[max(order) + 1]
+  u8  lo = min(order)
+  u16 total = sum(order)
+}

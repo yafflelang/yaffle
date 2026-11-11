@@ -289,6 +289,12 @@
       "root": "SizeOfPlaced",
       "bytes": "02 03 aabbcc",
       "json": { "ofs": 2, "size": 3, "data": "aabbcc" }
+    },
+    {
+      "name": "min, max and sum of a byte array",
+      "root": "BytesAggregate",
+      "bytes": "010301 00000000 01 0500",
+      "json": { "order": "010301", "data": "00000000", "lo": 1, "total": 5 }
     }
   ]
 }

@@ -598,14 +598,18 @@ export class ExprCompiler {
     const aggregate = (fn: string): CExpr => {
       const a = this.compile(e.args[0]!, ctx);
       const r = this.reprOf(e.type);
-      const code = `$rt.${fn}(${a.code})`;
+      // minOf/maxOf are generic over the element type: name it, so arithmetic on the result checks
+      const targ = fn === "minOf" || fn === "maxOf" ? `<${r === "big" ? "bigint" : "number"}>` : "";
+      const code = `$rt.${fn}${targ}(${a.code})`;
       const c: CExpr = { code, repr: fn === "lengths" ? "other" : r };
       const range = this.rangeOf(e.type);
       if (range && fn !== "lengths") c.range = range;
       if (e.type.kind === "float") c.float = true;
       return c;
     };
-    const oneArray = e.args.length === 1 && e.args[0]!.type.kind === "array";
+    // one array argument (a byte array too): the aggregate form
+    const oneArray =
+      e.args.length === 1 && (e.args[0]!.type.kind === "array" || e.args[0]!.type.kind === "bytes");
     switch (name as string) {
       case "sum":
         return aggregate(this.reprOf(e.type) === "big" ? "sumBig" : "sum");
