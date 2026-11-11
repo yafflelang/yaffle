@@ -176,6 +176,32 @@ add(
   ])
 );
 
+add(
+  parse("from in a taken branch", "FromInBranch", "00 02 aabb", {
+    flag: 0,
+    n: 2,
+    data: "aabb",
+    p: { a: 0xaa, b: 0xbb }
+  }),
+  parse("from in an untaken branch", "FromInBranch", "01 02 aabb", { flag: 1, n: 2, data: "aabb" }),
+  ser(
+    "from in a taken branch rebuilds the stream",
+    "FromInBranch",
+    { flag: 0, p: { a: 1, b: 2 } },
+    "00 02 0102"
+  ),
+  ser(
+    "from in an untaken branch keeps the input",
+    "FromInBranch",
+    { flag: 1, data: "cc" },
+    "01 01 cc"
+  ),
+  parse("from in switch cases", "FromInCases", "0102 01", { k: 1, a: 0x201 }),
+  parse("from in switch cases, default", "FromInCases", "0102 02", { k: 2, b: "0102" }),
+  ser("from in switch cases on write", "FromInCases", { k: 2, b: "0708" }, "0708 02"),
+  ser("from in switch cases on write, first case", "FromInCases", { k: 1, a: 0x0807 }, "0708 01")
+);
+
 export default area(
   "streams",
   "`from` fields, joined pieces, split by input sizes or @split(fit), a miniature fragmented stream.",

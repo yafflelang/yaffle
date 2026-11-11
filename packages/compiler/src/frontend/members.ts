@@ -54,7 +54,14 @@ import { checkSliceCarriers, markSliceCarriers } from "./slices.ts";
 import type { FieldResult, StructResult } from "./model.ts";
 import { printExpr, printInItems, printIrExpr } from "./printer.ts";
 import { widenLeft, type Span } from "./source.ts";
-import type { CondFrame, FieldSym, ModuleInfo, StructSym } from "./symbols.ts";
+import {
+  coversAllPaths,
+  exclusive,
+  type CondFrame,
+  type FieldSym,
+  type ModuleInfo,
+  type StructSym
+} from "./symbols.ts";
 import {
   BIGINT,
   BOOL,
@@ -259,14 +266,23 @@ class BodyLowerer {
     // fields consumed by `from` streams are derived on write: a `from field` carrier leaves the
     // input; a `from arr[*].piece` array is split by the writer; a field read only through slices
     // is assembled from them (slices.ts).
+    const consumers = new Map<string, FieldSym[]>();
     for (const fr of result.fields.values()) {
       if (!isIrField(fr.ir) || !fr.ir.from) continue;
       const s = fr.ir.from.stream;
       if (s.kind === "field") {
         result.streamFields.add(s.field);
-        for (const c of result.fields.values())
-          if (c.sym.name === s.field && isIrField(c.ir)) c.ir.input = "absent";
+        consumers.set(s.field, [...(consumers.get(s.field) ?? []), fr.sym]);
       } else if (s.kind === "each") result.streamFields.add(s.array);
+    }
+    // A carrier consumed only in some branches is the input's value where none is taken.
+    for (const [name, cs] of consumers) {
+      for (const c of result.fields.values()) {
+        if (c.sym.name !== name || !isIrField(c.ir)) continue;
+        const paths = cs.filter(x => !exclusive(x.frames, c.sym.frames)).map(x => x.frames);
+        const always = c.ir.hidden || coversAllPaths(paths, c.sym.frames.length);
+        c.ir.input = always ? "absent" : "optional";
+      }
     }
     this.deriveVirtualParts();
     const sliceCarriers = markSliceCarriers(el, ctx, result);

@@ -42,3 +42,21 @@ export struct MiniFrag {
   Frag frags[] at max($index * 8, 1)
   u8   content[] from frags[*].data @split(fit)
 }
+
+// A `from` field in a conditional branch reads (and on write, rebuilds) its stream only when its
+// branch is taken. Elsewhere the stream's field is the input's value.
+struct Pair { u8 a  u8 b }
+export struct FromInBranch {
+  u8 flag
+  u8 n
+  u8 data[n]
+  if (flag == 0) { Pair p from data }
+}
+export struct FromInCases {
+  u8 raw[2] @hidden
+  u8 k
+  switch (k) {
+    case 1:  u16 a from raw
+    default: u8 b[2] from raw
+  }
+}

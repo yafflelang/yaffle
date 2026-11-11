@@ -99,6 +99,17 @@ interface StructScope {
   carriers: string[];
 }
 
+/** Fields that `from` streams of the struct read (the root field of each stream). */
+function streamSources(s: IrStruct): Set<string> {
+  const out = new Set<string>();
+  for (const f of flatFields(s.members)) {
+    let st = f.kind === "field" ? f.from?.stream : undefined;
+    while (st && st.kind === "slice") st = st.stream;
+    if (st?.kind === "field") out.add(st.field);
+  }
+  return out;
+}
+
 export function validateIr(p: IrProgram): string[] {
   return new Validator(p).run();
 }
@@ -627,7 +638,9 @@ class Validator {
     if (!m.hidden && !m.output) this.err(fw, "output is false only for hidden fields");
     if (m.input === "required" && m.derive && !containsIt(m.derive))
       this.err(fw, "a required field's derive must use `it` (normalize on write)");
-    if (m.input === "optional" && !m.derive) this.err(fw, "optional input needs a derive");
+    // a stream carrier consumed only in some branches is optional: the input's value otherwise
+    if (m.input === "optional" && !m.derive && !streamSources(sc.s).has(m.name))
+      this.err(fw, "optional input needs a derive (or a stream consuming it)");
   }
 
   /** A slices carrier is read only through `from` slices (derives may measure it). */

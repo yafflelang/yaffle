@@ -269,7 +269,9 @@ re-encoding. Views get this naturally. The same applies to `from` pieces.
 ### 3.7 Streams on write
 
 - **`from field`:** the consumed bytes field is `input: "absent"` and derived from the field read
-  from it. It stays an output field unless `hidden`.
+  from it. It stays an output field unless `hidden`. A `from` field in a conditional branch is
+  encoded only when its branch is taken; when the fields consuming a stream don't cover every path,
+  the consumed field is `input: "optional"` without a `derive`: the input's value where none is taken.
 - **`from arr[*].piece`:** in the element struct of `arr`, `piece` is `input: "absent"` (its
   content comes from the stream), and fields whose `derive` measures it (`encodedSize(piece, i)`)
   are `input: "optional"`: split points, used when given for byte-exact rebuilds, otherwise

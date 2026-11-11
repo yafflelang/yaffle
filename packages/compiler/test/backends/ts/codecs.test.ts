@@ -1,6 +1,6 @@
 /** Codecs (sync, async, streaming, ranged), codec reuse, externs and streams. */
 import { describe, expect, it } from "vitest";
-import { build, dv, errorOf, load, toHex } from "./harness.ts";
+import { build, buildSource, dv, errorOf, hex, load, toHex } from "./harness.ts";
 import * as ir from "./ir.ts";
 import { bodyStruct, withExterns } from "./fixtures/externs.ts";
 
@@ -269,5 +269,20 @@ describe("streams", () => {
     const changed: Uint8Array = m.Fragmented.serialize(v);
     expect(x.counts.zstdEncode).toBe(before + 1);
     expect(m.Fragmented.parse(changed).file.name).toBe("hello codex");
+  });
+});
+
+describe("streams in conditional branches", () => {
+  it("encodes a `from` field only when its branch is taken (the types check)", async () => {
+    const m = await buildSource(
+      "fromBranch",
+      `struct Pair { u8 a  u8 b }
+       export struct U { u8 flag  u8 n  u8 data[n]  if (flag == 0) { Pair p from data } }
+       export struct C { u8 raw[2] @hidden  u8 k  switch (k) { case 1: u16 a from raw  default: u8 b[2] from raw } }`
+    );
+    expect(toHex(m.U.serialize(m.U.parse(hex("0102aabb"))))).toBe("0102aabb");
+    expect(toHex(m.U.serialize({ flag: 0, p: { a: 1, b: 2 } }))).toBe("00020102");
+    expect(toHex(m.C.serialize({ k: 2, b: hex("0708") }))).toBe("070802");
+    expect(toHex(m.C.serialize({ k: 1, a: 0x0807 }))).toBe("070801");
   });
 });

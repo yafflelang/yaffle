@@ -572,6 +572,35 @@ export function exclusive(a: CondFrame[], b: CondFrame[]): boolean {
   return false;
 }
 
+/**
+ * True if every path through the branches below `depth` reaches one of the frame paths: one
+ * of them stops there, or every branch of some if/else or switch is covered in turn.
+ */
+export function coversAllPaths(paths: CondFrame[][], depth: number): boolean {
+  if (paths.some(p => p.length <= depth)) return true;
+  const groups = new Map<A.IfMember | A.SwitchMember, CondFrame[][]>();
+  for (const p of paths) {
+    const m = p[depth]!.member;
+    const g = groups.get(m);
+    if (g) g.push(p);
+    else groups.set(m, [p]);
+  }
+  for (const [m, g] of groups) {
+    const branches = m.kind === "IfMember" ? (m.else ? [0, 1] : []) : m.cases.map((_, i) => i);
+    if (
+      branches.length &&
+      branches.every(b =>
+        coversAllPaths(
+          g.filter(p => p[depth]!.branch === b),
+          depth + 1
+        )
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
 /** All declaration symbols of a module, including nested ones. */
 export function allDecls(mod: ModuleInfo): DeclSym[] {
   const out: DeclSym[] = [];

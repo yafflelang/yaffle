@@ -1398,10 +1398,12 @@ export class WriteEmitter {
    */
   private emitStreamPrepass(s: IrStruct, ctx: WCtx): void {
     const c = this.code;
-    const froms = this.model
-      .fields(s)
-      .map(f => f.field)
-      .filter((f): f is IrField => f?.from !== undefined);
+    const refs = this.model.fields(s).filter(f => f.field?.from !== undefined);
+    const froms = refs.map(f => f.field!);
+    // A `from` field in a conditional branch is encoded only when its branch is taken.
+    const taken = new Map<IrField, string | undefined>(
+      refs.map(f => [f.field!, this.branchCondition(f.frames, ctx)])
+    );
     // Later `from` fields first: a stream's source may itself be a `from` field (or a slice
     // carrier) whose value is only known once its own readers are encoded.
     const done = new Set<string>();
@@ -1418,14 +1420,20 @@ export class WriteEmitter {
         const value = this.st.overrides.get(g.name) ?? prop("$v", g.name);
         const body = this.inClosure(() => this.write(g.type, value, { ...ctx, fieldName: g.name }));
         c.line(`$f = ${str(g.name)};`);
-        c.line(
-          `const ${enc} = ${ctx.async ? "await $w.subRegionAsync" : "$w.subRegion"}(undefined, ${ctx.async ? "async " : ""}() => ${body});`
-        );
+        const cond = taken.get(g);
+        const sub = `${ctx.async ? "await $w.subRegionAsync" : "$w.subRegion"}(undefined, ${ctx.async ? "async " : ""}() => ${body})`;
+        c.line(`const ${enc} = ${cond ? `(${cond}) ? ${sub} : undefined` : sub};`);
         return enc;
       };
+      // where no consumer is taken, the stream's source is the input's value
+      const conditional = group.some(g => taken.get(g) !== undefined);
       const policy = group.find(g => g.from!.split)?.from!.split?.policy;
       if (group.length === 1 && fld.from!.stream.kind !== "slice") {
-        this.streamTargets(fld.from!.stream, encode(fld), s, ctx, policy);
+        const bytes = encode(fld);
+        const src = fld.from!.stream;
+        const v =
+          conditional && src.kind === "field" ? `(${bytes} ?? ${prop("$v", src.field)})` : bytes;
+        this.streamTargets(src, v, s, ctx, policy);
         continue;
       }
       // Slices: the stream is assembled from every slice field's encoding.
@@ -1435,13 +1443,51 @@ export class WriteEmitter {
         const enc = encode(g);
         const start = r.start ? this.num(r.start, ctx) : "0";
         const end = r.end ? this.num(r.end, ctx) : "undefined";
-        parts.push(`{ name: ${str(g.name)}, start: ${start}, end: ${end}, bytes: ${enc} }`);
+        const part = `{ name: ${str(g.name)}, start: ${start}, end: ${end}, bytes: ${enc} }`;
+        parts.push(taken.get(g) !== undefined ? `...(${enc} ? [${part}] : [])` : part);
       }
       const length = this.carrierLength(s, root.root, ctx);
       const assembled = c.fresh("$slices");
-      c.line(`const ${assembled} = $rt.assembleSlices(${length}, [${parts.join(", ")}]);`);
+      const list = c.fresh("$parts");
+      c.line(`const ${list} = [${parts.join(", ")}];`);
+      const assemble = `$rt.assembleSlices(${length}, ${list})`;
+      c.line(
+        `const ${assembled} = ${conditional && root.root.kind === "field" ? `${list}.length ? ${assemble} : ${prop("$v", root.root.field)}` : assemble};`
+      );
       this.streamTargets(root.root, assembled, s, ctx, policy);
     }
+  }
+
+  /**
+   * Code testing that the branches `frames` are taken, evaluated in the write context; undefined
+   * when there are none.
+   */
+  private branchCondition(frames: readonly Frame[], ctx: WCtx): string | undefined {
+    if (!frames.length) return undefined;
+    return frames
+      .map(fr => {
+        const m = fr.member;
+        if (m.kind === "block") {
+          if (someExpr(m.condition!, e => e.kind === "builtinValue" && e.name === "end")) {
+            const p = this.branchPresence(m);
+            return fr.branch === 0 ? p : `!${group(p)}`;
+          }
+          const c = this.expr(m.condition!, ctx).code;
+          return fr.branch === 0 ? group(c) : `!${group(c)}`;
+        }
+        if (m.kind !== "switch") throw new Error("internal: a frame that is not a branch");
+        const d = this.expr(m.discriminant, ctx);
+        const eq = (vals: readonly { kind: string }[]): string =>
+          (vals as (typeof m.cases)[number]["values"])
+            .map(v =>
+              this.x.equality("==", d, this.x.literal(v, m.discriminant.type, this.exprCtx(ctx)))
+            )
+            .join(" || ");
+        if (fr.branch < m.cases.length) return group(eq(m.cases[fr.branch]!.values) || "false");
+        const all = eq(m.cases.flatMap(c => c.values));
+        return all ? `!(${all})` : "true";
+      })
+      .join(" && ");
   }
 
   /**

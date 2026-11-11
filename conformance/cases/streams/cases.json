@@ -150,6 +150,54 @@
       "root": "MiniFrag",
       "bytes": "01050400610262",
       "error": { "phase": "parse", "code": "CODEC", "path": ["frags", 0, "data"] }
+    },
+    {
+      "name": "from in a taken branch",
+      "root": "FromInBranch",
+      "bytes": "00 02 aabb",
+      "json": { "flag": 0, "n": 2, "data": "aabb", "p": { "a": 170, "b": 187 } }
+    },
+    {
+      "name": "from in an untaken branch",
+      "root": "FromInBranch",
+      "bytes": "01 02 aabb",
+      "json": { "flag": 1, "n": 2, "data": "aabb" }
+    },
+    {
+      "name": "from in a taken branch rebuilds the stream",
+      "root": "FromInBranch",
+      "input": { "flag": 0, "p": { "a": 1, "b": 2 } },
+      "bytes": "00 02 0102"
+    },
+    {
+      "name": "from in an untaken branch keeps the input",
+      "root": "FromInBranch",
+      "input": { "flag": 1, "data": "cc" },
+      "bytes": "01 01 cc"
+    },
+    {
+      "name": "from in switch cases",
+      "root": "FromInCases",
+      "bytes": "0102 01",
+      "json": { "k": 1, "a": 513 }
+    },
+    {
+      "name": "from in switch cases, default",
+      "root": "FromInCases",
+      "bytes": "0102 02",
+      "json": { "k": 2, "b": "0102" }
+    },
+    {
+      "name": "from in switch cases on write",
+      "root": "FromInCases",
+      "input": { "k": 2, "b": "0708" },
+      "bytes": "0708 02"
+    },
+    {
+      "name": "from in switch cases on write, first case",
+      "root": "FromInCases",
+      "input": { "k": 1, "a": 2055 },
+      "bytes": "0708 01"
     }
   ]
 }
