@@ -362,6 +362,13 @@ public sealed class Writer
     /// <summary>A check evaluated after layout (e.g. read-side placement offsets must match).</summary>
     public void DeferCheck(Action run) => AddFixup(B, 0, 0, (_, _) => run());
 
+    /// <summary>
+    /// A check evaluated once the whole output is laid out (a check inside a codec's region that
+    /// reads sizes of the layers around the codec).
+    /// </summary>
+    public void DeferCheckLate(Action run) =>
+        RootRegion.Fixups.Add(new Fixup { Block = RootRegion.Root, At = 0, Phase = 2, Depth = frames.Count, Path = Path(), Run = (_, _) => run() });
+
     internal static void WriteInt(byte[] out_, int abs, ulong bits, int size, bool le)
     {
         for (int i = 0; i < size; i++)
