@@ -153,6 +153,7 @@ function branchDerivation(
     });
     for (const c of m.cases) {
       const tests = c.values.map(eq);
+      if (!tests.length) return undefined;
       branches.push({
         test: tests.reduce((a, b) => ({ kind: "binary", op: "||", left: a, right: b, type: BOOL }))
       });
