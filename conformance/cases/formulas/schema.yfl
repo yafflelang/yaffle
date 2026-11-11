@@ -109,3 +109,11 @@ export struct BytesAggregate {
   u8  lo = min(order)
   u16 total = sum(order)
 }
+
+// A formula reading a derived field of another struct's value sees the derived value.
+struct Rec { u8 size  u8 data[size] }
+export struct LastSize {
+  u8  n
+  u8  last = recs[n - 1].size
+  Rec recs[n]
+}

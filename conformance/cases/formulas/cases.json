@@ -295,6 +295,25 @@
       "root": "BytesAggregate",
       "bytes": "010301 00000000 01 0500",
       "json": { "order": "010301", "data": "00000000", "lo": 1, "total": 5 }
+    },
+    {
+      "name": "formula over a derived field of an element",
+      "root": "LastSize",
+      "bytes": "02 02 01aa 02bbcc",
+      "json": {
+        "n": 2,
+        "last": 2,
+        "recs": [
+          { "size": 1, "data": "aa" },
+          { "size": 2, "data": "bbcc" }
+        ]
+      }
+    },
+    {
+      "name": "formula over a derived field of an element ignores its input",
+      "root": "LastSize",
+      "input": { "recs": [{ "size": 9, "data": "aabbcc" }] },
+      "bytes": "01 03 03aabbcc"
     }
   ]
 }

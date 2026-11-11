@@ -207,6 +207,9 @@ consumed by a stream and slice carriers are `input: "absent"` without a `derive`
 - `sizeof` / `encodedSize` / `bytesof` / `encode` take the field's final encoding.
 - `offsetof` takes the field's final position (from the base).
 - `$index` is the element index, and params are as on read.
+- A `derive` never reads another struct's derived field through `member` when that field's own
+  `derive` is a plain value formula: the frontend substitutes it (`recs[n - 1].size` becomes
+  `recs[n - 1].data.length`), so the formula sees the derived value, not a stale input.
 - `$end` is the end of the enclosing `@size` window or region once it is written, so expressions
   using it are evaluated after layout. A block condition using `$end` takes the branch whose input
   fields are given (the then-branch when any of its input fields is present), and must agree once

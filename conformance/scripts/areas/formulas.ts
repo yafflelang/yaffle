@@ -207,6 +207,23 @@ add(
   })
 );
 
+add(
+  parse("formula over a derived field of an element", "LastSize", "02 02 01aa 02bbcc", {
+    n: 2,
+    last: 2,
+    recs: [
+      { size: 1, data: "aa" },
+      { size: 2, data: "bbcc" }
+    ]
+  }),
+  ser(
+    "formula over a derived field of an element ignores its input",
+    "LastSize",
+    { recs: [{ size: 9, data: "aabbcc" }] },
+    "01 03 03aabbcc"
+  )
+);
+
 export default area(
   "formulas",
   "Computed fields: sizeof, offsetof, crc32, adler32, encode, min/max, extern fn, later fields, chosen formulas for non-derivable fields.",

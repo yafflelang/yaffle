@@ -5,6 +5,7 @@
  * computes the `async` / `usesEndian` flags.
  */
 import { BOUND_PREFIX, OUTER_PREFIX, type UseSite } from "./ctx.ts";
+import { inlineMemberDerives } from "./memberderive.ts";
 import { isPlaceholder, type Elaborator } from "./elaborate.ts";
 import type { Fix } from "./diagnostics.ts";
 import type {
@@ -82,7 +83,9 @@ export function assembleProgram(el: Elaborator, modules: ModuleInfo[]): IrProgra
   checkRecursion(el, a.order, a.infos);
   for (const info of a.order) markStreamPieces(info.result.ir, a.infos);
   computeFlags(el, a.order);
-  return programOf(el, modules, roots, a.order);
+  const program = programOf(el, modules, roots, a.order);
+  inlineMemberDerives(program);
+  return program;
 }
 
 /** Non-generic exported structs, plus the extra roots tools ask for. */
