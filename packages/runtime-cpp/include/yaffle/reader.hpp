@@ -197,7 +197,8 @@ class Reader {
 
   // ── strings ───────────────────────────────────────────────────────────────
 
-  std::string str(std::int64_t n_units, int unit, Encoding enc, bool le);
+  /// `n_units` code units; the value stops at the first NUL unit unless `exact`.
+  std::string str(std::int64_t n_units, int unit, Encoding enc, bool le, bool exact = false);
   std::string str_until(int unit, Encoding enc, bool le);
   std::string str_rest(int unit, Encoding enc, bool le) { return str((end() - pos) / unit, unit, enc, le); }
 

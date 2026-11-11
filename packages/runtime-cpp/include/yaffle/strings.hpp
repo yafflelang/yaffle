@@ -22,9 +22,9 @@ std::int64_t find_nul_unit(const std::uint8_t* p, std::int64_t n_units, int unit
 std::string decode_string(const std::uint8_t* p, std::int64_t n_units, Encoding enc, bool le,
                           std::int64_t at);
 
-/// Encodes text without terminator or padding (INPUT errors for NUL, unencodable characters,
-/// invalid UTF-8 and lone surrogates).
-Bytes encode_string(std::string_view s, Encoding enc, bool le);
+/// Encodes text without terminator or padding (INPUT errors for NUL unless `allow_nul` (exact
+/// counted strings), unencodable characters, invalid UTF-8 and lone surrogates).
+Bytes encode_string(std::string_view s, Encoding enc, bool le, bool allow_nul = false);
 
 /// Code units `s` occupies in the encoding (`len` / `.length`).
 std::int64_t code_units(std::string_view s, Encoding enc);

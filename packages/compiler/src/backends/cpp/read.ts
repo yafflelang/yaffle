@@ -14,6 +14,7 @@ import type {
   IrStruct,
   IrType
 } from "../../ir/index.ts";
+import { boundStructLayers } from "../../ir/walk.ts";
 import {
   elementUsesIndex,
   extentFields,
@@ -451,7 +452,7 @@ export class ReadEmitter extends Emitter<RCtx> {
         const enc = `yaffle::Encoding::${t.encoding}`;
         if (t.length.kind === "count")
           c.line(
-            `${dst} = ${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le});`
+            `${dst} = ${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le}${t.exact ? ", true" : ""});`
           );
         else if (t.length.kind === "until")
           c.line(`${dst} = ${r}.str_until(${t.unit}, ${enc}, ${le});`);
@@ -618,7 +619,12 @@ export class ReadEmitter extends Emitter<RCtx> {
       this.code.line(`read_${name}(${[inner.r, obj, ...args].join(", ")});`);
     };
     // A base's `@alignEnd` is applied inside its reader (relative to its own start).
-    const layers = s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers;
+    // struct layers apply here, reading this use site's arguments
+    const layers = boundStructLayers(
+      s,
+      t.args,
+      s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers
+    );
     if (!layers.length) {
       call(ctx);
       return;

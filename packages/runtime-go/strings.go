@@ -145,12 +145,17 @@ func unit16(b []byte, le bool) uint16 {
 // EncodeString encodes text without terminator or padding (INPUT for NUL, invalid text or
 // characters the encoding can't represent).
 func EncodeString(s string, enc Encoding, le bool) []byte {
+	return encodeString(s, enc, le, false)
+}
+
+// encodeString is EncodeString; allowNul writes NULs as is (exact counted strings).
+func encodeString(s string, enc Encoding, le bool, allowNul bool) []byte {
 	if !utf8.ValidString(s) {
 		Fail(INPUT, "string is not valid UTF-8")
 	}
 	switch enc {
 	case UTF8:
-		if strings.IndexByte(s, 0) >= 0 {
+		if !allowNul && strings.IndexByte(s, 0) >= 0 {
 			Fail(INPUT, "string contains NUL")
 		}
 		return []byte(s)
@@ -163,7 +168,7 @@ func EncodeString(s string, enc Encoding, le bool) []byte {
 		}
 		out := make([]byte, 0, len(s))
 		for _, r := range s {
-			if r == 0 {
+			if r == 0 && !allowNul {
 				Fail(INPUT, "string contains NUL")
 			}
 			if r >= lim {
@@ -175,7 +180,7 @@ func EncodeString(s string, enc Encoding, le bool) []byte {
 	case UTF16:
 		out := make([]byte, 0, len(s)*2)
 		for _, r := range s {
-			if r == 0 {
+			if r == 0 && !allowNul {
 				Fail(INPUT, "string contains NUL")
 			}
 			if r >= 0x10000 {
@@ -190,7 +195,7 @@ func EncodeString(s string, enc Encoding, le bool) []byte {
 	case UTF32:
 		out := make([]byte, 0, len(s)*4)
 		for _, r := range s {
-			if r == 0 {
+			if r == 0 && !allowNul {
 				Fail(INPUT, "string contains NUL")
 			}
 			var w [4]byte

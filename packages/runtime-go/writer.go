@@ -31,6 +31,8 @@ type Writer struct {
 	// Ctx is passed to codecs.
 	Ctx   context.Context
 	depth int
+	// The innermost open @size window of the current region.
+	window *SizeWin
 
 	// Commit mode (views).
 	Commit  *CommitHooks
@@ -90,6 +92,14 @@ func (w *Writer) Mark() Mark { return Mark{w.B, w.B.Size} }
 // Extent starts an extent at the current position.
 func (w *Writer) Extent() *Extent { return &Extent{block: w.B, start: w.B.Size, end: -1} }
 
+// AnchorExtent starts a pending extent where placed content is written now (the placeable's
+// block), so a size layer inside that measures the field sees the bytes written so far.
+func (w *Writer) AnchorExtent(e *Extent) {
+	e.block = w.B
+	e.start = w.B.Size
+	e.end = -1
+}
+
 // Close ends an extent.
 func (w *Writer) Close(e *Extent) { e.end = w.B.Size }
 
@@ -106,6 +116,13 @@ func (w *Writer) RegionExtent() *Extent {
 
 // BindExtent binds a pending extent to the placeable that holds the field.
 func (w *Writer) BindExtent(e *Extent, p *Placeable, emptyIsNull bool) {
+	// A shared target (written once) keeps the layer sizes recorded when it was written.
+	if p.extent != nil && p.extent != e && len(e.stages) == 0 {
+		e.stages = p.extent.stages
+	}
+	if p.extent == nil {
+		p.extent = e
+	}
 	e.placeable = p
 	e.block = p.Block
 	e.start = 0
@@ -212,6 +229,17 @@ func (w *Writer) Str(v string, unit int, enc Encoding, le bool, mode byte, n int
 	}
 }
 
+// StrExact writes a counted string of n units whose length is derived from it: NULs are written
+// as is, the rest padded with NUL units (longer is INPUT).
+func (w *Writer) StrExact(v string, unit int, enc Encoding, le bool, n int) {
+	b := encodeString(v, enc, le, true)
+	if len(b) > n*unit {
+		Fail(INPUT, "string of %d units exceeds the length %d", len(b)/unit, n)
+	}
+	w.B.bytes(b)
+	w.B.fill(n*unit-len(b), Fill{})
+}
+
 // ── padding ─────────────────────────────────────────────────────────────────
 
 // Pad writes n fill bytes.
@@ -256,7 +284,11 @@ func (w *Writer) PadUntil(start, size int, f Fill) {
 }
 
 // SizeWindow closes a size(n) window opened at start: longer content is DERIVE, shorter is padded.
-func (w *Writer) SizeWindow(start, n int) {
+func (w *Writer) SizeWindow(start, n int, win *SizeWin) {
+	if win != nil {
+		win.size = n
+		w.window = win.outer
+	}
 	if n < 0 {
 		Fail(RANGE, "invalid size %d", n)
 	}
@@ -471,6 +503,30 @@ func (w *Writer) Place(name string, value any, write func() LEntry, opts PlaceOp
 	return p
 }
 
+// PlaceShared places an `at` field's value: an object (identity non-nil) already placed under
+// the type key (by an `at` field or a pointer) is the same target, written once, unless the two
+// are fixed at different offsets.
+func (w *Writer) PlaceShared(name string, identity any, key string, write func() LEntry, opts PlaceOpts, owner any) *Placeable {
+	if identity == nil {
+		return w.Place(name, identity, write, opts, owner)
+	}
+	byKey := w.Region.identity[identity]
+	if hit := byKey[key]; hit != nil {
+		if hit.Opts.HasFixed == opts.HasFixed && (!opts.HasFixed || hit.Opts.Fixed == opts.Fixed) {
+			return hit
+		}
+		return w.Place(name, identity, write, opts, owner)
+	}
+	if byKey == nil {
+		byKey = map[string]*Placeable{}
+		w.Region.identity[identity] = byKey
+	}
+	p := newPlaceable(w.Region.newBlock(), name, opts)
+	byKey[key] = p
+	w.fillPlaceable(p, write, identity, owner)
+	return p
+}
+
 func (w *Writer) fillPlaceable(p *Placeable, write func() LEntry, value, owner any) {
 	w.noteOrigin(p, value, owner)
 	w.Region.placeables = append(w.Region.placeables, p)
@@ -557,12 +613,12 @@ func (w *Writer) inRegion(layout []LayoutItem, value any, init func(*Region), wr
 	region := newRegion()
 	region.Layout = layout
 	leaveCommit := w.commitEnterRegion(region, value)
-	saveB, saveR, saveIndex := w.B, w.Region, w.Index
+	saveB, saveR, saveIndex, saveWin := w.B, w.Region, w.Index, w.window
 	defer func() {
-		w.Region, w.B, w.Index = saveR, saveB, saveIndex
+		w.Region, w.B, w.Index, w.window = saveR, saveB, saveIndex, saveWin
 		leaveCommit()
 	}()
-	w.Region, w.B = region, region.Root
+	w.Region, w.B, w.window = region, region.Root, nil
 	if init != nil {
 		init(region)
 	}

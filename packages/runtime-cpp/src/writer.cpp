@@ -240,6 +240,9 @@ ExtentPtr Writer::region_extent() {
 }
 
 void Writer::bind_extent(const ExtentPtr& e, Placeable* p, bool empty_is_null) {
+  // A shared target (written once) keeps the layer sizes recorded when it was written.
+  if (p->extent && p->extent != e && e->stages.empty()) e->stages = p->extent->stages;
+  if (!p->extent) p->extent = e;
   e->placeable = p;
   e->block = p->block;
   e->start = 0;
@@ -262,8 +265,9 @@ void Writer::bytes_until(BytesView v, i128 term) {
   u8(t);
 }
 
-void Writer::str(std::string_view s, int unit, Encoding enc, bool le, StrMode mode, std::int64_t n) {
-  Bytes bs = encode_string(s, enc, le);
+void Writer::str(std::string_view s, int unit, Encoding enc, bool le, StrMode mode, std::int64_t n,
+                 bool exact) {
+  Bytes bs = encode_string(s, enc, le, exact);
   if (mode == StrMode::Count) {
     if (static_cast<std::int64_t>(bs.size()) > n * unit)
       fail(ErrorCode::Input, "string of " + std::to_string(bs.size() / static_cast<std::size_t>(unit)) +
@@ -343,7 +347,20 @@ void Writer::pad_until(std::int64_t start, i128 size, const Fill& f) {
   fill(static_cast<std::int64_t>(size) - used, f);
 }
 
-void Writer::size_window(std::int64_t start, i128 n) {
+std::function<std::int64_t()> Writer::end_at() const {
+  WindowPtr win = window_;
+  Region* r = region;
+  return [win, r]() -> std::int64_t {
+    if (win && win->size >= 0) return std::max<std::int64_t>(win->block->pos, 0) + win->at + win->size;
+    return r->output ? static_cast<std::int64_t>(r->output->size()) : r->root->size();
+  };
+}
+
+void Writer::size_window(std::int64_t start, i128 n, const WindowPtr& win) {
+  if (win) {
+    win->size = n < 0 ? 0 : static_cast<std::int64_t>(n);
+    window_ = win->outer;
+  }
   if (n < 0 || n > (static_cast<i128>(1) << 53)) fail(ErrorCode::Range, "invalid size " + to_string(n));
   std::int64_t used = b->size() - start;
   if (used > n)
@@ -431,7 +448,17 @@ Placeable* Writer::target(const void* identity, const std::string& key, std::str
 }
 
 Placeable* Writer::place(std::string name, const std::function<LEntry()>& write, const PlaceOptions& opts,
-                         const void* owner) {
+                         const void* owner, const void* identity, const std::string& key) {
+  if (identity) {
+    auto k = std::make_pair(identity, key);
+    auto it = region->identity.find(k);
+    if (it != region->identity.end() && it->second->fixed == opts.fixed) return it->second;
+    Placeable* p = new_placeable(std::move(name), opts);
+    if (it == region->identity.end()) region->identity.emplace(k, p);
+    note_origin(p, nullptr, owner);
+    fill_placeable(p, write);
+    return p;
+  }
   Placeable* p = new_placeable(std::move(name), opts);
   note_origin(p, nullptr, owner);
   fill_placeable(p, write);
@@ -507,6 +534,7 @@ void Region::adopt_root(const LEntry& l, bool take_layout) {
 void Writer::finish_nested(Region& r, const std::function<LEntry()>& write, bool take_layout) {
   Restore<Region*> rr(region, &r);
   Restore<Block*> rb(b, r.root);
+  Restore<WindowPtr> rw(window_, nullptr);
   Restore<std::int64_t> ri(index, index);
   r.adopt_root(write(), take_layout);
   r.finish();

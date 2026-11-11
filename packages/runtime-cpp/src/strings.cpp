@@ -145,12 +145,12 @@ std::string decode_string(const std::uint8_t* p, std::int64_t n_units, Encoding 
   return s;
 }
 
-Bytes encode_string(std::string_view s, Encoding enc, bool le) {
+Bytes encode_string(std::string_view s, Encoding enc, bool le, bool allow_nul) {
   std::vector<std::uint32_t> cps;
   cps.reserve(s.size());
   if (!utf8_to_code_points(s, cps)) fail(ErrorCode::Input, "string is not valid UTF-8");
   for (std::uint32_t cp : cps) {
-    if (cp == 0) fail(ErrorCode::Input, "string contains NUL");
+    if (cp == 0 && !allow_nul) fail(ErrorCode::Input, "string contains NUL");
     if (cp >= 0xd800 && cp <= 0xdfff) fail(ErrorCode::Input, "string is not well-formed (lone surrogate)");
   }
   Bytes out;

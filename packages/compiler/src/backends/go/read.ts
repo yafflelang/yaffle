@@ -19,6 +19,7 @@ import { encConst, formatInt, type ExprCtx } from "./expr.ts";
 import { isOneWay, literalInt, readSideExtents, stripLayers, usesIndex } from "./irutil.ts";
 import { BackendError, primGo, primSize, valueTypeOf, type GoField } from "./model.ts";
 import { childSafe, needsDeepScan, scanFacts } from "./viewinfo.ts";
+import { boundStructLayers } from "../../ir/walk.ts";
 
 interface RCtx extends EmitCtx {
   /** Reader variable. */
@@ -459,7 +460,7 @@ export class ReadEmitter extends Emitter<RCtx> {
         const le = t.unit === 1 ? "true" : this.leOf(t.endian, ctx);
         const enc = encConst(t.encoding);
         if (t.length.kind === "count")
-          return `${r}.Str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le})`;
+          return `${r}.${t.exact ? "StrExact" : "Str"}(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le})`;
         if (t.length.kind === "until") return `${r}.StrUntil(${t.unit}, ${enc}, ${le})`;
         return `${r}.StrRest(${t.unit}, ${enc}, ${le})`;
       }
@@ -567,7 +568,12 @@ export class ReadEmitter extends Emitter<RCtx> {
     const s = this.model.struct(id);
     const call = (inner: RCtx): string =>
       `read${this.model.structName(id)}(${[inner.r, ...this.structArgs(s, args, inner)].join(", ")})`;
-    const layers = s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers;
+    // struct layers apply here, reading this use site's arguments
+    const layers = boundStructLayers(
+      s,
+      args,
+      s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers
+    );
     if (!layers.length) return call(ctx);
     return this.emitLayers(
       layers,

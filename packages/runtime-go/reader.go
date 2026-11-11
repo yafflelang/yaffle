@@ -385,6 +385,12 @@ func (r *Reader) Str(n, unit int, enc Encoding, le bool) string {
 	return DecodeString(b, enc, le, at)
 }
 
+// StrExact reads n code units, NULs included (a counted string whose length is derived from it).
+func (r *Reader) StrExact(n, unit int, enc Encoding, le bool) string {
+	at := r.At(r.Pos)
+	return DecodeString(r.take(n*unit), enc, le, at)
+}
+
 // StrUntil reads units up to a NUL unit (consumed).
 func (r *Reader) StrUntil(unit int, enc Encoding, le bool) string {
 	i := r.findUnit(unit, func(u uint64) bool { return u == 0 })

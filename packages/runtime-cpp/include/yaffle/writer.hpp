@@ -17,6 +17,7 @@ namespace yaffle {
 
 class Region;
 class Placeable;
+class Extent;
 struct LStruct;
 struct LArray;
 
@@ -134,8 +135,19 @@ class Placeable {
   std::optional<std::int64_t> orig_size;
   /// Debug name (field).
   std::string name;
+  /// The extent of the field that placed it first (its recorded layer sizes).
+  std::shared_ptr<Extent> extent;
   bool placed() const { return block->pos >= 0; }
 };
+
+/// An open `@size(n)` window: `$end` inside it is its end. `size` is set when it closes.
+struct SizeWindow {
+  Block* block;
+  std::int64_t at;
+  std::int64_t size = -1;
+  std::shared_ptr<SizeWindow> outer;
+};
+using WindowPtr = std::shared_ptr<SizeWindow>;
 
 /// A position inside a block (absolute = block->pos + at once laid out).
 struct Mark {
@@ -322,6 +334,12 @@ class Writer {
   void close(const ExtentPtr& e) { e->end = b->size(); }
   /// `this` of a base struct: its whole region.
   ExtentPtr region_extent();
+  /// Starts a pending extent where the placed content is written now (the placeable's block),
+  /// so a size layer inside that measures the field sees the bytes written so far.
+  void anchor_extent(const ExtentPtr& e) {
+    e->block = b;
+    e->start = b->size();
+  }
   /// Binds a placed field's extent to the placeable holding the field.
   void bind_extent(const ExtentPtr& e, Placeable* p, bool empty_is_null = false);
 
@@ -351,7 +369,8 @@ class Writer {
 
   enum class StrMode : std::uint8_t { Count, Until, Rest };
   /// Text: Count pads with NUL units up to n (longer is INPUT), Until appends one NUL unit.
-  void str(std::string_view s, int unit, Encoding enc, bool le, StrMode mode, std::int64_t n = 0);
+  void str(std::string_view s, int unit, Encoding enc, bool le, StrMode mode, std::int64_t n = 0,
+           bool exact = false);
 
   /// Writes an extern type through its host `write`.
   template <class Host, class V, class... Args>
@@ -384,7 +403,17 @@ class Writer {
   void region_align_end(i128 to, bool file, i128 offset);
   void pad_until(std::int64_t start, i128 size, const Fill& f);
   /// Closes a `size(n)` window opened at `start`: longer content is DERIVE, shorter is padded.
-  void size_window(std::int64_t start, i128 n);
+  /// Closes a `size(n)` window opened at `start` (and `win`, if opened with `open_window`):
+  /// content longer than n is DERIVE, shorter is padded.
+  void size_window(std::int64_t start, i128 n, const WindowPtr& win = nullptr);
+  /// Opens a `size(n)` window at the current offset (`$end` inside it is its end).
+  WindowPtr open_window() {
+    window_ = std::make_shared<SizeWindow>(SizeWindow{b, b->size(), -1, window_});
+    return window_;
+  }
+  /// `$end` on write, evaluated after layout: the end of the innermost `@size` window open now,
+  /// else of the current region (both base-relative).
+  std::function<std::int64_t()> end_at() const;
 
   // ── fixups ────────────────────────────────────────────────────────────────
 
@@ -403,9 +432,12 @@ class Writer {
   Placeable* target(const void* identity, const std::string& key, std::string name,
                     const std::function<LEntry()>& write, const PlaceOptions& opts = {},
                     const void* owner = nullptr);
-  /// Places an `at` field's value (no sharing).
+  /// Places an `at` field's value. With an `identity`, an object already placed under `key` (by
+  /// an `at` field or a pointer) is the same target, written once, unless the two are fixed at
+  /// different offsets.
   Placeable* place(std::string name, const std::function<LEntry()>& write,
-                   const PlaceOptions& opts = {}, const void* owner = nullptr);
+                   const PlaceOptions& opts = {}, const void* owner = nullptr,
+                   const void* identity = nullptr, const std::string& key = {});
   /// Writes an owned pointer: the offset of `p` (null → `null_value`).
   void pointer(Prim kind, bool le, Placeable* p, bool relative, std::optional<i128> null_value,
                std::function<std::int64_t()> origin = {});
@@ -440,6 +472,8 @@ class Writer {
  private:
   void note_origin(Placeable* p, const void* identity, const void* owner);
   std::vector<const Frame*> frames_;
+  /// The innermost open `@size` window of the current region.
+  WindowPtr window_;
   /// Reserves `n` zero bytes whose content `run` writes after layout.
   void reserve(std::int64_t n, int phase, std::function<void(Bytes& out, std::int64_t abs)> run);
   /// Runs `write` as the root of the nested region `r` and finishes `r`.

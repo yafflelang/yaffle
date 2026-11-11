@@ -82,6 +82,8 @@ type Placeable struct {
 	Name    string
 	// Commit mode (views): original position and size, -1 if none.
 	Orig, OrigSize int
+	// The extent of the field that placed it first (its recorded layer sizes).
+	extent *Extent
 }
 
 func (*Placeable) isLEntry() {}
@@ -204,6 +206,35 @@ type fixup struct {
 type Mark struct {
 	Block *Block
 	At    int
+}
+
+// SizeWin is an open `@size(n)` window: `$end` inside it is its end (size -1 until it closes).
+type SizeWin struct {
+	block *Block
+	at    int
+	size  int
+	outer *SizeWin
+}
+
+// OpenWindow opens a `@size(n)` window at the current position (closed by SizeWindow).
+func (w *Writer) OpenWindow() *SizeWin {
+	w.window = &SizeWin{block: w.B, at: w.B.Size, size: -1, outer: w.window}
+	return w.window
+}
+
+// EndAt is `$end` on write as a function evaluated after layout: the end of the innermost
+// `@size` window open now, else of the current region (both base-relative).
+func (w *Writer) EndAt() func() int {
+	win, region := w.window, w.Region
+	return func() int {
+		if win != nil && win.size >= 0 {
+			return max(win.block.Pos, 0) + win.at + win.size
+		}
+		if region.Output != nil {
+			return len(region.Output)
+		}
+		return region.Root.Size
+	}
 }
 
 // Abs is the base-relative position of the mark (after layout).

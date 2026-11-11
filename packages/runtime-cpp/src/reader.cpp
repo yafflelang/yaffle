@@ -114,13 +114,13 @@ Bytes Reader::bytes_until(i128 term) {
   return out;
 }
 
-std::string Reader::str(std::int64_t n_units, int unit, Encoding enc, bool le) {
+std::string Reader::str(std::int64_t n_units, int unit, Encoding enc, bool le, bool exact) {
   if (n_units < 0 || n_units > (std::numeric_limits<std::int64_t>::max() / 8) || !has(n_units * unit))
     eof(n_units * unit);
   std::int64_t n = n_units * unit;
   need(n);
   const std::uint8_t* p = here();
-  std::int64_t nul = find_nul_unit(p, n_units, unit);
+  std::int64_t nul = exact ? -1 : find_nul_unit(p, n_units, unit);
   std::string s = decode_string(p, nul < 0 ? n_units : nul, enc, le, at(pos));
   pos += n;
   return s;
