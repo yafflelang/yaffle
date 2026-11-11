@@ -693,6 +693,9 @@ export class ExprCompiler {
             range: [0n, LEN_MAX]
           };
         }
+        // a null pointer's array counts as empty
+        if (a0.type.kind === "nullable")
+          return { code: `(${wrapCall(a.code)}?.length ?? 0)`, repr: "num", range: [0n, LEN_MAX] };
         return { code: `${wrapCall(a.code)}.length`, repr: "num", range: [0n, LEN_MAX] };
       }
       case "map":

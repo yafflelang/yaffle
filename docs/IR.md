@@ -417,7 +417,8 @@ Built-ins beyond the obvious:
 - **`lengths(arr)`** is the element count of each element of an array of arrays (pointer targets
   are transparent), as an array: the derivation of `u16[lens[$index]] *lists[9] : u64`, where
   `$index` inside the element type is the index in `lists`.
-- **`isNull(x)`** takes one argument of a `nullable` type.
+- **`isNull(x)`** takes one argument of a `nullable` type. `len(x)` of a null value is 0 (a null
+  pointer's array counts as empty, as in `lengths`).
 - **Derived arrays.** `map`, `filter`, `indicesWhere` and `sortedBy` take an array and a
   `{ kind: "lambda" }` as their second argument (the only place a lambda appears; its body sees the
   enclosing context). `unique` takes an array, `concat` one or more. Result types: `map` → an

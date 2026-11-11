@@ -394,6 +394,12 @@ add(
   })
 );
 
+add(
+  parse("null pointer to a counted array", "NullableCounted", "00 00", { size: 0, data: null }),
+  ser("null pointer to a counted array on write", "NullableCounted", { data: null }, "00 00"),
+  parse("pointer to a counted array", "NullableCounted", "02 02 aabb", { size: 2, data: "aabb" })
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

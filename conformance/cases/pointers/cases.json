@@ -516,6 +516,24 @@
       "root": "SharedAtPointer",
       "bytes": "02 02 07",
       "json": { "p": { "v": 7 }, "a": { "o": 2, "t": { "$ref": "/p" } } }
+    },
+    {
+      "name": "null pointer to a counted array",
+      "root": "NullableCounted",
+      "bytes": "00 00",
+      "json": { "size": 0, "data": null }
+    },
+    {
+      "name": "null pointer to a counted array on write",
+      "root": "NullableCounted",
+      "input": { "data": null },
+      "bytes": "00 00"
+    },
+    {
+      "name": "pointer to a counted array",
+      "root": "NullableCounted",
+      "bytes": "02 02 aabb",
+      "json": { "size": 2, "data": "aabb" }
     }
   ]
 }

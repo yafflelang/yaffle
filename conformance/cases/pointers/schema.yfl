@@ -94,3 +94,6 @@ export struct SharedAtFixed { AtFixed a  AtFixed b }
 struct AtDerived { u8 o  AtT t at o }
 export struct SharedAtDerived { AtDerived a  AtDerived b }
 export struct SharedAtPointer { AtT *p : u8  AtDerived a }
+
+// A null pointer to an array with a derived length: the array counts as empty.
+export struct NullableCounted { u8 size  u8[size] *data : u8 @nullable }
