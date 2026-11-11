@@ -73,6 +73,8 @@ interface WCtx {
   endCode?: string | undefined;
   /** The conditional branches being written (which declaration a field name means). */
   scope?: readonly Frame[] | undefined;
+  /** Inside a codec's decoded region (finished before the layers around the codec). */
+  inCodec?: boolean | undefined;
 }
 
 type DeriveClass = "value" | "size" | "position" | "content";
@@ -1080,7 +1082,9 @@ export class WriteEmitter {
   lengthCheck(e: IrExpr, ctx: WCtx, value: string): string | undefined {
     if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const n = this.len(e, this.deferredCtx(ctx));
-    this.code.line(`$w.deferCheck(() => $rt.checkLength($rt.arrayValue(${value}).length, ${n}));`);
+    // inside a codec region, the check may read sizes of the layers around it: run it last
+    const defer = ctx.inCodec ? "$w.deferCheckLate" : "$w.deferCheck";
+    this.code.line(`${defer}(() => $rt.checkLength($rt.arrayValue(${value}).length, ${n}));`);
     return undefined;
   }
 
@@ -1431,7 +1435,7 @@ export class WriteEmitter {
         const plain = c.fresh("$plain");
         const asyncInner = ctx.async;
         const body = this.inClosure(() =>
-          this.emitLayers(layers, idx - 1, ctx, inner, slot, extent)
+          this.emitLayers(layers, idx - 1, { ...ctx, inCodec: true }, inner, slot, extent)
         );
         if (asyncInner)
           c.line(`const ${plain} = await $w.subRegionAsync(undefined, async () => ${body});`);

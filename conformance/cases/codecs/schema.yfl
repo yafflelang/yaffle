@@ -57,3 +57,7 @@ export struct Elements { u8 n  EncBody items[n] }
 // just before `{` is innermost: here the codec, then the 2-byte window on disk.
 struct Hidden @size(2) @via(xor(0xaa)) { u16 v }
 export struct UsesHidden { Hidden h  u8 after }
+
+// A counted array behind a codec, with the count also giving the size on disk.
+struct Hv { u8 v }
+export struct CountedCodec { u8 n  Hv hs[n] @via(xor(0x5a)) @size(n * 1) }

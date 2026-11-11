@@ -216,6 +216,18 @@
       "root": "Rle",
       "input": { "body": { "a": 1, "b": 2 }, "after": 300 },
       "error": { "phase": "serialize", "code": "RANGE", "path": ["after"] }
+    },
+    {
+      "name": "counted array behind a codec",
+      "root": "CountedCodec",
+      "bytes": "02 5b58",
+      "json": { "n": 2, "hs": [{ "v": 1 }, { "v": 2 }] }
+    },
+    {
+      "name": "counted array behind a codec on write",
+      "root": "CountedCodec",
+      "input": { "hs": [{ "v": 3 }] },
+      "bytes": "01 59"
     }
   ]
 }

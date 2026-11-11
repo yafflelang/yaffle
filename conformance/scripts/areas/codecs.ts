@@ -222,6 +222,14 @@ add(
   ])
 );
 
+add(
+  parse("counted array behind a codec", "CountedCodec", "02 5b58", {
+    n: 2,
+    hs: [{ v: 1 }, { v: 2 }]
+  }),
+  ser("counted array behind a codec on write", "CountedCodec", { hs: [{ v: 3 }] }, "01 59")
+);
+
 export default area(
   "codecs",
   "@via codecs with arguments, layered @size, @streaming, async, chains, @ranged positions, failures, codec reuse.",

@@ -846,6 +846,21 @@ export class Writer {
     });
   }
 
+  /**
+   * A check evaluated once the whole output is laid out (a check inside a codec's region that
+   * reads sizes of the layers around the codec).
+   */
+  deferCheckLate(run: () => void): void {
+    this.rootRegion.fixups.push({
+      block: this.rootRegion.root,
+      at: 0,
+      phase: 2,
+      depth: this.depth,
+      path: this.path(),
+      run: () => run()
+    });
+  }
+
   /** A check evaluated after layout (e.g. read-side placement offsets must match). */
   deferCheck(run: () => void, phase: 0 | 2 = 0): void {
     this.region.fixups.push({
