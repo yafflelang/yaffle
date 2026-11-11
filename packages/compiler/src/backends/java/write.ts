@@ -45,6 +45,8 @@ import { isPrimitive, refInput, type FieldRef, type Frame } from "./model.ts";
 interface WCtx extends EmitCtx {
   /** Inside a fixup closure: positions and sizes are final. */
   deferred: boolean;
+  /** Inside a codec's decoded region (finished before the layers around the codec). */
+  inCodec?: boolean | undefined;
   /** Extent variable of the field being written (stage recording). */
   extent?: string | undefined;
   /** Field name being written (for placeable names). */
@@ -600,12 +602,37 @@ export class WriteEmitter extends Emitter<WCtx> {
    * otherwise).
    */
   private emitVirtual(f: IrField, read: IrExpr, ctx: WCtx): void {
+    // derived from a size or position (`virtual u8 next = nextHigh * 4` used `at next`): the
+    // value and its checks come after layout
+    if (
+      f.derive &&
+      f.input === "absent" &&
+      this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!) !== "value"
+    ) {
+      const saved = this.code;
+      const inner = saved.child();
+      this.code = inner;
+      try {
+        this.emitVirtualChecks(f, read, { ...ctx, deferred: true }, true);
+      } finally {
+        this.code = saved;
+      }
+      saved.line("$w.deferCheck(() -> {");
+      saved.indent(() => saved.append(inner));
+      saved.line("}, 0);");
+      return;
+    }
+    this.emitVirtualChecks(f, read, ctx, false);
+  }
+
+  private emitVirtualChecks(f: IrField, read: IrExpr, ctx: WCtx, late: boolean): void {
     const c = this.code;
     const vt = this.model.valueTypeOf(f.type);
     const ectx = this.exprCtx(ctx);
     const fi = this.model.fieldInfo(ctx.s, f.name);
+    // the input value, or the derived one (a virtual length or offset)
     const value =
-      f.input === "optional" && f.derive
+      f.derive && f.input !== "required"
         ? this.x.to(this.fieldRef(f.name, vt, ctx), vt, ectx)
         : this.unboxed(`$v.${fi.java}`, vt, fi.boxed);
     const tmp = c.fresh("$val");
@@ -619,7 +646,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     );
     const back = this.x.to(this.expr(read, { ...ctx, deferred: true }), vt, ectx);
     const check = `${this.use("Rt")}.checkVirtual(${tmp}, ${back}, ${str(f.name)})`;
-    if (this.deriveClass(ctx.s, read, [], ctx.scope) === "value") c.line(`${check};`);
+    if (late || this.deriveClass(ctx.s, read, [], ctx.scope) === "value") c.line(`${check};`);
     else c.line(`$w.deferCheck(() -> ${check}, 0);`);
   }
 
@@ -964,7 +991,12 @@ export class WriteEmitter extends Emitter<WCtx> {
     if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const n = this.len(e, this.deferredCtx(ctx));
     const size = bytes ? `${value}.length` : `${value}.size()`;
-    this.code.line(`$w.deferCheck(() -> ${this.use("Rt")}.checkLength(${size}, ${n}), 0);`);
+    // inside a codec region, the check may read sizes of the layers around it: run it last
+    this.code.line(
+      ctx.inCodec
+        ? `$w.deferCheckLate(() -> ${this.use("Rt")}.checkLength(${size}, ${n}));`
+        : `$w.deferCheck(() -> ${this.use("Rt")}.checkLength(${size}, ${n}), 0);`
+    );
     return undefined;
   }
 
@@ -1344,7 +1376,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         const args = this.argCodes(codec.params, l.args, ctx);
         const plain = c.fresh("$plain");
         const body = this.entryClosure(() => {
-          this.emitLayers(layers, idx - 1, ctx, inner, slot, extent);
+          this.emitLayers(layers, idx - 1, { ...ctx, inCodec: true }, inner, slot, extent);
           return null;
         });
         c.line(`final byte[] ${plain} = $w.subRegion(() -> ${body});`);

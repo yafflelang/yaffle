@@ -432,6 +432,15 @@ public final class Writer {
     region.fixups.add(new Fixup(b, 0, phase, depth, path(), (out, abs) -> run.run()));
   }
 
+  /**
+   * A check evaluated once the whole output is laid out (a check inside a codec's region that
+   * reads sizes of the layers around the codec).
+   */
+  public void deferCheckLate(Runnable run) {
+    rootRegion.fixups.add(
+        new Fixup(rootRegion.root, 0, 2, depth, path(), (out, abs) -> run.run()));
+  }
+
   // ── targets ─────────────────────────────────────────────────────────────────
 
   /**
