@@ -320,6 +320,18 @@
         ],
         "after": 255
       }
+    },
+    {
+      "name": "argument used in a switch",
+      "root": "ArgInSwitch",
+      "bytes": "02 02 aabb",
+      "json": { "k": 2, "n": 2, "img": { "b": [{ "v": 170 }, { "v": 187 }] } }
+    },
+    {
+      "name": "argument used in a switch on write",
+      "root": "ArgInSwitch",
+      "input": { "k": 1, "n": 1, "img": { "a": [{ "v": 1 }] } },
+      "bytes": "01 01 01"
     }
   ]
 }

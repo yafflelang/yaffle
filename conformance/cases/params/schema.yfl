@@ -94,3 +94,14 @@ export struct EndInWindow { u8 n  Padded p @size(n)  u8 after }
 
 struct SizedPadded { u8 n  Padded p @size(n) }
 export struct EndInArray { SizedPadded items[2]  u8 after }
+
+// A parameter used only in conditional branches isn't derived through the argument (the branch
+// measured may be absent): it stays an input.
+struct SwRow { u8 v }
+struct SwImg(u8 k, u8 n) {
+  switch (k) {
+    case 1:  SwRow a[n]
+    default: SwRow b[n]
+  }
+}
+export struct ArgInSwitch { u8 k  u8 n  SwImg(k, n) img }

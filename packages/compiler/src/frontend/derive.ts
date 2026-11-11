@@ -99,6 +99,8 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
   for (const p of result.sym.params) {
     if (p.bound) continue;
     for (const src of sources) {
+      // a use in a conditional branch measures a field that may be absent
+      if (src.field.frames.length) continue;
       const lin = linearParam(src.expr);
       if (!lin || lin.name !== p.name) continue;
       result.paramDerivations.set(p.name, invertLinear({ a: lin.a, b: lin.b }, src.measure));

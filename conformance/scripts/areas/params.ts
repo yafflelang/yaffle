@@ -200,6 +200,20 @@ add(
   })
 );
 
+add(
+  parse("argument used in a switch", "ArgInSwitch", "02 02 aabb", {
+    k: 2,
+    n: 2,
+    img: { b: [{ v: 0xaa }, { v: 0xbb }] }
+  }),
+  ser(
+    "argument used in a switch on write",
+    "ArgInSwitch",
+    { k: 1, n: 1, img: { a: [{ v: 1 }] } },
+    "01 01 01"
+  )
+);
+
 export default area(
   "params",
   "Positional/named/struct parameters, root parameters, lexical nesting, $bound values and shadowing, $offset/$end/$index.",
