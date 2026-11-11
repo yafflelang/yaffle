@@ -90,8 +90,9 @@ const LATE_CAPTURES =
   "let __at = w.mark(); let __idx = w.index; let __end = w.end_at(); let _ = (__at, __idx, __end);";
 
 /** A check run after layout: `body` returns its errors; `pre` binds values captured now. */
-function lateCheck(body: string, pre = ""): string {
-  return `{ ${pre}${LATE_CAPTURES} w.late_check(Box::new(move |__r: &yr::Resolver| -> yr::Result<()> { ${body} Ok(()) }))?; }`;
+function lateCheck(body: string, pre = "", root = false): string {
+  const fn = root ? "late_check_root" : "late_check";
+  return `{ ${pre}${LATE_CAPTURES} w.${fn}(Box::new(move |__r: &yr::Resolver| -> yr::Result<()> { ${body} Ok(()) }))?; }`;
 }
 
 interface WEnv {
@@ -1545,7 +1546,9 @@ export class WriteGen {
       this.emit(
         lateCheck(
           `let __want = ${asInt(compile(lctx, expr))}; if __want != ${n} { return Err(yr::YaffleError::derive(format!("{} elements written, but the length expression gives {}", ${n}, __want))); }`,
-          `let ${n} = ${actual} as i128; `
+          `let ${n} = ${actual} as i128; `,
+          // inside a codec region, the check may read sizes of the layers around it: run it last
+          env.inVia
         )
       );
       return;

@@ -783,6 +783,14 @@ impl<'a> Writer<'a> {
         self.base()?.checks.push(LateCheck { path, f });
         Ok(())
     }
+    /// A consistency check evaluated once the whole output is laid out (a check inside a codec's
+    /// region that reads sizes of the layers around the codec).
+    pub fn late_check_root(&mut self, f: CheckFn<'a>) -> Result<()> {
+        let path = self.path.clone();
+        let root = self.bases.first_mut().ok_or_else(|| YaffleError::new(ErrorCode::Input, "no active base"))?;
+        root.checks.push(LateCheck { path, f });
+        Ok(())
+    }
 
     // ─── Placeables and pointers ─────────────────────────────────────────────
 
