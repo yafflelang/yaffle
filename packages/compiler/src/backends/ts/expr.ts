@@ -140,7 +140,7 @@ export class ExprCompiler {
     return args.map((a, i) => {
       const c = this.compile(a, ctx);
       const p = params[i];
-      return p ? this.to(c, p.type) : c.code;
+      return p ? this.toType(c, a.type, p.type) : c.code;
     });
   }
 
@@ -202,6 +202,20 @@ export class ExprCompiler {
     // A derived array written to a bytes field.
     if (want === "bytes" && c.repr === "other") return `$rt.toBytes(${c.code})`;
     return c.code;
+  }
+
+  /**
+   * Like `to`, knowing the value's IR type: arrays convert element-wise between number and
+   * bigint (`map(ps, p => p.d.length)` computes bigints; a `u8[]` field or parameter holds numbers).
+   */
+  toType(c: CExpr, from: IrValueType, t: IrValueType): string {
+    if (from.kind === "array" && t.kind === "array") {
+      const fr = this.reprOf(from.element);
+      const tr = this.reprOf(t.element);
+      if (fr === "big" && tr === "num") return `${c.code}.map(($x) => $rt.num($x))`;
+      if (fr === "num" && tr === "big") return `${c.code}.map(($x) => BigInt($x))`;
+    }
+    return this.to(c, t);
   }
 
   // ── compile ───────────────────────────────────────────────────────────────

@@ -336,6 +336,18 @@
       "root": "Overflow",
       "input": { "xs": "01c8" },
       "error": { "phase": "serialize", "code": "RANGE" }
+    },
+    {
+      "name": "a derived array as element-wise arguments",
+      "root": "MappedArgs",
+      "bytes": "0102 07 0809",
+      "json": { "lens": "0102", "ps": [{ "d": "07" }, { "d": "0809" }] }
+    },
+    {
+      "name": "a derived array as element-wise arguments on write",
+      "root": "MappedArgs",
+      "input": { "ps": [{ "d": "" }, { "d": "aabbcc" }] },
+      "bytes": "0003 aabbcc"
     }
   ]
 }

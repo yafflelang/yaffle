@@ -93,3 +93,10 @@ export struct Overflow {
   u8 xs[n]
   u8 doubled[n] = map(xs, v => v * 2)
 }
+
+// A derived array used as element-wise struct arguments.
+struct Chunk(u8 n) { u8 d[n] }
+export struct MappedArgs {
+  u8 lens[2] = map(ps, p => p.d.length)
+  Chunk(lens[$index]) ps[2]
+}

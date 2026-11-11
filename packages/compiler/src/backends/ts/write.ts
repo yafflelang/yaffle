@@ -490,8 +490,11 @@ export class WriteEmitter {
     if (this.st.inlining.includes(name))
       throw new Error(`derive cycle through ${name} in ${ctx.s.name}`);
     this.st.inlining.push(name);
-    const d = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
+    const raw = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
     this.st.inlining.pop();
+    // the formula's value as the field holds it (`u8 lens[2] = map(…)`: numbers, not bigints)
+    const conv = this.x.toType(raw, derive.type, type);
+    const d = conv === raw.code ? raw : this.x.typed(conv, type);
     if (input === "optional") {
       const i = inputCode();
       if (d.repr === "big" || i.repr === "big") {

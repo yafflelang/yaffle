@@ -188,6 +188,19 @@ add(
   serr("a derived element out of range", "Overflow", { xs: "01c8" }, "RANGE")
 );
 
+add(
+  parse("a derived array as element-wise arguments", "MappedArgs", "0102 07 0809", {
+    lens: "0102",
+    ps: [{ d: "07" }, { d: "0809" }]
+  }),
+  ser(
+    "a derived array as element-wise arguments on write",
+    "MappedArgs",
+    { ps: [{ d: "" }, { d: "aabbcc" }] },
+    "0003 aabbcc"
+  )
+);
+
 export default area(
   "derived-arrays",
   "Derived arrays: indicesWhere (a set index), map, filter, unique, concat and sortedBy in formulas (counts derived from them), a check stating the rule, sorted keys by code point, bytes and computed keys, arrays of structs and u16, x == null, and range errors.",
