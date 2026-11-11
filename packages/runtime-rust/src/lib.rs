@@ -28,7 +28,7 @@ pub use read::{Fill, Reader, Shared, StrLen};
 pub use space::{FileSource, RangedFn, Source, Space};
 pub use strings::Encoding;
 pub use view::{FieldSpan, Grow, Loc, Patch, Scan, ViewCtx, ViewRoot, ViewState};
-pub use write::{Align, Key, LSeg, LayoutItem, PlaceOpts, PtrFormat, Resolver, Span, WFill, Writer};
+pub use write::{ident, Align, Key, LSeg, LayoutItem, PlaceOpts, PtrFormat, Resolver, Span, WFill, Writer};
 
 /// Options for `parse_with` and `view_with`.
 #[derive(Debug, Clone, Copy, Default)]

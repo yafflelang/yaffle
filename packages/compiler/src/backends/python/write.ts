@@ -362,7 +362,8 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         const n = x.callee.name;
         if (n === "sizeof" || n === "encodedSize") bump("size");
         else if (n === "offsetof") bump("position");
-        else if (n === "bytesof" || n === "encode") bump("content");
+        // `written(p.d)`: known once that value is written (it may come later)
+        else if (n === "bytesof" || n === "encode" || n === "written") bump("content");
       } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end"))
         bump("position");
       else if (x.kind === "field") {
@@ -1337,6 +1338,8 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
             : `${local} = bytes(${enc})`
         );
         this.st.overrides.set(st.field, local);
+        // formulas of other structs read it with `written(v.field)`
+        c.line(`_w.record(_v, ${pyStr(st.field)}, ${local})`);
       } else if (st.kind === "each") {
         this.splitStream(st, enc, s, ctx, fld.from.split?.policy);
       }
@@ -1357,6 +1360,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         c.line(`${local} = _rt.assemble_slices(${n}, ${list}) if ${list} else ${input}`);
       } else c.line(`${local} = ${assemble}`);
       this.st.overrides.set(name, local);
+      c.line(`_w.record(_v, ${pyStr(name)}, ${local})`);
     }
   }
 

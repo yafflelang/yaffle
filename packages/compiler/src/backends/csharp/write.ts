@@ -336,7 +336,8 @@ export class WriteEmitter extends Emitter<WCtx> {
         const n = x.callee.name;
         if (n === "sizeof" || n === "encodedSize") bump("size");
         else if (n === "offsetof") bump("position");
-        else if (n === "bytesof" || n === "encode") bump("content");
+        // `written(p.d)`: known once that value is written (it may come later)
+        else if (n === "bytesof" || n === "encode" || n === "written") bump("content");
       } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end"))
         bump("position");
       else if (x.kind === "field") {
@@ -1639,6 +1640,8 @@ export class WriteEmitter extends Emitter<WCtx> {
       const local = c.fresh("sf");
       c.line(`var ${local} = ${bytes};`);
       this.st.overrides.set(st.field, { code: local, cs: "byte[]" });
+      // formulas of other structs read it with `written(v.field)`
+      c.line(`__w.Record(__v, ${str(st.field)}, ${local});`);
       return;
     }
     // Slices are assembled by the prepass and never reach here.

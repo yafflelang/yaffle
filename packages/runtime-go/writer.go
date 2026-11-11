@@ -39,6 +39,9 @@ type Writer struct {
 	rootRg  *Region
 	provBuf []byte
 	origB   int
+
+	// Fields rebuilt by `from` streams, per value (see Written).
+	records map[any]map[string][]byte
 }
 
 // NewWriter creates a writer over a fresh root region.
@@ -523,6 +526,36 @@ func (w *Writer) Anchor(identity any, key, name string) {
 	}
 	m := w.Mark()
 	byKey[key] = &Placeable{Block: &Block{Pos: -1}, Name: name, Orig: -1, OrigSize: -1, anchor: &m}
+}
+
+// Record remembers what was written for owner's field name, rebuilt by a `from` stream.
+func (w *Writer) Record(owner any, name string, value []byte) {
+	if owner == nil {
+		return
+	}
+	if w.records == nil {
+		w.records = map[any]map[string][]byte{}
+	}
+	m := w.records[owner]
+	if m == nil {
+		m = map[string][]byte{}
+		w.records[owner] = m
+	}
+	m[name] = value
+}
+
+// Written is the value written for owner's field name that a `from` stream rebuilt (a formula of
+// another struct reads it once written); input (the value's own) when it wasn't written.
+func (w *Writer) Written(owner any, name string, input []byte) []byte {
+	if m := w.records[owner]; m != nil {
+		if v, ok := m[name]; ok {
+			return v
+		}
+	}
+	if input == nil {
+		Fail(DERIVE, "'%s' is rebuilt when its struct is written, and isn't written", name)
+	}
+	return input
 }
 
 // Place places an `at` field's value (no identity sharing).

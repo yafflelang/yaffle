@@ -511,6 +511,29 @@ public final class Writer {
     return p;
   }
 
+  /** Fields rebuilt by {@code from} streams, per value (see {@link #written}). */
+  private final IdentityHashMap<Object, Map<String, byte[]>> records = new IdentityHashMap<>();
+
+  /** Remembers what was written for {@code owner}'s field {@code name}, rebuilt by a {@code from} stream. */
+  public void record(Object owner, String name, byte[] value) {
+    if (owner == null) return;
+    records.computeIfAbsent(owner, k -> new HashMap<>()).put(name, value);
+  }
+
+  /**
+   * The value written for {@code owner}'s field {@code name} that a {@code from} stream rebuilt (a
+   * formula of another struct reads it once written); {@code input} (the value's own) when it
+   * wasn't written.
+   */
+  public byte[] written(Object owner, String name, byte[] input) {
+    Map<String, byte[]> m = owner == null ? null : records.get(owner);
+    if (m != null && m.containsKey(name)) return m.get(name);
+    if (input == null)
+      throw new YaffleException(
+          ErrorCode.DERIVE, "'" + name + "' is rebuilt when its struct is written, and isn't written");
+    return input;
+  }
+
   /**
    * Records an inline struct value written here, so pointers and {@code at} fields whose value is
    * the same object point at it instead of writing a copy (and a struct that is its own target

@@ -743,6 +743,17 @@ export class ExprCompiler {
         const x = this.compile(e.args[0]!, ctx);
         return { code: `yaffle::is_null(${x.code})`, repr: "bool" };
       }
+      case "written": {
+        // a field of another struct's value rebuilt by a `from` stream: what the writer wrote
+        const m = e.args[0]!;
+        if (m.kind !== "member") throw new Error("written() needs a member");
+        const o = this.compile(m.object, ctx);
+        const input = this.compile(m, ctx);
+        return this.typed(
+          `w.written(&yaffle::obj(${o.code}), ${str(m.name)}, ${input.code})`,
+          e.type
+        );
+      }
       case "encodedLength": {
         const s = this.compile(e.args[0]!, ctx);
         const encArg = e.args[2];

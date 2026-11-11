@@ -459,6 +459,16 @@ class Writer {
   /// same object point at it instead of writing a copy (and a struct that is its own target
   /// doesn't recurse).
   void anchor(const void* identity, const std::string& key, std::string name);
+  /// Remembers what was written for `owner`'s field `name`, rebuilt by a `from` stream.
+  void record(const void* owner, const char* name, const Bytes& value) {
+    records_[{owner, name}] = value;
+  }
+  /// The value written for `owner`'s field `name` that a `from` stream rebuilt (a formula of
+  /// another struct reads it once written); `input` (the value's own) when it wasn't written.
+  Bytes written(const void* owner, const char* name, const Bytes& input) const {
+    auto it = records_.find({owner, name});
+    return it != records_.end() ? it->second : input;
+  }
   /// Writes an owned pointer: the offset of `p` (null → `null_value`).
   void pointer(Prim kind, bool le, Placeable* p, bool relative, std::optional<i128> null_value,
                std::function<std::int64_t()> origin = {});
@@ -491,6 +501,8 @@ class Writer {
   std::int64_t origin_base = 0;
 
  private:
+  /// Fields rebuilt by `from` streams, per value (see `written`).
+  std::map<std::pair<const void*, std::string>, Bytes> records_;
   void note_origin(Placeable* p, const void* identity, const void* owner);
   std::vector<const Frame*> frames_;
   /// The innermost open `@size` window of the current region.

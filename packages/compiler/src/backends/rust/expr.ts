@@ -710,6 +710,23 @@ function extraBuiltin(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr
   const n = (e.callee as { name: string }).name;
   if (["map", "filter", "indicesWhere", "sortedBy", "unique", "concat"].includes(n))
     return derivedArray(ctx, n, e);
+  if (n === "written") {
+    // a field of another struct's value rebuilt by a `from` stream: what the writer wrote
+    const m = e.args[0]!;
+    if (m.kind !== "member") throw new BackendError("written() needs a member");
+    const obj = compile(ctx, m.object);
+    if (obj.t.k !== "ref" || obj.t.shape.k !== "struct")
+      throw new BackendError("written() of a non-struct value");
+    const f = ctx.m.struct(obj.t.shape.id).fields.get(m.name);
+    const input = f?.output
+      ? `Some(${want(memberAccess(ctx, obj, m.name), "bytes", "written")})`
+      : "None";
+    const by = ctx.mode === "late" ? "__r" : "w";
+    return {
+      code: `${by}.written(yr::ident(${obj.code}), ${JSON.stringify(m.name)}, ${input})?`,
+      t: { k: "bytes" }
+    };
+  }
   if (n === "isNull") {
     // `x == null`: only nullable values can be null.
     const x = compile(ctx, e.args[0]!);

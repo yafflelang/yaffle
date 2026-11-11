@@ -756,6 +756,14 @@ export class ExprCompiler {
         });
         return list(`Rt.Arrays.Concat<${el.cs}>(${xs.join(", ")})`, el.cs);
       }
+      case "written": {
+        // a field of another struct's value rebuilt by a `from` stream: what the writer wrote
+        const m = e.args[0]!;
+        if (m.kind !== "member") throw new Error("written() needs a member");
+        const o = this.compile(m.object, ctx);
+        const input = this.compile(m, ctx).code.replace(/!$/, "");
+        return this.typed(`__w.Written(${o.code}, ${str(m.name)}, ${input})`, e.type);
+      }
       case "isNull": {
         // `x == null` on a nullable pointer's value: the member itself, not unwrapped.
         const code = arg().code.replace(/(\.GetValueOrDefault\(\)|!)$/, "");

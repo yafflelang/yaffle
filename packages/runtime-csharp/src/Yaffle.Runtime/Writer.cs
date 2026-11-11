@@ -471,6 +471,28 @@ public sealed class Writer
         return byKey[key] = new Placeable(Region.NewBlock(), name, opts);
     }
 
+    /// <summary>Fields rebuilt by <c>from</c> streams, per value (see <see cref="Written"/>).</summary>
+    private readonly Dictionary<object, Dictionary<string, byte[]>> _records = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Remembers what was written for <paramref name="owner"/>'s field, rebuilt by a <c>from</c> stream.</summary>
+    public void Record(object? owner, string name, byte[] value)
+    {
+        if (owner is null) return;
+        if (!_records.TryGetValue(owner, out var m)) _records[owner] = m = new Dictionary<string, byte[]>();
+        m[name] = value;
+    }
+
+    /// <summary>
+    /// The value written for <paramref name="owner"/>'s field that a <c>from</c> stream rebuilt (a
+    /// formula of another struct reads it once written); <paramref name="input"/> (the value's own)
+    /// when it wasn't written.
+    /// </summary>
+    public byte[] Written(object? owner, string name, byte[]? input)
+    {
+        if (owner is not null && _records.TryGetValue(owner, out var m) && m.TryGetValue(name, out var v)) return v;
+        return input ?? throw new YaffleException(ErrorCode.DERIVE, $"'{name}' is rebuilt when its struct is written, and isn't written");
+    }
+
     /// <summary>
     /// Records an inline struct value written here, so pointers and <c>at</c> fields whose value is
     /// the same object point at it instead of writing a copy (and a struct that is its own target

@@ -491,6 +491,8 @@ class Writer:
         self.region_origin: Callable[[Any], tuple[int, int, int] | None] | None = None
         self.provenance: Callable[[Any], tuple[Any, int] | None] | None = None
         self.origin_base = 0
+        # Fields rebuilt by ``from`` streams, per value (by identity; the value is kept alive).
+        self._records: dict[int, tuple[Any, dict[builtins.str, Any]]] = {}
 
     def enter(self, frame: Sequence[PathSegment]) -> None:
         """Enters a struct writer; ``frame`` holds its current field and indices."""
@@ -816,6 +818,25 @@ class Writer:
         if entry is not None:
             entry[1][key] = p
         return p, True
+
+    def record(self, owner: Any, name: builtins.str, value: Any) -> None:
+        """Remembers what was written for ``owner``'s field ``name``, rebuilt by a ``from`` stream."""
+        if owner is None:
+            return
+        entry = self._records.setdefault(id(owner), (owner, {}))
+        entry[1][name] = value
+
+    def written(self, owner: Any, name: builtins.str, attr: builtins.str) -> Any:
+        """The value written for ``owner``'s field ``name`` that a ``from`` stream rebuilt (a
+        formula of another struct reads it once written); the value's own attribute ``attr``
+        when it wasn't written."""
+        entry = self._records.get(id(owner))
+        if entry is not None and entry[0] is owner and name in entry[1]:
+            return entry[1][name]
+        v = getattr(owner, attr, None)
+        if v is None:
+            fail("DERIVE", f"'{name}' is rebuilt when its struct is written, and isn't written")
+        return v
 
     def anchor(self, value: Any, key: Any, name: builtins.str) -> None:
         """Records an inline struct value written here, so pointers and ``at`` fields whose value

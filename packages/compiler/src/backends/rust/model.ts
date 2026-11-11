@@ -835,7 +835,9 @@ export class Model {
           n === "encodedSize" ||
           n === "offsetof" ||
           n === "bytesof" ||
-          n === "encode"
+          n === "encode" ||
+          // `written(p.d)`: known once that value is written (it may come later)
+          n === "written"
         )
           late = true;
         if ((n === "crc32" || n === "adler32") && x.args[0] && x.args[0].type.kind !== "bytes")

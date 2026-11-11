@@ -875,6 +875,23 @@ export class ExprCompiler {
       case "indicesWhere":
       case "sortedBy":
         return this.derivedArray(name, e, ctx);
+      case "written": {
+        // a field of another struct's value rebuilt by a `from` stream: what the writer wrote
+        const m = e.args[0]!;
+        if (m.kind !== "member") throw new BackendError("written() needs a member");
+        let ot = m.object.type;
+        while (ot.kind === "nullable") ot = ot.inner;
+        if (ot.kind !== "struct") throw new BackendError("written() of a non-struct value");
+        const g = this.model.goField(this.model.struct(ot.struct), m.name);
+        const o = this.compile(m.object, ctx);
+        const input = g.ptr ? "nil" : `${o.code}.${g.go}`;
+        return {
+          code: `w.Written(${o.code}, ${goStr(m.name)}, ${input})`,
+          gt: "[]byte",
+          kind: "bytes",
+          safe: false
+        };
+      }
       case "isNull": {
         // A nullable value is a Go pointer or a nil-able slice.
         const a = this.compile(e.args[0]!, ctx);

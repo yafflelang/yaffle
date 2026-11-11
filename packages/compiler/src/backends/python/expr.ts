@@ -647,6 +647,20 @@ export class ExprCompiler {
         const x = this.compile(e.args[0]!, ctx);
         return { code: `(${x.code} is None)`, kind: "bool" };
       }
+      case "written": {
+        // a field of another struct's value rebuilt by a `from` stream: what the writer wrote
+        const m = e.args[0]!;
+        if (m.kind !== "member") throw new Error("written() needs a member");
+        let ot = m.object.type;
+        while (ot.kind === "nullable") ot = ot.inner;
+        if (ot.kind !== "struct") throw new Error("written() of a non-struct value");
+        const o = this.compile(m.object, ctx);
+        const attr = ctx.attr(ot.struct, m.name);
+        return this.typed(
+          `_w.written(${stripParens(o.code)}, ${pyStr(m.name)}, ${pyStr(attr)})`,
+          e.type
+        );
+      }
       case "encodedLength": {
         const s = this.compile(e.args[0]!, ctx);
         const encArg = e.args[2];

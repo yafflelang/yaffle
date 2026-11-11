@@ -661,7 +661,9 @@ export class WriteGen {
           : `&${acc.code}`;
       }
       this.emit(
-        `let ${v}: &'a Vec<u8> = match w.take_piece(${sid}) { Some(__p) => w.arena()?.alloc(__p), None => ${fallback} };`
+        `let ${v}: &'a Vec<u8> = match w.take_piece(${sid}) { Some(__p) => w.arena()?.alloc(__p), None => ${fallback} };`,
+        // formulas of other structs read it with `written(v.field)`
+        `w.record(yr::ident(v), ${JSON.stringify(f.name)}, ${v});`
       );
     }
   }

@@ -932,6 +932,14 @@ export class ExprCompiler {
           range: [0n, LEN_MAX * 4n]
         };
       }
+      case "written": {
+        // a field of another struct's value rebuilt by a `from` stream: what the writer wrote
+        const m = e.args[0]!;
+        if (m.kind !== "member") throw new Error("written() needs a member");
+        const o = this.compile(m.object, ctx);
+        const input = this.compile(m, ctx);
+        return { code: `$w.written(${o.code}, ${str(m.name)}, ${input.code})`, repr: "bytes" };
+      }
       case "isNull": {
         // Nullable values are references.
         const a = this.compile(e.args[0]!, ctx);

@@ -318,6 +318,13 @@ pub struct Writer<'a> {
     /// Every `@size` window opened, and the innermost open one of the current region.
     windows: Vec<SizeWin>,
     window: Option<usize>,
+    /// Fields rebuilt by `from` streams, by value identity and name (see `written`).
+    records: HashMap<(usize, &'static str), Vec<u8>>,
+}
+
+/// The identity of a value (its address), for `Writer::record` and `written`.
+pub fn ident<T>(r: &T) -> usize {
+    r as *const T as usize
 }
 
 impl<'a> Default for Writer<'a> {
@@ -384,11 +391,27 @@ impl<'a> Writer<'a> {
             arena: None,
             windows: Vec::new(),
             window: None,
+            records: HashMap::new(),
         };
         // A dummy unit 0 so `cur` is always valid.
         let s = w.new_scope();
         w.new_unit(s);
         w
+    }
+
+    /// Remembers what was written for the field `name` of the value `owner` (`ident`), rebuilt
+    /// by a `from` stream.
+    pub fn record(&mut self, owner: usize, name: &'static str, value: &[u8]) {
+        self.records.insert((owner, name), value.to_vec());
+    }
+
+    /// The value written for `owner`'s field `name` that a `from` stream rebuilt (a formula of
+    /// another struct reads it once written); `input` (the value's own) when it wasn't written.
+    pub fn written<'s>(&'s self, owner: usize, name: &'static str, input: Option<&'s [u8]>) -> Result<&'s [u8]> {
+        match self.records.get(&(owner, name)) {
+            Some(v) => Ok(v.as_slice()),
+            None => input.ok_or_else(|| YaffleError::derive(format!("'{}' is rebuilt when its struct is written, and isn't written", name))),
+        }
     }
 
     /// A writer that can synthesize values (stream pieces and elements) in `arena`.
@@ -1550,6 +1573,10 @@ pub struct Resolver<'r, 'a> {
 }
 
 impl<'r, 'a> Resolver<'r, 'a> {
+    /// `Writer::written` once everything is written.
+    pub fn written(&self, owner: usize, name: &'static str, input: Option<&'r [u8]>) -> Result<&'r [u8]> {
+        self.w.written(owner, name, input)
+    }
     /// Final position (from the base) of a mark.
     pub fn mark_pos(&self, m: Mark) -> u64 {
         self.w.mark_pos(m)
