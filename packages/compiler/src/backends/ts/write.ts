@@ -1230,19 +1230,44 @@ export class WriteEmitter {
   // ── bits ──────────────────────────────────────────────────────────────────
 
   emitBits(b: IrBits, ctx: WCtx): void {
-    const c = this.code;
     const big = primIsBig(b.storage);
-    const u = c.fresh("$u");
-    c.line(`let ${u} = ${big ? "0n" : "0"};`);
+    // A bit field derived from a size, position or content (`u8 n:4` with `B body @size(n)`):
+    // the whole unit is computed after layout.
+    let cls: DeriveClass = "value";
+    const rank = { value: 0, size: 1, position: 2, content: 3 };
     for (const f of b.fields) {
-      if (f.name === null) continue;
-      c.line(`$f = ${str(f.name)};`);
-      const value = this.bitFieldValue(f, ctx);
-      const bits = this.bitsOf(f, value, ctx, big);
-      if (big) c.line(`${u} |= ${bits} << ${f.shift}n;`);
-      else c.line(`${u} += ${bits} * ${formatInt(1n << BigInt(f.shift))};`);
+      if (f.name === null || !f.derive || f.input === "required") continue;
+      const fr = this.model.fields(ctx.s).find(x => x.bit === f);
+      const fc = fr ? this.fieldClass(ctx.s, fr) : "value";
+      if (rank[fc] > rank[cls]) cls = fc;
     }
-    c.line(this.primWrite(b.storage, u, this.leOf(b.endian, ctx)));
+    const unit = (u: string, fctx: WCtx): void => {
+      const c = this.code;
+      c.line(`let ${u} = ${big ? "0n" : "0"};`);
+      for (const f of b.fields) {
+        if (f.name === null) continue;
+        c.line(`$f = ${str(f.name)};`);
+        const value = this.bitFieldValue(f, fctx);
+        const bits = this.bitsOf(f, value, fctx, big);
+        if (big) c.line(`${u} |= ${bits} << ${f.shift}n;`);
+        else c.line(`${u} += ${bits} * ${formatInt(1n << BigInt(f.shift))};`);
+      }
+    };
+    const le = this.leOf(b.endian, ctx);
+    if (cls === "value") {
+      const u = this.code.fresh("$u");
+      unit(u, ctx);
+      this.code.line(this.primWrite(b.storage, u, le));
+      return;
+    }
+    const body = this.closureOf(() => {
+      const u = this.code.fresh("$u");
+      unit(u, { ...ctx, deferred: true });
+      return u;
+    });
+    this.code.line(
+      `$w.deferPrim(${str(b.storage)}, ${le}, () => ${body}, ${cls === "content" ? 2 : 0});`
+    );
   }
 
   private bitFieldValue(f: IrBitField, ctx: WCtx): string {

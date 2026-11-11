@@ -87,3 +87,12 @@ export struct Bits64 {
     u8  top  : 4
   }
 }
+
+// A bit field derived from a later size: the unit is written once the size is known.
+export struct BitsSized {
+  bits u8 {
+    u8 n   : 4
+    u8 tag : 4
+  }
+  u8 body[] @size(n)
+}

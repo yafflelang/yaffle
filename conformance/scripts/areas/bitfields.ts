@@ -153,6 +153,20 @@ add(
   )
 );
 
+add(
+  parse("bit field derived from a later size", "BitsSized", "32 aabb", {
+    n: 2,
+    tag: 3,
+    body: "aabb"
+  }),
+  ser(
+    "bit field derived from a later size on write",
+    "BitsSized",
+    { tag: 1, body: "aabbcc" },
+    "13 aabbcc"
+  )
+);
+
 export default area(
   "bitfields",
   "bits blocks (lsb/msb, bool/enum/signed members, reserved, constants, derived counts), C-style runs.",

@@ -194,6 +194,18 @@
       "root": "Bits64",
       "input": { "lo": "1", "mid": 0, "top": 15 },
       "bytes": "01000000000000f0"
+    },
+    {
+      "name": "bit field derived from a later size",
+      "root": "BitsSized",
+      "bytes": "32 aabb",
+      "json": { "n": 2, "tag": 3, "body": "aabb" }
+    },
+    {
+      "name": "bit field derived from a later size on write",
+      "root": "BitsSized",
+      "input": { "tag": 1, "body": "aabbcc" },
+      "bytes": "13 aabbcc"
     }
   ]
 }
