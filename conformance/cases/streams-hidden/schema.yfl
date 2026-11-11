@@ -26,3 +26,33 @@ export struct MiniFragHidden {
   Frag frags[] at max($index * 8, 1) @hidden
   u8   content[] from frags[*].data @split(fit)
 }
+
+struct Var {
+  u8 k
+  u8 v[k]
+}
+
+struct Packed {
+  u8  n
+  u8  d[n] @hidden
+  Var x from d
+}
+
+// Formulas reading the elements' rebuilt carriers, written before the elements.
+export struct RebuiltLengths {
+  u8     total = sum(map(ps, p => p.d.length))
+  u8     first = ps[0].n
+  Packed ps[2]
+}
+
+struct PackedShown {
+  u8  n
+  u8  d[n]
+  Var x from d
+}
+
+// The same with the carrier in the JSON: a stale input value isn't what the formula reads.
+export struct RebuiltShown {
+  u8          total = sum(map(ps, p => p.d.length))
+  PackedShown ps[2]
+}

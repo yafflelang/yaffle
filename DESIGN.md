@@ -501,7 +501,8 @@ struct Overlay {
 - **`from <stream>`** takes no space where it's declared. A stream is a byte field,
   `arr[*].field`, or a slice `raw[a..b]`. Decoded bytes the struct doesn't read are dropped.
 - **A field consumed by `from`** is derived on write and leaves the input; it stays in the output
-  unless `@hidden`. `@hidden` fields must be derived or computed.
+  unless `@hidden`. `@hidden` fields must be derived or computed. Formulas elsewhere that read it
+  (`sum(map(parts, p => p.raw.length))`) see the rebuilt bytes, also when they come first.
 - **Splitting on write:** the pieces' size fields, when given in the input, win (byte-exact);
   otherwise the `@split` policy decides. `sizes` (the default) requires them. `fit` means the
   largest piece whose encoded form fits its block, and overlap checks enforce the fit.

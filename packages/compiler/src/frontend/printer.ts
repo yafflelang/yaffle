@@ -241,6 +241,8 @@ export function printIrExpr(e: IrExpr, opts: IrPrintOptions = {}): string {
         if (n === "encodedLength" && e.args.length >= 1)
           return `${p(e.args[0]!, POSTFIX_PREC)}.length`;
         if (n === "isNull" && e.args.length === 1) return `${p(e.args[0]!, 4)} == null`;
+        // the written value of a rebuilt field reads as the field
+        if (n === "written" && e.args.length === 1) return printIrExpr(e.args[0]!, opts);
         return `${n}(${e.args.map(a => printIrExpr(a, opts)).join(", ")})`;
       }
       return `${e.callee.extern}(${e.args.map(a => printIrExpr(a, opts)).join(", ")})`;

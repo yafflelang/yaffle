@@ -67,7 +67,8 @@ const BUILTIN_ARITY: Record<string, [number, number]> = {
   sortedBy: [2, 2],
   unique: [1, 1],
   concat: [1, 99],
-  isNull: [1, 1]
+  isNull: [1, 1],
+  written: [1, 1]
 };
 
 /** Builtins whose second argument is a lambda (and the only places a lambda may appear). */
@@ -341,6 +342,8 @@ class Validator {
     }
     if (builtin === "isNull" && e.args[0] && e.args[0].type.kind !== "nullable")
       this.err(where, "isNull needs a nullable operand");
+    if (builtin === "written" && e.args[0]?.kind !== "member")
+      this.err(where, "written takes a member of another struct's value");
     if (e.callee.kind === "builtin") {
       const name = e.callee.name;
       const ar = BUILTIN_ARITY[name];

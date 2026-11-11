@@ -960,6 +960,31 @@ export class Writer {
     shared.register?.(new AnchoredPlaceable(new Block(this.region), this.mark(), name));
   }
 
+  /** Fields rebuilt by `from` streams, per value object (see `written`). */
+  private readonly records = new WeakMap<object, Map<string, unknown>>();
+
+  /** Remembers what was written for `owner`'s field `name`, rebuilt by a `from` stream. */
+  record(owner: unknown, name: string, value: unknown): void {
+    if (typeof owner !== "object" || owner === null) return;
+    let m = this.records.get(owner);
+    if (!m) this.records.set(owner, (m = new Map()));
+    m.set(name, value);
+  }
+
+  /**
+   * The value written for `owner`'s field `name` that a `from` stream rebuilt (a formula of
+   * another struct reads it once written); the input's own value when it wasn't written.
+   */
+  written(owner: unknown, name: string): unknown {
+    const o = owner as Record<string, unknown> | null | undefined;
+    const m = typeof o === "object" && o !== null ? this.records.get(o) : undefined;
+    if (m?.has(name)) return m.get(name);
+    const v = o?.[name];
+    if (v === undefined)
+      fail("DERIVE", `'${name}' is rebuilt when its struct is written, and isn't written`);
+    return v;
+  }
+
   async placeAsync(
     name: string,
     value: unknown,

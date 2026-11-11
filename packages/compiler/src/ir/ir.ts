@@ -712,7 +712,13 @@ export type IrBuiltinFn =
    * isNull(x): true if `x` (of a `nullable` type, i.e. a `@nullable` pointer's value) is null.
    * The frontend lowers `x == null` to `isNull(x)` and `x != null` to `!isNull(x)`.
    */
-  | "isNull";
+  | "isNull"
+  /**
+   * written(obj.field): write side only. The bytes the writer produced for a field of another
+   * struct's value that a `from` stream rebuilds (its input has none, or a stale one). The
+   * argument is a `member`; a formula using it is computed once that value is written.
+   */
+  | "written";
 
 export type IrExpr =
   | { kind: "literal"; value: IrLiteral; type: IrValueType }

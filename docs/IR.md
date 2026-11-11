@@ -210,6 +210,10 @@ consumed by a stream and slice carriers are `input: "absent"` without a `derive`
 - A `derive` never reads another struct's derived field through `member` when that field's own
   `derive` is a plain value formula: the frontend substitutes it (`recs[n - 1].size` becomes
   `recs[n - 1].data.length`), so the formula sees the derived value, not a stale input.
+- A field rebuilt by a `from` stream of its struct (`u8 d[n] @hidden  In x from d`) is read from
+  another struct's value as `written(p.d)`: the bytes the writer wrote for it. The frontend wraps
+  such member accesses; a `derive` using `written` is computed once everything is written (like
+  one using `bytesof`), and a backend records each carrier it writes by the value's identity.
 - `$end` is the end of the enclosing `@size` window or region once it is written, so expressions
   using it are evaluated after layout. A block condition using `$end` takes the branch whose input
   fields are given (the then-branch when any of its input fields is present), and must agree once
@@ -412,6 +416,9 @@ by each runtime.
 
 Built-ins beyond the obvious:
 
+- **`written(obj.field)`** (write side only) is the value the writer wrote for a field of another
+  struct's value that a `from` stream rebuilds (§3.2); the value's own field when it wasn't
+  written, else a `DERIVE` error.
 - **`encodedLength(s, unit, encoding)`** returns bytes, so `char16 t[n]` derives
   `n = encodedLength(t, 2, "utf16") / 2`.
 - **`this`** is only the argument of `sizeof` (write context only; for a `@base` struct its whole

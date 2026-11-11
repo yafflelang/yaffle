@@ -49,6 +49,36 @@
       "root": "MiniFragHidden",
       "bytes": "01",
       "json": { "version": 1, "content": "" }
+    },
+    {
+      "name": "lengths of hidden carriers",
+      "root": "RebuiltLengths",
+      "bytes": "06040403010203020102",
+      "json": {
+        "total": 6,
+        "first": 4,
+        "ps": [
+          { "n": 4, "x": { "k": 3, "v": "010203" } },
+          { "n": 2, "x": { "k": 1, "v": "02" } }
+        ]
+      }
+    },
+    {
+      "name": "lengths of hidden carriers on write",
+      "root": "RebuiltLengths",
+      "input": { "ps": [{ "x": { "v": "010203" } }, { "x": { "v": "02" } }] },
+      "bytes": "06040403010203020102"
+    },
+    {
+      "name": "lengths of rebuilt carriers, not the input's",
+      "root": "RebuiltShown",
+      "input": {
+        "ps": [
+          { "n": 1, "d": "00", "x": { "v": "010203" } },
+          { "n": 1, "d": "00", "x": { "v": "02" } }
+        ]
+      },
+      "bytes": "060403010203020102"
     }
   ]
 }

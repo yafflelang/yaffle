@@ -782,6 +782,14 @@ export class ExprCompiler {
           return { code: `$rt.toBytes($rt.concat(${xs.join(", ")}))`, repr: "bytes" };
         return { code: `$rt.concat(${xs.join(", ")})`, repr: "other" };
       }
+      case "written": {
+        // a field of another struct's value rebuilt by a `from` stream: what the writer wrote
+        const m = e.args[0]!;
+        if (m.kind !== "member") throw new Error("written() needs a member");
+        const o = this.compile(m.object, ctx);
+        const obj = m.object.type.kind === "nullable" ? `${o.code}!` : o.code;
+        return this.typed(`($w.written(${obj}, ${str(m.name)}) as Uint8Array)`, e.type);
+      }
       case "isNull": {
         // `x == null` for a nullable pointer value (lazy targets in views are forced first).
         const x = this.compile(e.args[0]!, ctx);

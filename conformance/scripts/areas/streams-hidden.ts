@@ -2,6 +2,9 @@
 import { area, parse, ser, w, xorBytes, type Case } from "../lib.ts";
 import { abc, abcContent, content, fit, inner } from "./streams.ts";
 
+/** RebuiltLengths: total 6, first 4, then two elements of 4 and 2 bytes. */
+const rebuilt = "060404030102030201" + "02";
+
 const cases: Case[] = [
   parse(
     "from a hidden field",
@@ -27,7 +30,33 @@ const cases: Case[] = [
   parse("three hidden fragments", "MiniFragHidden", abc, { version: 1, content: abcContent }),
   ser("three hidden fragments on write", "MiniFragHidden", { content: abcContent }, abc),
   ser("no content, no hidden fragments", "MiniFragHidden", { content: "" }, "01"),
-  parse("no hidden fragments", "MiniFragHidden", "01", { version: 1, content: "" })
+  parse("no hidden fragments", "MiniFragHidden", "01", { version: 1, content: "" }),
+  // formulas of another struct see the rebuilt carriers, not the input's (A17)
+  parse("lengths of hidden carriers", "RebuiltLengths", rebuilt, {
+    total: 6,
+    first: 4,
+    ps: [
+      { n: 4, x: { k: 3, v: "010203" } },
+      { n: 2, x: { k: 1, v: "02" } }
+    ]
+  }),
+  ser(
+    "lengths of hidden carriers on write",
+    "RebuiltLengths",
+    { ps: [{ x: { v: "010203" } }, { x: { v: "02" } }] },
+    rebuilt
+  ),
+  ser(
+    "lengths of rebuilt carriers, not the input's",
+    "RebuiltShown",
+    {
+      ps: [
+        { n: 1, d: "00", x: { v: "010203" } },
+        { n: 1, d: "00", x: { v: "02" } }
+      ]
+    },
+    w().u8(6).raw(rebuilt.slice(4))
+  )
 ];
 
 export default area(
