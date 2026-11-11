@@ -5,9 +5,18 @@
  */
 import type { IrStruct, IrType, IrValueType } from "../../ir/index.ts";
 import { unlayer } from "./analysis.ts";
-import { Code, str } from "./code.ts";
+import { Code, str, wrap } from "./code.ts";
 import type { ClassCtx } from "./ctx.ts";
-import { isPrimitive, refInput, refType, type FieldRef, type Model } from "./model.ts";
+import { ExprCompiler, type CExpr, type ExprCtx } from "./expr.ts";
+import {
+  isPrimitive,
+  refInput,
+  refOutput,
+  refType,
+  type FieldRef,
+  type Frame,
+  type Model
+} from "./model.ts";
 
 export class JsonEmitter {
   readonly model: Model;
@@ -56,16 +65,115 @@ export class JsonEmitter {
     };
   }
 
+  /**
+   * Code testing (with `Rt.taken`) that the branches `frames` were taken, from the values of
+   * `obj`; undefined if the conditions depend on more than the struct's values.
+   */
+  private branchTest(s: IrStruct, frames: readonly Frame[], obj: string): string | undefined {
+    const x = new ExprCompiler(this.model);
+    const fail = (): never => {
+      throw new Error("not decidable from the value");
+    };
+    const ctx: ExprCtx = {
+      ...this.cls.constExprCtx(),
+      field: (n, t) => {
+        const fi = this.model.fieldInfos(s).get(n) ?? fail();
+        return x.fieldValue(`${obj}.${fi.java}`, fi.boxed, fi.type, t);
+      },
+      param: fail,
+      it: fail,
+      builtin: fail,
+      sizeof: fail,
+      offsetof: fail,
+      encodedSize: fail,
+      bytesof: fail,
+      encode: fail,
+      fieldType: n => this.model.field(s, n, frames)?.field?.type
+    };
+    try {
+      const parts = frames.map(fr => {
+        const m = fr.member;
+        if (m.kind === "block") {
+          const c = wrap(x.compile(m.condition!, ctx).code);
+          return fr.branch === 0 ? c : `!${c}`;
+        }
+        if (m.kind !== "switch") return fail();
+        const d: CExpr = x.compile(m.discriminant, ctx);
+        const eq = (vals: (typeof m.cases)[number]["values"]): string =>
+          vals
+            .map(v => x.equality("==", d, x.literal(v, m.discriminant.type, ctx), ctx))
+            .join(" || ");
+        if (fr.branch < m.cases.length) return `(${eq(m.cases[fr.branch]!.values) || "false"})`;
+        const all = eq(m.cases.flatMap(c => c.values));
+        return all ? `!(${all})` : "true";
+      });
+      return `${this.use("Rt")}.taken(() -> ${parts.join(" && ") || "true"})`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The declarations of a name declared in exclusive branches, each with the test that its branch
+   * was taken; undefined if the name has one output declaration or a test isn't decidable.
+   */
+  private branchDecls(
+    s: IrStruct,
+    name: string,
+    obj: string
+  ): { f: FieldRef; test: string }[] | undefined {
+    const decls = this.model.fields(s).filter(d => d.name === name && refOutput(d));
+    if (decls.length < 2 || decls.some(d => !d.conditional)) return undefined;
+    const out: { f: FieldRef; test: string }[] = [];
+    for (const f of decls) {
+      const test = this.branchTest(s, f.frames, obj);
+      if (test === undefined) return undefined;
+      out.push({ f, test });
+    }
+    return out;
+  }
+
+  /** The JSON form of one declaration of a field name: its type and value code. */
+  private declJson(s: IrStruct, f: FieldRef, obj: string): { t: IrType; v: string } {
+    const fi = this.model.fieldInfo(s, f.name);
+    const t = unlayer(refType(f));
+    if (f.field && t.kind === "transform" && !t.write && fi.raw) {
+      return { t: t.inner, v: `${obj}.${fi.raw.java}` };
+    }
+    const v = `${obj}.${fi.java}`;
+    if (fi.type !== this.model.lang("Object")) return { t: refType(f), v };
+    const jt = this.model.javaType(refType(f), true);
+    return { t: refType(f), v: `(${this.cls.castFromObject(jt, v)})` };
+  }
+
   emitStruct(code: Code, s: IrStruct): void {
     const name = this.model.className(s.id);
     const M = this.use("Map");
     const S = this.model.lang("String");
     const fields = this.model.outputFields(s);
+    const output = this.model.fields(s).filter(refOutput);
     code.block(
       `static ${M}<${S}, Object> toJson(${name} $v, ${this.use("ToJsonCtx")} $c, ${S} $p)`,
       () => {
         code.line(`final ${M}<${S}, Object> $o = new ${this.use("LinkedHashMap")}<>();`);
-        for (const f of fields) {
+        for (const d of output) {
+          // A name declared in exclusive branches: its key goes where the taken branch declares
+          // it, converted as that declaration says.
+          const branches = this.branchDecls(s, d.name, "$v");
+          if (branches) {
+            const { test } = branches.find(b => b.f === d)!;
+            const fi = this.model.fieldInfo(s, d.name);
+            const { t, v } = this.declJson(s, d, "$v");
+            const path = `${this.use("ToJsonCtx")}.ptr($p, ${str(d.name)})`;
+            this.lambdas = 0;
+            const has = fi.present
+              ? `($v.${fi.java} != null || $v.${fi.present})`
+              : `$v.${fi.java} != null`;
+            code.line(`if (${has} && ${test}) $o.put(${str(d.name)}, ${this.toJson(t, v, path)});`);
+            continue;
+          }
+          const f = fields.find(x => x === d);
+          if (!f) continue;
           const { t, java, alts } = this.jsonField(s, f);
           const present = this.model.fieldInfo(s, f.name).present;
           const v = `$v.${java}`;
@@ -113,10 +221,19 @@ export class JsonEmitter {
     const path = `${this.use("ToJsonCtx")}.ptr($p, ${key})`;
     this.lambdas = 0;
     // Different Java types in different branches: the first type the JSON converts to.
-    const conv =
+    let conv =
       alts.length > 1
         ? `${this.use("Rt")}.firstOf(${alts.map(a => `() -> ${this.fromJson(a.t, j, path, true)}`).join(", ")})`
         : this.fromJson(t, j, path, !isPrimitive(javaType));
+    // A name declared in exclusive branches: converted as the branch the earlier fields select.
+    const branches = this.branchDecls(s, f.name, "$o");
+    if (branches && !this.model.fieldInfo(s, f.name).raw) {
+      conv = branches.reduceRight((rest, b) => {
+        const bt = refType(b.f);
+        const c = this.fromJson(bt, j, path, alts.length > 1 || !isPrimitive(javaType));
+        return `${b.test} ? ${alts.length > 1 ? this.boxed(bt, c) : c} : ${rest}`;
+      }, conv);
+    }
     const required =
       !this.model.isConditional(s, f.name) && refInput(f) === "required" && !f.field?.hidden;
     code.line(`$fr.f = ${key};`);
@@ -281,6 +398,11 @@ export class JsonEmitter {
       case "layered":
         return this.fromJson(t.inner, j, path, boxed);
     }
+  }
+
+  /** A conversion result of IR type `t` as an Object. */
+  private boxed(t: IrType, code: string): string {
+    return `(Object) ${this.boxValue(this.model.valueTypeOf(t), code)}`;
   }
 
   /** `code` of a primitive Java type boxed (`Integer.valueOf(…)`); reference types as they are. */

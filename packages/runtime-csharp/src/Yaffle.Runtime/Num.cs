@@ -318,6 +318,22 @@ public static class Values
     }
 
     /// <summary>
+    /// A field name declared in exclusive branches: whether the branch a test describes was taken,
+    /// judged from the struct's values (false when a value it reads is missing or of another type).
+    /// </summary>
+    public static bool Taken(Func<bool> test)
+    {
+        try
+        {
+            return test();
+        }
+        catch (Exception e) when (e is NullReferenceException or InvalidOperationException or InvalidCastException or YaffleException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// An untyped field value (a field with different types in different branches) as the type
     /// the taken branch needs: the value itself, a converted number, or a converted JSON node.
     /// </summary>

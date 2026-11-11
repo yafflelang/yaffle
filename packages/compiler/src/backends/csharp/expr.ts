@@ -383,7 +383,9 @@ export class ExprCompiler {
     if (!f) throw new Error(`unknown field ${field} of ${s.name}`);
     const info = this.types.field(s, f);
     let code = `${obj}.${info.member}`;
-    if (info.nullable) code = info.valueType ? `${code}.GetValueOrDefault()` : `${code}!`;
+    // A field with different types in different branches: the type the reference needs.
+    if (info.base === "object") code = `Rt.Values.As<${this.types.valueType(t)}>(${code})`;
+    else if (info.nullable) code = info.valueType ? `${code}.GetValueOrDefault()` : `${code}!`;
     const c = this.typed(code, t);
     if (info.base !== c.cs && info.base !== "object") c.cs = info.base;
     return c;

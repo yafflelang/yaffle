@@ -246,13 +246,12 @@ export class ReadEmitter extends Emitter<RCtx> {
           break;
         case "block": {
           // Views read the members of codec-wrapped blocks eagerly.
-          const bctx =
-            ctx.scan && m.layers.some(l => l.kind === "via") ? { ...ctx, scan: false } : ctx;
-          const body = (): void => {
+          const scan = ctx.scan && !m.layers.some(l => l.kind === "via");
+          const body = (bctx: RCtx): void => {
             this.emitLayers(
               m.layers,
               m.layers.length - 1,
-              bctx,
+              bctx.scan === scan ? bctx : { ...bctx, scan },
               inner => {
                 this.emitMembers(m.members, inner);
                 return undefined;
@@ -262,15 +261,15 @@ export class ReadEmitter extends Emitter<RCtx> {
           };
           const els = m.else;
           if (m.condition) {
-            this.emitIf(m.condition, ctx, body, els && (() => this.emitMembers(els, ctx)));
-          } else this.code.block("", body);
+            this.emitIf(m, ctx, body, els && (ec => this.emitMembers(els, ec)));
+          } else this.code.block("", () => body(ctx));
           break;
         }
         case "switch":
           this.emitSwitch(
             m,
             ctx,
-            ms => this.emitMembers(ms, ctx),
+            (ms, bctx) => this.emitMembers(ms, bctx),
             d => `throw ${ctx.r}.error(${this.use("ErrorCode")}.CHECK, "no case matches " + ${d});`
           );
           break;

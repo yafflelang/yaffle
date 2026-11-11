@@ -2,8 +2,8 @@
 import type { IrStruct, IrType, IrValueType } from "../../ir/index.ts";
 import { stripLayers, valueTypeOf } from "./analysis.ts";
 import { Code, str } from "./code.ts";
-import { ckName } from "./expr.ts";
-import type { FieldRef, Model } from "./model.ts";
+import { ExprCompiler, ckName, paren, type ExprCtx } from "./expr.ts";
+import type { FieldRef, Frame, Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 import type { Types } from "./types.ts";
 
@@ -25,6 +25,86 @@ export class JsonEmitter {
     return this.code.fresh(p);
   }
 
+  /**
+   * Code testing (with `Rt.Values.Taken`) that the branches `frames` were taken, from the values
+   * of `obj`; undefined if the conditions depend on more than the struct's values.
+   */
+  private branchTest(s: IrStruct, frames: readonly Frame[], obj: string): string | undefined {
+    const x = new ExprCompiler(this.model, this.types);
+    const fail = (): never => {
+      throw new Error("not decidable from the value");
+    };
+    const ctx: ExprCtx = {
+      field: (n, t) => {
+        const f = this.model.field(s, n, frames) ?? fail();
+        const info = this.types.field(s, f);
+        let code = `${obj}.${info.member}`;
+        // A missing value throws (the test is false).
+        if (info.base === "object") code = `Rt.Values.As<${this.types.valueType(t)}>(${code})`;
+        else if (info.nullable) code = info.valueType ? `${code}!.Value` : `${code}!`;
+        const c = x.typed(code, t);
+        if (info.base !== "object" && info.base !== c.cs && c.kind !== "other") c.cs = info.base;
+        return c;
+      },
+      param: fail,
+      it: fail,
+      lambda: n => n,
+      builtin: fail,
+      sizeof: fail,
+      offsetof: fail,
+      encodedSize: fail,
+      bytesof: fail,
+      encode: fail,
+      externFn: fail,
+      hoist: (c, t, h) => this.mod.hoist(c, t, h),
+      fieldType: n => this.model.field(s, n, frames)?.field?.type,
+      fresh: p => this.fresh(p)
+    };
+    try {
+      const parts = frames.map(fr => {
+        const m = fr.member;
+        if (m.kind === "block") {
+          const c = paren(x.compile(m.condition!, ctx).code);
+          return fr.branch === 0 ? c : `!${c}`;
+        }
+        if (m.kind !== "switch") return fail();
+        const d = x.compile(m.discriminant, ctx);
+        const eq = (vals: (typeof m.cases)[number]["values"]): string =>
+          vals.map(v => x.equality("==", d, x.literal(v, m.discriminant.type, ctx))).join(" || ");
+        if (fr.branch < m.cases.length) return `(${eq(m.cases[fr.branch]!.values) || "false"})`;
+        const all = eq(m.cases.flatMap(c => c.values));
+        return all ? `!(${all})` : "true";
+      });
+      return `Rt.Values.Taken(() => ${parts.join(" && ") || "true"})`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The declarations of a name declared in exclusive branches, each with the test that its branch
+   * was taken; undefined if the name has one output declaration or a test isn't decidable.
+   */
+  private branchDecls(
+    s: IrStruct,
+    name: string,
+    obj: string
+  ): { f: FieldRef; test: string }[] | undefined {
+    const decls = this.model.fields(s).filter(d => d.name === name && (d.field ?? d.bit!).output);
+    if (
+      decls.length < 2 ||
+      decls.some(d => !d.conditional || (d.field && this.types.oneWay(d.field)))
+    )
+      return undefined;
+    const out: { f: FieldRef; test: string }[] = [];
+    for (const f of decls) {
+      const test = this.branchTest(s, f.frames, obj);
+      if (test === undefined) return undefined;
+      out.push({ f, test });
+    }
+    return out;
+  }
+
   emitStruct(code: Code, s: IrStruct): void {
     this.code = code;
     const fields = this.model.uniqueFields(s).filter(f => (f.field ?? f.bit!).output);
@@ -39,14 +119,46 @@ export class JsonEmitter {
       `internal static JsonObject ToJson_${name}(${name} __v, Rt.ToJsonCtx __c, Rt.JPath __p)`,
       () => {
         code.line(`var __o = new JsonObject();`);
-        for (const f of fields) {
-          const info = this.types.field(s, f);
+        for (const d of this.model.fields(s)) {
+          if (!(d.field ?? d.bit!).output) continue;
+          const info = this.types.field(s, d);
+          const value = `__v.${info.member}`;
+          // A name declared in exclusive branches: its key goes where the taken branch declares
+          // it, converted as that declaration says.
+          const branches = this.branchDecls(s, d.name, "__v");
+          if (branches) {
+            const { test } = branches.find(b => b.f === d)!;
+            const t = (d.field ?? d.bit!).type;
+            const key = str(d.name);
+            const cs = this.types.nonNull(this.types.type(t));
+            const x = this.fresh("x");
+            const conv = this.toJson(t, x, `__p.Field(${key})`);
+            if (info.base === "object")
+              code.line(
+                `if (${value} is not null && ${test}) { var ${x} = Rt.Values.As<${cs}>(${value}); __o[${key}] = ${conv}; }`
+              );
+            else code.line(`if (${value} is ${info.base} ${x} && ${test}) __o[${key}] = ${conv};`);
+            continue;
+          }
+          if (!fields.includes(d)) continue;
+          const f = d;
           const t = (f.field ?? f.bit!).type;
           const key = str(f.name);
           const path = `__p.Field(${key})`;
-          const value = `__v.${info.member}`;
           if (info.base === "object") {
-            code.line(`if (${value} is not null) __o[${key}] = Rt.Json.Any(${value});`);
+            // Branches not decidable from the value: the type of the value decides.
+            const parts: string[] = [];
+            const seen = new Set<string>();
+            for (const o of this.model.fieldsNamed(s, f.name)) {
+              const ot = (o.field ?? o.bit!).type;
+              const cs = this.types.nonNull(this.types.type(ot));
+              if (seen.has(cs)) continue;
+              seen.add(cs);
+              const x = this.fresh("x");
+              parts.push(`if (${value} is ${cs} ${x}) __o[${key}] = ${this.toJson(ot, x, path)};`);
+            }
+            parts.push(`if (${value} is not null) __o[${key}] = Rt.Json.Any(${value});`);
+            code.line(parts.join(" else "));
             continue;
           }
           const emit = (v: string): string => this.toJson(t, v, path);
@@ -113,7 +225,26 @@ export class JsonEmitter {
                 code.line(`if (__s.TryGetPropertyValue(${key}, out var ${j}))`);
                 code.block("", () => {
                   const oneWay = f.field ? this.types.oneWay(f.field) : undefined;
-                  if (info.base === "object") {
+                  // A name declared in exclusive branches: converted as the branch the earlier
+                  // fields select.
+                  const branches = this.branchDecls(s, f.name, "__o");
+                  if (branches) {
+                    const parts: [string, () => void][] = branches.map((b, i) => [
+                      `${i ? "else if" : "if"} (${b.test})`,
+                      () =>
+                        code.line(
+                          `__o.${info.member} = ${this.fromJson((b.f.field ?? b.f.bit!).type, j, path)};`
+                        )
+                    ]);
+                    const fallback =
+                      info.base === "object"
+                        ? `Rt.Json.Any(${j})`
+                        : this.fromJson(decl.type, j, path);
+                    code.chain([
+                      ...parts,
+                      ["else", () => code.line(`__o.${info.member} = ${fallback};`)]
+                    ]);
+                  } else if (info.base === "object") {
                     code.line(`__o.${info.member} = Rt.Json.Any(${j});`);
                   } else if (oneWay) {
                     // One-way transform: the JSON holds the raw value.

@@ -19,8 +19,18 @@ export type Defer =
   | { kind: "region"; via: number }
   | { kind: "stream" };
 
-/** The field's deferral in a view scan, if it is deferred (backed by an `Rt.Slot<T>`). */
+/**
+ * The field's deferral in a view scan, if it is deferred (backed by an `Rt.Slot<T>`). A name
+ * declared in several branches has one member: deferred only if every declaration is.
+ */
 export function deferOf(model: Model, s: IrStruct, f: IrField): Defer | undefined {
+  const d = ownDefer(model, s, f);
+  if (!d || !model.isMultiField(s, f.name)) return d;
+  const decls = model.fields(s).filter(x => x.name === f.name);
+  return decls.every(x => x.field && ownDefer(model, s, x.field)) ? d : undefined;
+}
+
+function ownDefer(model: Model, s: IrStruct, f: IrField): Defer | undefined {
   if (model.readExtents(s).has(f.name)) return undefined;
   // Checks (constants, `in`, `where`) run during the scan, like a parse: the field is read eagerly.
   if (f.checks.length > 0) return undefined;
@@ -52,6 +62,15 @@ export function deferOf(model: Model, s: IrStruct, f: IrField): Defer | undefine
 }
 
 export type ViewKind = "Eager" | "Child" | "Lazy" | "Opaque";
+
+/**
+ * How commits track a field name: of a name declared in several branches with different kinds,
+ * commits take the slow path.
+ */
+function nameViewKind(model: Model, s: IrStruct, name: string): ViewKind {
+  const kinds = new Set(model.fieldsNamed(s, name).map(f => viewKind(model, s, f)));
+  return kinds.size === 1 ? [...kinds][0]! : "Opaque";
+}
 
 /** How commits track a field. */
 export function viewKind(model: Model, s: IrStruct, f: FieldRef): ViewKind {
@@ -148,9 +167,12 @@ export class ViewEmitter {
     const structural = structuralFields(s);
     const derived = derivedFrom(s);
     const entries = fields.map((f, i) => {
-      const decl = f.field ?? f.bit!;
-      const input = decl.input !== "absent" && decl.output;
-      const kind = viewKind(this.model, s, f);
+      // A name declared in exclusive branches: one entry, settable if any declaration is.
+      const decls = this.model.fieldsNamed(s, f.name);
+      const input = decls.some(
+        d => (d.field ?? d.bit!).input !== "absent" && (d.field ?? d.bit!).output
+      );
+      const kind = nameViewKind(this.model, s, f.name);
       const props = [
         `Name = ${str(f.name)}`,
         `Kind = Rt.ViewFieldKind.${kind}`,
@@ -193,10 +215,17 @@ export class ViewEmitter {
     code.line("};");
   }
 
-  /** Emits `Encode_X_i`, the in-place encoder of field `i`, if it has one. */
+  /**
+   * Emits `Encode_X_i`, the in-place encoder of field `i`, if it has one (a name declared in
+   * exclusive branches: when every declaration is an input encoded the same way).
+   */
   private emitEncoder(code: Code, s: IrStruct, f: FieldRef, i: number): boolean {
-    const body = this.writer.encoderFor(s, f.name);
+    const decls = this.model.fieldsNamed(s, f.name);
+    if (decls.some(d => (d.field ?? d.bit!).input === "absent")) return false;
+    const bodies = decls.map(d => this.writer.encoderFor(s, f.name, d));
+    const body = bodies[0];
     if (body === undefined) return false;
+    if (bodies.some(b => b?.toString() !== body.toString())) return false;
     const name = this.model.className(s.id);
     code.block(`internal static byte[] Encode_${name}_${i}(${name} __v, object[] __a)`, () => {
       s.params.forEach((p, k) => {

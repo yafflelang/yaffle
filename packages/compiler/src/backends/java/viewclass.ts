@@ -6,7 +6,7 @@ import type { IrStruct, IrType } from "../../ir/index.ts";
 import { isOneWay, unlayer } from "./analysis.ts";
 import { Code, str } from "./code.ts";
 import type { ClassCtx } from "./ctx.ts";
-import { refInput, refType, type Model } from "./model.ts";
+import { refInput, refOutput, refType, type Model } from "./model.ts";
 import {
   childSafe,
   derivedFrom,
@@ -76,11 +76,22 @@ export class ViewClassEmitter {
     const fields: string[] = [];
     for (const f of model.outputFields(s)) {
       const fi = model.fieldInfo(s, f.name);
-      const input = refInput(f);
-      const enc = input === "absent" ? undefined : this.writer.encoderFor(s, f.name);
+      // A name declared in exclusive branches: one entry, patched in place only when every
+      // declaration encodes the same way.
+      const decls = model.fields(s).filter(d => d.name === f.name && refOutput(d));
+      const inputs = decls.map(refInput);
+      const input = inputs.includes("required")
+        ? "required"
+        : inputs.includes("optional")
+          ? "optional"
+          : "absent";
+      const encs = decls.map(d =>
+        refInput(d) === "absent" ? undefined : this.writer.encoderFor(s, f.name, d)
+      );
+      const enc = encs.every(e => e === encs[0]) ? encs[0] : undefined;
       // Fields a layout reads keep their encoder, which validates set values, but every edit of
       // one is structural so the commit re-lays out.
-      const validate = enc !== undefined && !derived.has(f.name);
+      const validate = enc !== undefined && !inputs.includes("absent") && !derived.has(f.name);
       const patch = validate && !relayout.has(f.name);
       const kind = views.has(f.name) ? "VIEW" : "PLAIN";
       // One-way transforms are edited through their raw value.

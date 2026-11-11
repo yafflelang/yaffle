@@ -140,13 +140,21 @@ export class Types {
   /** C# declaration info of a struct field (or bitfield). */
   field(s: IrStruct, f: FieldRef): FieldInfo {
     const member = this.model.member(s, f.name);
-    if (this.model.isMultiField(s, f.name))
-      return { member, type: "object?", base: "object", nullable: true, valueType: false };
     const decl = f.field ?? f.bit!;
     const cs = this.type(decl.type);
     const base = this.nonNull(cs);
+    // A name declared in several branches: one member, `object?` when their types differ.
+    const multi = this.model.isMultiField(s, f.name);
+    if (
+      multi &&
+      this.model
+        .fields(s)
+        .some(d => d.name === f.name && this.nonNull(this.type((d.field ?? d.bit!).type)) !== base)
+    )
+      return { member, type: "object?", base: "object", nullable: true, valueType: false };
     const nullable =
       cs !== base ||
+      multi ||
       f.conditional ||
       decl.input === "optional" ||
       (f.field !== undefined && !f.field.output);

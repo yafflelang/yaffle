@@ -220,6 +220,18 @@ public final class Rt {
     throw new YaffleException(ErrorCode.INPUT, "no value");
   }
 
+  /**
+   * A field name declared in exclusive branches: whether the branch a test describes was taken,
+   * judged from the struct's values (false when a value it reads is missing or of another type).
+   */
+  public static boolean taken(BooleanSupplier test) {
+    try {
+      return test.getAsBoolean();
+    } catch (NullPointerException | ClassCastException e) {
+      return false;
+    }
+  }
+
   /** A virtual field must read back as its value from the fields derived from it. */
   public static void checkVirtual(Object value, Object back, String name) {
     if (!equals(value, back)) {

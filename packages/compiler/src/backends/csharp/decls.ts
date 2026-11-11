@@ -299,12 +299,29 @@ export class ApiEmitter {
     const layout = s.base ? "null" : this.writer.layoutConst(s);
     code.block(`internal static Rt.ViewSpec ViewSpec_${name}(${opts} __o)`, () => {
       prelude();
+      // The root's own `@endian` layers, outermost first: the struct's arguments (in-place
+      // encoders) see the byte order its fields are read in.
+      let endian = "endian";
+      for (let i = s.layers.length - 1; i >= 0; i--) {
+        const l = s.layers[i]!;
+        if (l.kind !== "endian") continue;
+        const outer = endian;
+        const v = this.reader.x.compile(l.value, {
+          ...this.constCtx(),
+          param: (n, t) =>
+            n === "endian" || s.params.find(p => p.name === n)?.origin === "endian"
+              ? { code: outer, kind: "endian", cs: "Rt.Endian" }
+              : this.reader.x.typed(ident(n), t)
+        });
+        endian = `__endian${i}`;
+        code.line(`Rt.Endian ${endian} = ${v.code};`);
+      }
       code.line("return new Rt.ViewSpec");
       code.line("{");
       code.indent(() => {
         code.line(`Info = Info_${name},`);
         code.line(
-          `Args = new object[] { ${s.params.map(p => (p.origin === "endian" ? "endian" : ident(p.name))).join(", ")} },`
+          `Args = new object[] { ${s.params.map(p => (p.origin === "endian" ? endian : ident(p.name))).join(", ")} },`
         );
         code.line(`Strict = __o.Strict,`);
         code.line(`Layout = ${layout},`);

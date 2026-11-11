@@ -338,7 +338,24 @@ export class ClassEmitter {
     out.block(`private static ${VR}.Spec viewSpec(${O} options)`, () => {
       out.line(orDefault);
       prelude();
-      const args = s.params.map(p => ident(p.name)).join(", ");
+      // The root's own `@endian` layers, outermost first (a parse applies them around the
+      // struct; the view scans the root directly).
+      let endian = "endian";
+      for (let i = s.layers.length - 1; i >= 0; i--) {
+        const l = s.layers[i]!;
+        if (l.kind !== "endian") continue;
+        const outer = endian;
+        const v = x.compile(l.value, {
+          ...cls.constExprCtx(),
+          param: (n, t) =>
+            n === "endian" || s.params.find(p => p.name === n)?.origin === "endian"
+              ? { code: outer, repr: "endian" }
+              : x.typed(ident(n), t)
+        });
+        endian = `$endian${i}`;
+        out.line(`final ${E} ${endian} = ${v.code};`);
+      }
+      const args = s.params.map(p => (p.origin === "endian" ? endian : ident(p.name))).join(", ");
       out.line(
         `return new ${VR}.Spec(INFO, new Object[] {${args}}, $o.strict, ${layout}, ($w, $value) -> writeRoot($w, (${T}) $value, $o));`
       );

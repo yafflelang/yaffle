@@ -1,8 +1,8 @@
 /** What the reader and writer emitters share: their context, expression plumbing and helpers. */
-import type { IrExpr, IrFill, IrStruct, IrValueType } from "../../ir/index.ts";
+import type { IrExpr, IrFill, IrMember, IrStruct, IrValueType } from "../../ir/index.ts";
 import { Code, ident } from "./code.ts";
 import type { CExpr, ExprCompiler, ExprCtx } from "./expr.ts";
-import type { Model } from "./model.ts";
+import { inFrame, type Frame, type Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 import type { Types } from "./types.ts";
 
@@ -24,6 +24,13 @@ export interface EmitCtx {
   lambdas?: Map<string, string> | undefined;
   /** Identifies the value for codec reuse. */
   slot: string;
+  /** The conditional branches being emitted (which declaration a field name means). */
+  scope?: readonly Frame[] | undefined;
+}
+
+/** The context inside branch `branch` of a conditional block or switch. */
+export function inBranch<C extends EmitCtx>(ctx: C, member: IrMember, branch: number): C {
+  return { ...ctx, scope: inFrame(ctx.scope, member, branch) };
 }
 
 export abstract class Emitter<C extends EmitCtx> {
@@ -62,7 +69,7 @@ export abstract class Emitter<C extends EmitCtx> {
       lambda: name => ctx.lambdas?.get(name) ?? ident(name),
       externFn: id => this.mod.externFn(id),
       hoist: (code, type, hint) => this.mod.hoist(code, type, hint),
-      fieldType: name => this.model.field(s, name)?.field?.type,
+      fieldType: name => this.model.field(s, name, ctx.scope ?? [])?.field?.type,
       fresh: p => this.code.fresh(p)
     };
   }

@@ -1,5 +1,6 @@
 /** What the reader and writer emitters share: contexts, expressions, arguments, control flow. */
 import type {
+  IrBlock,
   IrExpr,
   IrFill,
   IrMember,
@@ -11,7 +12,7 @@ import type {
 import { Code, ident, stripParens } from "./code.ts";
 import type { ClassCtx } from "./ctx.ts";
 import type { CExpr, ExprCompiler, ExprCtx } from "./expr.ts";
-import type { Model } from "./model.ts";
+import { inFrame, type Frame, type Model } from "./model.ts";
 
 /** The part of a read or write context both emitters use. */
 export interface EmitCtx {
@@ -30,6 +31,13 @@ export interface EmitCtx {
   lambdas?: Map<string, string> | undefined;
   /** Codec-reuse slot of the value being emitted. */
   slot: string;
+  /** The conditional branches being emitted (which declaration a field name means). */
+  scope?: readonly Frame[] | undefined;
+}
+
+/** The context inside branch `branch` of a conditional block or switch. */
+export function inBranch<C extends EmitCtx>(ctx: C, member: IrMember, branch: number): C {
+  return { ...ctx, scope: inFrame(ctx.scope, member, branch) };
 }
 
 export abstract class Emitter<C extends EmitCtx> {
@@ -72,7 +80,7 @@ export abstract class Emitter<C extends EmitCtx> {
       lambda: name => ctx.lambdas?.get(name) ?? ident(name),
       externCall: (id, args) => this.cls.externCall(id, args),
       hoist: (code, type, hint) => this.cls.hoist(code, type, hint),
-      fieldType: name => this.model.field(s, name)?.field?.type,
+      fieldType: name => this.model.field(s, name, ctx.scope ?? [])?.field?.type,
       use: n => this.use(n)
     };
   }
@@ -185,12 +193,12 @@ export abstract class Emitter<C extends EmitCtx> {
     }
   }
 
-  /** `if (cond) { then } else { els }`. */
-  protected emitIf(cond: IrExpr, ctx: C, then: () => void, els?: () => void): void {
+  /** `if (cond) { then } else { els }` of a conditional block; the branches get their contexts. */
+  protected emitIf(m: IrBlock, ctx: C, then: (bctx: C) => void, els?: (bctx: C) => void): void {
     const parts: [string, () => void][] = [
-      [`if (${stripParens(this.expr(cond, ctx).code)})`, then]
+      [`if (${stripParens(this.expr(m.condition!, ctx).code)})`, () => then(inBranch(ctx, m, 0))]
     ];
-    if (els) parts.push(["else", els]);
+    if (els) parts.push(["else", () => els(inBranch(ctx, m, 1))]);
     this.code.chain(parts);
   }
 
@@ -198,7 +206,7 @@ export abstract class Emitter<C extends EmitCtx> {
   protected emitSwitch(
     m: IrSwitch,
     ctx: C,
-    branch: (members: readonly IrMember[]) => void,
+    branch: (members: readonly IrMember[], bctx: C) => void,
     noMatch: (d: string) => string
   ): void {
     const c = this.code;
@@ -211,10 +219,15 @@ export abstract class Emitter<C extends EmitCtx> {
       const conds = cs.values.map(v =>
         this.x.equality("==", dExpr, this.x.literal(v, m.discriminant.type, ectx), ectx)
       );
-      return [`${i ? "else if" : "if"} (${conds.join(" || ")})`, () => branch(cs.members)];
+      return [
+        `${i ? "else if" : "if"} (${conds.join(" || ")})`,
+        () => branch(cs.members, inBranch(ctx, m, i))
+      ];
     });
     const def = m.default;
-    const last = def ? () => branch(def) : () => c.line(noMatch(d));
+    const last = def
+      ? () => branch(def, inBranch(ctx, m, m.cases.length))
+      : () => c.line(noMatch(d));
     if (parts.length) c.chain([...parts, ["else", last]]);
     else if (def) c.block("", last);
     else last();

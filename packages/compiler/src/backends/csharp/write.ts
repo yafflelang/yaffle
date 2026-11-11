@@ -32,8 +32,9 @@ import {
   walkExpr
 } from "./analysis.ts";
 import { Code, ident, str } from "./code.ts";
-import { Emitter, type EmitCtx } from "./emitter.ts";
+import { Emitter, inBranch, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
+import type { FieldRef, Frame } from "./model.ts";
 
 interface WCtx extends EmitCtx {
   /** Inside a fixup closure: positions and sizes are final. */
@@ -68,7 +69,7 @@ interface StructState {
 
 export class WriteEmitter extends Emitter<WCtx> {
   private st!: StructState;
-  private readonly classMemo = new Map<string, DeriveClass>();
+  private readonly classMemo = new Map<FieldRef, DeriveClass>();
 
   private begin(code: Code, extents = new Set<string>()): void {
     this.st = { extents, maxDepth: 0, inlining: [], overrides: new Map() };
@@ -222,8 +223,8 @@ export class WriteEmitter extends Emitter<WCtx> {
    * undefined if the field's encoding depends on sizes, positions or targets (then setting it is
    * structural).
    */
-  encoderFor(s: IrStruct, name: string): Code | undefined {
-    const fr = this.model.field(s, name);
+  encoderFor(s: IrStruct, name: string, decl?: FieldRef): Code | undefined {
+    const fr = decl ?? this.model.field(s, name);
     if (!fr) return undefined;
     const f = fr.field;
     if (f && (f.placement || f.from || f.virtual || !patchableType(f.type))) return undefined;
@@ -231,12 +232,15 @@ export class WriteEmitter extends Emitter<WCtx> {
     const savedSt = this.st;
     const body = new Code();
     this.begin(body);
-    const ctx = this.structCtx(s, {
-      async: false,
-      index: "-1L",
-      slot: `${this.model.className(s.id)}.${name}`,
-      field: name
-    });
+    const ctx: WCtx = {
+      ...this.structCtx(s, {
+        async: false,
+        index: "-1L",
+        slot: `${this.model.className(s.id)}.${name}`,
+        field: name
+      }),
+      scope: fr.frames
+    };
     try {
       if (f) {
         const vt = valueTypeOf(this.model, f.type);
@@ -246,7 +250,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         this.emitWriteChecks(checks, v, vt, ctx, "CHECK");
         if (this.write(f.type, v, ctx)) return undefined;
       } else {
-        const bits = findBits(s.members, name);
+        const bits = findBits(s.members, fr.bit!);
         if (!bits) return undefined;
         body.line(`string __f = "";`);
         this.emitBits(bits, ctx);
@@ -297,12 +301,12 @@ export class WriteEmitter extends Emitter<WCtx> {
   }
 
   /** Emits presence checks for the required fields of a taken branch. */
-  private need(s: IrStruct, ms: readonly IrMember[]): void {
+  private need(s: IrStruct, ms: readonly IrMember[], scope: readonly Frame[] | undefined): void {
     const req = this.requiredFields(ms);
     if (!req.length) return;
     this.code.line(`__f = "";`);
     for (const name of req) {
-      const f = this.model.field(s, name)!;
+      const f = this.model.field(s, name, scope ?? [])!;
       const info = this.types.field(s, f);
       let member: string | undefined;
       if (f.field && this.types.oneWay(f.field)) member = this.model.rawMember(s, name);
@@ -313,7 +317,12 @@ export class WriteEmitter extends Emitter<WCtx> {
 
   // ── derive classification ─────────────────────────────────────────────────
 
-  private deriveClass(s: IrStruct, e: IrExpr, seen: string[] = []): DeriveClass {
+  private deriveClass(
+    s: IrStruct,
+    e: IrExpr,
+    seen: string[] = [],
+    scope: readonly Frame[] = []
+  ): DeriveClass {
     let cls: DeriveClass = "value";
     const bump = (c: DeriveClass): void => {
       if (RANK[c] > RANK[cls]) cls = c;
@@ -327,23 +336,23 @@ export class WriteEmitter extends Emitter<WCtx> {
       } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end"))
         bump("position");
       else if (x.kind === "field") {
-        const f = this.model.field(s, x.name);
-        const decl = f?.field ?? f?.bit;
-        if (decl?.derive && decl.input !== "required" && !seen.includes(x.name))
-          bump(this.fieldClass(s, x.name, [...seen, x.name]));
+        // every declaration the reference may mean (one per exclusive branch)
+        for (const f of this.model.fieldsNamed(s, x.name, scope)) {
+          const decl = f.field ?? f.bit!;
+          if (decl.derive && decl.input !== "required" && !seen.includes(x.name))
+            bump(this.fieldClass(s, f, [...seen, x.name]));
+        }
       }
     });
     return cls;
   }
 
-  private fieldClass(s: IrStruct, name: string, seen: string[] = []): DeriveClass {
-    const key = `${s.id}.${name}`;
-    const hit = this.classMemo.get(key);
+  private fieldClass(s: IrStruct, f: FieldRef, seen: string[] = []): DeriveClass {
+    const hit = this.classMemo.get(f);
     if (hit) return hit;
-    const f = this.model.field(s, name);
-    const d = f?.field?.derive ?? f?.bit?.derive;
-    const c = d ? this.deriveClass(s, d, seen.length ? seen : [name]) : "value";
-    this.classMemo.set(key, c);
+    const d = f.field?.derive ?? f.bit?.derive;
+    const c = d ? this.deriveClass(s, d, seen.length ? seen : [f.name], f.frames) : "value";
+    this.classMemo.set(f, c);
     return c;
   }
 
@@ -378,7 +387,7 @@ export class WriteEmitter extends Emitter<WCtx> {
   /** The input value of a field (non-null value code). */
   private inputCode(name: string, type: IrValueType, ctx: WCtx): CExpr {
     const s = ctx.s;
-    const f = this.model.field(s, name);
+    const f = this.model.field(s, name, ctx.scope ?? []);
     if (!f) throw new Error(`unknown field ${name} in ${s.name}`);
     const info = this.types.field(s, f);
     const cs = this.types.valueType(type);
@@ -402,7 +411,7 @@ export class WriteEmitter extends Emitter<WCtx> {
   private fieldRef(name: string, type: IrValueType, ctx: WCtx): CExpr {
     const override = this.st.overrides.get(name);
     if (override) return { ...this.x.typed(override.code, type), cs: override.cs };
-    const f = this.model.field(ctx.s, name);
+    const f = this.model.field(ctx.s, name, ctx.scope ?? []);
     if (!f) throw new Error(`unknown field ${name} in ${ctx.s.name}`);
     const decl = f.field ?? f.bit!;
     const derive = decl.derive;
@@ -451,11 +460,11 @@ export class WriteEmitter extends Emitter<WCtx> {
           this.emitBits(m, ctx);
           break;
         case "block": {
-          const body = (): void => {
+          const body = (bctx: WCtx): void => {
             this.emitLayers(
               m.layers,
               m.layers.length - 1,
-              ctx,
+              bctx,
               inner => {
                 this.emitMembers(m.members, inner, L);
                 return null;
@@ -471,8 +480,9 @@ export class WriteEmitter extends Emitter<WCtx> {
               [
                 `if (${stripParens(cond)})`,
                 () => {
-                  this.need(ctx.s, m.members);
-                  body();
+                  const bctx = inBranch(ctx, m, 0);
+                  this.need(ctx.s, m.members, bctx.scope);
+                  body(bctx);
                 }
               ]
             ];
@@ -481,13 +491,14 @@ export class WriteEmitter extends Emitter<WCtx> {
               parts.push([
                 "else",
                 () => {
-                  this.need(ctx.s, els);
-                  this.emitMembers(els, ctx, L);
+                  const bctx = inBranch(ctx, m, 1);
+                  this.need(ctx.s, els, bctx.scope);
+                  this.emitMembers(els, bctx, L);
                 }
               ]);
             }
             c.chain(parts);
-          } else c.block("", body);
+          } else c.block("", () => body(ctx));
           break;
         }
         case "switch": {
@@ -495,9 +506,10 @@ export class WriteEmitter extends Emitter<WCtx> {
           const disc = this.expr(m.discriminant, ctx);
           c.line(`var ${d} = ${disc.code};`);
           const dExpr: CExpr = { ...disc, code: d };
-          const branch = (members: readonly IrMember[]): void => {
-            this.need(ctx.s, members);
-            this.emitMembers(members, ctx, L);
+          const branch = (members: readonly IrMember[], k: number): void => {
+            const bctx = inBranch(ctx, m, k);
+            this.need(ctx.s, members, bctx.scope);
+            this.emitMembers(members, bctx, L);
           };
           const parts: [string, () => void][] = m.cases.map((cs, k) => {
             const conds = cs.values.map(v =>
@@ -507,11 +519,11 @@ export class WriteEmitter extends Emitter<WCtx> {
                 this.x.literal(v, m.discriminant.type, this.exprCtx(ctx))
               )
             );
-            return [`${k ? "else if" : "if"} (${conds.join(" || ")})`, () => branch(cs.members)];
+            return [`${k ? "else if" : "if"} (${conds.join(" || ")})`, () => branch(cs.members, k)];
           });
           const def = m.default;
           const last = def
-            ? () => branch(def)
+            ? () => branch(def, m.cases.length)
             : () =>
                 c.line(
                   `throw new Rt.YaffleException(Rt.ErrorCode.CHECK, $"no case matches {${d}}");`
@@ -552,7 +564,7 @@ export class WriteEmitter extends Emitter<WCtx> {
           : this.inputCode(f.name, vt, fctx).code;
       this.emitFieldValue(f, value, fctx, L, ext, "value");
     } else if (f.derive) {
-      const cls = this.fieldClass(ctx.s, f.name);
+      const cls = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
       if (f.input === "optional" && cls !== "value") {
         // Use the input when given, else compute after layout.
         c.block(`if (${this.given(ctx.s, f.name)})`, () =>
@@ -590,7 +602,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       c.line(`Rt.Ck.Prim((Int128)${val}, Rt.Prim.${t.prim.toUpperCase()}, ${str(f.name)});`);
     const checks = f.checks.filter(ch => !ch.strictOnly);
     this.emitWriteChecks(checks, val, vt, ctx, f.input === "absent" ? "DERIVE" : "CHECK");
-    const later = this.deriveClass(ctx.s, f.virtual!.read) !== "value";
+    const later = this.deriveClass(ctx.s, f.virtual!.read, [], ctx.scope) !== "value";
     const back = this.expr(f.virtual!.read, { ...ctx, deferred: later });
     const cs = this.types.valueType(vt);
     const check = `Rt.Check.Virtual<${cs}>(${val}, ${this.x.to(back, vt, f.name)}, ${str(f.name)})`;
@@ -942,7 +954,7 @@ export class WriteEmitter extends Emitter<WCtx> {
    * returns undefined.
    */
   private lengthCheck(e: IrExpr, ctx: WCtx, actual: string): string | undefined {
-    if (this.deriveClass(ctx.s, e) === "value") return this.len(e, ctx);
+    if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const m = this.code.fresh("m");
     this.code.line(`var ${m} = __w.Mark();`);
     const n = this.len(e, {
@@ -1585,9 +1597,9 @@ function patchableType(t: IrType): boolean {
 }
 
 /** The bits member holding the named bitfield. */
-function findBits(ms: readonly IrMember[], name: string): IrBits | undefined {
+function findBits(ms: readonly IrMember[], bit: IrBitField): IrBits | undefined {
   for (const m of ms) {
-    if (m.kind === "bits" && m.fields.some(b => b.name === name)) return m;
+    if (m.kind === "bits" && m.fields.includes(bit)) return m;
     const nested =
       m.kind === "block"
         ? [m.members, m.else ?? []]
@@ -1595,7 +1607,7 @@ function findBits(ms: readonly IrMember[], name: string): IrBits | undefined {
           ? [...m.cases.map(c => c.members), m.default ?? []]
           : [];
     for (const n of nested) {
-      const x = findBits(n, name);
+      const x = findBits(n, bit);
       if (x) return x;
     }
   }

@@ -26,7 +26,7 @@ import {
   valueTypeOf
 } from "./analysis.ts";
 import { Code, ident, str } from "./code.ts";
-import { Emitter, type EmitCtx } from "./emitter.ts";
+import { Emitter, inBranch, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
 import { IMPL } from "./module.ts";
 import type { Types } from "./types.ts";
@@ -158,9 +158,11 @@ export class ReadEmitter extends Emitter<RCtx> {
     const name = this.model.className(s.id);
     const ctx = this.structCtx(s, { async: false, index: "-1L", scan: true });
     const layers = s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers;
-    const args = s.params.map(p =>
-      this.x.to(this.expr({ kind: "param", name: p.name, type: p.type }, ctx), p.type)
-    );
+    // Arguments inside the layers: the root's own `@endian` sets the byte order of its fields.
+    const args = (inner: RCtx): string[] =>
+      s.params.map(p =>
+        this.x.to(this.expr({ kind: "param", name: p.name, type: p.type }, inner), p.type)
+      );
     out.line(`var __v = new ${name}();`);
     out.line(`__n.Value = __v;`);
     out.line(`__n.Root.Register(__v, __n);`);
@@ -169,7 +171,9 @@ export class ReadEmitter extends Emitter<RCtx> {
       layers.length - 1,
       ctx,
       inner => {
-        this.code.line(`${IMPL}.Scan_${name}(${[inner.r, "__v", "__n", ...args].join(", ")});`);
+        this.code.line(
+          `${IMPL}.Scan_${name}(${[inner.r, "__v", "__n", ...args(inner)].join(", ")});`
+        );
         return "";
       },
       name
@@ -265,11 +269,11 @@ export class ReadEmitter extends Emitter<RCtx> {
           break;
         case "block": {
           const c = this.code;
-          const body = (): void => {
+          const body = (bctx: RCtx): void => {
             this.emitLayers(
               m.layers,
               m.layers.length - 1,
-              ctx,
+              bctx,
               inner => {
                 this.emitMembers(m.members, inner);
                 return "";
@@ -279,11 +283,13 @@ export class ReadEmitter extends Emitter<RCtx> {
           };
           if (m.condition) {
             const cond = this.expr(m.condition, ctx).code;
-            const parts: [string, () => void][] = [[`if (${stripParens(cond)})`, body]];
+            const parts: [string, () => void][] = [
+              [`if (${stripParens(cond)})`, () => body(inBranch(ctx, m, 0))]
+            ];
             const els = m.else;
-            if (els) parts.push(["else", () => this.emitMembers(els, ctx)]);
+            if (els) parts.push(["else", () => this.emitMembers(els, inBranch(ctx, m, 1))]);
             c.chain(parts);
-          } else c.block("", body);
+          } else c.block("", () => body(ctx));
           break;
         }
         case "switch": {
@@ -302,12 +308,12 @@ export class ReadEmitter extends Emitter<RCtx> {
             );
             return [
               `${k ? "else if" : "if"} (${conds.join(" || ")})`,
-              () => this.emitMembers(cs.members, ctx)
+              () => this.emitMembers(cs.members, inBranch(ctx, m, k))
             ];
           });
           const def = m.default;
           const last = def
-            ? () => this.emitMembers(def, ctx)
+            ? () => this.emitMembers(def, inBranch(ctx, m, m.cases.length))
             : () =>
                 c.line(
                   `throw ${ctx.r}.Error(Rt.ErrorCode.CHECK, $"no case matches {${d}}", ${ctx.r}.Pos);`
@@ -396,7 +402,7 @@ export class ReadEmitter extends Emitter<RCtx> {
         c.line(`__v.${this.model.rawMember(ctx.s, f.name)} = ${this.st.rawLocal};`);
       if (ext) c.line(`${ext.end} = ${r}.Pos;`);
     }
-    const fr = this.model.field(ctx.s, f.name)!;
+    const fr = this.model.field(ctx.s, f.name, ctx.scope ?? [])!;
     const info = this.types.field(ctx.s, fr);
     const itCode =
       checkValue === tgt && info.nullable

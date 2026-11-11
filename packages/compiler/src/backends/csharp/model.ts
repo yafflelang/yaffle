@@ -24,6 +24,37 @@ export interface FieldRef {
   bit?: IrBitField;
   /** Inside an `if` without else, an if/else branch, or a switch case. */
   conditional: boolean;
+  /** The conditional branches the field sits in, outermost first. */
+  frames: Frame[];
+}
+
+/**
+ * A conditional branch: of a block with a condition (0 = then, 1 = else) or of a switch (the
+ * case index; `cases.length` = default). A field name may be declared again in an exclusive
+ * branch: a reference means the declaration whose branch it sits in (docs/IR.md §2.2).
+ */
+export interface Frame {
+  member: IrMember;
+  branch: number;
+}
+
+/** True if two frame paths are in different branches of a shared block or switch. */
+export function exclusiveFrames(a: readonly Frame[], b: readonly Frame[]): boolean {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    if (a[i]!.member !== b[i]!.member) return false;
+    if (a[i]!.branch !== b[i]!.branch) return true;
+  }
+  return false;
+}
+
+/** The frames inside branch `branch` of a conditional block or switch. */
+export function inFrame(
+  scope: readonly Frame[] | undefined,
+  member: IrMember,
+  branch: number
+): Frame[] {
+  return [...(scope ?? []), { member, branch }];
 }
 
 /** Member names every generated struct class reserves (root API and object members). */
@@ -249,22 +280,23 @@ export class Model {
     const hit = this.fieldsMemo.get(s.id);
     if (hit) return hit;
     const out: FieldRef[] = [];
-    const walk = (ms: readonly IrMember[], cond: boolean): void => {
+    const walk = (ms: readonly IrMember[], cond: boolean, frames: Frame[]): void => {
       for (const m of ms) {
-        if (m.kind === "field") out.push({ name: m.name, field: m, conditional: cond });
+        if (m.kind === "field") out.push({ name: m.name, field: m, conditional: cond, frames });
         else if (m.kind === "bits") {
           for (const b of m.fields)
-            if (b.name !== null) out.push({ name: b.name, bit: b, conditional: cond });
+            if (b.name !== null) out.push({ name: b.name, bit: b, conditional: cond, frames });
         } else if (m.kind === "block") {
-          walk(m.members, cond || m.condition !== undefined);
-          if (m.else) walk(m.else, true);
+          if (m.condition === undefined) walk(m.members, cond, frames);
+          else walk(m.members, true, inFrame(frames, m, 0));
+          if (m.else) walk(m.else, true, inFrame(frames, m, 1));
         } else {
-          for (const c of m.cases) walk(c.members, true);
-          if (m.default) walk(m.default, true);
+          m.cases.forEach((c, i) => walk(c.members, true, inFrame(frames, m, i)));
+          if (m.default) walk(m.default, true, inFrame(frames, m, m.cases.length));
         }
       }
     };
-    walk(s.members, false);
+    walk(s.members, false, []);
     this.fieldsMemo.set(s.id, out);
     return out;
   }
@@ -275,11 +307,23 @@ export class Model {
     return this.fields(s).filter(f => !seen.has(f.name) && seen.add(f.name));
   }
 
-  field(s: IrStruct, name: string): FieldRef | undefined {
-    return this.fields(s).find(f => f.name === name);
+  /**
+   * The field `name` as seen from `scope` (the branches a reference sits in): the first
+   * declaration that isn't in a branch exclusive with it. Without a scope, the first declaration.
+   */
+  field(s: IrStruct, name: string, scope?: readonly Frame[]): FieldRef | undefined {
+    const all = this.fields(s);
+    if (scope)
+      for (const f of all) if (f.name === name && !exclusiveFrames(f.frames, scope)) return f;
+    return all.find(f => f.name === name);
   }
 
-  /** True if a field appears more than once (several branches): its C# type is `object?`. */
+  /** Every declaration of `name` (several in exclusive branches) visible from `scope`. */
+  fieldsNamed(s: IrStruct, name: string, scope: readonly Frame[] = []): FieldRef[] {
+    return this.fields(s).filter(f => f.name === name && !exclusiveFrames(f.frames, scope));
+  }
+
+  /** True if a field appears more than once (several branches): one member holds every one. */
   isMultiField(s: IrStruct, name: string): boolean {
     return this.fields(s).filter(f => f.name === name).length > 1;
   }
