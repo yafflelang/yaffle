@@ -373,6 +373,27 @@ add(
   )
 );
 
+add(
+  parse("fixed at targets at the same address are one object", "SharedAtFixed", "02 02 07", {
+    a: { o: 2, t: { v: 7 } },
+    b: { o: 2, t: { $ref: "/a/t" } }
+  }),
+  parse("derived at targets at the same address are one object", "SharedAtDerived", "02 02 07", {
+    a: { o: 2, t: { v: 7 } },
+    b: { o: 2, t: { $ref: "/a/t" } }
+  }),
+  ser(
+    "a shared at target is written once",
+    "SharedAtDerived",
+    { a: { t: { v: 7 } }, b: { t: { $ref: "/a/t" } } },
+    "02 02 07"
+  ),
+  parse("an at target shared with a pointer", "SharedAtPointer", "02 02 07", {
+    p: { v: 7 },
+    a: { o: 2, t: { $ref: "/p" } }
+  })
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

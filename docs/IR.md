@@ -241,8 +241,8 @@ element may satisfy it. A `before` terminator is not written.
   (relative: `targetPos - fieldPos`; with `origin`: `targetPos - base - origin`), and a null value
   writes `nullValue`. With `emptyIsNull`, an empty target array writes `nullValue` (0); the same
   holds for the offset of a `placement` with `emptyIsNull`.
-- **Identity:** two pointers to the _same object_ (reference identity in the input) share one
-  target. Deduplicating equal values happens only for `ref` pointers.
+- **Identity:** two pointers or `placement` fields with the _same object_ (reference identity in
+  the input) and the same type share one target, unless they are `fixed` at different offsets. Deduplicating equal values happens only for `ref` pointers.
 - **ref:** the pointer gets the offset of the input object itself if it was placed, otherwise of an
   already-placed, _equal_ value of the same type: an element of an inline array, a field, or
   another target. Equality is equality of encodings. The current base is searched first, then the

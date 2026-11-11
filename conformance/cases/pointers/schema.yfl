@@ -85,3 +85,12 @@ export struct Items { u8 n  Item items[n] }
 
 // A pointer field after an `at` field: targets are placed in declaration order.
 export struct Mixed { Pt *p : u8  u8 ofs  u8 tail[2] at ofs }
+
+// `at` targets read at the same address with the same type are one object, written once: with
+// fixed (input) offsets, with derived offsets, and shared with a pointer.
+struct AtT { u8 v }
+struct AtFixed { u8 o = it  AtT t at o }
+export struct SharedAtFixed { AtFixed a  AtFixed b }
+struct AtDerived { u8 o  AtT t at o }
+export struct SharedAtDerived { AtDerived a  AtDerived b }
+export struct SharedAtPointer { AtT *p : u8  AtDerived a }

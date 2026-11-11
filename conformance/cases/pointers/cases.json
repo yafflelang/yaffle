@@ -492,6 +492,30 @@
         ]
       },
       "bytes": "0301070200030b0100010003000300"
+    },
+    {
+      "name": "fixed at targets at the same address are one object",
+      "root": "SharedAtFixed",
+      "bytes": "02 02 07",
+      "json": { "a": { "o": 2, "t": { "v": 7 } }, "b": { "o": 2, "t": { "$ref": "/a/t" } } }
+    },
+    {
+      "name": "derived at targets at the same address are one object",
+      "root": "SharedAtDerived",
+      "bytes": "02 02 07",
+      "json": { "a": { "o": 2, "t": { "v": 7 } }, "b": { "o": 2, "t": { "$ref": "/a/t" } } }
+    },
+    {
+      "name": "a shared at target is written once",
+      "root": "SharedAtDerived",
+      "input": { "a": { "t": { "v": 7 } }, "b": { "t": { "$ref": "/a/t" } } },
+      "bytes": "02 02 07"
+    },
+    {
+      "name": "an at target shared with a pointer",
+      "root": "SharedAtPointer",
+      "bytes": "02 02 07",
+      "json": { "p": { "v": 7 }, "a": { "o": 2, "t": { "$ref": "/p" } } }
     }
   ]
 }

@@ -722,7 +722,9 @@ export class WriteEmitter {
       // The extent exists before the content is written: its layers record stage sizes into it.
       if (ext) c.line(`${ext} = $w.pendingExtent();`);
       const body = this.inClosure(() => this.write(f.type, v, { ...ctx, extent: ext }));
-      const optText = `, ${opts.length ? `{ ${opts.join(", ")} }` : "undefined"}, $in`;
+      // The same object placed twice (shared identity on read) is one target.
+      const key = str(this.model.typeKey(f.type));
+      const optText = `, ${opts.length ? `{ ${opts.join(", ")} }` : "undefined"}, $in, ${key}`;
       if (ctx.async)
         c.line(
           `const ${P} = await $w.placeAsync(${str(f.name)}, ${v}, async () => ${body}${optText});`

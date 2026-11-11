@@ -74,6 +74,8 @@ export class Placeable {
   origSize: number | undefined;
   /** Field name, for error messages. */
   name: string;
+  /** The extent of the field that placed it first (its recorded layer sizes). */
+  extent: Extent | undefined;
   constructor(block: Block, name: string, opts: PlaceOptions = {}) {
     this.block = block;
     this.name = name;
@@ -248,7 +250,7 @@ export class Extent {
   start: number;
   end = -1;
   /** Byte length after each layer stage (`encodedSize(field, k)`). */
-  readonly stages: number[] = [];
+  stages: number[] = [];
   /** Set for placed fields: the placeable that holds the field. */
   placeable: Placeable | undefined;
   /** An empty placed array whose offset is written as 0 (`@nullable(empty)`). */
@@ -669,6 +671,9 @@ export class Writer {
 
   /** Binds a pending extent to the placeable that holds the field. */
   bindExtent(e: Extent, p: Placeable, emptyIsNull = false): void {
+    // A shared target (written once) keeps the layer sizes recorded when it was written.
+    if (p.extent && p.extent !== e && !e.stages.length) e.stages = p.extent.stages;
+    p.extent ??= e;
     e.placeable = p;
     e.block = p.block;
     e.start = 0;
@@ -854,15 +859,24 @@ export class Writer {
     return this.fillPlaceableAsync(p, write);
   }
 
-  /** Places an `at` field's value (no identity sharing). `owner` is the struct holding the field. */
+  /**
+   * Places an `at` field's value. `owner` is the struct holding the field. With a type `key`,
+   * an object value already placed under that key (by an `at` field or a pointer) is the same
+   * target, written once, unless the two are fixed at different offsets.
+   */
   place(
     name: string,
     value: unknown,
     write: () => WriteEntry,
     opts?: PlaceOptions,
-    owner?: unknown
+    owner?: unknown,
+    key?: string
   ): Placeable {
-    return this.fillPlaceable(this.newPlaceable(name, opts, value, owner), write);
+    const shared = key === undefined ? {} : this.sharedTarget(value, key);
+    if (shared.hit && shared.hit.fixed === opts?.fixed) return shared.hit;
+    const p = this.newPlaceable(name, opts, value, owner);
+    if (!shared.hit) shared.register?.(p);
+    return this.fillPlaceable(p, write);
   }
 
   async placeAsync(
@@ -870,9 +884,14 @@ export class Writer {
     value: unknown,
     write: () => Promise<WriteEntry>,
     opts?: PlaceOptions,
-    owner?: unknown
+    owner?: unknown,
+    key?: string
   ): Promise<Placeable> {
-    return this.fillPlaceableAsync(this.newPlaceable(name, opts, value, owner), write);
+    const shared = key === undefined ? {} : this.sharedTarget(value, key);
+    if (shared.hit && shared.hit.fixed === opts?.fixed) return shared.hit;
+    const p = this.newPlaceable(name, opts, value, owner);
+    if (!shared.hit) shared.register?.(p);
+    return this.fillPlaceableAsync(p, write);
   }
 
   /**
