@@ -642,6 +642,13 @@ describe("diagnostics: quick fixes and details", () => {
       "layout-cycle"
     );
   });
+  it("unknown-layout-path into a @base struct", () => {
+    const d = expectDiag(
+      "struct P { u8 v }\nstruct In @base { u8 o  P p at o }\nstruct R { In i  P *q : u8  layout { i.⟦p⟧  q } }",
+      "unknown-layout-path"
+    );
+    expect(d.message).toMatch(/@base struct/);
+  });
   it("type errors don't cascade", () => {
     const r = check("struct S { u32 a  u8 d[a + nope]  u8 e[d.length] }");
     expect(r.diagnostics.map(d => d.code)).toEqual(["unknown-name"]);

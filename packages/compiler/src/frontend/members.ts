@@ -1986,6 +1986,16 @@ class BodyLowerer {
         }
         const inner = this.structScope(t.struct);
         if (!inner) return undefined;
+        // a @base struct lays out its own targets, in its own region
+        if (this.el.results.get(t.struct)?.ir.base) {
+          el.report(
+            ctx,
+            seg.name.span,
+            "unknown-layout-path",
+            `'${inner.sym.name}' is a @base struct: its targets are laid out inside it, by its own layout.`
+          );
+          return undefined;
+        }
         structSym = inner.sym;
         fields = inner.fields;
       }
