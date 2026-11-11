@@ -860,7 +860,7 @@ export class ReadGen {
       case "string": {
         const len =
           t.length.kind === "count"
-            ? `yr::StrLen::Count(${this.lengthOf(t.length.expr, env)})`
+            ? `yr::StrLen::${t.exact ? "Exact" : "Count"}(${this.lengthOf(t.length.expr, env)})`
             : t.length.kind === "until"
               ? "yr::StrLen::Until"
               : "yr::StrLen::Rest";

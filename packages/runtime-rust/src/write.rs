@@ -24,7 +24,7 @@ use super::codec::{Arg, Codec, CodecCtx};
 use super::error::{ErrorCode, PathSeg, Result, YaffleError};
 use super::prim::{f32_to_f16, put_uint, Endian};
 use super::read::StrLen;
-use super::strings::{encode, Encoding};
+use super::strings::{encode, encode_units, Encoding};
 
 pub type UnitId = usize;
 pub type PlaceId = usize;
@@ -277,6 +277,17 @@ struct Base<'a> {
     align_end: Vec<Align>,
     /// Where the base starts in its byte space, if known (`@align(from: file)`).
     origin: Option<u64>,
+    /// The innermost open `@size` window of the enclosing region.
+    prev_window: Option<usize>,
+}
+
+/// A `@size(n)` window: `$end` inside it is its end, set when it closes: its size, or (a size
+/// only known after layout, which the content then fills) the mark where its content ends.
+struct SizeWin {
+    start: Mark,
+    size: Option<u64>,
+    end: Option<Mark>,
+    outer: Option<usize>,
 }
 
 /// The writer. `'a` is the lifetime of the input value being serialized.
@@ -301,6 +312,9 @@ pub struct Writer<'a> {
     /// View commits: where every placeable went (path, position from its base, size).
     recorded: Option<Vec<(String, u64, u64)>>,
     arena: Option<&'a super::helpers::Arena>,
+    /// Every `@size` window opened, and the innermost open one of the current region.
+    windows: Vec<SizeWin>,
+    window: Option<usize>,
 }
 
 impl<'a> Default for Writer<'a> {
@@ -365,6 +379,8 @@ impl<'a> Writer<'a> {
             sticky: None,
             recorded: None,
             arena: None,
+            windows: Vec::new(),
+            window: None,
         };
         // A dummy unit 0 so `cur` is always valid.
         let s = w.new_scope();
@@ -443,6 +459,7 @@ impl<'a> Writer<'a> {
             refs: Vec::new(),
             cands: HashMap::new(),
             align_end: Vec::new(),
+            prev_window: self.window.take(),
         });
         self.cur = unit;
         self.scope_stack.push(scope);
@@ -486,6 +503,7 @@ impl<'a> Writer<'a> {
         let base = self.bases.pop().ok_or_else(|| YaffleError::input("end_base without begin_base"))?;
         self.cur = base.prev_unit;
         self.scope_stack.truncate(base.prev_scopes);
+        self.window = base.prev_window;
         self.finish(base)
     }
 
@@ -545,10 +563,15 @@ impl<'a> Writer<'a> {
 
     /// Text in an encoding with a length rule (docs/IR.md, IrStringType).
     pub fn string(&mut self, s: &str, enc: Encoding, e: Endian, len: StrLen) -> Result<()> {
-        let b = encode(s, enc, e).map_err(YaffleError::input)?;
+        let b = match len {
+            // An exact counted string keeps its NULs.
+            StrLen::Exact(_) => encode_units(s, enc, e),
+            _ => encode(s, enc, e),
+        }
+        .map_err(YaffleError::input)?;
         let unit = enc.unit();
         match len {
-            StrLen::Count(n) => {
+            StrLen::Count(n) | StrLen::Exact(n) => {
                 let max = n * unit;
                 if b.len() > max {
                     return Err(YaffleError::input(format!(
@@ -622,6 +645,28 @@ impl<'a> Writer<'a> {
 
     /// Ends a `@size(n)` window started at `start` whose size comes from the input: content
     /// larger than `n` is a `DERIVE` error, a shorter content is padded with zeros.
+    /// Opens a `@size(n)` window here: `$end` inside it is its end.
+    pub fn open_window(&mut self) -> usize {
+        let start = self.mark();
+        self.windows.push(SizeWin { start, size: None, end: None, outer: self.window });
+        self.window = Some(self.windows.len() - 1);
+        self.windows.len() - 1
+    }
+    /// Closes a window opened by `open_window` with its size.
+    pub fn close_window(&mut self, win: usize, size: u64) {
+        self.windows[win].size = Some(size);
+        self.window = self.windows[win].outer;
+    }
+    /// Closes a window whose size is only known after layout: it ends where its content ends.
+    pub fn close_window_here(&mut self, win: usize) {
+        self.windows[win].end = Some(self.mark());
+        self.window = self.windows[win].outer;
+    }
+    /// `$end` here, resolved after layout by `Resolver::end_of`: the innermost open window.
+    pub fn end_at(&self) -> Option<usize> {
+        self.window
+    }
+
     pub fn size_end(&mut self, start: Mark, size: u64) -> Result<()> {
         self.pad_until(start, size, WFill::Byte(0)).map_err(|mut e| {
             if e.code == ErrorCode::Input {
@@ -739,8 +784,9 @@ impl<'a> Writer<'a> {
     // ─── Placeables and pointers ─────────────────────────────────────────────
 
     /// Registers a placeable in the current base and encodes it with `f` (into its own unit).
-    /// With `ident` (pointer targets: `Rc` address and type), a target that is already
-    /// registered is shared instead of encoded again.
+    /// With `ident` (pointer targets: `Rc` address and type; `at` fields: the value's identity
+    /// and type), a target that is already registered is shared instead of encoded again, unless
+    /// the two are fixed at different offsets.
     pub fn place(
         &mut self,
         ident: Option<(usize, &'static str)>,
@@ -751,13 +797,17 @@ impl<'a> Writer<'a> {
         if let Some(pos) = self.next_preset() {
             return self.external(pos, key);
         }
+        let mut register = ident;
         if let Some(id) = ident {
             if let Some(&p) = self.base()?.ids.get(&id) {
-                return Ok(p);
+                if self.places[p].opts.fixed == opts.fixed {
+                    return Ok(p);
+                }
+                register = None;
             }
         }
         let pid = self.new_place(key, opts, false)?;
-        if let Some(id) = ident {
+        if let Some(id) = register {
             self.base()?.ids.insert(id, pid);
         }
         let unit = self.places[pid].unit;
@@ -1527,6 +1577,15 @@ impl<'r, 'a> Resolver<'r, 'a> {
     /// `$end`: the region size.
     pub fn region_len(&self) -> i128 {
         self.region.len() as i128
+    }
+    /// `$end` where `Writer::end_at` was taken: the end of that `@size` window, else of
+    /// the region.
+    pub fn end_of(&self, win: Option<usize>) -> i128 {
+        match win.map(|i| &self.w.windows[i]) {
+            Some(SizeWin { start, size: Some(n), .. }) => (self.mark_pos(*start) + n) as i128,
+            Some(SizeWin { end: Some(e), .. }) => self.mark_pos(*e) as i128,
+            _ => self.region_len(),
+        }
     }
 }
 

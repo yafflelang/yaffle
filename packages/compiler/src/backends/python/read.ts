@@ -16,6 +16,7 @@ import type {
   IrStruct,
   IrType
 } from "../../ir/index.ts";
+import { boundStructLayers } from "../../ir/walk.ts";
 import {
   alignEnds,
   decodedSize,
@@ -601,8 +602,10 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
       case "string": {
         const le = t.unit === 1 ? "True" : this.leOf(t.endian, ctx);
         const tail = `${t.unit}, ${pyStr(t.encoding)}, ${le})`;
-        if (t.length.kind === "count")
-          return `${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${tail}`;
+        if (t.length.kind === "count") {
+          const exact = t.exact ? ", True" : "";
+          return `${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${tail.slice(0, -1)}${exact})`;
+        }
         return t.length.kind === "until" ? `${r}.str_until(${tail}` : `${r}.str_rest(${tail}`;
       }
       case "bytes":
@@ -683,7 +686,8 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
       const callExpr = `${fn}(${[inner.r, ...argCode].join(", ")})`;
       return isAsync ? `(await ${callExpr})` : callExpr;
     };
-    const layers = inlineLayers(s);
+    // struct layers apply here, reading this use site's arguments
+    const layers = boundStructLayers(s, args, inlineLayers(s));
     if (!layers.length) return call(ctx);
     return this.emitLayers(layers, layers.length - 1, ctx, call, `${ctx.slot}#${s.name}`) ?? "None";
   }

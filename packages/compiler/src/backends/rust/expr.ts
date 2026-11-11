@@ -445,6 +445,8 @@ function call(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr {
           };
         return int(`yr::agg_int(${first.code}.iter().map(|__e| ${asInt(item)}), ${n === "max"})?`);
       }
+      if (args.length === 1 && first && first.t.k === "bytes")
+        return int(`yr::agg_int(${first.code}.iter().map(|__e| *__e as i128), ${n === "max"})?`);
       const isF = args.some(a => a.t.k === "float");
       return args
         .slice(1)
@@ -492,6 +494,9 @@ function call(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr {
       if (a.t.k === "str") return int(`(yr::strings::js_length(${a.code}) as i128)`);
       if (a.t.k === "bytes" || (a.t.k === "ref" && a.t.shape.k === "array"))
         return int(`(${a.code}.len() as i128)`);
+      // a null pointer's array counts as empty
+      if (a.t.k === "opt" && (a.t.shape.k === "array" || a.t.shape.k === "bytes"))
+        return int(`(${a.code}.map_or(0, |__x| __x.len()) as i128)`);
       throw new BackendError(`len of ${a.t.k}`);
     }
     case "encodedLength": {
@@ -711,6 +716,8 @@ function extraBuiltin(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr
     return { code: x.t.k === "opt" ? `${x.code}.is_none()` : "false", t: { k: "bool" } };
   }
   const a = e.args[0] ? compile(ctx, e.args[0]) : undefined;
+  if (n === "sum" && a?.t.k === "bytes")
+    return { code: `yr::sum_int(${a.code}.iter().map(|__e| *__e as i128))?`, t: { k: "int" } };
   if (!a || a.t.k !== "ref" || a.t.shape.k !== "array")
     throw new BackendError(`${n} needs an array`);
   const el = a.t.shape.elem;

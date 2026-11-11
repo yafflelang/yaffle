@@ -54,7 +54,7 @@ class LArray:
 class Placeable:
     """A pointer or ``at`` target: its block plus the structure of its content."""
 
-    __slots__ = ("block", "content", "constraint", "fixed", "orig", "orig_size", "name")
+    __slots__ = ("block", "content", "constraint", "fixed", "orig", "orig_size", "name", "extent")
 
     def __init__(
         self,
@@ -71,6 +71,8 @@ class Placeable:
         #: View commits: the original position and size, for sticky layout.
         self.orig: int | None = None
         self.orig_size: int | None = None
+        #: The extent of the field that placed it first (its recorded layer sizes).
+        self.extent: Extent | None = None
         # A fixed placement's position is known before its content is written: inner alignment
         # is computed from it instead of constraining the block's start.
         if fixed is not None:
@@ -124,6 +126,18 @@ class Fixup:
         self.depth = depth
         self.path = path
         self.run = run
+
+
+class SizeWindow:
+    """An open ``@size(n)`` window: ``$end`` inside it is its end. ``size`` is set when it closes."""
+
+    __slots__ = ("block", "at", "size", "outer")
+
+    def __init__(self, block: Block, at: int, outer: SizeWindow | None) -> None:
+        self.block = block
+        self.at = at
+        self.size: int | None = None
+        self.outer = outer
 
 
 class Mark:
@@ -446,6 +460,8 @@ class Writer:
         #: Struct nesting depth (orders content fixups).
         self.depth = 0
         self.index = -1
+        #: The innermost open ``@size`` window of the current region.
+        self.window: SizeWindow | None = None
         #: The path frames of the structs being written (fixups snapshot them for errors).
         self.frames: list[Sequence[PathSegment]] = []
         # View commits (commit.py): where values were in the original, for sticky layout and
@@ -492,8 +508,19 @@ class Writer:
     def close(self, e: Extent) -> None:
         e.end = len(self.b.data)
 
+    def anchor_extent(self, e: Extent) -> None:
+        """Starts a pending extent where the placed content is written now (the placeable's
+        block), so a size layer inside that measures the field sees the bytes written so far."""
+        e.block = self.b
+        e.start = len(self.b.data)
+
     def bind_extent(self, e: Extent, p: Placeable, empty_is_null: builtins.bool = False) -> None:
         """Binds the extent of a placed field (created before its content) to its placeable."""
+        # A shared target (written once) keeps the layer sizes recorded when it was written.
+        if p.extent is not None and p.extent is not e and not e.stages:
+            e.stages = p.extent.stages
+        if p.extent is None:
+            p.extent = e
         e.placeable = p
         e.block = p.block
         e.start = 0
@@ -571,9 +598,19 @@ class Writer:
         self.b.data += v
         self.b.data.append(t)
 
-    def str(self, v: Any, unit: int, enc: builtins.str, le: builtins.bool, mode: builtins.str, n: int = 0) -> None:
-        """Text: ``count`` pads with NUL units up to ``n``, ``until`` appends one NUL unit."""
-        data = encode_string(v, enc, le)
+    def str(
+        self,
+        v: Any,
+        unit: int,
+        enc: builtins.str,
+        le: builtins.bool,
+        mode: builtins.str,
+        n: int = 0,
+        exact: builtins.bool = False,
+    ) -> None:
+        """Text: ``count`` pads with NUL units up to ``n``, ``until`` appends one NUL unit. An
+        ``exact`` counted string may contain NULs."""
+        data = encode_string(v, enc, le, exact)
         if mode == "count":
             if len(data) > n * unit:
                 fail("INPUT", f"string of {len(data) // unit} units exceeds the length {n}")
@@ -644,8 +681,30 @@ class Writer:
             fail("INPUT", f"content of {used} bytes exceeds padUntil({size})")
         self.b.fill(size - used, fill)
 
-    def size_window(self, start: int, n: int) -> None:
-        """Closes a ``size(n)`` window opened at ``start``: longer is DERIVE, shorter is padded."""
+    def open_window(self) -> SizeWindow:
+        """Opens a ``size(n)`` window at the current offset (``$end`` inside it is its end)."""
+        self.window = SizeWindow(self.b, len(self.b.data), self.window)
+        return self.window
+
+    def end_at(self) -> Callable[[], int]:
+        """``$end`` on write, as a function evaluated after layout: the end of the innermost
+        ``@size`` window open now, else of the current region (both base-relative)."""
+        win = self.window
+        region = self.region
+
+        def end() -> int:
+            if win is not None and win.size is not None:
+                return max(win.block.pos, 0) + win.at + win.size
+            return len(region.output) if region.output is not None else len(region.root.data)
+
+        return end
+
+    def size_window(self, start: int, n: int, win: SizeWindow | None = None) -> None:
+        """Closes a ``size(n)`` window opened at ``start`` (and ``win``, if it was opened with
+        ``open_window``): longer is DERIVE, shorter is padded."""
+        if win is not None:
+            win.size = n
+            self.window = win.outer
         if not isinstance(n, int) or n < 0:
             fail("RANGE", f"invalid size {n}")
         used = len(self.b.data) - start
@@ -700,6 +759,25 @@ class Writer:
         if hit is not None:
             return hit, False
         p = entry[1][key] = Placeable(self.region.new_block(), name, constraint, fixed)
+        return p, True
+
+    def _shared_place(
+        self, value: Any, key: Any, name: builtins.str, constraint: tuple[int, int] | None, fixed: int | None
+    ) -> tuple[Placeable, builtins.bool]:
+        """An ``at`` field's placeable: the target already placed for the same object under the
+        same type key (unless fixed elsewhere), or a new one (registered for later sharing).
+        Returns the placeable and whether it is new."""
+        entry = None
+        if key is not None and _shareable(value):
+            entry = self.region.identity.setdefault(id(value), (value, {}))
+            hit = entry[1].get(key)
+            if hit is not None:
+                if hit.fixed == fixed:
+                    return hit, False
+                entry = None
+        p = Placeable(self.region.new_block(), name, constraint, fixed)
+        if entry is not None:
+            entry[1][key] = p
         return p, True
 
     def _begin_fill(self, p: Placeable, value: Any, owner: Any) -> tuple[Block, int]:
@@ -770,9 +848,14 @@ class Writer:
         constraint: tuple[int, int] | None = None,
         fixed: int | None = None,
         owner: Any = None,
+        key: Any = None,
     ) -> Placeable:
-        """Places an ``at`` field's value (no identity sharing)."""
-        p = Placeable(self.region.new_block(), name, constraint, fixed)
+        """Places an ``at`` field's value. With a type ``key``, an object value already placed
+        under that key (by an ``at`` field or a pointer) is the same target, written once, unless
+        the two are fixed at different offsets."""
+        p, new = self._shared_place(value, key, name, constraint, fixed)
+        if not new:
+            return p
         saved = self._begin_fill(p, value, owner)
         try:
             p.content = write()
@@ -788,8 +871,11 @@ class Writer:
         constraint: tuple[int, int] | None = None,
         fixed: int | None = None,
         owner: Any = None,
+        key: Any = None,
     ) -> Placeable:
-        p = Placeable(self.region.new_block(), name, constraint, fixed)
+        p, new = self._shared_place(value, key, name, constraint, fixed)
+        if not new:
+            return p
         saved = self._begin_fill(p, value, owner)
         try:
             p.content = await write()
@@ -891,14 +977,16 @@ class Writer:
                 self.origin_base = o[0]
             else:
                 region.sticky = StickyPolicy(outer_sticky.grow, None)
-        save_b, save_r, save_index = self.b, self.region, self.index
+        save_b, save_r, save_index, save_window = self.b, self.region, self.index, self.window
         self.region = region
         self.b = region.root
+        self.window = None
 
         def leave() -> None:
             self.region = save_r
             self.b = save_b
             self.index = save_index
+            self.window = save_window
             self.origin_base = save_base
 
         return leave

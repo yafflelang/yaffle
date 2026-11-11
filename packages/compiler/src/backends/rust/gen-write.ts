@@ -1,5 +1,6 @@
 /** Writers: `write_body` per struct (docs/IR.md §3), relocation style on `yr::Writer`. */
 import type {
+  IrBitField,
   IrBits,
   IrExpr,
   IrField,
@@ -39,6 +40,7 @@ import {
 import {
   BackendError,
   allFields,
+  allMembers,
   declInfo,
   fieldAt,
   fieldsAt,
@@ -79,8 +81,12 @@ function topEnv(endian: string, field = "", key = ""): WEnv {
   return { endian, indices: [], field, inVia: false, slots: new Map(), levels: 0, key };
 }
 
-/** Binds what a late closure captures: the position and `$index` where it was registered. */
-const LATE_CAPTURES = "let __at = w.mark(); let __idx = w.index; let _ = (__at, __idx);";
+/**
+ * Binds what a late closure captures: the position, `$index` and `$end` (the enclosing `@size`
+ * window) where it was registered.
+ */
+const LATE_CAPTURES =
+  "let __at = w.mark(); let __idx = w.index; let __end = w.end_at(); let _ = (__at, __idx, __end);";
 
 /** A check run after layout: `body` returns its errors; `pre` binds values captured now. */
 function lateCheck(body: string, pre = ""): string {
@@ -100,7 +106,7 @@ interface WEnv {
   /** Scope key of the value being written (pointer placeables). */
   key: string;
   /** Value of a late derived field (closure body expression) instead of `val`. */
-  late?: { field: FieldInfo };
+  late?: { field: FieldInfo; it?: ExprCtx["it"] };
   /** The field whose own value (not an element) is being written, with its index depth. */
   self?: { field: string; depth: number };
   /** Compiling the arguments of `self`'s struct type. */
@@ -109,6 +115,20 @@ interface WEnv {
   noWriter?: boolean;
   /** The conditional branches being written (which declaration a field name means). */
   scope?: readonly Frame[] | undefined;
+}
+
+/** An expression that reads `$end`. */
+function mentionsEnd(e: IrExpr): boolean {
+  let hit = false;
+  walkExpr(e, x => void (hit ||= x.kind === "builtinValue" && x.name === "end"));
+  return hit;
+}
+
+/** A formula that uses `it` (normalizes the field's input). */
+function usesIt(e: IrExpr): boolean {
+  let hit = false;
+  walkExpr(e, x => void (hit ||= x.kind === "it"));
+  return hit;
 }
 
 /** Whether values of this type contain generated structs (written by reference, borrowed for 'a). */
@@ -218,7 +238,7 @@ export class WriteGen {
       offset: () => (mode === "late" ? `__r.offset_at(__at)` : `w.offset_now()?`),
       end: () =>
         mode === "late"
-          ? `__r.region_len()`
+          ? `__r.end_of(__end)`
           : `(Err::<i128, yr::YaffleError>(yr::YaffleError::derive("$end is not known while encoding")))?`,
       index: () =>
         mode === "late"
@@ -357,6 +377,9 @@ export class WriteGen {
   private streams(env: WEnv): void {
     const froms = allFields(this.sm.ir.members).filter(f => f.from);
     const done = new Set<IrField>();
+    // A `from` field in a conditional branch is encoded only when its branch is taken.
+    const taken = new Map(froms.map(f => [f, this.branchCondition(f, env)]));
+    /** The encoding of `mem`: a `Vec<u8>`, or an `Option<Vec<u8>>` when it is conditional. */
     const encode = (mem: IrField): string => {
       const place = fieldPlace(this.sm.byDecl.get(mem)!, "v");
       const sx = tmp("sx");
@@ -367,15 +390,17 @@ export class WriteGen {
           { ...env, field: mem.name, inVia: true, slots: new Map(), levels: 0, key: mem.name }
         )
       );
-      this.emit(
-        `w.push_field(${strLit(mem.name)});`,
-        `let ${sx}: Vec<u8> = {`,
-        "    w.begin_space();",
-        ...indent(inner),
-        "    w.end_base()?",
-        "};",
-        "w.pop_path();"
-      );
+      const block = ["{", "    w.begin_space();", ...indent(inner), "    w.end_base()?", "}"];
+      const cond = taken.get(mem);
+      this.emit(`w.push_field(${strLit(mem.name)});`);
+      if (cond) {
+        this.emit(
+          `let ${sx}: Option<Vec<u8>> = if ${cond} {`,
+          ...indent(["Some(" + block[0]!, ...block.slice(1, -1), "})"]),
+          "} else { None };"
+        );
+      } else this.emit(`let ${sx}: Vec<u8> = ${block[0]!}`, ...block.slice(1, -1), "};");
+      this.emit("w.pop_path();");
       return sx;
     };
     for (const mem of froms) {
@@ -386,24 +411,52 @@ export class WriteGen {
         g => !done.has(g) && rootKey(streamRoot(g.from!.stream).root) === key
       );
       for (const g of group) done.add(g);
+      const st = root.root;
+      const sliced = group.some(g => g.from!.stream.kind === "slice");
+      if (!sliced && st.kind === "field") {
+        // One stream per consumer (exclusive branches): pushed when its branch is taken; where
+        // none is, the stream's field is the input's value.
+        const id = this.m.streamId(this.sm.ir.id, st.field);
+        for (const g of group) {
+          const sx = encode(g);
+          this.emit(
+            taken.get(g)
+              ? `if let Some(__b) = ${sx} { w.push_pieces(${id}, vec![__b]); }`
+              : `w.push_pieces(${id}, vec![${sx}]);`
+          );
+        }
+        continue;
+      }
       let bytes: string;
-      if (group.length === 1 && mem.from!.stream.kind !== "slice") bytes = encode(mem);
-      else {
-        // Slices: the stream is assembled from every slice field's encoding.
+      if (group.length === 1 && !sliced) {
+        // `arr[*].piece` streams are rebuilt whatever branch the consumer is in.
+        taken.delete(mem);
+        bytes = encode(mem);
+      } else {
+        // Slices: the stream is assembled from every slice field's encoding (of the branches
+        // taken; where none is, the carrier is the input's value).
         const ctx = this.ctx(env, "eager");
-        const parts = group.map(g => {
+        const parts = tmp("parts");
+        const pushes = group.map(g => {
           const sx = encode(g);
           const r = streamRoot(g.from!.stream);
           const start = r.start ? asInt(compile(ctx, r.start)) : "0";
           const end = r.end ? `Some(${asInt(compile(ctx, r.end))})` : "None";
-          return `yr::SlicePart { name: ${strLit(g.name)}, start: ${start}, end: ${end}, bytes: &${sx} }`;
+          const part = (b: string) =>
+            `${parts}.push(yr::SlicePart { name: ${strLit(g.name)}, start: ${start}, end: ${end}, bytes: ${b} });`;
+          return taken.get(g) ? `if let Some(__b) = &${sx} { ${part("__b")} }` : part(`&${sx}`);
         });
         bytes = tmp("sl");
-        this.emit(
-          `let ${bytes}: Vec<u8> = yr::assemble_slices(${this.carrierLength(root.root, env)}, &[${parts.join(", ")}])?;`
-        );
+        const conditional = group.some(g => taken.get(g));
+        this.emit(`let mut ${parts}: Vec<yr::SlicePart> = Vec::new();`, ...pushes);
+        const assemble = `yr::assemble_slices(${this.carrierLength(root.root, env)}, &${parts})?`;
+        if (conditional && st.kind === "field") {
+          const id = this.m.streamId(this.sm.ir.id, st.field);
+          this.emit(`if !${parts}.is_empty() { w.push_pieces(${id}, vec![${assemble}]); }`);
+          continue;
+        }
+        this.emit(`let ${bytes}: Vec<u8> = ${assemble};`);
       }
-      const st = root.root;
       if (st.kind === "field") {
         this.emit(`w.push_pieces(${this.m.streamId(this.sm.ir.id, st.field)}, vec![${bytes}]);`);
       } else if (st.kind === "each") {
@@ -411,6 +464,31 @@ export class WriteGen {
         this.eachStream(st.array, st.field, bytes, env, fit);
       }
     }
+  }
+
+  /** Code testing that the branches of declaration `f` are taken; undefined if it is in none. */
+  private branchCondition(f: IrField, env: WEnv): string | undefined {
+    const frames = framesOf(this.sm, declInfo(this.sm, f));
+    if (!frames.length) return undefined;
+    const ctx = this.ctx(env, "eager");
+    return frames
+      .map(fr => {
+        const m = fr.member;
+        if (m.kind === "block") {
+          const c = mentionsEnd(m.condition!)
+            ? this.branchPresence(m)
+            : `(${asBool(compile(ctx, m.condition!))})`;
+          return fr.branch === 0 ? c : `!${c}`;
+        }
+        if (m.kind !== "switch") throw new BackendError("internal: a frame that is not a branch");
+        const d = compile(ctx, m.discriminant);
+        const eq = (vals: IrSwitch["cases"][number]["values"]): string =>
+          vals.map(v => eqExpr(d, literal(ctx, v))).join(" || ");
+        if (fr.branch < m.cases.length) return `(${eq(m.cases[fr.branch]!.values) || "false"})`;
+        const all = eq(m.cases.flatMap(c => c.values));
+        return all ? `!(${all})` : "true";
+      })
+      .join(" && ");
   }
 
   /**
@@ -558,7 +636,22 @@ export class WriteGen {
       else if (mem.kind === "bits") this.bits(mem, env);
       else if (mem.kind === "block") {
         if (mem.condition) {
-          const c = asBool(compile(this.ctx(env, "eager"), mem.condition));
+          let c: string;
+          if (mentionsEnd(mem.condition)) {
+            // `$end` is only known once the region is written: the input's fields choose the
+            // branch, and the condition must agree once it is known.
+            const taken = tmp("taken");
+            this.emit(`let ${taken}: bool = ${this.branchPresence(mem)};`);
+            const cond = asBool(compile(this.ctx(env, "late"), mem.condition));
+            const msg = "a condition on $end disagrees with the fields given";
+            this.emit(
+              lateCheck(
+                `if ${cond} != __taken { return Err(yr::YaffleError::derive(${strLit(msg)})); }`,
+                `let __taken: bool = ${taken}; `
+              )
+            );
+            c = taken;
+          } else c = asBool(compile(this.ctx(env, "eager"), mem.condition));
           const thenEnv = inBranch(env, mem, 0);
           const thenL = this.capture(() =>
             this.blockLayers(mem.layers, thenEnv, e => this.members(mem.members, e))
@@ -575,6 +668,31 @@ export class WriteGen {
         } else this.blockLayers(mem.layers, env, e => this.members(mem.members, e));
       } else this.switch_(mem, env);
     }
+  }
+
+  /**
+   * Whether the input takes the then-branch of a conditional block, from the fields it gives
+   * (for conditions only known after writing): any input field of the then-branch, else none of
+   * the else-branch's.
+   */
+  private branchPresence(m: Extract<IrMember, { kind: "block" }>): string {
+    const present = (ms: IrMember[]): string[] => {
+      const out: string[] = [];
+      const add = (d: IrField | IrBitField): void => {
+        const acc = fieldAccess(declInfo(this.sm, d), "v");
+        out.push(acc.opt ? `${acc.code}.is_some()` : "true");
+      };
+      for (const x of allMembers(ms)) {
+        if (x.kind === "field" && x.input !== "absent" && !x.hidden && x.output) add(x);
+        else if (x.kind === "bits")
+          for (const b of x.fields) if (b.name !== null && b.input !== "absent" && b.output) add(b);
+      }
+      return out;
+    };
+    const then = present(m.members);
+    if (then.length) return `(${then.join(" || ")})`;
+    const els = present(m.else ?? []);
+    return els.length ? `!(${els.join(" || ")})` : "true";
   }
 
   private switch_(sw: IrSwitch, env: WEnv): void {
@@ -662,12 +780,26 @@ export class WriteGen {
         this.emit(this.alignStmt(l, env));
         return;
       case "size": {
-        // A size that depends on the layout is not known while encoding: no window.
-        if (this.m.isLateExpr(this.sm, l.size, env.scope)) return next(env);
+        // A size that depends on the layout is not known while encoding: no padding, the
+        // window ends where its content does.
+        if (this.m.isLateExpr(this.sm, l.size, env.scope)) {
+          const win = tmp("win");
+          this.emit(`let ${win} = w.open_window();`);
+          next(env);
+          this.emit(`w.close_window_here(${win});`);
+          return;
+        }
         const s = tmp("s");
-        this.emit(`let ${s} = w.mark();`);
+        // `$end` inside is the window's end
+        const win = tmp("win");
+        this.emit(`let ${s} = w.mark();`, `let ${win} = w.open_window();`);
         next(env);
-        this.emit(`w.size_end(${s}, yr::int::to::<u64>(${asInt(compile(ctx, l.size))})?)?;`);
+        const n = tmp("n");
+        this.emit(
+          `let ${n} = yr::int::to::<u64>(${asInt(compile(ctx, l.size))})?;`,
+          `w.close_window(${win}, ${n});`,
+          `w.size_end(${s}, ${n})?;`
+        );
         return;
       }
       case "endian": {
@@ -824,11 +956,26 @@ export class WriteGen {
       self: { field: f.name, depth: env.indices.length }
     };
     this.emit(`w.push_field(${strLit(f.name)});`);
-    const late = this.m.isLateDecl(this.sm, info);
+    // A normalizing formula (`= … it …`) that measures sizes, positions or content: computed
+    // after layout from the input.
+    const normalizing =
+      !!f.derive &&
+      f.input === "required" &&
+      effectiveLayers(this.m, f.type).inner.kind !== "transform" &&
+      usesIt(f.derive) &&
+      this.m.isLateExpr(this.sm, f.derive, env.scope) &&
+      !this.sources.has(f.name) &&
+      !this.overrides.has(f.name);
+    const late = normalizing || this.m.isLateDecl(this.sm, info);
     let type: IrType = f.type;
     let val: Val;
     if (late) {
-      fenv.late = { field: info };
+      fenv.late = normalizing
+        ? {
+            field: info,
+            it: { place: deref(info.shape, fieldPlace(info, "v")), shape: info.shape }
+          }
+        : { field: info };
       type = stripTransform(f.type);
       val = { place: "", input: false };
     } else if (f.derive && f.input !== "required") {
@@ -949,7 +1096,7 @@ export class WriteGen {
   /** The late value of a derived field, as an expression evaluated in a fixup closure. */
   private lateValue(info: FieldInfo, env: WEnv): CExpr {
     if (!info.derive) throw new BackendError("lateValue of a field without a formula");
-    return compile(this.ctx(env, "late"), info.derive);
+    return compile(this.ctx(env, "late", env.late?.it), info.derive);
   }
 
   /** Late byte-reads (slots read by bytesof/encode/crc of non-bytes) of an expression, transitively. */
@@ -991,6 +1138,12 @@ export class WriteGen {
     const body = this.capture(() =>
       this.layered(inner, rest, val, { ...env, slots: withoutAll(slots), levels: rest.length })
     );
+    // The same object placed twice (shared identity on read, `$ref` in JSON) is one target,
+    // shared with pointers to it too.
+    const ident =
+      inner.kind === "struct" && this.m.identStructs.has(inner.struct) && val.input && !env.late
+        ? `Some((${val.place}.__id.key(&${val.place} as *const _ as *const () as usize), ${strLit(typeHash(inner))}))`
+        : "None";
     const allSlots = slots.get("all") ?? [];
     if (pl.emptyIsNull && !env.late) {
       // `@nullable(empty)`: an empty array isn't placed, and its offset is 0.
@@ -999,7 +1152,7 @@ export class WriteGen {
         ...allSlots.map(s => `    w.set_slot(${s}, yr::Span::Null);`),
         "} else {",
         ...indent([
-          `let ${pid} = w.place(None, yr::Key::Field(${strLit(f.name)}), yr::PlaceOpts { ${opts.join(", ")}, ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
+          `let ${pid} = w.place(${ident}, yr::Key::Field(${strLit(f.name)}), yr::PlaceOpts { ${opts.join(", ")}, ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
           ...indent(body),
           "    Ok(())",
           "})?;",
@@ -1009,7 +1162,7 @@ export class WriteGen {
       );
     } else {
       this.emit(
-        `let ${pid} = w.place(None, yr::Key::Field(${strLit(f.name)}), yr::PlaceOpts { ${opts.join(", ")}, ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
+        `let ${pid} = w.place(${ident}, yr::Key::Field(${strLit(f.name)}), yr::PlaceOpts { ${opts.join(", ")}, ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
         ...indent(body),
         "    Ok(())",
         "})?;"
@@ -1040,19 +1193,23 @@ export class WriteGen {
 
   private bits(b: IrBits, env: WEnv): void {
     const pi = primInfo(b.storage);
+    // A bit field derived from a size, position or content (`u8 n:4` with `B body @size(n)`):
+    // the whole unit is computed after layout.
+    const late = b.fields.some(
+      bf => bf.name !== null && this.m.isLateDecl(this.sm, declInfo(this.sm, bf))
+    );
+    const mode = late ? "late" : "eager";
     const u = tmp("u");
-    this.emit(`let mut ${u}: u64 = 0;`);
+    const body: string[] = [`let mut ${u}: u64 = 0;`];
+    const reads: string[] = [];
     for (const bf of b.fields) {
       if (bf.name === null) continue;
       const info = declInfo(this.sm, bf);
-      this.emit(`w.push_field(${strLit(bf.name)});`);
+      if (!late) body.push(`w.push_field(${strLit(bf.name)});`);
       let x: string;
       if (bf.derive && bf.input !== "required") {
-        if (this.m.isLateDecl(this.sm, info))
-          throw new BackendError(
-            `${this.sm.name}.${bf.name}: layout-dependent bitfields are not supported`
-          );
-        x = asInt(compile(this.ctx(env, "eager"), bf.derive));
+        x = asInt(compile(this.ctx(env, mode), bf.derive));
+        if (late) reads.push(...this.lateReads(bf.derive, framesOf(this.sm, info)));
       } else {
         x = asInt(load(fieldPlace(info, "v"), info.shape));
       }
@@ -1062,7 +1219,7 @@ export class WriteGen {
         (bf.type.kind === "enum" && primInfo(this.m.enum(bf.type.enum).ir.storage).signed);
       const lo = signed ? `-(1i128 << ${bf.width - 1})` : "0";
       const hi = signed ? `(1i128 << ${bf.width - 1})` : `(1i128 << ${bf.width})`;
-      this.emit(
+      body.push(
         `let ${xv}: i128 = ${x};`,
         `if ${xv} < ${lo} || ${xv} >= ${hi} { return Err(yr::YaffleError::range(format!("{} does not fit in ${bf.width} bits", ${xv}))); }`,
         `${u} |= ((${xv} as u64) & ${bf.width >= 64 ? "u64::MAX" : `0x${((1n << BigInt(bf.width)) - 1n).toString(16)}u64`}) << ${bf.shift};`
@@ -1072,19 +1229,24 @@ export class WriteGen {
         // `it` is the raw integer: checks that don't apply to it (enum members) are skipped.
         let cond: string;
         try {
-          cond = asBool(
-            compile(this.ctx(env, "eager", { e: { code: xv, t: { k: "int" } } }), c.expr)
-          );
+          cond = asBool(compile(this.ctx(env, mode, { e: { code: xv, t: { k: "int" } } }), c.expr));
         } catch {
           continue;
         }
-        this.emit(
+        body.push(
           `if !${cond} { return Err(yr::YaffleError::new(yr::ErrorCode::Check, ${strLit("check failed: " + c.message)})); }`
         );
       }
-      this.emit("w.pop_path();");
+      if (!late) body.push("w.pop_path();");
     }
-    this.emit(`w.uint(${u}, ${pi.bytes}, ${endianCode(b.endian, env.endian)});`);
+    const en = endianCode(b.endian, env.endian);
+    if (!late) {
+      this.emit(...body, `w.uint(${u}, ${pi.bytes}, ${en});`);
+      return;
+    }
+    this.emit(
+      `{ ${LATE_CAPTURES} w.fixup(${pi.bytes}, vec![${[...new Set(reads)].join(", ")}], Box::new(move |__r: &yr::Resolver| -> yr::Result<Vec<u8>> { ${body.join(" ")} Ok(yr::prim::enc_uint(${u}, ${pi.bytes}, ${en})) }))?; }`
+    );
   }
 
   // ─── Types ─────────────────────────────────────────────────────────────────
@@ -1149,7 +1311,7 @@ export class WriteGen {
       case "string": {
         const len =
           t.length.kind === "count"
-            ? `yr::StrLen::Count(yr::int::len(${asInt(compile(this.ctx(env, "eager"), t.length.expr))})?)`
+            ? `yr::StrLen::${t.exact ? "Exact" : "Count"}(yr::int::len(${asInt(compile(this.ctx(env, "eager"), t.length.expr))})?)`
             : t.length.kind === "until"
               ? "yr::StrLen::Until"
               : "yr::StrLen::Rest";

@@ -531,7 +531,9 @@ export class ExprCompiler {
       if (range && fn !== "lengths" && c.kind === "int") c.range = range;
       return c;
     };
-    const oneArray = e.args.length === 1 && e.args[0]!.type.kind === "array";
+    // one array argument (a byte array too): the aggregate form
+    const oneArray =
+      e.args.length === 1 && (e.args[0]!.type.kind === "array" || e.args[0]!.type.kind === "bytes");
     switch (name) {
       case "sum":
         return aggregate("sum_of");
@@ -608,6 +610,8 @@ export class ExprCompiler {
           }
           return lengthOf(`_rt.code_units(${a.code}, ${pyStr(enc)})`);
         }
+        // a null pointer's array counts as empty
+        if (a0.type.kind === "nullable") return lengthOf(`len(${a.code} or ())`);
         return lengthOf(`len(${stripParens(a.code)})`);
       }
       case "map":

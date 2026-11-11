@@ -67,6 +67,11 @@ pub fn encode(s: &str, enc: Encoding, e: Endian) -> Result<Vec<u8>, String> {
     if s.contains('\0') {
         return Err("text contains a NUL character".into());
     }
+    encode_units(s, enc, e)
+}
+
+/// Encodes text, NUL characters included (exact counted strings).
+pub fn encode_units(s: &str, enc: Encoding, e: Endian) -> Result<Vec<u8>, String> {
     match enc {
         Encoding::Utf8 => Ok(s.as_bytes().to_vec()),
         Encoding::Ascii => {

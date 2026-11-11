@@ -63,11 +63,12 @@ def decode_string(buf: Any, start: int, n_units: int, enc: str, le: bool, at: in
         raise YaffleError("CHECK", "invalid UTF-32 code point", at + e.start) from None
 
 
-def encode_string(s: Any, enc: str, le: bool) -> bytes:
-    """Encodes text without any terminator or padding."""
+def encode_string(s: Any, enc: str, le: bool, allow_nul: bool = False) -> bytes:
+    """Encodes text without any terminator or padding; a NUL is an INPUT error unless
+    ``allow_nul`` (exact counted strings)."""
     if not isinstance(s, str):
         fail("INPUT", f"expected a string, got {describe(s)}")
-    if "\x00" in s:
+    if not allow_nul and "\x00" in s:
         fail("INPUT", "string contains NUL")
     try:
         return s.encode(_CODECS[(enc, le)])

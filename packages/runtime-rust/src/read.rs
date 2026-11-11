@@ -129,6 +129,8 @@ pub struct Snapshot {
 pub enum StrLen {
     /// Exactly n code units (text ends at the first NUL).
     Count(usize),
+    /// Exactly n code units, NULs included (a counted string whose length is derived from it).
+    Exact(usize),
     /// Code units up to and including a NUL unit.
     Until,
     /// Code units up to the region end.
@@ -357,6 +359,10 @@ impl<'a> Reader<'a> {
                 let n = n.checked_mul(unit).ok_or_else(|| YaffleError::range("string length too large"))?;
                 let b = self.take(n)?;
                 &b[..find_nul(b, unit).unwrap_or(b.len())]
+            }
+            StrLen::Exact(n) => {
+                let n = n.checked_mul(unit).ok_or_else(|| YaffleError::range("string length too large"))?;
+                self.take(n)?
             }
             StrLen::Until => {
                 let from = self.pos.min(self.end);

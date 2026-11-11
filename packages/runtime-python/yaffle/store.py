@@ -580,11 +580,13 @@ class StoreReader(Reader):
         self.store.ensure(self.pos, PRIMS[kind].size)
         return super().prim(kind, le)
 
-    def str(self, n_units: int, unit: int, enc: builtins.str, le: builtins.bool) -> builtins.str:
+    def str(
+        self, n_units: int, unit: int, enc: builtins.str, le: builtins.bool, exact: builtins.bool = False
+    ) -> builtins.str:
         n = n_units * unit
         if self.pos + n <= self.end:
             self.store.ensure(self.pos, n)
-        return super().str(n_units, unit, enc, le)
+        return super().str(n_units, unit, enc, le, exact)
 
     def peek_bytes(self, start: int, end: int) -> builtins.bytes:
         if start < 0 or end > self.size or start > end:

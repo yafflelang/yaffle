@@ -544,8 +544,12 @@ export class ViewGen {
     const viaViews = plan.k === "struct" || plan.k === "structs";
     if (!this.m.lazyField(f) && !viaViews) {
       // Read by the scan: the value is in the shallow value (stream carriers, hidden fields).
-      if (info.output && info.switches.length === 0 && !info.conditional && !info.optionalTop)
-        return [...head, `    Ok(self.state.borrow().value.${info.ident}.clone())`, "}"];
+      if (info.output && info.switches.length === 0 && !info.conditional && !info.optionalTop) {
+        // an optional input (a stream source consumed only in some branches) is an Option
+        const v = `self.state.borrow().value.${info.ident}.clone()`;
+        const val = info.input === "optional" ? `yr::take(${v}, ${strLit(f.name)})?` : v;
+        return [...head, `    Ok(${val})`, "}"];
+      }
     }
     const wrap = (e: string) => (info.shape.k === "box" ? `Box::new(${e})` : e);
     if (plan.k !== "pieces" && plan.k !== "read") this.viewFns.add(f);

@@ -22,6 +22,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
+import { boundStructLayers, visitLayer } from "../../ir/walk.ts";
 import { NameSet, camel, ident, sanitize, snake, strLit } from "./names.ts";
 
 // ─── Shapes ──────────────────────────────────────────────────────────────────
@@ -1479,7 +1480,17 @@ export function effectiveLayers(m: Model, t: IrType): { inner: IrType; layers: I
     const s = m.struct(inner.struct).ir;
     // A `@base` struct's `@alignEnd` pads its whole region, inside the struct.
     const own = s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers;
-    if (own.length > 0) layers = [...own, ...layers];
+    if (own.length > 0) {
+      // Struct layers apply at the use site, reading its arguments. Layers that read no
+      // parameter stay the struct's own objects (callers compare them).
+      const bound = boundStructLayers(s, inner.args, own);
+      const readsParam = (l: IrLayer): boolean => {
+        let hit = false;
+        visitLayer(l, { expr: e => void (hit ||= e.kind === "param") });
+        return hit;
+      };
+      layers = [...own.map((l, i) => (readsParam(l) ? bound[i]! : l)), ...layers];
+    }
   }
   if (inner.kind === "layered") {
     const nested = effectiveLayers(m, inner);

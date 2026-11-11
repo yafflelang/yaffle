@@ -325,13 +325,15 @@ class Reader:
     def bytes_rest(self) -> builtins.bytes:
         return self.bytes(self.end - self.pos)
 
-    def str(self, n_units: int, unit: int, enc: builtins.str, le: builtins.bool) -> builtins.str:
-        """Fixed length: ``n_units`` code units; the value stops at the first NUL unit."""
+    def str(
+        self, n_units: int, unit: int, enc: builtins.str, le: builtins.bool, exact: builtins.bool = False
+    ) -> builtins.str:
+        """``n_units`` code units; the value stops at the first NUL unit unless ``exact``."""
         n = n_units * unit
         p = self.pos
         if p + n > self.end:
             self._eof(n)
-        nul = find_nul_unit(self.buf, p, n_units, unit)
+        nul = -1 if exact else find_nul_unit(self.buf, p, n_units, unit)
         s = decode_string(self.buf, p, n_units if nul < 0 else nul, enc, le, self.at(p))
         self.pos = p + n
         return s
