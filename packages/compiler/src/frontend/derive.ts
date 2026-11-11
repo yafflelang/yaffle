@@ -84,6 +84,7 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
   const sources = collectSources(el, fields, elementwise);
   sources.push(...blockSizeSources(result, fields));
   deriveFromSources(result, sources, byName);
+  deriveFromBranches(result, sources, fields);
   deriveElementwise(elementwise, byName);
   markFixedPlacements(fields, byName);
   if (ctx.report) {
@@ -124,7 +125,11 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
  * data[n]  case B: u8 data[] @size(n) … }`): the measure of the branch taken, as a conditional
  * over the branches. Where no branch with a use is taken, `it` (the argument stays as given).
  */
-function branchDerivation(result: StructResult, uses: Source[]): IrExpr | undefined {
+function branchDerivation(
+  result: StructResult,
+  uses: Source[],
+  linOf: (e: IrExpr) => { a: bigint; b: bigint } | undefined = linearParam
+): IrExpr | undefined {
   if (!uses.length) return undefined;
   const framesOf = uses.map(u => {
     const f = result.fields.get(u.field)?.ir;
@@ -135,7 +140,8 @@ function branchDerivation(result: StructResult, uses: Source[]): IrExpr | undefi
   const branches: { test: IrExpr | undefined }[] = [];
   if (m.kind === "block") {
     branches.push({ test: m.condition! });
-    if (m.else) branches.push({ test: undefined });
+    if (m.else)
+      branches.push({ test: { kind: "unary", op: "!", operand: m.condition!, type: BOOL } });
   } else {
     const disc = m.discriminant;
     const eq = (v: IrLiteral): IrExpr => ({
@@ -151,13 +157,31 @@ function branchDerivation(result: StructResult, uses: Source[]): IrExpr | undefi
         test: tests.reduce((a, b) => ({ kind: "binary", op: "||", left: a, right: b, type: BOOL }))
       });
     }
-    if (m.default) branches.push({ test: undefined });
+    // the default: no case matches
+    const any = branches.map(b => b.test!);
+    if (m.default)
+      branches.push({
+        test: any.length
+          ? {
+              kind: "unary",
+              op: "!",
+              operand: any.reduce((a, b) => ({
+                kind: "binary",
+                op: "||",
+                left: a,
+                right: b,
+                type: BOOL
+              })),
+              type: BOOL
+            }
+          : undefined
+      });
   }
   const value = (b: number): IrExpr | undefined => {
     const i = framesOf.findIndex(fr => fr![0]!.branch === b);
     if (i < 0) return undefined;
-    const lin = linearParam(uses[i]!.expr)!;
-    return invertLinear({ a: lin.a, b: lin.b }, uses[i]!.measure);
+    const lin = linOf(uses[i]!.expr);
+    return lin && invertLinear({ a: lin.a, b: lin.b }, uses[i]!.measure);
   };
   // the last branch is the else (a switch without default: no match is an error on write)
   const covered = branches.every((_, b) => value(b));
@@ -241,6 +265,37 @@ function deriveFromSources(
       // the length is recovered from the string, so the string must keep every unit (NULs too)
       if (src.string) src.string.exact = true;
     }
+  }
+}
+
+/**
+ * `u8 size  switch (k) { case 1: u8 a[size]  default: u8 b[size] }`: a field used only in the
+ * branches of one if/else or switch after it is derived from the branch taken (where a branch
+ * doesn't use it, it stays as given: a normalizing formula).
+ */
+function deriveFromBranches(result: StructResult, sources: Source[], fields: FieldResult[]): void {
+  for (const x of fields) {
+    if (!x.sym.name || x.sym.frames.length || !derivable(x) || x.ir.derive) continue;
+    if (x.ir.input !== "required") continue;
+    const uses = sources.filter(src => {
+      // lengths and sizes (an offset stays fixed: its target goes where it says)
+      if (src.kind !== "len" && src.kind !== "size") return false;
+      const lin = linear(src.expr);
+      return lin?.x?.name === x.sym.name && lin.a !== 0n && src.field.order > x.sym.order;
+    });
+    if (!uses.length || uses.some(u => !u.field.frames.length)) continue;
+    const d = branchDerivation(result, uses, e => {
+      const lin = linear(e);
+      return lin && lin.x?.name === x.sym.name ? lin : undefined;
+    });
+    // a condition on the field itself (`if (n > 0) { u8 items[n] }`): it stays an input
+    if (!d || fieldRefs(d).has(x.sym.name)) continue;
+    if (containsIt(d)) {
+      const it: IrExpr = { kind: "convert", operand: { kind: "it", type: x.value }, type: BIGINT };
+      x.ir.derive = mapExpr(d, e => (e.kind === "it" ? it : e));
+      x.ir.deriveKind = "formula";
+      x.deriveDisplay = printIrExpr(x.ir.derive);
+    } else setDerived(x, d, uses[0]!.describe);
   }
 }
 

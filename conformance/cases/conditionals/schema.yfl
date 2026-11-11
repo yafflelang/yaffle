@@ -100,3 +100,15 @@ export struct NestedCond {
   Flags f
   if ((f.bits & 1) != 0) { u32 extra }
 }
+
+// A length used in the branches of a switch after it: derived from the branch taken; where no
+// branch uses it, it stays as given.
+export struct LengthPerBranch {
+  u8 k
+  u8 size
+  switch (k) {
+    case 1:  u8  a[size]
+    case 2:  u16 b[size]
+    default: u8  c[2]
+  }
+}

@@ -122,6 +122,32 @@ add(
   parse("condition on a nested field, not taken", "NestedCond", "02", { f: { bits: 2 } })
 );
 
+add(
+  parse("length used per branch", "LengthPerBranch", "02 02 0100 0200", {
+    k: 2,
+    size: 2,
+    b: [1, 2]
+  }),
+  ser(
+    "length derived in the first branch",
+    "LengthPerBranch",
+    { k: 1, size: 9, a: "aabb" },
+    "01 02 aabb"
+  ),
+  ser(
+    "length derived in the second branch",
+    "LengthPerBranch",
+    { k: 2, size: 9, b: [3] },
+    "02 01 0300"
+  ),
+  ser(
+    "length kept where no branch uses it",
+    "LengthPerBranch",
+    { k: 3, size: 9, c: "cccc" },
+    "03 09 cccc"
+  )
+);
+
 export default area(
   "conditionals",
   "if/else, if without else, nested ifs, switch (strings, integers, multi-value cases, default), unions.",
