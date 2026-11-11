@@ -12,6 +12,7 @@ import type {
   IrSwitch,
   IrType
 } from "../../ir/index.ts";
+import { blocksAround } from "../../ir/walk.ts";
 import { indent } from "./emit.ts";
 import {
   asBool,
@@ -225,6 +226,23 @@ export class WriteGen {
         }
         const src = this.sources.get(name) ?? this.overrides.get(name);
         if (src) return { kind: "place", place: `(*${src})`, shape: f.shape };
+        // a bit field normalized on write (`= k == 1 ? d.length : it`): the value written
+        if (
+          f.bit &&
+          f.derive &&
+          f.input === "required" &&
+          usesIt(f.derive) &&
+          !visiting.has(name) &&
+          (mode === "late" || !this.m.isLateExpr(sm, f.derive, env.scope ?? []))
+        ) {
+          const inner = this.ctx(
+            env,
+            mode,
+            { e: load(fieldPlace(f, "v"), f.shape) },
+            new Set([...visiting, name])
+          );
+          return { kind: "expr", e: compile(inner, f.derive) };
+        }
         if (!f.output) throw new BackendError(`${sm.name}.${name}: hidden field without a formula`);
         return { kind: "place", place: fieldPlace(f, "v"), shape: f.shape };
       },
@@ -383,11 +401,13 @@ export class WriteGen {
     const encode = (mem: IrField): string => {
       const place = fieldPlace(this.sm.byDecl.get(mem)!, "v");
       const sx = tmp("sx");
+      // the `@endian` of the blocks the field sits in
+      const genv = this.blockEndian(blocksAround(this.sm.ir.members, mem) ?? [], env);
       const inner = this.capture(() =>
         this.writeType(
           mem.type,
           { place, input: true },
-          { ...env, field: mem.name, inVia: true, slots: new Map(), levels: 0, key: mem.name }
+          { ...genv, field: mem.name, inVia: true, slots: new Map(), levels: 0, key: mem.name }
         )
       );
       const block = ["{", "    w.begin_space();", ...indent(inner), "    w.end_base()?", "}"];
@@ -413,6 +433,9 @@ export class WriteGen {
       for (const g of group) done.add(g);
       const st = root.root;
       const sliced = group.some(g => g.from!.stream.kind === "slice");
+      // slices of a field that stays an input (it is also read directly): written as given
+      if (sliced && st.kind === "field" && this.sm.fields.get(st.field)?.input === "required")
+        continue;
       if (!sliced && st.kind === "field") {
         // One stream per consumer (exclusive branches): pushed when its branch is taken; where
         // none is, the stream's field is the input's value.
@@ -464,6 +487,21 @@ export class WriteGen {
         this.eachStream(st.array, st.field, bytes, env, fit);
       }
     }
+  }
+
+  /** The environment inside the `@endian` layers of `blocks` (outermost first). */
+  private blockEndian(blocks: readonly Extract<IrMember, { kind: "block" }>[], env: WEnv): WEnv {
+    let x = env;
+    for (const b of blocks) {
+      for (let i = b.layers.length - 1; i >= 0; i--) {
+        const l = b.layers[i]!;
+        if (l.kind !== "endian") continue;
+        const e = tmp("en");
+        this.emit(`let ${e} = ${compile(this.ctx(x, "eager"), l.value).code};`);
+        x = { ...x, endian: e };
+      }
+    }
+    return x;
   }
 
   /** Code testing that the branches of declaration `f` are taken; undefined if it is in none. */
@@ -1195,8 +1233,15 @@ export class WriteGen {
     const pi = primInfo(b.storage);
     // A bit field derived from a size, position or content (`u8 n:4` with `B body @size(n)`):
     // the whole unit is computed after layout.
+    // a normalizing formula (`= k == 1 ? d.length : it`) applies to the input
+    const normalizing = (bf: IrBitField): boolean =>
+      !!bf.derive && bf.input === "required" && usesIt(bf.derive);
     const late = b.fields.some(
-      bf => bf.name !== null && this.m.isLateDecl(this.sm, declInfo(this.sm, bf))
+      bf =>
+        bf.name !== null &&
+        (this.m.isLateDecl(this.sm, declInfo(this.sm, bf)) ||
+          (normalizing(bf) &&
+            this.m.isLateExpr(this.sm, bf.derive!, framesOf(this.sm, declInfo(this.sm, bf)))))
     );
     const mode = late ? "late" : "eager";
     const u = tmp("u");
@@ -1208,8 +1253,9 @@ export class WriteGen {
       if (!late) body.push(`w.push_field(${strLit(bf.name)});`);
       let value: CExpr;
       const t = bf.type.kind === "layered" ? bf.type.inner : bf.type;
-      if (bf.derive && bf.input !== "required") {
-        value = compile(this.ctx(env, mode), bf.derive);
+      if (bf.derive && (bf.input !== "required" || normalizing(bf))) {
+        const it = normalizing(bf) ? { e: load(fieldPlace(info, "v"), info.shape) } : undefined;
+        value = compile(it ? this.ctx(env, mode, it) : this.ctx(env, mode), bf.derive);
         if (late) reads.push(...this.lateReads(bf.derive, framesOf(this.sm, info)));
       } else if (t.kind === "transform" && !t.write) {
         // a one-way transform keeps the raw bits
@@ -1394,6 +1440,11 @@ export class WriteGen {
       if (!a) throw new BackendError(`missing argument ${pm.ir.name} for ${sm.name}`);
       return toParamValue(ctx, compile(ctx, a), pm.shape);
     });
+    // a value pointers or `at` fields may refer to: they point here instead of writing a copy
+    if (this.m.identStructs.has(t.struct) && val.input && !env.late && !sm.ir.base)
+      this.emit(
+        `w.anchor((${p}.__id.key(&${p} as *const _ as *const () as usize), ${strLit(typeHash(t))}))?;`
+      );
     // Computed struct values (`filter`/`sortedBy` over struct arrays) are
     // values of the same generated type, so they are written like inputs.
     return this.emit(`${sm.name}::write_body(w, &${p}${args.map(a => ", " + a).join("")})?;`);

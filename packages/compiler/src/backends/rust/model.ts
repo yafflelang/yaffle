@@ -332,6 +332,12 @@ export class Model {
           if (inner.kind === "struct") this.identStructs.add(inner.struct);
         }
       });
+      // `at` targets: one object per address and type, too (a struct may be its own target)
+      for (const f of allFields(s.members)) {
+        if (!f.placement) continue;
+        const inner = effectiveLayers(this, f.type).inner;
+        if (inner.kind === "struct") this.identStructs.add(inner.struct);
+      }
     }
   }
 

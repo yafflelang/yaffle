@@ -186,6 +186,9 @@ struct Place {
     path: Vec<PathSeg>,
     /// Placed elsewhere already (views): never encoded, laid out or written.
     external: bool,
+    /// An inline struct value a pointer or `at` field refers to: it sits where it was written
+    /// (never laid out on its own).
+    anchor: Option<Mark>,
 }
 
 type IdKey = (usize, &'static str);
@@ -800,7 +803,8 @@ impl<'a> Writer<'a> {
         let mut register = ident;
         if let Some(id) = ident {
             if let Some(&p) = self.base()?.ids.get(&id) {
-                if self.places[p].opts.fixed == opts.fixed {
+                // an inline value (`Writer::anchor`), or a target with the same fixed offset
+                if self.places[p].anchor.is_some() || self.places[p].opts.fixed == opts.fixed {
                     return Ok(p);
                 }
                 register = None;
@@ -820,12 +824,32 @@ impl<'a> Writer<'a> {
         r.map(|_| pid)
     }
 
+    /// Records an inline struct value written here (its identity and type), so pointers and `at`
+    /// fields whose value is the same object point at it instead of writing a copy (and a struct
+    /// that is its own target doesn't recurse).
+    pub fn anchor(&mut self, ident: (usize, &'static str)) -> Result<()> {
+        if self.base()?.ids.contains_key(&ident) {
+            return Ok(());
+        }
+        let m = self.mark();
+        let pid = self.places.len();
+        self.places.push(Place {
+            unit: self.cur,
+            opts: PlaceOpts::default(),
+            path: self.path.clone(),
+            external: false,
+            anchor: Some(m),
+        });
+        self.base()?.ids.insert(ident, pid);
+        Ok(())
+    }
+
     /// A placeable (with its own unit and scope) under `key` in the current scope and base.
     fn new_place(&mut self, key: Key, opts: PlaceOpts, external: bool) -> Result<PlaceId> {
         let scope = self.new_scope();
         let unit = self.new_unit(scope);
         let pid = self.places.len();
-        self.places.push(Place { unit, opts, path: self.path.clone(), external });
+        self.places.push(Place { unit, opts, path: self.path.clone(), external, anchor: None });
         let parent = self.scope_now();
         self.scopes[parent].children.push((key, Node::Place(pid)));
         self.base()?.places.push(pid);
@@ -1524,6 +1548,9 @@ impl<'r, 'a> Resolver<'r, 'a> {
     }
     /// Final position of a placeable's `this`.
     pub fn place_pos(&self, p: PlaceId) -> Result<u64> {
+        if let Some(m) = self.w.places[p].anchor {
+            return Ok(self.w.mark_pos(m));
+        }
         let u = &self.w.units[self.w.places[p].unit];
         u.start.ok_or_else(|| YaffleError::derive("pointer target was not placed"))
     }

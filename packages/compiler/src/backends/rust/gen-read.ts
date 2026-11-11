@@ -599,10 +599,18 @@ export class ReadGen {
     const name = strLit(f.name);
     const off = asInt(compile(this.ctx(env), f.placement!.offset));
     const saved = tmp("sp");
+    // a struct that is its own target (`N me at o`, read while N is being read): a stub with its
+    // identity, like a pointer cycle
+    const st = f.type.kind === "struct" ? f.type : undefined;
+    const stubbed = (e: string): string => {
+      if (!st || this.wantScan || !this.m.identStructs.has(st.struct)) return e;
+      const sn = this.m.struct(st.struct).name;
+      return `match ${rv}.stub_here(${strLit(sn)}) { Some(__i) => ${this.ty(this.m.shapeOfType(st, "", false))} { __id: __i, ..Default::default() }, None => ${e} }`;
+    };
     const read = (at: string, into: string) => [
       `let ${at} = ${rv}.pos;`,
       ...(ms ? [`o_${ms} = ${rv}.offset();`] : []),
-      `let ${into}: ${ty} = (|| -> yr::Result<${ty}> { Ok(${boxed(info.shape, this.readType(f.type, fenv))}) })().rf(${name}, ${at})?;`,
+      `let ${into}: ${ty} = (|| -> yr::Result<${ty}> { Ok(${boxed(info.shape, stubbed(this.readType(f.type, fenv)))}) })().map_err(|e| ${rv}.past_end(${at}, e)).rf(${name}, ${at})?;`,
       ...(ms ? [`s_${ms} = (${rv}.pos - ${at}) as i128;`] : []),
       `${rv}.pos = ${saved};`
     ];

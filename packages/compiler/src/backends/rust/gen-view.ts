@@ -554,8 +554,22 @@ export class ViewGen {
     const wrap = (e: string) => (info.shape.k === "box" ? `Box::new(${e})` : e);
     if (plan.k !== "pieces" && plan.k !== "read") this.viewFns.add(f);
     switch (plan.k) {
-      case "struct":
+      case "struct": {
+        const st = effectiveLayers(this.m, f.type).inner;
+        if (f.placement && st.kind === "struct" && this.m.identStructs.has(st.struct)) {
+          // an `at` target: one object per address and type (a struct may be its own target)
+          const tsm = this.m.struct(st.struct);
+          const stub = `Some((${strLit(tsm.name)}, |__i: yr::Ident| ${tsm.name} { __id: __i, ..Default::default() }))`;
+          return [
+            ...head,
+            `    let __t = self.__view_${k}()?;`,
+            `    let __rc = self.ctx.follow(__t.loc().region, __t.loc().start, ${strLit(typeHash(st))}, ${stub}, || __t.materialize())?;`,
+            `    Ok(${wrap("(*__rc).clone()")})`,
+            "}"
+          ];
+        }
         return [...head, `    Ok(${wrap(`self.__view_${k}()?.materialize()?`)})`, "}"];
+      }
       case "structs":
         return [
           ...head,

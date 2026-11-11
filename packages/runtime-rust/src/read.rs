@@ -209,6 +209,9 @@ impl<'a> Reader<'a> {
 
     #[inline]
     pub fn need(&self, n: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
         if self.pos > self.end || self.end - self.pos < n {
             return Err(YaffleError::eof(
                 self.pos,
@@ -221,10 +224,21 @@ impl<'a> Reader<'a> {
     /// Moves to `base + offset` (a placement), returning the old position.
     pub fn seek_rel(&mut self, offset: i128) -> Result<usize> {
         let abs = self.base as i128 + offset;
-        if abs < 0 || abs > self.end as i128 {
+        // past the end: an EOF once the target reads a byte there (an empty one may sit anywhere)
+        if abs < 0 || abs > usize::MAX as i128 {
             return Err(YaffleError::eof(self.pos, format!("offset {offset} is outside the region")));
         }
         Ok(std::mem::replace(&mut self.pos, abs as usize))
+    }
+
+    /// An error reading a placed target at `at`: past the end of the region, an EOF inside is the
+    /// target's own error.
+    pub fn past_end(&self, at: usize, e: YaffleError) -> YaffleError {
+        if at > self.end && e.code == ErrorCode::Eof {
+            YaffleError::eof(at, format!("target address 0x{at:x} is outside the data"))
+        } else {
+            e
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -260,6 +274,9 @@ impl<'a> Reader<'a> {
     #[inline]
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         self.need(n)?;
+        if n == 0 {
+            return Ok(&[]);
+        }
         let s = self.src.get(self.pos, self.pos + n)?;
         self.pos += n;
         Ok(s)
@@ -530,6 +547,11 @@ impl<'a> Reader<'a> {
     /// parse gets the same identity. Pair with [`Reader::end_ident`].
     pub fn begin_ident(&mut self, key: &'static str) -> Ident {
         self.shared.borrow_mut().begin_ident(self.region, self.pos, key)
+    }
+    /// The identity of the struct value with identity key `key` being read at the current
+    /// position (an `at` field that is its own struct: a stub, like a pointer cycle).
+    pub fn stub_here(&self, key: &'static str) -> Option<Ident> {
+        self.shared.borrow().idents.stub(&(self.region, self.pos, key))
     }
     /// Ends the read of the struct value that started at `at`.
     pub fn end_ident(&mut self, at: usize, key: &'static str) {
