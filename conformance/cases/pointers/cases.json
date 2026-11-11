@@ -534,6 +534,25 @@
       "root": "NullableCounted",
       "bytes": "02 02 aabb",
       "json": { "size": 2, "data": "aabb" }
+    },
+    {
+      "name": "an empty at array past the end",
+      "root": "EmptyAtPastEnd",
+      "roundtrip": false,
+      "bytes": "00 10",
+      "json": { "n": 0, "ofs": 16, "data": "" }
+    },
+    {
+      "name": "an empty at array is placed at the current position",
+      "root": "EmptyAtPastEnd",
+      "input": { "data": "" },
+      "bytes": "00 02"
+    },
+    {
+      "name": "a non-empty at array past the end",
+      "root": "EmptyAtPastEnd",
+      "bytes": "01 10",
+      "error": { "phase": "parse", "code": "EOF", "path": ["data"] }
     }
   ]
 }

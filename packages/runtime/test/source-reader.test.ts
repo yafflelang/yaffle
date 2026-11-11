@@ -118,7 +118,9 @@ describe("Reader", () => {
     expect(r.maxEnd).toBe(3);
     const cyc = (): unknown => r.target(1, "C", () => cyc());
     expect(code(cyc)).toBe("CHECK");
-    expect(code(() => r.target(10, "X", () => 0))).toBe("EOF");
+    // past the end: an empty target reads, one that reads a byte is EOF at the target
+    expect(code(() => r.target(10, "X", () => 0))).toBe("none");
+    expect(code(() => r.target(10, "Y", () => r.u8()))).toBe("EOF");
   });
 
   it("unions collect every variant's error", () => {

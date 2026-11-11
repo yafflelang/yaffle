@@ -10,7 +10,14 @@
  *   "materializes" the node: its values become a plain record that `$commit` re-encodes with the
  *   generated writer (see commit.ts).
  */
-import { cleanPath, fail, rethrowAt, rethrowWithPath, type PathSegment } from "./errors.ts";
+import {
+  YaffleError,
+  cleanPath,
+  fail,
+  rethrowAt,
+  rethrowWithPath,
+  type PathSegment
+} from "./errors.ts";
 import { Reader } from "./reader.ts";
 import {
   ArrayStore,
@@ -966,7 +973,7 @@ export function lazyBytes(r: Reader, n: number): Uint8Array {
   const c = current();
   const start = r.pos;
   if (!Number.isSafeInteger(n) || n < 0) r.fail("RANGE", `invalid length ${n}`);
-  if (r.rawEnd !== UNKNOWN_END && !r.covers(start + n))
+  if (n > 0 && r.rawEnd !== UNKNOWN_END && !r.covers(start + n))
     r.fail("EOF", `need ${n} bytes at 0x${start.toString(16)}`);
   r.pos += n;
   const { base, strict } = r;
@@ -1017,13 +1024,20 @@ export function lazyTarget<T>(
       lazy.target!.size = c.root.targetSizes.get(k);
       return hit;
     }
-    if (!Number.isSafeInteger(addr) || addr < 0 || !storeCovers(c.space.base, addr)) {
+    // past the end: an EOF error once the target reads a byte there (an empty one may sit anywhere)
+    if (!Number.isSafeInteger(addr) || addr < 0) {
       fail("EOF", `target address 0x${addr.toString(16)} is outside the data`, addr);
     }
     const r2 = c.space.reader(addr, base, end, strict);
-    const v = withScan({ root: c.root, space: c.space, node: undefined, path }, () =>
-      force(read(r2))
-    );
+    let v: unknown;
+    try {
+      v = withScan({ root: c.root, space: c.space, node: undefined, path }, () => force(read(r2)));
+    } catch (e) {
+      // only an empty target may sit past the end
+      if (e instanceof YaffleError && e.code === "EOF" && !storeCovers(c.space.base, addr))
+        fail("EOF", `target address 0x${addr.toString(16)} is outside the data`, addr);
+      throw e;
+    }
     if (typeof v === "object" && v !== null) {
       c.root.origins.set(v, { pos: addr, size: r2.pos - addr, space: c.space });
     }

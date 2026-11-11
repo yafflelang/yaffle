@@ -97,3 +97,6 @@ export struct SharedAtPointer { AtT *p : u8  AtDerived a }
 
 // A null pointer to an array with a derived length: the array counts as empty.
 export struct NullableCounted { u8 size  u8[size] *data : u8 @nullable }
+
+// An empty `at` array may point past the end of the data.
+export struct EmptyAtPastEnd { u8 n  u8 ofs  u8 data[n] at ofs }

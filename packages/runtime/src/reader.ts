@@ -152,6 +152,7 @@ export class Reader {
 
   /** Ensures `n` bytes are readable at `pos` (EOF past the region end). */
   need(n: number): void {
+    if (n === 0) return;
     const e = this.pos + n;
     if (e > this._end || n < 0) this.eof(n);
     if (e > this.bufEnd || this.pos < this.off0) this.refill(this.pos, n);
@@ -458,13 +459,27 @@ export class Reader {
 
   /** Moves to a target at `addr`; returns what `leaveTarget` restores. */
   private enterTarget(addr: number): [pos: number, index: number] {
-    if (!Number.isSafeInteger(addr) || addr < 0 || !storeCovers(this.store, addr)) {
+    // An address past the end is an EOF error once the target reads a byte there; an empty
+    // target (`u8 data[0] at 0x10`) may sit anywhere.
+    if (!Number.isSafeInteger(addr) || addr < 0) {
       this.fail("EOF", `target address 0x${addr.toString(16)} is outside the data`);
     }
     const saved: [number, number] = [this.pos, this.index];
     this.pos = addr;
     this.index = -1;
     return saved;
+  }
+
+  /**
+   * Rethrows an error of reading a target; at an address past the end of the data, an EOF inside
+   * is the target's own error (only an empty target may sit there).
+   */
+  private targetFailed(addr: number, saved: [number, number], e: unknown): never {
+    if (e instanceof YaffleError && e.code === "EOF" && !storeCovers(this.store, addr)) {
+      this.pos = saved[0];
+      this.fail("EOF", `target address 0x${addr.toString(16)} is outside the data`);
+    }
+    throw e;
   }
 
   private leaveTarget([pos, index]: [number, number]): void {
@@ -496,6 +511,8 @@ export class Reader {
       this.ident.set(k, v);
       this.targetRead(k);
       return v;
+    } catch (e) {
+      return this.targetFailed(addr, saved, e);
     } finally {
       this.inProgress.delete(k);
       this.leaveTarget(saved);
@@ -511,6 +528,8 @@ export class Reader {
       this.ident.set(k, v);
       this.targetRead(k);
       return v;
+    } catch (e) {
+      return this.targetFailed(addr, saved, e);
     } finally {
       this.inProgress.delete(k);
       this.leaveTarget(saved);
@@ -538,7 +557,7 @@ export class Reader {
       return v;
     } catch (e) {
       this.ident.delete(k);
-      throw e;
+      return this.targetFailed(addr, saved, e);
     } finally {
       this.into = undefined;
       this.leaveTarget(saved);
@@ -555,7 +574,7 @@ export class Reader {
       return v;
     } catch (e) {
       this.ident.delete(k);
-      throw e;
+      return this.targetFailed(addr, saved, e);
     } finally {
       this.into = undefined;
       this.leaveTarget(saved);

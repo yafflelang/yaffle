@@ -390,7 +390,8 @@ export class Region {
     layoutRegion(this);
     let size = 0;
     for (const b of this.blocks) {
-      if (b.pos < 0) continue;
+      // an empty target may sit past the end (it keeps a stored offset) without extending it
+      if (b.pos < 0 || (b.size === 0 && b !== this.root)) continue;
       size = Math.max(size, b.pos + b.size);
     }
     if (this.alignEnd > 1) size = Math.ceil(size / this.alignEnd) * this.alignEnd;

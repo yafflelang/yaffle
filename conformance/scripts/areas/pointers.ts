@@ -400,6 +400,22 @@ add(
   parse("pointer to a counted array", "NullableCounted", "02 02 aabb", { size: 2, data: "aabb" })
 );
 
+add(
+  // the offset of an empty target is derived as the current position on write (not byte-exact)
+  parseOnly("an empty at array past the end", "EmptyAtPastEnd", "00 10", {
+    n: 0,
+    ofs: 16,
+    data: ""
+  }),
+  ser(
+    "an empty at array is placed at the current position",
+    "EmptyAtPastEnd",
+    { data: "" },
+    "00 02"
+  ),
+  perr("a non-empty at array past the end", "EmptyAtPastEnd", "01 10", "EOF", ["data"])
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

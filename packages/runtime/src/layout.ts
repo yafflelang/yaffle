@@ -421,7 +421,8 @@ function stickyLayout(region: Region, policy: StickyPolicy): void {
   const toEnd: Placeable[] = [];
   let origCursor = origRoot;
   let origEnd = policy.origSize ?? origRoot;
-  for (const p of old) origEnd = Math.max(origEnd, p.orig! + (p.origSize ?? 0));
+  for (const p of old)
+    if (p.origSize !== 0) origEnd = Math.max(origEnd, p.orig! + (p.origSize ?? 0));
 
   for (const p of old) {
     const size = p.block.size;
