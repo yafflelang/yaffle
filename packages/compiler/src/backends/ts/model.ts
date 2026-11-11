@@ -31,6 +31,8 @@ export interface FieldRef {
   conditional: boolean;
   /** The conditional branches the field sits in, outermost first. */
   frames: Frame[];
+  /** The blocks the field sits in (conditional or not), outermost first: their layers apply. */
+  blocks: Extract<IrMember, { kind: "block" }>[];
 }
 
 /**
@@ -233,23 +235,36 @@ export class Model {
     const hit = this.fieldsMemo.get(s.id);
     if (hit) return hit;
     const out: FieldRef[] = [];
-    const walk = (ms: readonly IrMember[], cond: boolean, frames: Frame[]): void => {
+    type Block = Extract<IrMember, { kind: "block" }>;
+    const walk = (
+      ms: readonly IrMember[],
+      cond: boolean,
+      frames: Frame[],
+      blocks: Block[]
+    ): void => {
       for (const m of ms) {
-        if (m.kind === "field") out.push({ name: m.name, field: m, conditional: cond, frames });
+        if (m.kind === "field")
+          out.push({ name: m.name, field: m, conditional: cond, frames, blocks });
         else if (m.kind === "bits") {
           for (const b of m.fields)
-            if (b.name !== null) out.push({ name: b.name, bit: b, conditional: cond, frames });
+            if (b.name !== null)
+              out.push({ name: b.name, bit: b, conditional: cond, frames, blocks });
         } else if (m.kind === "block") {
-          if (m.condition === undefined) walk(m.members, cond, frames);
-          else walk(m.members, true, [...frames, { member: m, branch: 0 }]);
-          if (m.else) walk(m.else, true, [...frames, { member: m, branch: 1 }]);
+          const inner = [...blocks, m];
+          if (m.condition === undefined) walk(m.members, cond, frames, inner);
+          else walk(m.members, true, [...frames, { member: m, branch: 0 }], inner);
+          // the else branch is outside the block's layers
+          if (m.else) walk(m.else, true, [...frames, { member: m, branch: 1 }], blocks);
         } else {
-          m.cases.forEach((c, i) => walk(c.members, true, [...frames, { member: m, branch: i }]));
-          if (m.default) walk(m.default, true, [...frames, { member: m, branch: m.cases.length }]);
+          m.cases.forEach((c, i) =>
+            walk(c.members, true, [...frames, { member: m, branch: i }], blocks)
+          );
+          if (m.default)
+            walk(m.default, true, [...frames, { member: m, branch: m.cases.length }], blocks);
         }
       }
     };
-    walk(s.members, false, []);
+    walk(s.members, false, [], []);
     this.fieldsMemo.set(s.id, out);
     return out;
   }

@@ -198,6 +198,18 @@
       "root": "FromInCases",
       "input": { "k": 1, "a": 2055 },
       "bytes": "0708 01"
+    },
+    {
+      "name": "from inside an @endian block",
+      "root": "FromInEndianBlock",
+      "bytes": "0102",
+      "json": { "raw": "0102", "w": { "v": 258 } }
+    },
+    {
+      "name": "from inside an @endian block on write",
+      "root": "FromInEndianBlock",
+      "input": { "w": { "v": 772 } },
+      "bytes": "0304"
     }
   ]
 }

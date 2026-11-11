@@ -202,6 +202,14 @@ add(
   ser("from in switch cases on write, first case", "FromInCases", { k: 1, a: 0x0807 }, "0708 01")
 );
 
+add(
+  parse("from inside an @endian block", "FromInEndianBlock", "0102", {
+    raw: "0102",
+    w: { v: 0x102 }
+  }),
+  ser("from inside an @endian block on write", "FromInEndianBlock", { w: { v: 0x304 } }, "0304")
+);
+
 export default area(
   "streams",
   "`from` fields, joined pieces, split by input sizes or @split(fit), a miniature fragmented stream.",

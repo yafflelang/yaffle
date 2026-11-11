@@ -60,3 +60,12 @@ export struct FromInCases {
     default: u8 b[2] from raw
   }
 }
+
+// A `from` field inside an `@endian` block is written with the block's byte order.
+struct Word { u16 v }
+export struct FromInEndianBlock {
+  @endian(be) {
+    u8   raw[2]
+    Word w from raw
+  }
+}

@@ -1439,6 +1439,7 @@ export class WriteEmitter {
     const taken = new Map<IrField, string | undefined>(
       refs.map(f => [f.field!, this.branchCondition(f.frames, ctx)])
     );
+    const blocksOf = new Map(refs.map(f => [f.field!, f.blocks]));
     // Later `from` fields first: a stream's source may itself be a `from` field (or a slice
     // carrier) whose value is only known once its own readers are encoded.
     const done = new Set<string>();
@@ -1453,7 +1454,11 @@ export class WriteEmitter {
       const encode = (g: IrField): string => {
         const enc = c.fresh("$stream");
         const value = this.st.overrides.get(g.name) ?? prop("$v", g.name);
-        const body = this.inClosure(() => this.write(g.type, value, { ...ctx, fieldName: g.name }));
+        // the `@endian` of the blocks the field sits in
+        const gctx = this.blockEndian(blocksOf.get(g) ?? [], ctx);
+        const body = this.inClosure(() =>
+          this.write(g.type, value, { ...gctx, fieldName: g.name })
+        );
         c.line(`$f = ${str(g.name)};`);
         const cond = taken.get(g);
         const sub = `${ctx.async ? "await $w.subRegionAsync" : "$w.subRegion"}(undefined, ${ctx.async ? "async " : ""}() => ${body})`;
@@ -1496,6 +1501,23 @@ export class WriteEmitter {
       );
       this.streamTargets(root.root, assembled, s, ctx, policy);
     }
+  }
+
+  /** The context inside the `@endian` layers of `blocks` (outermost first). */
+  private blockEndian(blocks: readonly Extract<IrMember, { kind: "block" }>[], ctx: WCtx): WCtx {
+    let x = ctx;
+    for (const b of blocks) {
+      for (let i = b.layers.length - 1; i >= 0; i--) {
+        const l = b.layers[i]!;
+        if (l.kind !== "endian") continue;
+        const e = this.code.fresh("$e");
+        const le = this.code.fresh("$le");
+        this.code.line(`const ${e} = ${this.expr(l.value, x).code} as $rt.Endian;`);
+        this.code.line(`const ${le} = ${e} === "le";`);
+        x = { ...x, endian: e, le };
+      }
+    }
+    return x;
   }
 
   /**
