@@ -84,11 +84,24 @@ type Placeable struct {
 	Orig, OrigSize int
 	// The extent of the field that placed it first (its recorded layer sizes).
 	extent *Extent
+	// An inline struct value a pointer or `at` field refers to: it sits where it was written.
+	anchor *Mark
 }
 
 func (*Placeable) isLEntry() {}
 
-func (p *Placeable) placed() bool { return p.Block.Pos >= 0 }
+func (p *Placeable) placed() bool { return p.anchor != nil || p.Block.Pos >= 0 }
+
+// pos is the base-relative position (after layout), -1 before.
+func (p *Placeable) pos() int {
+	if p.anchor != nil {
+		if p.anchor.Block.Pos < 0 {
+			return -1
+		}
+		return p.anchor.Block.Pos + p.anchor.At
+	}
+	return p.Block.Pos
+}
 
 func newPlaceable(b *Block, name string, opts PlaceOpts) *Placeable {
 	p := &Placeable{Block: b, Name: name, Opts: opts, Orig: -1, OrigSize: -1}
@@ -287,7 +300,7 @@ func (e *Extent) Pos() int {
 		if e.emptyNull && e.placeable.Block.Size == 0 {
 			return 0
 		}
-		return e.placeable.Block.Pos
+		return e.placeable.pos()
 	}
 	if e.block.Pos < 0 {
 		Fail(DERIVE, "position used before layout")

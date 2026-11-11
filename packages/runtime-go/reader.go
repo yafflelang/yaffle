@@ -195,6 +195,9 @@ func (r *Reader) PopIndex(f Frame) { r.PS.Leave(f) }
 // ── bounds and windows ──────────────────────────────────────────────────────
 
 func (r *Reader) need(n int) {
+	if n == 0 {
+		return
+	}
 	if n < 0 || r.Pos+n > r.End {
 		r.eof(n)
 	}
@@ -210,6 +213,9 @@ func (r *Reader) eof(n int) {
 // peek returns the n bytes at Pos (EOF if the region ends first).
 func (r *Reader) peek(n int) []byte {
 	r.need(n)
+	if n == 0 {
+		return []byte{}
+	}
 	at := r.Pos - r.off
 	return r.buf[at : at+n : at+n]
 }
@@ -514,7 +520,8 @@ func (r *Reader) cachedTarget(k identKey) (any, bool) {
 	r.identMaps()
 	v, ok := r.ident[k]
 	if !ok {
-		if k.addr < 0 || k.addr > r.size {
+		// past the end: an EOF once the target reads a byte there (an empty one may sit anywhere)
+		if k.addr < 0 {
 			r.Fail(EOF, "target address 0x%x is outside the data", k.addr)
 		}
 		return nil, false
@@ -542,6 +549,18 @@ func (r *Reader) identMaps() {
 func follow[T any](r *Reader, k identKey, read func() T) T {
 	savePos, saveIndex := r.Pos, r.Index
 	defer func() { r.Pos, r.Index = savePos, saveIndex }()
+	if k.addr > r.size {
+		// only an empty target may sit past the end: an EOF inside is the target's own error
+		defer func() {
+			if e := recover(); e != nil {
+				if ye, ok := e.(*Error); ok && ye.Code == EOF {
+					r.Pos = savePos
+					r.Fail(EOF, "target address 0x%x is outside the data", k.addr)
+				}
+				panic(e)
+			}
+		}()
+	}
 	r.Pos, r.Index = k.addr, -1
 	v := read()
 	r.identEnd[k] = r.Pos

@@ -278,6 +278,31 @@ export function boundStructLayers(
   );
 }
 
+/**
+ * The blocks whose layers apply to `target` (outermost first): every enclosing block, except
+ * that an else branch is outside its block's layers. Undefined if `target` isn't in `members`.
+ */
+export function blocksAround(
+  members: readonly IrMember[],
+  target: IrField
+): Extract<IrMember, { kind: "block" }>[] | undefined {
+  for (const m of members) {
+    if (m === target) return [];
+    if (m.kind === "block") {
+      const inside = blocksAround(m.members, target);
+      if (inside) return [m, ...inside];
+      const inElse = m.else && blocksAround(m.else, target);
+      if (inElse) return inElse;
+    } else if (m.kind === "switch") {
+      for (const c of [...m.cases.map(c => c.members), m.default ?? []]) {
+        const r = blocksAround(c, target);
+        if (r) return r;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function visitMembers(members: IrMember[], v: Visitor): void {
   for (const m of members) {
     v.member?.(m);

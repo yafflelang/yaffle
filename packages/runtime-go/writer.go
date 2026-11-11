@@ -496,6 +496,25 @@ func (w *Writer) Target(identity any, key, name string, write func() LEntry, opt
 	return p
 }
 
+// Anchor records an inline struct value written here (identity non-nil), so pointers and `at`
+// fields whose value is the same object point at it instead of writing a copy (and a struct that
+// is its own target doesn't recurse).
+func (w *Writer) Anchor(identity any, key, name string) {
+	if identity == nil {
+		return
+	}
+	byKey := w.Region.identity[identity]
+	if byKey[key] != nil {
+		return
+	}
+	if byKey == nil {
+		byKey = map[string]*Placeable{}
+		w.Region.identity[identity] = byKey
+	}
+	m := w.Mark()
+	byKey[key] = &Placeable{Block: &Block{Pos: -1}, Name: name, Orig: -1, OrigSize: -1, anchor: &m}
+}
+
 // Place places an `at` field's value (no identity sharing).
 func (w *Writer) Place(name string, value any, write func() LEntry, opts PlaceOpts, owner any) *Placeable {
 	p := newPlaceable(w.Region.newBlock(), name, opts)
@@ -512,6 +531,18 @@ func (w *Writer) PlaceShared(name string, identity any, key string, write func()
 	}
 	byKey := w.Region.identity[identity]
 	if hit := byKey[key]; hit != nil {
+		if hit.anchor != nil {
+			// an inline value: it must sit at the fixed offset, if any
+			if opts.HasFixed {
+				fixed := opts.Fixed
+				w.DeferCheck(0, func() {
+					if hit.pos() != fixed {
+						Fail(OVERLAP, "%s is at 0x%x, not at 0x%x", hit.Name, hit.pos(), fixed)
+					}
+				})
+			}
+			return hit
+		}
 		if hit.Opts.HasFixed == opts.HasFixed && (!opts.HasFixed || hit.Opts.Fixed == opts.Fixed) {
 			return hit
 		}
@@ -552,16 +583,16 @@ func (w *Writer) Pointer(kind Prim, le bool, p *Placeable, relative bool, nullVa
 		return
 	}
 	w.addFixup(w.B.Size, kind.Size(), 0, func(out []byte, abs int) {
-		if p.Block.Pos < 0 {
+		if p.pos() < 0 {
 			Fail(DERIVE, "target %s was not placed", p.Name)
 		}
 		o := 0
 		if origin != nil {
 			o = origin()
 		}
-		v := p.Block.Pos
+		v := p.pos()
 		if relative {
-			v = p.Block.Pos - abs
+			v = p.pos() - abs
 		}
 		writeOffset(out, abs, kind, le, v-o, nullVal)
 	})
