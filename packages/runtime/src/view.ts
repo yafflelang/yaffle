@@ -210,6 +210,11 @@ export class Space {
     r.end = end;
     r.maxEnd = pos;
     if (this.decoded) r.copy = true;
+    // targets read eagerly (in union values): where they are, for commits
+    r.onTarget = (v, addr, size) => {
+      if (!this.root.origins.has(v as object))
+        this.root.origins.set(v as object, { pos: addr, size, space: this });
+    };
     return r;
   }
 }

@@ -1,7 +1,7 @@
 /** Lazy views: reads, in-place patches, structural edits, commit policies, patches. */
 import { beforeAll, describe, expect, it } from "vitest";
 import * as rt from "@yafflelang/runtime";
-import { build, dv, errorOf, toHex, type Mod } from "./harness.ts";
+import { build, buildSource, dv, errorOf, hex, toHex, type Mod } from "./harness.ts";
 import { archiveIr } from "./fixtures/archive.ts";
 
 let m: Mod;
@@ -192,5 +192,19 @@ describe("views: structural edits", () => {
     const p = m.Archive.parse(v.$commit());
     expect(p.entries[0]).toMatchObject({ handler: 3, kind: 4 });
     expect(p.entries[3]).toMatchObject({ handler: 1, align: 0x10, size: 2 });
+  });
+});
+
+describe("views: rewrites keep targets inside union values", () => {
+  it("an `at` target of a union variant stays where it was", async () => {
+    const m = await buildSource(
+      "unionTarget",
+      `struct A { u8 tag = 1  u8 ofs  u8 data[2] at ofs }
+       struct B { u8 tag = 2 }
+       union U { A  B }
+       export struct R { U item  u8 tail }`
+    );
+    const v = m.R.view(hex("0103eeaabb"));
+    expect(toHex(v.$commit({ rewrite: true }))).toBe("0103eeaabb");
   });
 });

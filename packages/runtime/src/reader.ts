@@ -487,8 +487,18 @@ export class Reader {
     this.index = index;
   }
 
+  /**
+   * Views: called with every target read eagerly (inside union values, which views read whole),
+   * so a commit keeps those targets where they were.
+   */
+  onTarget: ((value: unknown, addr: number, size: number) => void) | undefined;
+
   /** Records where the target under key `k` ended. */
   private targetRead(k: string): void {
+    const addr = Number(k.slice(0, k.indexOf(":")));
+    const v = this.ident.get(k);
+    if (this.onTarget && typeof v === "object" && v !== null)
+      this.onTarget(v, addr, this.pos - addr);
     this.identEnd.set(k, this.pos);
     this.lastTargetEnd = this.pos;
     this.reached();
