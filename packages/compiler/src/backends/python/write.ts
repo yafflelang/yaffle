@@ -53,6 +53,8 @@ import { pathSlots } from "./read.ts";
 export interface WCtx extends EmitCtx {
   /** Extent variable of the field being written (stage sizes are recorded into it). */
   extent?: string | undefined;
+  /** Inside a codec's decoded region (finished before the layers around the codec). */
+  inCodec?: boolean | undefined;
   /** Field name being written (placeable names). */
   fieldName: string;
   /** The value inside the current layers (codec reuse key). */
@@ -577,8 +579,27 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
    * from (derived from it) must give it back: `read` over their derived values equals the input,
    * else DERIVE.
    */
+  /** A virtual field derived from a size or position: its value is known after layout. */
+  private lateVirtual(s: IrStruct, f: IrField): boolean {
+    return (
+      !!f.derive &&
+      f.input === "absent" &&
+      this.fieldClass(s, this.model.field(s, f.name)!) !== "value"
+    );
+  }
+
   private emitVirtual(f: IrField, ctx: WCtx): void {
     const fctx: WCtx = { ...ctx, slot: `${ctx.s.id}.${f.name}`, fieldName: f.name };
+    if (this.lateVirtual(ctx.s, f)) {
+      // `virtual u8 next = nextHigh * 4` used `at next`: value and checks after layout
+      this.deferCheck(() => {
+        const val = this.virtualInput(f, fctx);
+        const back = stripParens(this.expr(f.virtual!.read, fctx).code);
+        const msg = `virtual field ${f.name}: its parts don't read back as the value`;
+        this.code.line(`if not _rt.equals(${back}, ${val}): _rt.fail("DERIVE", ${pyStr(msg)})`);
+      });
+      return;
+    }
     // Unconditional virtual inputs were validated up front (emitVirtualInputs).
     const val = this.st.virtuals.get(f.name) ?? this.virtualInput(f, fctx);
     const read = f.virtual!.read;
@@ -625,7 +646,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
    */
   private emitVirtualInputs(s: IrStruct, ctx: WCtx): void {
     for (const m of s.members) {
-      if (m.kind !== "field" || !m.virtual) continue;
+      if (m.kind !== "field" || !m.virtual || this.lateVirtual(s, m)) continue;
       this.code.line(`_p[0] = ${pyStr(m.name)}`);
       const fctx: WCtx = { ...ctx, slot: `${s.id}.${m.name}`, fieldName: m.name };
       this.st.virtuals.set(m.name, this.virtualInput(m, fctx));
@@ -911,6 +932,15 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
   private lengthCheck(e: IrExpr, ctx: WCtx, value: string): string | undefined {
     if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const n = this.len(e, this.deferredCtx(ctx));
+    // inside a codec region, the check may read sizes of the layers around it: run it last
+    if (ctx.inCodec) {
+      const chk = this.closure(false, () => {
+        this.code.line(`_rt.check_length(_rt.size_of(${stripParens(value)}), ${n})`);
+        return null;
+      });
+      this.code.line(`_w.defer_check_late(${chk})`);
+      return undefined;
+    }
     this.deferCheck(() =>
       this.code.line(`_rt.check_length(_rt.size_of(${stripParens(value)}), ${n})`)
     );
@@ -1199,7 +1229,9 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         const codec = this.model.codec(l.codec);
         const args = this.args(l.args, codec.params, ctx);
         const plain = c.fresh("plain");
-        const fn = this.closure(ctx.async, () => this.emitLayers(layers, idx - 1, ctx, inner));
+        const fn = this.closure(ctx.async, () =>
+          this.emitLayers(layers, idx - 1, { ...ctx, inCodec: true }, inner)
+        );
         const sub = ctx.async ? "await _w.sub_region_async" : "_w.sub_region";
         c.line(`${plain} = ${sub}(None, ${fn})`);
         recordStage(`len(${plain})`);

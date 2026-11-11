@@ -765,6 +765,12 @@ class Writer:
         """A check evaluated after layout (e.g. read-side placement offsets must match)."""
         self._fixup(0, 0, lambda out, a: check())
 
+    def defer_check_late(self, check: Callable[[], Any]) -> None:
+        """A check evaluated once the whole output is laid out (a check inside a codec's region
+        that reads sizes of the layers around the codec)."""
+        root = self.root_region
+        root.fixups.append(Fixup(root.root, 0, 2, self.depth, self.path(), lambda out, a: check()))
+
     # ── targets ─────────────────────────────────────────────────────────────
 
     def _placeable(
