@@ -221,6 +221,32 @@ add(
   ser("argument derived through a from field on write", "ArgFrom", { b: { d: "ccdd" } }, "02 ccdd")
 );
 
+add(
+  parse("argument used per branch", "ArgPerBranch", "02 02 aabb", {
+    kind: 2,
+    n: 2,
+    p: { data: "aabb" }
+  }),
+  ser(
+    "argument derived in the branch taken",
+    "ArgPerBranch",
+    { kind: 1, n: 9, p: { data: "aabb" } },
+    "01 02 aabb"
+  ),
+  ser(
+    "argument derived in another branch",
+    "ArgPerBranch",
+    { kind: 2, n: 9, p: { data: "aa" } },
+    "02 01 aa"
+  ),
+  ser(
+    "argument kept where no branch uses it",
+    "ArgPerBranch",
+    { kind: 3, n: 7, p: { other: "cccc" } },
+    "03 07 cccc"
+  )
+);
+
 export default area(
   "params",
   "Positional/named/struct parameters, root parameters, lexical nesting, $bound values and shadowing, $offset/$end/$index.",

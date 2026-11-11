@@ -112,3 +112,14 @@ struct AtArg(u8 o) { u8 d[2] at o }
 export struct ArgAt { u8 o  AtArg(o) b }
 struct FromArg(u8 n) { u8 d[n] }
 export struct ArgFrom { u8 n  u8 raw[2] @hidden  FromArg(n) b from raw }
+
+// An argument used in some branches of a switch: derived from the branch taken; in a branch that
+// doesn't use it, it stays as given.
+struct Branchy(u8 kind, u8 n) {
+  switch (kind) {
+    case 1:  u8 data[n]
+    case 2:  u8 data[] @size(n)
+    default: u8 other[2]
+  }
+}
+export struct ArgPerBranch { u8 kind  u8 n  Branchy(kind, n) p }

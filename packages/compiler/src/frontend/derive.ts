@@ -15,6 +15,10 @@ import { removalFix, type Related } from "./diagnostics.ts";
 import type { Elaborator } from "./elaborate.ts";
 import { intLit, literalInt } from "./expr.ts";
 import type {
+  IrBlock,
+  IrLiteral,
+  IrMember,
+  IrSwitch,
   IrBuiltinFn,
   IrExpr,
   IrField,
@@ -23,13 +27,13 @@ import type {
   IrType,
   IrValueType
 } from "../ir/index.ts";
-import { fieldRefs, mapExpr, walkExpr } from "../ir/walk.ts";
+import { containsIt, fieldRefs, mapExpr, walkExpr } from "../ir/walk.ts";
 import { evalIr, invertLinear, irEqual, linear } from "./invert.ts";
 import type { FieldResult, StructResult } from "./model.ts";
 import { printIrExpr } from "./printer.ts";
 import { widenLeft } from "./source.ts";
 import { exclusive, type FieldSym } from "./symbols.ts";
-import { BIGINT, STRING, coreType, isIntType, isIrField, valueTypeOf } from "./types.ts";
+import { BIGINT, BOOL, STRING, coreType, isIntType, isIrField, valueTypeOf } from "./types.ts";
 
 interface Source {
   kind: "len" | "size" | "at" | "arg";
@@ -101,15 +105,94 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
   // for callers passing a field as an argument
   for (const p of result.sym.params) {
     if (p.bound) continue;
-    for (const src of sources) {
-      // a use in a conditional branch measures a field that may be absent
-      if (src.field.frames.length) continue;
-      const lin = linearParam(src.expr);
-      if (!lin || lin.name !== p.name) continue;
-      result.paramDerivations.set(p.name, invertLinear({ a: lin.a, b: lin.b }, src.measure));
-      break;
+    const uses = sources.filter(src => linearParam(src.expr)?.name === p.name);
+    const plain = uses.find(src => !src.field.frames.length);
+    if (plain) {
+      const lin = linearParam(plain.expr)!;
+      result.paramDerivations.set(p.name, invertLinear({ a: lin.a, b: lin.b }, plain.measure));
+      continue;
+    }
+    // used only in branches: the measure of the branch taken
+    const d = branchDerivation(result, uses);
+    if (d) result.paramDerivations.set(p.name, d);
+  }
+}
+
+/**
+ * A parameter used only in the branches of one if/else or switch (`switch (type) { case A: u8
+ * data[n]  case B: u8 data[] @size(n) … }`): the measure of the branch taken, as a conditional
+ * over the branches. Where no branch with a use is taken, `it` (the argument stays as given).
+ */
+function branchDerivation(result: StructResult, uses: Source[]): IrExpr | undefined {
+  if (!uses.length) return undefined;
+  const framesOf = uses.map(u => {
+    const f = result.fields.get(u.field)?.ir;
+    return f && isIrField(f) ? irFrames(result.ir.members, f) : undefined;
+  });
+  const m = framesOf[0]?.[0]?.member;
+  if (!m || framesOf.some(fr => !fr || fr.length !== 1 || fr[0]!.member !== m)) return undefined;
+  const branches: { test: IrExpr | undefined }[] = [];
+  if (m.kind === "block") {
+    branches.push({ test: m.condition! });
+    if (m.else) branches.push({ test: undefined });
+  } else {
+    const disc = m.discriminant;
+    const eq = (v: IrLiteral): IrExpr => ({
+      kind: "binary",
+      op: "==",
+      left: disc,
+      right: { kind: "literal", value: v, type: disc.type },
+      type: BOOL
+    });
+    for (const c of m.cases) {
+      const tests = c.values.map(eq);
+      branches.push({
+        test: tests.reduce((a, b) => ({ kind: "binary", op: "||", left: a, right: b, type: BOOL }))
+      });
+    }
+    if (m.default) branches.push({ test: undefined });
+  }
+  const value = (b: number): IrExpr | undefined => {
+    const i = framesOf.findIndex(fr => fr![0]!.branch === b);
+    if (i < 0) return undefined;
+    const lin = linearParam(uses[i]!.expr)!;
+    return invertLinear({ a: lin.a, b: lin.b }, uses[i]!.measure);
+  };
+  // the last branch is the else (a switch without default: no match is an error on write)
+  const covered = branches.every((_, b) => value(b));
+  const exhaustive = m.kind === "switch" ? true : m.else !== undefined;
+  let acc: IrExpr =
+    covered && exhaustive ? value(branches.length - 1)! : { kind: "it", type: BIGINT };
+  for (let b = branches.length - (covered && exhaustive ? 2 : 1); b >= 0; b--) {
+    const v = value(b);
+    const t = branches[b]!.test;
+    if (!v || !t) continue;
+    acc = { kind: "cond", test: t, then: v, else: acc, type: BIGINT };
+  }
+  return acc;
+}
+
+/** The if/else blocks and switches `target` sits in (with the branch), outermost first. */
+function irFrames(
+  members: readonly IrMember[],
+  target: IrField
+): { member: IrBlock | IrSwitch; branch: number }[] | undefined {
+  for (const m of members) {
+    if (m === target) return [];
+    if (m.kind === "block") {
+      const inside = irFrames(m.members, target);
+      if (inside) return m.condition ? [{ member: m, branch: 0 }, ...inside] : inside;
+      const inElse = m.else && irFrames(m.else, target);
+      if (inElse) return [{ member: m, branch: 1 }, ...inElse];
+    } else if (m.kind === "switch") {
+      const all = [...m.cases.map(c => c.members), ...(m.default ? [m.default] : [])];
+      for (let i = 0; i < all.length; i++) {
+        const r = irFrames(all[i]!, target);
+        if (r) return [{ member: m, branch: i }, ...r];
+      }
     }
   }
+  return undefined;
 }
 
 function setDerived(x: FieldResult, derive: IrExpr, source: string): void {
@@ -134,6 +217,24 @@ function deriveFromSources(
       // an explicit formula, or already derived by an earlier source (shared count)
       if (!derivable(x) || x.ir.derive) continue;
       if (!isPrefix(src.field.frames, x.sym.frames)) continue;
+      if (containsIt(src.measure)) {
+        if (lin.a !== 1n || lin.b !== 0n) continue;
+        // derived only in some branches of the argument's struct: normalizes the input
+        const it: IrExpr = {
+          kind: "convert",
+          operand: { kind: "it", type: x.value },
+          type: BIGINT
+        };
+        const v = invertLinear(
+          lin,
+          mapExpr(src.measure, e => (e.kind === "it" ? it : e))
+        );
+        x.ir.derive = v;
+        x.ir.deriveKind = "formula";
+        x.deriveDisplay = printIrExpr(v);
+        x.deriveSource = src.describe;
+        continue;
+      }
       setDerived(x, invertLinear(lin, src.measure), src.describe);
       if (src.kind === "at") constrain(result, src, lin);
       // the length is recovered from the string, so the string must keep every unit (NULs too)
@@ -461,15 +562,36 @@ function argumentSources(
     const d = callee.paramDerivations.get(p.name);
     if (!arg || !d) return;
     let ok = true;
+    // the plain size of a byte array is its length (a value: measurable through a member)
+    const types = new Map(
+      [...callee.fields.values()]
+        .filter(r => isIrField(r.ir))
+        .map(r => [r.sym.name, (r.ir as IrField).type])
+    );
+    const dv = mapExpr(d, e => {
+      if (e.kind !== "call" || e.callee.kind !== "builtin" || e.callee.name !== "encodedSize")
+        return e;
+      const [a, k] = e.args;
+      const t = a?.kind === "field" ? types.get(a.name) : undefined;
+      const inner = t?.kind === "layered" ? t.inner : t;
+      return a && inner?.kind === "bytes" && literalInt(k!) === 0n ? call("len", [a]) : e;
+    });
     // positions and sizes of the callee's fields can't be measured through a member
     // (`struct B(u8 o) { u8 d[2] at o }`: `o` stays an input of the caller)
-    walkExpr(d, e => {
+    walkExpr(dv, e => {
       if (e.kind === "call" && e.callee.kind === "builtin" && EXTENT_MEASURES.has(e.callee.name))
         ok = false;
     });
-    const measure = mapExpr(d, e => {
+    const measure = mapExpr(dv, e => {
       if (e.kind === "field") return { kind: "member", object: fe, name: e.name, type: e.type };
-      if (e.kind === "param" || e.kind === "builtinValue") ok = false;
+      // a parameter (a switch on `type`): this use site's argument for it
+      if (e.kind === "param") {
+        const i = callee.ir.params.findIndex(q => q.name === e.name);
+        const a = i >= 0 ? st.args[i] : undefined;
+        if (a) return a;
+        ok = false;
+      }
+      if (e.kind === "builtinValue") ok = false;
       return e;
     });
     if (!ok) return;

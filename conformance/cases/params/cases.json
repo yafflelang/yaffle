@@ -356,6 +356,30 @@
       "root": "ArgFrom",
       "input": { "b": { "d": "ccdd" } },
       "bytes": "02 ccdd"
+    },
+    {
+      "name": "argument used per branch",
+      "root": "ArgPerBranch",
+      "bytes": "02 02 aabb",
+      "json": { "kind": 2, "n": 2, "p": { "data": "aabb" } }
+    },
+    {
+      "name": "argument derived in the branch taken",
+      "root": "ArgPerBranch",
+      "input": { "kind": 1, "n": 9, "p": { "data": "aabb" } },
+      "bytes": "01 02 aabb"
+    },
+    {
+      "name": "argument derived in another branch",
+      "root": "ArgPerBranch",
+      "input": { "kind": 2, "n": 9, "p": { "data": "aa" } },
+      "bytes": "02 01 aa"
+    },
+    {
+      "name": "argument kept where no branch uses it",
+      "root": "ArgPerBranch",
+      "input": { "kind": 3, "n": 7, "p": { "other": "cccc" } },
+      "bytes": "03 07 cccc"
     }
   ]
 }
