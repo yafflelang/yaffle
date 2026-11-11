@@ -613,6 +613,23 @@ describe("diagnostics: quick fixes and details", () => {
   it("value-out-of-range for enum comparisons and arguments", () => {
     expectDiag("struct B(u8 n) { u8 d[n] }\nstruct S { B(⟦999⟧) b }", "value-out-of-range");
   });
+  it("layout-cycle for a size computed from a later position", () => {
+    const d = expectDiag(
+      "struct I { u8 x }\nstruct S { u8 aOfs = offsetof(a)  u8 bOfs = offsetof(b)  I ⟦a⟧ @size(bOfs - aOfs)  u8 b[] }",
+      "layout-cycle"
+    );
+    expect(d.message).toMatch(/position of 'b'/);
+    // an input offset is only checked
+    expectNoDiag(
+      "struct I { u8 x }\nstruct S { u8 bOfs  I a @size(bOfs - 1)  u8 b[] }",
+      "layout-cycle"
+    );
+    // an earlier position is known
+    expectNoDiag(
+      "struct I { u8 x }\nstruct S { u8 n = offsetof(a)  I a @size(n + 1) }",
+      "layout-cycle"
+    );
+  });
   it("type errors don't cascade", () => {
     const r = check("struct S { u32 a  u8 d[a + nope]  u8 e[d.length] }");
     expect(r.diagnostics.map(d => d.code)).toEqual(["unknown-name"]);

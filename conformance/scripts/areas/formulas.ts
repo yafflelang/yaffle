@@ -148,6 +148,56 @@ add(
   parse("conditional formula parse", "Cond", "14 02", { v: 20, kind: 2 })
 );
 
+add(
+  parse("normalizing formula measuring a later size", "NormSize", "02 0102", { n: 2, d: "0102" }),
+  parse("normalizing formula keeping the input", "NormSize", "ff 0102", { n: 255, d: "0102" }),
+  ser("normalizing formula on write", "NormSize", { n: 5, d: "0102" }, "02 0102"),
+  parse("normalizing formula measuring this", "NormThis", "04 aabbcc", { size: 4, data: "aabbcc" }),
+  parse("normalizing formula measuring this, kept", "NormThis", "00 aabbcc", {
+    size: 0,
+    data: "aabbcc"
+  }),
+  ser(
+    "normalizing formula measuring this on write",
+    "NormThis",
+    { size: 9, data: "aabbcc" },
+    "04 aabbcc"
+  ),
+  parse(
+    "normalizing formula over content",
+    "NormCrc",
+    w()
+      .raw("0102")
+      .u32(crc32([1, 2]))
+      .raw("0708"),
+    {
+      h: { a: 1, b: 2 },
+      crc: crc32([1, 2]),
+      d: "0708"
+    }
+  ),
+  ser(
+    "normalizing formula over content on write",
+    "NormCrc",
+    { h: { a: 1, b: 2 }, crc: 0, d: "0708" },
+    w()
+      .raw("0102")
+      .u32(crc32([1, 2]))
+      .raw("0708")
+  ),
+  ser(
+    "normalizing formula over content keeps the input",
+    "NormCrc",
+    { h: { a: 0, b: 2 }, crc: 5, d: "0708" },
+    w().raw("0002").u32(5).raw("0708")
+  ),
+  parse("size of a placed field inside its size layer", "SizeOfPlaced", "02 03 aabbcc", {
+    ofs: 2,
+    size: 3,
+    data: "aabbcc"
+  })
+);
+
 export default area(
   "formulas",
   "Computed fields: sizeof, offsetof, crc32, adler32, encode, min/max, extern fn, later fields, chosen formulas for non-derivable fields.",

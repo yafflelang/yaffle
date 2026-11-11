@@ -669,6 +669,15 @@ export class Writer {
     return new Extent(this.b, this.b.size);
   }
 
+  /**
+   * Starts a pending extent where the placed content is written now (the placeable's block),
+   * so a size layer inside that measures the field sees the bytes written so far.
+   */
+  anchorExtent(e: Extent): void {
+    e.block = this.b;
+    e.start = this.b.size;
+  }
+
   /** Binds a pending extent to the placeable that holds the field. */
   bindExtent(e: Extent, p: Placeable, emptyIsNull = false): void {
     // A shared target (written once) keeps the layer sizes recorded when it was written.

@@ -210,6 +210,49 @@ function reportLayoutCycles(
     });
     return dep;
   };
+  // A size or length computed from the position of the field itself or a later one: writing
+  // it moves that position (`Inner a @size(bOfs - aOfs)` with `bOfs = offsetof(b)`).
+  const laterOffset = (
+    e: IrExpr,
+    from: FieldResult,
+    seen: Set<FieldResult>
+  ): string | undefined => {
+    let hit: string | undefined;
+    walkExpr(e, x => {
+      if (hit) return;
+      if (x.kind === "call" && x.callee.kind === "builtin" && x.callee.name === "offsetof") {
+        const a = x.args[0];
+        const target = a?.kind === "field" ? visibleFrom(byName.get(a.name), from.sym) : [];
+        if (
+          target.some(
+            t => t.sym.order > from.sym.order || (isIrField(t.ir) && t.ir.placement !== undefined)
+          )
+        )
+          hit = a!.kind === "field" ? a.name : undefined;
+      }
+      if (x.kind === "field")
+        for (const o of byName.get(x.name) ?? []) {
+          if (seen.has(o) || !o.ir.derive || o.ir.input === "required") continue;
+          seen.add(o);
+          hit ??= laterOffset(o.ir.derive, from, seen);
+        }
+    });
+    return hit;
+  };
+  for (const f of fields) {
+    if (!isIrField(f.ir) || f.ir.placement || f.ir.from) continue;
+    for (const e of sizeExprs(f.ir.type)) {
+      const later = laterOffset(e, f, new Set());
+      if (!later) continue;
+      el.report(
+        ctx,
+        f.sym.nameSpan,
+        "layout-cycle",
+        `The size of '${f.sym.name}' is computed from the position of '${later}', which its own size moves. Make one of them an input.`
+      );
+      break;
+    }
+  }
   for (const f of fields) {
     if (!f.ir.derive || !isIrField(f.ir)) continue;
     if (el.staticSize(f.type) !== undefined) continue;
@@ -222,6 +265,22 @@ function reportLayoutCycles(
       );
     }
   }
+}
+
+/**
+ * The layer arguments that decide how many bytes a value of `t` takes inline. (Array lengths
+ * only check the value given, after layout.)
+ */
+function sizeExprs(t: IrType): IrExpr[] {
+  const out: IrExpr[] = [];
+  if (t.kind === "layered") {
+    for (const l of t.layers) {
+      if (l.kind === "size" || l.kind === "padUntil") out.push(l.size);
+      else if (l.kind === "padBefore" || l.kind === "padAfter") out.push(l.count);
+    }
+    out.push(...sizeExprs(t.inner));
+  } else if (t.kind === "transform") out.push(...sizeExprs(t.inner));
+  return out;
 }
 
 function derivable(x: FieldResult): boolean {

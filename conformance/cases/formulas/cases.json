@@ -229,6 +229,66 @@
       "root": "Cond",
       "bytes": "14 02",
       "json": { "v": 20, "kind": 2 }
+    },
+    {
+      "name": "normalizing formula measuring a later size",
+      "root": "NormSize",
+      "bytes": "02 0102",
+      "json": { "n": 2, "d": "0102" }
+    },
+    {
+      "name": "normalizing formula keeping the input",
+      "root": "NormSize",
+      "bytes": "ff 0102",
+      "json": { "n": 255, "d": "0102" }
+    },
+    {
+      "name": "normalizing formula on write",
+      "root": "NormSize",
+      "input": { "n": 5, "d": "0102" },
+      "bytes": "02 0102"
+    },
+    {
+      "name": "normalizing formula measuring this",
+      "root": "NormThis",
+      "bytes": "04 aabbcc",
+      "json": { "size": 4, "data": "aabbcc" }
+    },
+    {
+      "name": "normalizing formula measuring this, kept",
+      "root": "NormThis",
+      "bytes": "00 aabbcc",
+      "json": { "size": 0, "data": "aabbcc" }
+    },
+    {
+      "name": "normalizing formula measuring this on write",
+      "root": "NormThis",
+      "input": { "size": 9, "data": "aabbcc" },
+      "bytes": "04 aabbcc"
+    },
+    {
+      "name": "normalizing formula over content",
+      "root": "NormCrc",
+      "bytes": "01029242ccb60708",
+      "json": { "h": { "a": 1, "b": 2 }, "crc": 3066839698, "d": "0708" }
+    },
+    {
+      "name": "normalizing formula over content on write",
+      "root": "NormCrc",
+      "input": { "h": { "a": 1, "b": 2 }, "crc": 0, "d": "0708" },
+      "bytes": "01029242ccb60708"
+    },
+    {
+      "name": "normalizing formula over content keeps the input",
+      "root": "NormCrc",
+      "input": { "h": { "a": 0, "b": 2 }, "crc": 5, "d": "0708" },
+      "bytes": "0002050000000708"
+    },
+    {
+      "name": "size of a placed field inside its size layer",
+      "root": "SizeOfPlaced",
+      "bytes": "02 03 aabbcc",
+      "json": { "ofs": 2, "size": 3, "data": "aabbcc" }
     }
   ]
 }

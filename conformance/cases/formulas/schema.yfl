@@ -91,3 +91,13 @@ export struct Cond {
   u8 v
   u8 kind = v > 10 ? 2 : 1
 }
+
+// Normalizing formulas (`= … it …`) that measure sizes, positions or content are computed once
+// what they measure is written, like computed fields.
+export struct NormSize { u8 n = it == 0xff ? it : sizeof(d)  u8 d[2] }
+export struct NormThis { u8 size = it == 0 ? 0 : sizeof(this)  u8 data[3] }
+struct Hdr { u8 a  u8 b }
+export struct NormCrc { Hdr h  u32 crc = h.a == 1 ? crc32(encode(h)) : it  u8 d[2] }
+
+// The size of a placed field measured inside its own size layer: the content size.
+export struct SizeOfPlaced { u8 ofs = it  u8 size = sizeof(data)  u8 data[] at ofs @size(size) }

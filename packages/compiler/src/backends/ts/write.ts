@@ -645,6 +645,9 @@ export class WriteEmitter {
     else if (f.input === "required" && !f.hidden) {
       // `u8 flags = it | 0x80`: the input is normalized by the formula on write.
       value = f.derive && usesIt(f.derive) ? this.x.to(this.fieldRef(f.name, vt, fctx), vt) : own;
+      // A normalizing formula that measures sizes, positions or content is computed after layout.
+      if (f.derive && usesIt(f.derive))
+        deferredClass = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
       // One-way transforms take the raw value: a parse result or a view holds the transformed
       // one and remembers the raw value it was read from.
       if (isOneWay(f.type) && value === own) {
@@ -721,7 +724,9 @@ export class WriteEmitter {
       }
       // The extent exists before the content is written: its layers record stage sizes into it.
       if (ext) c.line(`${ext} = $w.pendingExtent();`);
-      const body = this.inClosure(() => this.write(f.type, v, { ...ctx, extent: ext }));
+      const inner = this.inClosure(() => this.write(f.type, v, { ...ctx, extent: ext }));
+      // the extent starts in the placeable's block (its own size layers measure it while written)
+      const body = ext ? `{ $w.anchorExtent(${ext}); return (() => ${inner})(); }` : inner;
       // The same object placed twice (shared identity on read) is one target.
       const key = str(this.model.typeKey(f.type));
       const optText = `, ${opts.length ? `{ ${opts.join(", ")} }` : "undefined"}, $in, ${key}`;
