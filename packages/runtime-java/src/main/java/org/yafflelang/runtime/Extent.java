@@ -12,7 +12,7 @@ public final class Extent {
   int start = -1;
   int end = -1;
   /** Byte length after each layer stage ({@code encodedSize(field, k)}); -1 = unknown. */
-  private int[] stages = new int[0];
+  int[] stages = new int[0];
   /** Set for placed fields: the placeable that holds the field. */
   Placeable placeable;
   /** An empty placed array whose offset is written as 0 ({@code @nullable(empty)}). */

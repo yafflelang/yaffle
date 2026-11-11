@@ -25,6 +25,7 @@ import {
   usesIndex,
   valueTypeOf
 } from "./analysis.ts";
+import { boundStructLayers } from "../../ir/walk.ts";
 import { Code, ident, str } from "./code.ts";
 import { Emitter, inBranch, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
@@ -831,7 +832,7 @@ export class ReadEmitter extends Emitter<RCtx> {
         const le = t.unit === 1 ? "true" : this.leOf(t.endian, ctx);
         const enc = `Rt.TextEncoding.${encName(t.encoding)}`;
         if (t.length.kind === "count")
-          return `${r}.Str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le})`;
+          return `${r}.Str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le}${t.exact ? ", true" : ""})`;
         if (t.length.kind === "until") return `${r}.StrUntil(${t.unit}, ${enc}, ${le})`;
         if (t.length.kind === "rest") return `${r}.StrRest(${t.unit}, ${enc}, ${le})`;
         throw new Error(`not implemented: ${t.length.kind} strings`);
@@ -936,8 +937,13 @@ export class ReadEmitter extends Emitter<RCtx> {
       const callExpr = `${this.mod.structFn(id, async ? "ReadAsync" : "Read")}(${[inner.r, ...argCode].join(", ")})`;
       return async ? `(await ${callExpr})` : callExpr;
     };
-    // A base's `@alignEnd` is applied inside its reader (relative to its own start).
-    const layers = s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers;
+    // A base's `@alignEnd` is applied inside its reader (relative to its own start); struct layers
+    // apply here, reading this use site's arguments.
+    const layers = boundStructLayers(
+      s,
+      args,
+      s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers
+    );
     if (!layers.length) return call(ctx);
     return this.emitLayers(layers, layers.length - 1, ctx, call, `${ctx.slot}#${s.name}`);
   }

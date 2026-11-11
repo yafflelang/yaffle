@@ -28,6 +28,7 @@ import {
   unlayer,
   usesIndex
 } from "./analysis.ts";
+import { boundStructLayers } from "../../ir/walk.ts";
 import { Code, ident, longLit, str, stripParens, wrap } from "./code.ts";
 import { Emitter, type EmitCtx } from "./emitter.ts";
 import type { ExprCtx } from "./expr.ts";
@@ -676,7 +677,8 @@ export class ReadEmitter extends Emitter<RCtx> {
         const le = t.unit === 1 ? "true" : this.leOf(t.endian, ctx);
         const enc = `${this.use("Encoding")}.${t.encoding.toUpperCase()}`;
         if (t.length.kind === "count") {
-          return `${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le})`;
+          const exact = t.exact ? ", true" : "";
+          return `${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le}${exact})`;
         }
         if (t.length.kind === "until") return `${r}.strUntil(${t.unit}, ${enc}, ${le})`;
         return `${r}.strRest(${t.unit}, ${enc}, ${le})`;
@@ -801,7 +803,8 @@ export class ReadEmitter extends Emitter<RCtx> {
       }
       return `${name}.read(${[inner.r, ...argCode].join(", ")})`;
     };
-    const layers = this.outerLayers(s);
+    // struct layers apply here, reading this use site's arguments
+    const layers = boundStructLayers(s, args, this.outerLayers(s));
     if (!layers.length) return call(ctx);
     return this.emitLayers(layers, layers.length - 1, ctx, call, `${ctx.slot}#${s.name}`)!;
   }

@@ -132,11 +132,19 @@ public enum Encoding {
 
   /** Encodes text without any terminator or padding. */
   public byte[] encode(String s, boolean le) {
+    return encode(s, le, false);
+  }
+
+  /**
+   * Encodes text without any terminator or padding; a NUL is an INPUT error unless {@code
+   * allowNul} (counted strings whose length is derived from them).
+   */
+  public byte[] encode(String s, boolean le, boolean allowNul) {
     if (s == null) throw input("expected a string, got null");
     switch (this) {
       case UTF8:
         {
-          if (s.indexOf('\0') >= 0) throw input("string contains NUL");
+          if (!allowNul && s.indexOf('\0') >= 0) throw input("string contains NUL");
           if (!isWellFormed(s)) throw input("string is not well-formed UTF-16 (lone surrogate)");
           return s.getBytes(StandardCharsets.UTF_8);
         }
@@ -147,7 +155,7 @@ public enum Encoding {
           byte[] out = new byte[s.length()];
           for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (c == 0) throw input("string contains NUL");
+            if (c == 0 && !allowNul) throw input("string contains NUL");
             if (c >= lim) {
               throw input(
                   String.format("character U+%04x is not %s", (int) c, name().toLowerCase()));
@@ -162,7 +170,7 @@ public enum Encoding {
           byte[] out = new byte[s.length() * 2];
           for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (c == 0) throw input("string contains NUL");
+            if (c == 0 && !allowNul) throw input("string contains NUL");
             Bytes.put16(out, i * 2, c, le);
           }
           return out;
@@ -173,7 +181,7 @@ public enum Encoding {
           int[] cps = s.codePoints().toArray();
           byte[] out = new byte[cps.length * 4];
           for (int i = 0; i < cps.length; i++) {
-            if (cps[i] == 0) throw input("string contains NUL");
+            if (cps[i] == 0 && !allowNul) throw input("string contains NUL");
             Bytes.put32(out, i * 4, cps[i], le);
           }
           return out;

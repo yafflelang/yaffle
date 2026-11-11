@@ -133,14 +133,17 @@ public static class Strings
         if (LoneSurrogate(s) >= 0) throw new YaffleException(ErrorCode.INPUT, "string is not well-formed UTF-16 (lone surrogate)");
     }
 
-    /// <summary>Encodes text without any terminator or padding.</summary>
-    public static byte[] Encode(string? s, TextEncoding enc, bool le)
+    /// <summary>
+    /// Encodes text without any terminator or padding; a NUL is an INPUT error unless
+    /// <paramref name="allowNul"/> (counted strings whose length is derived from them).
+    /// </summary>
+    public static byte[] Encode(string? s, TextEncoding enc, bool le, bool allowNul = false)
     {
         if (s is null) throw new YaffleException(ErrorCode.INPUT, "expected a string, got null");
         switch (enc)
         {
             case TextEncoding.Utf8:
-                if (s.Contains('\0')) throw ContainsNul();
+                if (!allowNul && s.Contains('\0')) throw ContainsNul();
                 CheckWellFormed(s);
                 return Encoding.UTF8.GetBytes(s);
             case TextEncoding.Ascii:
@@ -151,7 +154,7 @@ public static class Strings
                 for (int i = 0; i < s.Length; i++)
                 {
                     int c = s[i];
-                    if (c == 0) throw ContainsNul();
+                    if (c == 0 && !allowNul) throw ContainsNul();
                     if (c >= lim)
                         throw new YaffleException(ErrorCode.INPUT, $"character U+{c:x4} is not {(enc == TextEncoding.Ascii ? "ascii" : "latin1")}");
                     out_[i] = (byte)c;
@@ -165,7 +168,7 @@ public static class Strings
                 for (int i = 0; i < s.Length; i++)
                 {
                     char c = s[i];
-                    if (c == 0) throw ContainsNul();
+                    if (c == 0 && !allowNul) throw ContainsNul();
                     if (le) BinaryPrimitives.WriteUInt16LittleEndian(out_.AsSpan(i * 2), c);
                     else BinaryPrimitives.WriteUInt16BigEndian(out_.AsSpan(i * 2), c);
                 }
@@ -179,7 +182,7 @@ public static class Strings
                 {
                     int cp = char.ConvertToUtf32(s, i);
                     if (char.IsHighSurrogate(s[i])) i++;
-                    if (cp == 0) throw ContainsNul();
+                    if (cp == 0 && !allowNul) throw ContainsNul();
                     cps.Add(cp);
                 }
                 var out_ = new byte[cps.Count * 4];

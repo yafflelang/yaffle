@@ -112,7 +112,8 @@ const JDK_TYPES: Record<string, string> = {
   Objects: "java.util.Objects",
   BigInteger: "java.math.BigInteger",
   CompletableFuture: "java.util.concurrent.CompletableFuture",
-  Pattern: "java.util.regex.Pattern"
+  Pattern: "java.util.regex.Pattern",
+  LongSupplier: "java.util.function.LongSupplier"
 };
 
 export const RUNTIME_PACKAGE = "org.yafflelang.runtime";

@@ -730,7 +730,13 @@ export class ExprCompiler {
           const enc = ft?.kind === "string" ? encName(ft.encoding) : "Utf8";
           return length(`Rt.Strings.CodeUnits(${a.code}, Rt.TextEncoding.${enc})`);
         }
-        return length(`((long)${paren(a.code)}.${a.kind === "bytes" ? "Length" : "Count"})`);
+        // a null pointer's array counts as empty
+        if (a0.type.kind === "nullable") {
+          const m = a0.type.inner.kind === "bytes" ? "Length" : "Count";
+          return length(`((long)(${paren(a.code)}?.${m} ?? 0))`);
+        }
+        const n = a.kind === "bytes" ? "Length" : "Count";
+        return length(`((long)${paren(a.code)}.${n})`);
       }
       case "map":
       case "filter":
@@ -771,7 +777,9 @@ export class ExprCompiler {
   /** `min`/`max` of an array, or of several numbers (exact in the narrowest type holding them). */
   private minMax(min: boolean, e: Extract<IrExpr, { kind: "call" }>, ctx: ExprCtx): CExpr {
     const fn = min ? "Min" : "Max";
-    if (e.args.length === 1 && e.args[0]!.type.kind === "array")
+    // one array argument (a byte array too): the aggregate form
+    const k = e.args[0]?.type.kind;
+    if (e.args.length === 1 && (k === "array" || k === "bytes"))
       return this.typed(`Rt.Values.${fn}Of(${this.compile(e.args[0]!, ctx).code})`, e.type);
     const xs = e.args.map(a => this.compile(a, ctx));
     if (xs.some(x => x.kind === "float")) {

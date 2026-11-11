@@ -357,9 +357,17 @@ public final class Reader {
 
   /** Fixed length: {@code nUnits} code units, the value stops at the first NUL unit. */
   public String str(int nUnits, int unit, Encoding enc, boolean le) {
+    return str(nUnits, unit, enc, le, false);
+  }
+
+  /**
+   * {@code nUnits} code units; the value stops at the first NUL unit unless {@code exact} (a
+   * counted string whose length is derived from it keeps every unit).
+   */
+  public String str(int nUnits, int unit, Encoding enc, boolean le, boolean exact) {
     int n = nUnits * unit;
     need(n);
-    int nul = Encoding.findNul(buf, pos, nUnits, unit);
+    int nul = exact ? -1 : Encoding.findNul(buf, pos, nUnits, unit);
     String s = enc.decode(buf, pos, nul < 0 ? nUnits : nul, le, at(pos));
     pos += n;
     return s;

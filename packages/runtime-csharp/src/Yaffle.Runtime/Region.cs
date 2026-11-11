@@ -102,6 +102,8 @@ public sealed class Placeable : LEntry
     public long? Orig;
     public long? OrigSize;
     public readonly string Name;
+    /// <summary>The extent of the field that placed it first (its recorded layer sizes).</summary>
+    public Extent? Extent;
 
     public Placeable(Block block, string name, PlaceOptions? opts = null)
     {
@@ -263,7 +265,7 @@ public class Extent
     public int Start;
     public int End = -1;
     /// <summary>Byte length after each layer stage (<c>encodedSize(field, k)</c>); -1 = not recorded.</summary>
-    public readonly List<long> Stages = new();
+    public List<long> Stages = new();
     /// <summary>Set for placed fields: the placeable that holds the field.</summary>
     public Placeable? Placeable;
     /// <summary>An empty placed array whose offset is written as 0 (<c>@nullable(empty)</c>).</summary>

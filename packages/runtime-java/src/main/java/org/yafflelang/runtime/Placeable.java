@@ -14,6 +14,8 @@ public final class Placeable implements LEntry {
   int origSize = -1;
   /** The field it belongs to (errors). */
   final String name;
+  /** The extent of the field that placed it first (its recorded layer sizes). */
+  Extent extent;
 
   Placeable(Block block, String name, PlaceOptions opts) {
     this.block = block;

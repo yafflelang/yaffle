@@ -49,6 +49,8 @@ public sealed class Writer
     /// <summary>Byte arrays that are slices of this source are recorded as copied from the original (for patches).</summary>
     public Func<ReadOnlyMemory<byte>, Provenance?>? ProvenanceOf;
     private long originBase;
+    /// <summary>The innermost open <c>@size</c> window of the current region.</summary>
+    private OpenWindow? window;
 
     private Provenance? ProvOf(ReadOnlyMemory<byte> v)
     {
@@ -155,9 +157,22 @@ public sealed class Writer
     /// <summary>An extent for a placed field, created before its content is written (stages go into it).</summary>
     public Extent PendingExtent() => new(B, B.Size);
 
+    /// <summary>
+    /// Starts a pending extent where the placed content is written now (the placeable's block), so
+    /// a size layer inside that measures the field sees the bytes written so far.
+    /// </summary>
+    public void AnchorExtent(Extent e)
+    {
+        e.Block = B;
+        e.Start = B.Size;
+    }
+
     /// <summary>Binds a pending extent to the placeable that holds the field.</summary>
     public void BindExtent(Extent e, Placeable p, bool emptyIsNull = false)
     {
+        // A shared target (written once) keeps the layer sizes recorded when it was written.
+        if (p.Extent is not null && p.Extent != e && e.Stages.Count == 0) e.Stages = p.Extent.Stages;
+        p.Extent ??= e;
         e.Placeable = p;
         e.Block = p.Block;
         e.Start = 0;
@@ -165,10 +180,13 @@ public sealed class Writer
         e.EmptyIsNull = emptyIsNull;
     }
 
-    /// <summary>Text: Count pads with NUL units up to n (longer is INPUT), Until appends one NUL unit.</summary>
-    public void Str(string? v, int unit, TextEncoding enc, bool le, StrMode mode, long n = 0)
+    /// <summary>
+    /// Text: Count pads with NUL units up to n (longer is INPUT), Until appends one NUL unit.
+    /// <paramref name="exact"/>: a NUL in the text is written as is (its length is derived from it).
+    /// </summary>
+    public void Str(string? v, int unit, TextEncoding enc, bool le, StrMode mode, long n = 0, bool exact = false)
     {
-        var bytes = Strings.Encode(v, enc, le);
+        var bytes = Strings.Encode(v, enc, le, exact);
         if (mode == StrMode.Count)
         {
             if (bytes.Length > n * unit)
@@ -248,6 +266,41 @@ public sealed class Writer
         long used = B.Size - start;
         if (used > size) throw new YaffleException(ErrorCode.INPUT, $"content of {used} bytes exceeds padUntil({size})");
         B.Fill(size - used, fill);
+    }
+
+    /// <summary>An open <c>size(n)</c> window: <c>$end</c> inside it is its end (<c>Size</c> once closed).</summary>
+    public sealed class OpenWindow
+    {
+        internal Block Block = null!;
+        internal int At;
+        internal long Size = -1;
+        internal OpenWindow? Outer;
+    }
+
+    /// <summary>Opens a <c>size(n)</c> window at the current offset (<c>$end</c> inside it is its end).</summary>
+    public OpenWindow OpenSizeWindow() => window = new OpenWindow { Block = B, At = B.Size, Outer = window };
+
+    /// <summary>
+    /// <c>$end</c> on write, evaluated after layout: the end of the innermost <c>@size</c> window
+    /// open now, else of the current region (both base-relative).
+    /// </summary>
+    public Func<long> EndAt()
+    {
+        var win = window;
+        var region = Region;
+        return () =>
+        {
+            if (win is not null && win.Size >= 0) return Math.Max(win.Block.Pos, 0) + win.At + win.Size;
+            return region.Output is not null ? region.Output.Length : region.Root.Size;
+        };
+    }
+
+    /// <summary>Closes a size(n) window opened at <paramref name="start"/> with <see cref="OpenSizeWindow"/>.</summary>
+    public void SizeWindow(int start, long n, OpenWindow win)
+    {
+        win.Size = n;
+        window = win.Outer;
+        SizeWindow(start, n);
     }
 
     /// <summary>Closes a size(n) window opened at <paramref name="start"/>: longer content is DERIVE, shorter is padded.</summary>
@@ -361,19 +414,42 @@ public sealed class Writer
         return byKey[key] = new Placeable(Region.NewBlock(), name, opts);
     }
 
-    /// <summary>Places an <c>at</c> field's value (no identity sharing). <paramref name="owner"/> is the struct holding the field.</summary>
-    public Placeable Place(string name, object? value, Func<LEntry?> write, PlaceOptions? opts = null, object? owner = null)
+    /// <summary>
+    /// Places an <c>at</c> field's value. <paramref name="owner"/> is the struct holding the field.
+    /// With a type <paramref name="key"/>, an object value already placed under that key (by an
+    /// <c>at</c> field or a pointer) is the same target, written once, unless the two are fixed at
+    /// different offsets.
+    /// </summary>
+    public Placeable Place(string name, object? value, Func<LEntry?> write, PlaceOptions? opts = null, object? owner = null, string? key = null)
     {
-        var p = new Placeable(Region.NewBlock(), name, opts);
-        Place(p, write, value, owner);
+        var p = AtPlaceable(name, value, opts, key, out bool created);
+        if (created) Place(p, write, value, owner);
         return p;
     }
 
-    public async ValueTask<Placeable> PlaceAsync(string name, object? value, Func<ValueTask<LEntry?>> write, PlaceOptions? opts = null, object? owner = null)
+    public async ValueTask<Placeable> PlaceAsync(string name, object? value, Func<ValueTask<LEntry?>> write, PlaceOptions? opts = null, object? owner = null, string? key = null)
     {
-        var p = new Placeable(Region.NewBlock(), name, opts);
-        await PlaceAsync(p, write, value, owner).ConfigureAwait(false);
+        var p = AtPlaceable(name, value, opts, key, out bool created);
+        if (created) await PlaceAsync(p, write, value, owner).ConfigureAwait(false);
         return p;
+    }
+
+    /// <summary>The placeable an <c>at</c> field shares (same object and type key, not fixed elsewhere), or a new one.</summary>
+    private Placeable AtPlaceable(string name, object? value, PlaceOptions? opts, string? key, out bool created)
+    {
+        created = true;
+        if (key is null || !Values.HasIdentity(value)) return new Placeable(Region.NewBlock(), name, opts);
+        if (!Region.Identity.TryGetValue(value!, out var byKey)) Region.Identity[value!] = byKey = new Dictionary<string, Placeable>();
+        if (byKey.TryGetValue(key, out var hit))
+        {
+            if (hit.Fixed == opts?.Fixed)
+            {
+                created = false;
+                return hit;
+            }
+            return new Placeable(Region.NewBlock(), name, opts);
+        }
+        return byKey[key] = new Placeable(Region.NewBlock(), name, opts);
     }
 
     private void Place(Placeable p, Func<LEntry?> write, object? value, object? owner)
@@ -509,14 +585,17 @@ public sealed class Writer
         var saveB = B;
         var saveR = Region;
         long saveIndex = Index;
+        var saveWindow = window;
         Region = region;
         B = region.Root;
+        window = null;
         return () =>
         {
             Region = saveR;
             B = saveB;
             Index = saveIndex;
             originBase = saveBase;
+            window = saveWindow;
         };
     }
 

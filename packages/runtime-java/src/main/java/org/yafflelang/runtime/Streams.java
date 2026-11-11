@@ -167,6 +167,7 @@ public final class Streams {
   public static byte[] assembleSlices(long length, long[] starts, long[] ends, byte[][] parts) {
     long max = 0;
     for (int i = 0; i < parts.length; i++) {
+      if (parts[i] == null) continue; // a slice field in a branch not taken
       long s = starts[i];
       long e = ends[i] >= 0 ? ends[i] : length >= 0 ? length : s + parts[i].length;
       if (s < 0 || e < s) {
@@ -188,6 +189,7 @@ public final class Streams {
     byte[] out = new byte[(int) n];
     boolean[] set = new boolean[(int) n];
     for (int i = 0; i < parts.length; i++) {
+      if (parts[i] == null) continue;
       int s = (int) starts[i];
       byte[] p = parts[i];
       for (int k = 0; k < p.length; k++) {

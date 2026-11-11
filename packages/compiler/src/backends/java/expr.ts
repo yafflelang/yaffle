@@ -790,7 +790,9 @@ export class ExprCompiler {
   /** `min`/`max` of several values (or, with one array argument, of its elements). */
   private minMax(e: Extract<IrExpr, { kind: "call" }>, name: "min" | "max", ctx: ExprCtx): CExpr {
     const Ints = ctx.use("Ints");
-    if (e.args.length === 1 && e.args[0]!.type.kind === "array") {
+    // one array argument (a byte array too): the aggregate form
+    const k = e.args[0]?.type.kind;
+    if (e.args.length === 1 && (k === "array" || k === "bytes")) {
       const a = this.compile(e.args[0]!, ctx);
       if (e.type.kind === "float")
         return { code: `${Ints}.${name}OfDouble(${a.code})`, repr: "f64" };
@@ -906,6 +908,13 @@ export class ExprCompiler {
             range: [0n, LEN_MAX]
           };
         }
+        // a null pointer's array counts as empty
+        if (e.args[0]!.type.kind === "nullable")
+          return {
+            code: `${ctx.use("Lists")}.sizeOrZero(${a.code})`,
+            repr: "int",
+            range: [0n, LEN_MAX]
+          };
         if (a.repr === "bytes")
           return { code: `${wrap(a.code)}.length`, repr: "int", range: [0n, LEN_MAX] };
         return { code: `${wrap(a.code)}.size()`, repr: "int", range: [0n, LEN_MAX] };

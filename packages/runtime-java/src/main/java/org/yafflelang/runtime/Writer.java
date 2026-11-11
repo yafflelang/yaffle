@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -53,6 +54,8 @@ public final class Writer {
   Object provenanceSpace;
   /** The absolute start of the current base in the view's source (origins are absolute). */
   private int originBase;
+  /** The innermost open {@code @size} window of the current region. */
+  private SizeWindow window;
   private final Region rootRegion;
 
   public Writer() {
@@ -242,6 +245,9 @@ public final class Writer {
 
   /** Binds an extent to the placeable that holds the field. */
   public void bindExtent(Extent e, Placeable p, boolean emptyIsNull) {
+    // A shared target (written once) keeps the layer sizes recorded when it was written.
+    if (p.extent != null && p.extent != e && e.stages.length == 0) e.stages = p.extent.stages;
+    if (p.extent == null) p.extent = e;
     e.placeable = p;
     e.block = p.block;
     e.start = 0;
@@ -251,7 +257,12 @@ public final class Writer {
 
   /** Text of fixed length: pads with NUL units up to {@code n} units (longer is INPUT). */
   public void strFixed(String v, int unit, Encoding enc, boolean le, int n) {
-    byte[] bytes = enc.encode(v, le);
+    strFixed(v, unit, enc, le, n, false);
+  }
+
+  /** Counted text; {@code exact}: a NUL in it is written as is (its length is derived from it). */
+  public void strFixed(String v, int unit, Encoding enc, boolean le, int n, boolean exact) {
+    byte[] bytes = enc.encode(v, le, exact);
     if (bytes.length > (long) n * unit) {
       throw input("string of " + bytes.length / unit + " units exceeds the length " + n);
     }
@@ -311,6 +322,49 @@ public final class Writer {
     int used = b.size - start;
     if (used > size) throw input("content of " + used + " bytes exceeds padUntil(" + size + ")");
     pad(size - used, fill);
+  }
+
+  /** An open {@code size(n)} window: {@code $end} inside it is its end ({@code size} once closed). */
+  public static final class SizeWindow {
+    final Block block;
+    final int at;
+    long size = -1;
+    final SizeWindow outer;
+
+    SizeWindow(Block block, int at, SizeWindow outer) {
+      this.block = block;
+      this.at = at;
+      this.outer = outer;
+    }
+  }
+
+  /** Opens a {@code size(n)} window at the current offset ({@code $end} inside it is its end). */
+  public SizeWindow openWindow() {
+    window = new SizeWindow(b, b.size, window);
+    return window;
+  }
+
+  /**
+   * {@code $end} on write, evaluated after layout: the end of the innermost {@code @size} window
+   * open now, else of the current region (both base-relative).
+   */
+  public LongSupplier endAt() {
+    SizeWindow win = window;
+    Region r = region;
+    return () -> {
+      if (win != null && win.size >= 0) return Math.max(win.block.pos, 0) + (long) win.at + win.size;
+      return r.output != null ? r.output.length : r.root.size;
+    };
+  }
+
+  /**
+   * Closes a {@code size(n)} window opened at {@code start} with {@link #openWindow}: longer
+   * content is DERIVE, shorter is padded.
+   */
+  public void sizeWindow(int start, long n, SizeWindow win) {
+    win.size = n;
+    window = win.outer;
+    sizeWindow(start, n);
   }
 
   /** Closes a {@code size(n)} window opened at {@code start}: longer content is DERIVE, shorter is padded. */
@@ -405,7 +459,29 @@ public final class Writer {
   /** Places an {@code at} field's value (no identity sharing). */
   public Placeable place(
       String name, Object value, Supplier<LEntry> write, Placeable.PlaceOptions opts, Object owner) {
+    return place(name, value, write, opts, owner, null);
+  }
+
+  /**
+   * Places an {@code at} field's value. With a type {@code key}, an object value already placed
+   * under that key (by an {@code at} field or a pointer) is the same target, written once, unless
+   * the two are fixed at different offsets.
+   */
+  public Placeable place(
+      String name,
+      Object value,
+      Supplier<LEntry> write,
+      Placeable.PlaceOptions opts,
+      Object owner,
+      String key) {
+    Map<String, Placeable> byKey =
+        key != null && Codecs.trackable(value)
+            ? region.identity.computeIfAbsent(value, v -> new HashMap<>())
+            : null;
+    Placeable hit = byKey != null ? byKey.get(key) : null;
+    if (hit != null && Objects.equals(hit.fixed, opts != null ? opts.fixed() : null)) return hit;
     Placeable p = new Placeable(region.newBlock(), name, opts);
+    if (byKey != null && hit == null) byKey.put(key, p);
     fill(p, write, value, owner);
     return p;
   }
@@ -506,10 +582,11 @@ public final class Writer {
   // ── regions ─────────────────────────────────────────────────────────────────
 
   /** Writer state to restore after a nested region. */
-  private record Saved(Block b, Region region, int index, int originBase) {}
+  private record Saved(Block b, Region region, int index, int originBase, SizeWindow window) {}
 
   private Saved enterRegion(LayoutItem[] layout, Object value) {
-    Saved saved = new Saved(b, region, index, originBase);
+    Saved saved = new Saved(b, region, index, originBase, window);
+    window = null;
     Region nr = new Region();
     nr.layout = layout;
     int[] o = value != null && region.sticky != null && origins != null ? origins.ofRegion(value) : null;
@@ -529,6 +606,7 @@ public final class Writer {
     region = s.region();
     index = s.index();
     originBase = s.originBase();
+    window = s.window();
   }
 
   /** Makes {@code l} the structure the region's layout matches against. */

@@ -9,6 +9,7 @@
 import type {
   IrBitField,
   IrBits,
+  IrBlock,
   IrCheck,
   IrExpr,
   IrField,
@@ -35,8 +36,9 @@ import {
   usesIt,
   writeExtentFields
 } from "./analysis.ts";
+import { boundStructLayers } from "../../ir/walk.ts";
 import { Code, ident, longLit, str, stripParens, wrap } from "./code.ts";
-import { Emitter, type EmitCtx } from "./emitter.ts";
+import { Emitter, inBranch, type EmitCtx } from "./emitter.ts";
 import type { CExpr, ExprCtx } from "./expr.ts";
 import { isPrimitive, refInput, type FieldRef, type Frame } from "./model.ts";
 
@@ -488,7 +490,38 @@ export class WriteEmitter extends Emitter<WCtx> {
             );
           };
           const els = m.else;
-          if (m.condition) {
+          if (
+            m.condition &&
+            exprHas(m.condition, x => x.kind === "builtinValue" && x.name === "end")
+          ) {
+            // `$end` is only known once the region is written: the input's fields choose the
+            // branch, and the condition must agree once it is known.
+            const taken = c.fresh("$taken");
+            c.line(`final boolean ${taken} = ${this.branchPresence(ctx.s, m)};`);
+            const dctx = this.deferredCtx(ctx);
+            const cond = this.expr(m.condition, dctx).code;
+            c.line(
+              `$w.deferCheck(() -> { if ((${stripParens(cond)}) != ${taken}) throw new ${this.use("YaffleException")}(${this.use("ErrorCode")}.DERIVE, ${str("a condition on $end disagrees with the fields given")}); }, 0);`
+            );
+            const parts: [string, () => void][] = [
+              [
+                `if (${taken})`,
+                () => {
+                  const bctx = inBranch(ctx, m, 0);
+                  branch(m.members, bctx, () => body(bctx));
+                }
+              ]
+            ];
+            if (els)
+              parts.push([
+                "else",
+                () => {
+                  const bctx = inBranch(ctx, m, 1);
+                  branch(els, bctx, () => this.emitMembers(els, bctx, L));
+                }
+              ]);
+            c.chain(parts);
+          } else if (m.condition) {
             this.emitIf(
               m,
               ctx,
@@ -540,6 +573,9 @@ export class WriteEmitter extends Emitter<WCtx> {
         f.derive && usesIt(f.derive)
           ? this.x.to(this.fieldRef(f.name, vt, fctx), vt, ectx)
           : inputCode();
+      // A normalizing formula that measures sizes, positions or content is computed after layout.
+      if (f.derive && usesIt(f.derive))
+        cls = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
     } else if (f.derive) {
       cls = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
       if (f.input === "optional" && cls !== "value") {
@@ -644,8 +680,16 @@ export class WriteEmitter extends Emitter<WCtx> {
       const { modulus, remainder } = placement.constraint;
       opts = `${Pl}.PlaceOptions.constraint(${longLit(BigInt(modulus))}, ${longLit(BigInt(remainder))})`;
     }
-    const body = this.entryClosure(() => this.write(f.type, v, { ...ctx, extent: ext }));
-    c.line(`final ${Pl} ${P} = $w.place(${str(f.name)}, ${v}, () -> ${body}, ${opts}, $v);`);
+    const body = this.entryClosure(() => {
+      // the extent starts in the placeable's block (its own size layers measure it while written)
+      if (ext) this.code.line(`$w.start(${ext});`);
+      return this.write(f.type, v, { ...ctx, extent: ext });
+    });
+    // The same object placed twice (shared identity on read) is one target.
+    const key = str(this.model.typeKey(f.type));
+    c.line(
+      `final ${Pl} ${P} = $w.place(${str(f.name)}, ${v}, () -> ${body}, ${opts}, $v, ${key});`
+    );
     if (ext) c.line(`$w.bindExtent(${ext}, ${P}, ${placement.emptyIsNull === true});`);
     if (L) c.line(`${L}.set(${str(f.name)}, ${P});`);
     if (placement.fixed) return;
@@ -809,7 +853,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         const enc = `${this.use("Encoding")}.${t.encoding.toUpperCase()}`;
         if (t.length.kind === "count") {
           c.line(
-            `$w.strFixed(${value}, ${t.unit}, ${enc}, ${le}, ${this.len(t.length.expr, ctx)});`
+            `$w.strFixed(${value}, ${t.unit}, ${enc}, ${le}, ${this.len(t.length.expr, ctx)}${t.exact ? ", true" : ""});`
           );
         } else if (t.length.kind === "until") {
           c.line(`$w.strUntil(${value}, ${t.unit}, ${enc}, ${le});`);
@@ -918,17 +962,54 @@ export class WriteEmitter extends Emitter<WCtx> {
    */
   private lengthCheck(e: IrExpr, ctx: WCtx, value: string, bytes: boolean): string | undefined {
     if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
-    const m = this.code.fresh("$m");
-    this.code.line(`final ${this.use("Writer")}.Mark ${m} = $w.mark();`);
-    const n = this.len(e, {
-      ...ctx,
-      deferred: true,
-      offsetCode: `${m}.pos()`,
-      endCode: `${m}.regionEnd()`
-    });
+    const n = this.len(e, this.deferredCtx(ctx));
     const size = bytes ? `${value}.length` : `${value}.size()`;
     this.code.line(`$w.deferCheck(() -> ${this.use("Rt")}.checkLength(${size}, ${n}), 0);`);
     return undefined;
+  }
+
+  /**
+   * A context for expressions evaluated after layout (in a deferred check) that read `$offset`
+   * and `$end` as they are here: the current position and the end of the enclosing `@size`
+   * window or region.
+   */
+  private deferredCtx(ctx: WCtx): WCtx {
+    const m = this.code.fresh("$m");
+    this.code.line(`final ${this.use("Writer")}.Mark ${m} = $w.mark();`);
+    const end = this.code.fresh("$end");
+    this.code.line(`final ${this.use("LongSupplier")} ${end} = $w.endAt();`);
+    return { ...ctx, deferred: true, offsetCode: `${m}.pos()`, endCode: `${end}.getAsLong()` };
+  }
+
+  /**
+   * Whether the input takes the then-branch of a conditional block, from the fields it gives
+   * (for conditions only known after writing): any input field of the then-branch, else none of
+   * the else-branch's.
+   */
+  private branchPresence(s: IrStruct, m: IrBlock): string {
+    const inputs = (ms: readonly IrMember[]): string[] => {
+      const out: string[] = [];
+      forEachMember(ms, x => {
+        if (x.kind === "field" && x.input !== "absent" && !x.hidden) out.push(x.name);
+        else if (x.kind === "bits")
+          for (const b of x.fields) if (b.name !== null && b.input !== "absent") out.push(b.name);
+      });
+      return out;
+    };
+    const present = (names: string[]): string =>
+      names
+        .map(n => {
+          const fi = this.model.fieldInfo(s, n);
+          if (!fi.nullable) return "true";
+          return fi.present
+            ? `($v.${fi.java} != null || $v.${fi.present})`
+            : `$v.${fi.java} != null`;
+        })
+        .join(" || ");
+    const then = inputs(m.members);
+    if (then.length) return `(${present(then)})`;
+    const els = inputs(m.else ?? []);
+    return els.length ? `!(${present(els)})` : "true";
   }
 
   /** A primitive write of `value` (in the prim's Java representation). */
@@ -951,9 +1032,11 @@ export class WriteEmitter extends Emitter<WCtx> {
     args: readonly IrExpr[],
     value: string,
     ctx: WCtx,
-    layers: readonly IrLayer[] = this.outerLayers(this.model.struct(id))
+    ownLayers: readonly IrLayer[] = this.outerLayers(this.model.struct(id))
   ): string | null {
     const s = this.model.struct(id);
+    // struct layers apply here, reading this use site's arguments
+    const layers = boundStructLayers(s, args, ownLayers);
     const call = (inner: WCtx): string | null => {
       const argCode = this.argCodes(s.params, args, inner);
       const callExpr = `${this.model.className(id)}.write(${["$w", value, ...argCode].join(", ")})`;
@@ -1104,17 +1187,41 @@ export class WriteEmitter extends Emitter<WCtx> {
   // ── bits ────────────────────────────────────────────────────────────────────
 
   emitBits(b: IrBits, ctx: WCtx): void {
-    const c = this.code;
-    const u = c.fresh("$u");
-    c.line(`long ${u} = 0;`);
+    // A bit field derived from a size, position or content (`u8 n:4` with `B body @size(n)`):
+    // the whole unit is computed after layout.
+    let cls: DeriveClass = "value";
     for (const f of b.fields) {
-      if (f.name === null) continue;
-      c.line(`$fr.f = ${str(f.name)};`);
-      const bits = this.bitsOf(f, this.bitFieldValue(f, ctx), ctx);
-      c.line(f.shift ? `${u} |= ${bits} << ${f.shift};` : `${u} |= ${bits};`);
+      if (f.name === null || !f.derive || f.input === "required") continue;
+      const fr = this.model.fields(ctx.s).find(x => x.bit === f);
+      const fc = fr ? this.fieldClass(ctx.s, fr) : "value";
+      if (RANK[fc] > RANK[cls]) cls = fc;
     }
+    const unit = (u: string, fctx: WCtx): void => {
+      const c = this.code;
+      c.line(`long ${u} = 0;`);
+      for (const f of b.fields) {
+        if (f.name === null) continue;
+        c.line(`$fr.f = ${str(f.name)};`);
+        const bits = this.bitsOf(f, this.bitFieldValue(f, fctx), fctx);
+        c.line(f.shift ? `${u} |= ${bits} << ${f.shift};` : `${u} |= ${bits};`);
+      }
+    };
+    const c = this.code;
     const size = primSize(b.storage);
     const le = this.leOf(b.endian, ctx);
+    if (cls !== "value") {
+      const body = this.closure(() => {
+        const u = this.code.fresh("$u");
+        unit(u, { ...ctx, deferred: true });
+        return size === 8 ? `${this.use("Ints")}.u64(${u})` : u;
+      }, true);
+      c.line(
+        `$w.deferPrim(${this.use("Prim")}.U${size * 8}, ${le}, () -> ${body}, ${cls === "content" ? 2 : 0});`
+      );
+      return;
+    }
+    const u = c.fresh("$u");
+    unit(u, ctx);
     if (size === 8) c.line(`$w.u64(${u}, ${le});`);
     else if (size === 1) c.line(`$w.u8(${u});`);
     else c.line(`$w.prim(${this.use("Prim")}.U${size * 8}, ${u}, ${le});`);
@@ -1207,8 +1314,11 @@ export class WriteEmitter extends Emitter<WCtx> {
       case "size": {
         const s = c.fresh("$s");
         c.line(`final int ${s} = $w.offset();`);
+        // `$end` inside is the window's end
+        const win = c.fresh("$win");
+        c.line(`final ${this.use("Writer")}.SizeWindow ${win} = $w.openWindow();`);
         const e = next(ctx);
-        c.line(`$w.sizeWindow(${s}, ${this.num(l.size, ctx)});`);
+        c.line(`$w.sizeWindow(${s}, ${this.num(l.size, ctx)}, ${win});`);
         return e;
       }
       case "via": {
@@ -1280,7 +1390,17 @@ export class WriteEmitter extends Emitter<WCtx> {
   private emitStreamPrepass(s: IrStruct, ctx: WCtx): void {
     const c = this.code;
     /** Slice carriers: carrier field → its slices' bounds and encodings. */
-    const carriers = new Map<string, { start: string; end: string; bytes: string }[]>();
+    const carriers = new Map<
+      string,
+      { start: string; end: string; bytes: string; taken: string | undefined }[]
+    >();
+    /** Fields that `from` fields in branches (or several of them) read: their encodings. */
+    const sources = new Map<string, { bytes: string; taken: string | undefined }[]>();
+    const fieldReaders = (name: string): number =>
+      this.model.fields(s).filter(g => {
+        const x = g.field?.from?.stream;
+        return x?.kind === "field" && x.field === name;
+      }).length;
     for (const f of this.model.fields(s)) {
       const fld = f.field;
       if (!fld?.from) continue;
@@ -1299,14 +1419,35 @@ export class WriteEmitter extends Emitter<WCtx> {
         this.write(fld.type, `$v.${fi.java}`, { ...ctx, fieldName: fld.name })
       );
       c.line(`$fr.f = ${str(fld.name)};`);
-      c.line(`final byte[] ${enc} = $w.subRegion(() -> ${body});`);
+      // A `from` field in a conditional branch is encoded only when its branch is taken.
+      const taken = this.branchCondition(f.frames, ctx);
+      const sub = `$w.subRegion(() -> ${body})`;
+      c.line(`final byte[] ${enc} = ${taken ? `${taken} ? ${sub} : null` : sub};`);
       if (carrier !== undefined && st.kind === "slice") {
         const start = this.num(st.start, ctx);
-        const slice = { start, end: st.end ? this.num(st.end, ctx) : "-1L", bytes: enc };
+        const end = st.end ? this.num(st.end, ctx) : "-1L";
+        const slice = { start, end, bytes: enc, taken };
         carriers.set(carrier, [...(carriers.get(carrier) ?? []), slice]);
         continue;
       }
+      if (st.kind === "field" && (taken || fieldReaders(st.field) > 1)) {
+        sources.set(st.field, [...(sources.get(st.field) ?? []), { bytes: enc, taken }]);
+        continue;
+      }
       this.streamTargets(st, enc, s, ctx, fld.from.split?.policy);
+    }
+    // Where no reader is taken, the stream's field is the input's value.
+    for (const [name, encs] of sources) {
+      const fi = this.model.fieldInfo(s, name);
+      const input = `${this.use("Rt")}.req($v.${fi.java}, ${str(name)})`;
+      const value = encs.reduceRight(
+        (rest, e) => (e.taken ? `${e.bytes} != null ? ${e.bytes} : ${rest}` : e.bytes),
+        input
+      );
+      const v = c.fresh("$source");
+      c.line(`$fr.f = ${str(name)};`);
+      c.line(`final byte[] ${v} = ${value};`);
+      this.st.overrides.set(name, v);
     }
     for (const [name, slices] of carriers) {
       const t = unlayer(this.model.field(s, name)!.field!.type);
@@ -1319,11 +1460,45 @@ export class WriteEmitter extends Emitter<WCtx> {
       const v = c.fresh("$carrier");
       const list = (k: "start" | "end" | "bytes"): string => slices.map(x => x[k]).join(", ");
       c.line(`$fr.f = ${str(name)};`);
-      c.line(
-        `final byte[] ${v} = ${this.use("Streams")}.assembleSlices(${len}, new long[] {${list("start")}}, new long[] {${list("end")}}, new byte[][] {${list("bytes")}});`
-      );
+      const assemble = `${this.use("Streams")}.assembleSlices(${len}, new long[] {${list("start")}}, new long[] {${list("end")}}, new byte[][] {${list("bytes")}})`;
+      // Slices in branches: where none is taken, the carrier is the input's value.
+      const any = slices.every(x => x.taken)
+        ? slices.map(x => `${x.bytes} != null`).join(" || ")
+        : undefined;
+      const input = `${this.use("Rt")}.req($v.${this.model.fieldInfo(s, name).java}, ${str(name)})`;
+      c.line(`final byte[] ${v} = ${any ? `(${any}) ? ${assemble} : ${input}` : assemble};`);
       this.st.overrides.set(name, v);
     }
+  }
+
+  /**
+   * Code testing that the branches `frames` are taken, evaluated in the write context; undefined
+   * when there are none.
+   */
+  private branchCondition(frames: readonly Frame[], ctx: WCtx): string | undefined {
+    if (!frames.length) return undefined;
+    return frames
+      .map((fr, i) => {
+        const m = fr.member;
+        const fctx: WCtx = { ...ctx, scope: frames.slice(0, i) };
+        if (m.kind === "block") {
+          const c = exprHas(m.condition!, e => e.kind === "builtinValue" && e.name === "end")
+            ? this.branchPresence(ctx.s, m)
+            : `(${stripParens(this.expr(m.condition!, fctx).code)})`;
+          return fr.branch === 0 ? c : `!${c}`;
+        }
+        if (m.kind !== "switch") throw new Error("internal: a frame that is not a branch");
+        const ectx = this.exprCtx(fctx);
+        const d = this.expr(m.discriminant, fctx);
+        const eq = (vals: (typeof m.cases)[number]["values"]): string =>
+          vals
+            .map(v => this.x.equality("==", d, this.x.literal(v, m.discriminant.type, ectx), ectx))
+            .join(" || ");
+        if (fr.branch < m.cases.length) return `(${eq(m.cases[fr.branch]!.values) || "false"})`;
+        const all = eq(m.cases.flatMap(c => c.values));
+        return all ? `!(${all})` : "true";
+      })
+      .join(" && ");
   }
 
   /** True if a length expression only reads input fields and parameters (no derived values). */

@@ -305,13 +305,16 @@ public sealed class Reader
 
     // ── strings ───────────────────────────────────────────────────────────────
 
-    /// <summary>Fixed length: <paramref name="nUnits"/> code units; the value stops at the first NUL unit.</summary>
-    public string Str(long nUnits, int unit, TextEncoding enc, bool le)
+    /// <summary>
+    /// Fixed length: <paramref name="nUnits"/> code units; the value stops at the first NUL unit
+    /// unless <paramref name="exact"/> (a counted string whose length is derived from it).
+    /// </summary>
+    public string Str(long nUnits, int unit, TextEncoding enc, bool le, bool exact = false)
     {
         long n = nUnits * unit;
         Need(n);
         var span = Span(Pos, (int)n);
-        int nul = Strings.FindNulUnit(span, 0, (int)nUnits, unit);
+        int nul = exact ? -1 : Strings.FindNulUnit(span, 0, (int)nUnits, unit);
         var s = Strings.Decode(span, 0, nul < 0 ? (int)nUnits : nul, enc, le, At(Pos));
         Pos += (int)n;
         return s;

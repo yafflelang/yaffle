@@ -14,6 +14,14 @@ import java.util.function.Predicate;
  * conversions of computed lists to a field's element type.
  */
 public final class Lists {
+  /** {@code len(x)} of a nullable array (a list or bytes): a null pointer's array counts as empty. */
+  public static int sizeOrZero(Object a) {
+    if (a == null) return 0;
+    if (a instanceof byte[] b) return b.length;
+    if (a instanceof List<?> l) return l.size();
+    throw new YaffleException(ErrorCode.INPUT, "expected an array, got " + Json.describe(a));
+  }
+
   private Lists() {}
 
   /** Indices of the elements satisfying {@code p}, in order. */
