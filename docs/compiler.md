@@ -159,8 +159,10 @@ and are passed to the backends relative to the output directory.
 
 ## Known limits
 
-- **Presence of conditional fields** is decided structurally: a use is guarded only by the same
-  condition text (in an `if` or `?:`), or when every branch declares the field. There is no
+- **Presence of conditional fields** is decided structurally: a use is guarded by the same
+  condition text (in an `if`, `?:`, `&&` or `||`, up to `!` and `!=`), a switch case by a
+  comparison of its discriminant with one of the case's values, or when every branch declares the
+  field. There is no
   implication reasoning, and member access to conditional fields of _other_ structs isn't
   checked.
 - **Formula consistency** (contradictory, partial, lossy, redundant) is decided by sampling the

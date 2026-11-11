@@ -1410,8 +1410,8 @@ function lowerBinary(el: Elaborator, ctx: Ctx, e: A.BinaryExpr, expected?: IrVal
   const op = e.op;
   if (op === "&&" || op === "||") {
     const l = lowerExpr(el, ctx, e.left, BOOL);
-    const rctx: Ctx =
-      op === "&&" ? { ...ctx, guards: [...ctx.guards, { expr: e.left, positive: true }] } : ctx;
+    // the right operand runs only when the left one is true (`&&`) or false (`||`)
+    const rctx: Ctx = { ...ctx, guards: [...ctx.guards, { expr: e.left, positive: op === "&&" }] };
     const r = lowerExpr(el, rctx, e.right, BOOL);
     if (isError(l) || isError(r)) return errorExpr();
     for (const [x, node] of [

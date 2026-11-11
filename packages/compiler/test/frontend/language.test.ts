@@ -129,6 +129,30 @@ describe("not-implemented diagnostics", () => {
   });
 });
 
+describe("guards", () => {
+  it("a switch case is guarded by a comparison of its discriminant; || guards its right side", () => {
+    expectNoDiag(
+      `enum T : u8 { Raw = 0, Rle = 1, Other = 2 }
+struct S {
+  T type
+  u8 size = type == T.Raw ? raw.length : T.Rle == type ? rle.length : 0
+  switch (type) { case T.Raw: u8 raw[size]  case T.Rle: u8 rle[size]  default: u8 other[1] }
+}
+struct G { u8 a  u8 x = a == 0 || b > 1 ? 1 : 2  u8 y = !(a != 0) ? 0 : b  if (a != 0) { u8 b } }`,
+      "possibly-absent"
+    );
+    // the wrong case, or a guard that doesn't decide the branch
+    expectDiag(
+      "struct S { u8 k  u8 n = k == 2 ? a.length : 0  switch (k) { case 1: u8 a[n]  default: u8 b[1] } }",
+      "possibly-absent"
+    );
+    expectDiag(
+      "struct G { u8 a  u8 x = a == 0 && ⟦b⟧ > 1 ? 1 : 2  if (a != 0) { u8 b } }",
+      "possibly-absent"
+    );
+  });
+});
+
 describe("syntax confirmations", () => {
   it("multi-value cases, Enum.Member, @open enums, bits @bitorder, struct params with attributes", () => {
     const p = ok(`export enum K : u8 @open { Sys = 0, Gpu = 1 }

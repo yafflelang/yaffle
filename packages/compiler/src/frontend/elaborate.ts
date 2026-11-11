@@ -519,13 +519,62 @@ export class Elaborator {
   fieldPresent(ctx: Ctx, cands: FieldSym[]): boolean {
     const frames = ctx.frames;
     const exprKey = (e: A.Expr) => JSON.stringify(stripSpans(e));
+    // a guard `!x` false is `x` true; `a && b` true is both; `a || b` false is neither
+    const facts: { key: string; positive: boolean; expr: A.Expr }[] = [];
+    const addFact = (e: A.Expr, positive: boolean): void => {
+      const u = unparen(e);
+      if (u.kind === "Unary" && u.op === "!") return addFact(u.operand, !positive);
+      if (u.kind === "Binary" && ((u.op === "&&" && positive) || (u.op === "||" && !positive))) {
+        addFact(u.left, positive);
+        addFact(u.right, positive);
+      }
+      // `a != b` true is `a == b` false
+      if (u.kind === "Binary" && u.op === "!=")
+        facts.push({
+          key: exprKey({ ...u, op: "==" }),
+          positive: !positive,
+          expr: { ...u, op: "==" }
+        });
+      facts.push({ key: exprKey(u), positive, expr: u });
+    };
+    for (const g of ctx.guards) addFact(g.expr, g.positive);
+    const known = (e: A.Expr, positive: boolean): boolean => {
+      const u = unparen(e);
+      if (u.kind === "Unary" && u.op === "!") return known(u.operand, !positive);
+      if (u.kind === "Binary" && u.op === "!=") return known({ ...u, op: "==" }, !positive);
+      const key = exprKey(u);
+      return facts.some(f => f.positive === positive && f.key === key);
+    };
+    // `switch (k) { case A: … }`: a guard `k == A` (either side, or `k in (A, …)`) selects the case
+    const selects = (m: A.SwitchMember, branch: number): boolean => {
+      const c = m.cases[branch];
+      if (!c || c.isDefault || !m.discriminant) return false;
+      const disc = exprKey(unparen(m.discriminant));
+      const values = new Set(c.values.map(v => exprKey(unparen(v))));
+      return facts.some(f => {
+        if (!f.positive) return false;
+        const e = f.expr;
+        if (e.kind === "Binary" && e.op === "==") {
+          const [l, r] = [exprKey(unparen(e.left)), exprKey(unparen(e.right))];
+          return (l === disc && values.has(r)) || (r === disc && values.has(l));
+        }
+        if (e.kind === "In" && exprKey(unparen(e.value)) === disc)
+          return (
+            e.items.length > 0 &&
+            e.items.every(it => it.kind === "InValue" && values.has(exprKey(unparen(it.value))))
+          );
+        return false;
+      });
+    };
     const guardOk = (c: FieldSym, from: number): boolean => {
       for (let i = from; i < c.frames.length; i++) {
         const f = c.frames[i]!;
-        if (f.member.kind !== "IfMember" || !f.member.condition) return false;
-        const key = exprKey(f.member.condition);
-        const want = f.branch === 0;
-        if (!ctx.guards.some(g => g.positive === want && exprKey(g.expr) === key)) return false;
+        if (f.member.kind === "SwitchMember") {
+          if (!selects(f.member, f.branch)) return false;
+          continue;
+        }
+        if (!f.member.condition) return false;
+        if (!known(f.member.condition, f.branch === 0)) return false;
       }
       return true;
     };
