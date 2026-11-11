@@ -1660,7 +1660,10 @@ class Parser {
     for (;;) {
       const t = this.tok;
       if (t.kind === "ident" && t.value === "in") {
-        if (flags.noIn && !flags.nested) break;
+        // At the top of a field's expression, `in` starts an `in (…)` clause, unless an operator
+        // follows its items (`k in (1) ? 2 : 3`). Inside an operand (`a && it in /x/`) it is the
+        // operator: precedence binds it there.
+        if (flags.noIn && !flags.nested && minPrec === 0 && !this.inContinues()) break;
         if (t.newlineBefore && !flags.nested) break;
         if (IN_PREC <= minPrec) break;
         this.next();
@@ -1700,6 +1703,26 @@ class Parser {
       };
     }
     return left;
+  }
+
+  /** At `in`: does an operator follow its `(…)` or /regex/ on the same line? */
+  private inContinues(): boolean {
+    let i = this.p + 1;
+    const at = (k: number): Token => this.tokens[Math.min(k, this.tokens.length - 1)]!;
+    if (at(i).kind === "regex") i++;
+    else if (at(i).kind === "(") {
+      let depth = 0;
+      for (; i < this.tokens.length; i++) {
+        const k = at(i).kind;
+        if (k === "(") depth++;
+        else if (k === ")" && --depth === 0) break;
+        else if (k === "eof" || k === "{" || k === "}") return false;
+      }
+      i++;
+    } else return false;
+    const n = at(i);
+    if (n.newlineBefore) return false;
+    return n.kind === "?" || BIN_OPS[n.kind] !== undefined;
   }
 
   private parseUnary(flags: ExprFlags): A.Expr {

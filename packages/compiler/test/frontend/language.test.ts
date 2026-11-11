@@ -153,6 +153,27 @@ export struct R { S(4) s }`);
     });
     expect(p.enums[0]!.open).toBe(true);
   });
+  it("`in` is an operator inside an operand or before another operator, else a clause", () => {
+    const s = struct(
+      ok(`export struct S {
+  u8 k
+  u8 a = k in (1) ? 2 : 3
+  u8 n
+  char t[n] where it.length == n && it in /a*/
+  u8 b = (k in (1, 2)) ? x : 0
+  if (k in (1, 2)) { u8 x }
+  u32 v in (1, 2)
+}`),
+      "S"
+    );
+    expect(printIrExpr(field(s, "a").derive!)).toBe("k in (1) ? 2 : 3");
+    expect(field(s, "t").checks.map(c => printIrExpr(c.expr))).toEqual([
+      "it.length == n && it in /a*/"
+    ]);
+    // a parenthesized guard is the same guard
+    expect(printIrExpr(field(s, "b").derive!)).toBe("k in (1, 2) ? x : 0");
+    expect(field(s, "v").checks.map(c => c.message)).toEqual(["v in (1, 2)"]);
+  });
 });
 
 describe("sizeof(this) and offsetof(this)", () => {

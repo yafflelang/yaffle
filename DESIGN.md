@@ -532,6 +532,8 @@ struct Overlay {
   lines, and line breaks inside `()`/`[]` don't matter.
 - **Operator precedence is Rust-like:** `* / %` > `+ -` > `<< >>` > `&` > `^` > `|` >
   comparisons and `in` > `&&` > `||` > `?:`. So `it & 0x80 == 0` means `(it & 0x80) == 0`.
+  After a field's whole expression, `in (…)` is a check clause (`u8 b = 4 in (3)`); inside an
+  operand (`a && it in /x/`) or followed by an operator (`k in (1) ? 2 : 3`) it is the operator.
 - **Contextual keywords.** `type`, `from`, `at`, … may be field names (Ghidra structs have `type`
   fields). Declaration names can't be keywords, and field names can't be `it`, `true`, `false`,
   `le`, `be` or `this`.

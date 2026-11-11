@@ -2449,7 +2449,9 @@ function stripSpans(e: unknown): unknown {
         ? undefined
         : typeof v === "bigint"
           ? v.toString()
-          : v
+          : v && typeof v === "object" && (v as { kind?: string }).kind === "Paren"
+            ? unparen(v as A.Expr) // `(k in (X))` guards like `k in (X)`
+            : v
     )
   );
 }
