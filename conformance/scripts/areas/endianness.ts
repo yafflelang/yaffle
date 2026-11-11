@@ -257,6 +257,21 @@ add(
   )
 );
 
+add(
+  parse("root with its own @endian", "RootBe", "01 1234 0005 00000006 00000009", {
+    a: 1,
+    b: 0x1234,
+    inner: { x: 5, y: 6 },
+    c: 9
+  }),
+  ser(
+    "root with its own @endian on write",
+    "RootBe",
+    { a: 1, b: 2, inner: { x: 3, y: 4 } },
+    "01 0002 0003 00000004 00000009"
+  )
+);
+
 export default area(
   "endianness",
   "Inherited $endian through nested structs, @endian on blocks/fields/structs, field-driven endianness (TIFF).",

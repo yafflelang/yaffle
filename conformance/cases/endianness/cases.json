@@ -280,6 +280,18 @@
       "args": { "endian": "be" },
       "input": { "a": 1, "marker": 2, "rootIsBe": 3 },
       "bytes": "01000203"
+    },
+    {
+      "name": "root with its own @endian",
+      "root": "RootBe",
+      "bytes": "01 1234 0005 00000006 00000009",
+      "json": { "a": 1, "b": 4660, "inner": { "x": 5, "y": 6 }, "c": 9 }
+    },
+    {
+      "name": "root with its own @endian on write",
+      "root": "RootBe",
+      "input": { "a": 1, "b": 2, "inner": { "x": 3, "y": 4 } },
+      "bytes": "01 0002 0003 00000004 00000009"
     }
   ]
 }

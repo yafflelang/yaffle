@@ -96,6 +96,22 @@ export class ApiEmitter {
     // View spec: the root's descriptor, arguments and writer (for $commit).
     code.block(`function viewSpec_${api}($o: ${opts}): $rt.ViewSpec`, () => {
       const args = prelude();
+      // The root's own `@endian` layers (a parse applies them around the struct; the view
+      // scans the root directly).
+      let endian = "endian";
+      for (let i = s.layers.length - 1; i >= 0; i--) {
+        const l = s.layers[i]!;
+        if (l.kind !== "endian") continue;
+        const outer = endian;
+        const v = x.compile(l.value, {
+          ...constCtx(this.mod),
+          param: (n, t) => (n === "endian" ? { code: outer, repr: "other" } : x.typed(ident(n), t))
+        });
+        endian = `$endian${i}`;
+        code.line(`const ${endian}: $rt.Endian = ${v.code};`);
+      }
+      const ei = s.params.findIndex(p => p.origin === "endian");
+      if (ei >= 0) args[ei] = endian;
       code.line("return {");
       code.indent(() => {
         code.line(`info: ${this.mod.structFn(s.id, "$view")},`);

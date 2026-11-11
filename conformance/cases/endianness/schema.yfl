@@ -110,3 +110,11 @@ export struct EndianCond {
   }
   if ($endian == be) { u8 rootIsBe }
 }
+
+// A root with its own @endian: its fields and nested structs follow it (also in views).
+export struct RootBe @endian(be) {
+  u8    a
+  u16   b
+  Inner inner
+  u32   c = 9
+}
