@@ -66,7 +66,7 @@ add(
 add(
   parse("a virtual length", "Used", "0003 aabbcc", { hi: 0, lo: 3, n: 3, data: "aabbcc" }),
   ser("a virtual length on write", "Used", { n: 2, data: "aabb" }, "0002 aabb"),
-  serr("a virtual length that disagrees with the data", "Used", { n: 3, data: "aa" }, "DERIVE"),
+  ser("a virtual length is derived from the data", "Used", { n: 3, data: "aa" }, "0001 aa"),
   perr("a virtual length past the end", "Used", "0003 aa", "EOF", ["data"])
 );
 
@@ -106,6 +106,23 @@ add(
     { vols: [{ size: 5 }, { size: 2 ** 32 }] },
     "02 00 05000000 01 00000000"
   )
+);
+
+add(
+  parse("virtual length", "VirtualLength", "0000 0200 aabb", {
+    hi: 0,
+    lo: 2,
+    filesize: 2,
+    data: "aabb"
+  }),
+  ser("virtual length derived on write", "VirtualLength", { data: "010203" }, "0000 0300 010203"),
+  parse("virtual offset", "VirtualOffset", "01 07 0000 aabb", {
+    nextHigh: 1,
+    next: 4,
+    v: 7,
+    tail: "aabb"
+  }),
+  ser("virtual offset derived on write", "VirtualOffset", { v: 7, tail: "ccdd" }, "01 07 0000 ccdd")
 );
 
 export default area(

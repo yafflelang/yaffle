@@ -261,7 +261,15 @@ function deriveFromSources(
         continue;
       }
       setDerived(x, invertLinear(lin, src.measure), src.describe);
-      if (src.kind === "at") constrain(result, src, lin);
+      if (src.kind === "at") {
+        // `virtual u8 next = nextHigh * 4` at `next`: the offset must be one the parts can hold
+        const v = isIrField(x.ir) && x.ir.virtual ? linear(x.ir.virtual.read) : undefined;
+        constrain(
+          result,
+          src,
+          v && v.x && v.a !== 0n ? { a: lin.a * v.a, b: lin.a * v.b + lin.b } : lin
+        );
+      }
       // the length is recovered from the string, so the string must keep every unit (NULs too)
       if (src.string) src.string.exact = true;
     }
@@ -485,8 +493,6 @@ function sizeExprs(t: IrType): IrExpr[] {
 
 function derivable(x: FieldResult): boolean {
   if (isIrField(x.ir)) {
-    // a virtual field's value is an input (its parts are derived from it)
-    if (x.ir.virtual) return false;
     let t = x.ir.type;
     if (t.kind === "layered") t = t.inner;
     // integers and integer-valued extern types (varints); not transforms, arrays or pointers

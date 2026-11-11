@@ -167,8 +167,8 @@ and are passed to the backends relative to the output directory.
   measures 0…4096, not by proof.
 - **Struct-argument derivations** work one level deep for plain struct fields, not arrays of
   structs. Element-wise lengths support exactly `lens[$index]`.
-- **Virtual fields** can't themselves be derived from a later read-side use, and their parts must
-  be fields of the same struct.
+- **Virtual fields** are derived from a later read-side use only when it is linear in them (a
+  length, size or offset), and their parts must be fields of the same struct.
 - **`before` and predicate `until`** are only implemented for arrays (strings and bytes report
   `not-implemented`).
 - **Layout paths** don't traverse unions. Layout item arguments can't use sizes or positions.

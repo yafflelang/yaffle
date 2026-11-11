@@ -81,3 +81,17 @@ export struct Vols {
   u8  n
   Vol vols[n]
 }
+
+// A virtual field used as a length or an offset is derived from it, and its parts from it.
+export struct VirtualLength {
+  u16 hi
+  u16 lo
+  virtual u32 filesize = (hi << 16) | lo
+  u8 data[filesize]
+}
+export struct VirtualOffset {
+  u8 nextHigh
+  virtual u8 next = nextHigh * 4
+  u8 v
+  u8 tail[2] at next
+}

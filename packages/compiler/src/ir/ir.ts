@@ -182,7 +182,7 @@ export interface IrField {
    * - Read: `read` is evaluated where the field is declared (earlier fields only). The value is
    *   visible to later expressions under the field's name.
    * - Write: the value comes from the input (`input` is "required", or "optional" with `derive` as
-   *   the default). The fields it was computed from are derived from it: their `derive` references
+   *   the default), or is derived from its use as a length, size or offset ("absent", `derive`). The fields it was computed from are derived from it: their `derive` references
    *   this field by name (e.g. `sizeHigh = size >> 32`), and they are `input: "absent"`. After
    *   writing, `read` must give back the input value, otherwise it's a `DERIVE` error.
    */

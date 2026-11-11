@@ -611,7 +611,8 @@ class Validator {
         this.err(fw, "a virtual field must have an integer prim type");
       if (m.placement || m.from) this.err(fw, "a virtual field has no placement or stream");
       if (m.hidden) this.err(fw, "a virtual field can't be hidden");
-      if (m.input === "absent") this.err(fw, "a virtual field's value comes from the input");
+      if (m.input === "absent" && !m.derive)
+        this.err(fw, "a virtual field's value comes from the input or is derived");
       if (m.carrier) this.err(fw, "a virtual field can't be a carrier");
       this.checkExpr(m.virtual.read, { ...c, where: `virtual ${m.name}` });
     }

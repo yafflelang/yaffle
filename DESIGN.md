@@ -284,6 +284,8 @@ struct Node {
 - **Invertible forms:** bit concatenation `(a << k) | b` (where `b` fits in `k` bits),
   `a * K + b` (with `0 ≤ b < K`), and linear forms, nested. Anything else is the error
   `virtual-not-invertible`.
+- A virtual field used as a length, size or `at` offset is derived from that use, like any field,
+  and its parts from it.
 - Virtual fields take `where`/`in` checks and `?=` defaults, but no attributes, `at`, `from` or
   `as`. A part may be a bit field, and an `in (lo..hi)` check narrows its range.
 

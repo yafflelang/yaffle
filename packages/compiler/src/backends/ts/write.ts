@@ -700,14 +700,32 @@ export class WriteEmitter {
   private emitVirtual(f: IrField, ctx: WCtx): void {
     const c = this.code;
     const vt = valueTypeOf(this.model, f.type);
+    // derived from a size or position (`virtual u8 next = nextHigh * 4` used `at next`): the
+    // value and its checks come after layout
+    if (f.derive && f.input === "absent") {
+      const cls = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
+      if (cls !== "value") {
+        const body = this.closureOf(() => {
+          this.emitVirtualChecks(f, vt, { ...this.deferredCtx(ctx), deferred: true }, true);
+          return "undefined";
+        });
+        c.line(`$w.deferCheck(() => ${body}, ${cls === "content" ? 2 : 0});`);
+        return;
+      }
+    }
+    this.emitVirtualChecks(f, vt, ctx, false);
+  }
+
+  private emitVirtualChecks(f: IrField, vt: IrValueType, ctx: WCtx, deferred: boolean): void {
+    const c = this.code;
     const val = c.fresh("$val");
     c.line(`const ${val} = ${this.x.to(this.fieldRef(f.name, vt, ctx), vt)};`);
     const t = stripLayers(f.type);
     if (t.kind === "prim" && t.prim[0] !== "f") c.line(`$rt.checkPrim(${val}, ${str(t.prim)});`);
     const checks = f.checks.filter(ch => !ch.strictOnly);
     this.emitWriteChecks(checks, val, vt, ctx, f.input === "absent" ? "DERIVE" : "CHECK");
-    const later = this.deriveClass(ctx.s, f.virtual!.read, [], ctx.scope) !== "value";
-    const back = this.expr(f.virtual!.read, { ...ctx, deferred: later });
+    const later = !deferred && this.deriveClass(ctx.s, f.virtual!.read, [], ctx.scope) !== "value";
+    const back = this.expr(f.virtual!.read, { ...ctx, deferred: later || deferred });
     const check = `$rt.checkVirtual(${val}, ${this.x.to(back, vt)}, ${str(f.name)})`;
     c.line(later ? `$w.deferCheck(() => ${check});` : `${check};`);
   }

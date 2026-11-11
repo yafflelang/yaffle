@@ -193,7 +193,7 @@ consumed by a stream and slice carriers are `input: "absent"` without a `derive`
 - A default (`u32 align ?= 0x100`) is `input: "optional"` with the default as `derive`,
   `deriveKind: "formula"` and no check.
 - A virtual field's value comes from the input (`required`, or `optional` with its default as
-  `derive`). It is inverted on write, so its parts are derived from it: their `derive` expressions
+  `derive`), or, used as a length, size or offset, is derived (`absent` with a `derive`). It is inverted on write, so its parts are derived from it: their `derive` expressions
   use `>>`, `&`, `/`, `%`, `+` and `-` on the virtual field's value, with `deriveKind: "auto"` and
   `input: "absent"` (parts may be bit fields). A virtual field is never a part of another one. After
   writing, `virtual.read` must give back the input value, otherwise it's a `DERIVE` error.

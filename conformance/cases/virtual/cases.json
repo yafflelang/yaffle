@@ -150,10 +150,10 @@
       "bytes": "0002 aabb"
     },
     {
-      "name": "a virtual length that disagrees with the data",
+      "name": "a virtual length is derived from the data",
       "root": "Used",
       "input": { "n": 3, "data": "aa" },
-      "error": { "phase": "serialize", "code": "DERIVE" }
+      "bytes": "0001 aa"
     },
     {
       "name": "a virtual length past the end",
@@ -232,6 +232,30 @@
       "root": "Vols",
       "input": { "vols": [{ "size": 5 }, { "size": 4294967296 }] },
       "bytes": "02 00 05000000 01 00000000"
+    },
+    {
+      "name": "virtual length",
+      "root": "VirtualLength",
+      "bytes": "0000 0200 aabb",
+      "json": { "hi": 0, "lo": 2, "filesize": 2, "data": "aabb" }
+    },
+    {
+      "name": "virtual length derived on write",
+      "root": "VirtualLength",
+      "input": { "data": "010203" },
+      "bytes": "0000 0300 010203"
+    },
+    {
+      "name": "virtual offset",
+      "root": "VirtualOffset",
+      "bytes": "01 07 0000 aabb",
+      "json": { "nextHigh": 1, "next": 4, "v": 7, "tail": "aabb" }
+    },
+    {
+      "name": "virtual offset derived on write",
+      "root": "VirtualOffset",
+      "input": { "v": 7, "tail": "ccdd" },
+      "bytes": "01 07 0000 ccdd"
     }
   ]
 }
