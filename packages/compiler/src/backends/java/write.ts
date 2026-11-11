@@ -1415,8 +1415,10 @@ export class WriteEmitter extends Emitter<WCtx> {
       }
       const enc = c.fresh("$stream");
       const fi = this.model.fieldInfo(s, fld.name);
+      // the `@endian` of the blocks the field sits in
+      const fctx = this.blockEndian(f.blocks, ctx);
       const body = this.entryClosure(() =>
-        this.write(fld.type, `$v.${fi.java}`, { ...ctx, fieldName: fld.name })
+        this.write(fld.type, `$v.${fi.java}`, { ...fctx, fieldName: fld.name })
       );
       c.line(`$fr.f = ${str(fld.name)};`);
       // A `from` field in a conditional branch is encoded only when its branch is taken.
@@ -1469,6 +1471,24 @@ export class WriteEmitter extends Emitter<WCtx> {
       c.line(`final byte[] ${v} = ${any ? `(${any}) ? ${assemble} : ${input}` : assemble};`);
       this.st.overrides.set(name, v);
     }
+  }
+
+  /** The context inside the `@endian` layers of `blocks` (outermost first). */
+  private blockEndian(blocks: readonly IrBlock[], ctx: WCtx): WCtx {
+    let x = ctx;
+    for (const b of blocks) {
+      for (let i = b.layers.length - 1; i >= 0; i--) {
+        const l = b.layers[i]!;
+        if (l.kind !== "endian") continue;
+        const E = this.use("Endian");
+        const e = this.code.fresh("$e");
+        const le = this.code.fresh("$le");
+        this.code.line(`final ${E} ${e} = ${this.expr(l.value, x).code};`);
+        this.code.line(`final boolean ${le} = ${e} == ${E}.LE;`);
+        x = { ...x, endian: e, le };
+      }
+    }
+    return x;
   }
 
   /**

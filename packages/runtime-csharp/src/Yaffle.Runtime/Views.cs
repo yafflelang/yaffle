@@ -19,13 +19,18 @@ public static class Views
     {
         var root = parent.Root;
         string key = Key(info, args);
+        var path = YaffleException.Segments(parent.PathWith(seg)).ToArray();
+        // Same address and type is the same value, except for zero-size structs: those of different
+        // paths (the elements of `Z(0) zs[3]`) are distinct values.
+        if (root.TryObject(parent.Space, r.Pos, key, out _, out var zn) && zn is not null && zn.ExtentEnd == zn.Pos
+            && !System.Linq.Enumerable.SequenceEqual(zn.Path, path))
+            key += "@" + string.Join("/", path);
         if (root.TryObject(parent.Space, r.Pos, key, out var hit, out var hn) && hn is not null && hn.ExtentEnd >= 0)
         {
             r.Pos = hn.ExtentEnd;
             if (r.Pos > r.MaxEnd) r.MaxEnd = r.Pos;
             return (T)hit;
         }
-        var path = YaffleException.Segments(parent.PathWith(seg)).ToArray();
         var node = new ViewNode(root, parent.Space, info, r.Pos, r.Strict, args, path, parent);
         var v = hit as T ?? new T();
         node.Value = v;
@@ -136,8 +141,9 @@ public static class Views
     {
         var root = node.Root;
         var space = node.Space;
-        if (address < 0 || address > space.Store.Size)
-            throw new YaffleException(ErrorCode.EOF, $"target address 0x{address:x} is outside the data", address);
+        // past the end: an EOF error once the target reads a byte there (an empty one may sit anywhere)
+        YaffleException Outside() => new(ErrorCode.EOF, $"target address 0x{address:x} is outside the data", address);
+        if (address < 0 || address > int.MaxValue) throw Outside();
         int addr = (int)address;
         if (root.Targets.TryGetValue((space, addr, key), out var hit))
         {
@@ -152,7 +158,16 @@ public static class Views
             return t0;
         }
         var r = space.ReaderAt(addr, @base, end, node.Strict);
-        var v = read(r);
+        T v;
+        try
+        {
+            v = read(r);
+        }
+        catch (YaffleException e) when (e.Code == ErrorCode.EOF && addr >= space.Store.Size)
+        {
+            // only an empty target may sit past the end
+            throw Outside();
+        }
         if (field >= 0) node.TargetOrigin[field] = (addr, r.Pos - addr);
         if (v is not null && !v.GetType().IsValueType && v is not string)
         {

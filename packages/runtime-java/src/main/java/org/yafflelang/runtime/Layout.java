@@ -422,7 +422,9 @@ public final class Layout {
     Set<Placeable> toEnd = new LinkedHashSet<>();
     long origCursor = origRoot;
     long origEnd = policy.origSize() >= 0 ? policy.origSize() : origRoot;
-    for (Placeable p : old) origEnd = Math.max(origEnd, (long) p.orig + Math.max(p.origSize, 0));
+    for (Placeable p : old) {
+      if (p.origSize != 0) origEnd = Math.max(origEnd, (long) p.orig + Math.max(p.origSize, 0));
+    }
 
     for (Placeable p : old) {
       int size = p.block.size;

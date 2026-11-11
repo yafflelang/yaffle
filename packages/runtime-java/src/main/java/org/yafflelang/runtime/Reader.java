@@ -137,6 +137,7 @@ public final class Reader {
 
   /** Ensures {@code n} bytes are readable at {@code pos} (EOF past the region end). */
   public void need(int n) {
+    if (n == 0) return;
     if (n < 0 || (long) pos + n > end) {
       throw error(
           ErrorCode.EOF,
@@ -295,6 +296,8 @@ public final class Reader {
 
   /** {@code n} bytes (a copy). */
   public byte[] bytes(int n) {
+    // nothing to read (an empty target may sit past the end)
+    if (n == 0) return new byte[0];
     need(n);
     byte[] out = Arrays.copyOfRange(buf, pos, pos + n);
     // Large arrays copied from a view's source are kept as unchanged anchors on commit.
@@ -436,10 +439,26 @@ public final class Reader {
   // ── targets ─────────────────────────────────────────────────────────────────
 
   private int checkAddr(long addr) {
-    if (addr < 0 || addr > buf.length) {
-      throw error(ErrorCode.EOF, "target address 0x" + Long.toHexString(addr) + " is outside the data");
-    }
+    // An address past the end is an EOF error once the target reads a byte there; an empty target
+    // ({@code u8 data[0] at 0x10}) may sit anywhere.
+    if (addr < 0 || addr > Integer.MAX_VALUE) throw outside(addr);
     return (int) addr;
+  }
+
+  private YaffleException outside(long addr) {
+    return error(ErrorCode.EOF, "target address 0x" + Long.toHexString(addr) + " is outside the data");
+  }
+
+  /**
+   * An error reading a target; at an address past the end of the data, an EOF inside is the
+   * target's own error (only an empty target may sit there).
+   */
+  private RuntimeException targetFailed(int addr, int savePos, RuntimeException e) {
+    if (e instanceof YaffleException y && y.code() == ErrorCode.EOF && addr >= buf.length) {
+      pos = savePos;
+      return outside(addr);
+    }
+    return e;
   }
 
   private static Key key(long addr, String key) {
@@ -482,6 +501,8 @@ public final class Reader {
       ident.put(k, v);
       readTarget(k, a, v);
       return v;
+    } catch (RuntimeException e) {
+      throw targetFailed(a, savePos, e);
     } finally {
       inProgress.remove(k);
       pos = savePos;
@@ -510,7 +531,7 @@ public final class Reader {
       return v;
     } catch (RuntimeException e) {
       ident.remove(k);
-      throw e;
+      throw targetFailed(a, savePos, e);
     } finally {
       into = null;
       pos = savePos;
@@ -531,11 +552,14 @@ public final class Reader {
   /** Runs {@code read} at absolute {@code addr} and restores {@code pos} (no identity tracking). */
   public <T> T peekAt(long addr, Supplier<T> read) {
     int savePos = pos;
-    pos = checkAddr(addr);
+    int a = checkAddr(addr);
+    pos = a;
     try {
       T v = read.get();
       if (pos > maxEnd) maxEnd = pos;
       return v;
+    } catch (RuntimeException e) {
+      throw targetFailed(a, savePos, e);
     } finally {
       pos = savePos;
     }

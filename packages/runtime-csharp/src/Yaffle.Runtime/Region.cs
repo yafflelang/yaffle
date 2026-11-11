@@ -430,7 +430,8 @@ public sealed class Region
         long size = 0;
         foreach (var b in Blocks)
         {
-            if (b.Pos < 0) continue;
+            // an empty target may sit past the end (it keeps a stored offset) without extending it
+            if (b.Pos < 0 || (b.Size == 0 && b != Root)) continue;
             size = Math.Max(size, b.Pos + b.Size);
         }
         size = Layouts.AlignUp(size, AlignEnd);

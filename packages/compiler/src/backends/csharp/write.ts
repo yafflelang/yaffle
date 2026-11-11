@@ -9,6 +9,7 @@
 import type {
   IrBitField,
   IrBits,
+  IrBlock,
   IrCheck,
   IrExpr,
   IrField,
@@ -427,8 +428,12 @@ export class WriteEmitter extends Emitter<WCtx> {
     if (this.st.inlining.includes(name))
       throw new Error(`derive cycle through ${name} in ${ctx.s.name}`);
     this.st.inlining.push(name);
-    const d = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
+    const raw = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
     this.st.inlining.pop();
+    // a derived array as the field holds it (`u8 lens[2] = map(…)`: its element type)
+    const conv =
+      type.kind === "array" || type.kind === "bytes" ? this.x.to(raw, type, name) : raw.code;
+    const d = conv === raw.code ? raw : this.x.typed(conv, type);
     if (decl.input !== "optional") return d;
     const i = this.inputCode(name, type, ctx);
     const has = this.given(ctx.s, name);
@@ -1411,10 +1416,12 @@ export class WriteEmitter extends Emitter<WCtx> {
     const froms: IrField[] = [];
     // A `from` field in a conditional branch is encoded only when its branch is taken.
     const taken = new Map<IrField, string | undefined>();
+    const blocksOf = new Map<IrField, readonly IrBlock[]>();
     for (const f of this.model.fields(s)) {
       if (f.field?.from && !froms.some(g => g.name === f.name)) {
         froms.push(f.field);
         taken.set(f.field, this.branchCondition(f.frames, ctx));
+        blocksOf.set(f.field, f.blocks);
       }
     }
     const encode = (g: IrField): string => {
@@ -1423,9 +1430,11 @@ export class WriteEmitter extends Emitter<WCtx> {
       const async = ctx.async && this.model.isAsyncType(g.type);
       const override = this.st.overrides.get(g.name);
       const value = override ? override.code : this.inputCode(g.name, vt, ctx).code;
+      // the `@endian` of the blocks the field sits in
+      const gctx = this.blockEndian(blocksOf.get(g) ?? [], ctx);
       const body = this.entryLambda(
         async,
-        () => this.write(g.type, value, { ...ctx, async, fieldName: g.name }),
+        () => this.write(g.type, value, { ...gctx, async, fieldName: g.name }),
         "_"
       );
       c.line(`__f = ${str(g.name)};`);
@@ -1471,6 +1480,11 @@ export class WriteEmitter extends Emitter<WCtx> {
         this.streamTargets(src, v, s, ctx, policy);
         continue;
       }
+      // Slices of a field that stays an input (it is also read directly): written as given.
+      if (root.root.kind === "field") {
+        const carrier = this.model.field(s, root.root.field)?.field;
+        if (carrier && carrier.input === "required") continue;
+      }
       // Slices: the stream is assembled from every slice field's encoding (of taken branches).
       const parts: string[] = [];
       const list = c.fresh("parts");
@@ -1495,6 +1509,23 @@ export class WriteEmitter extends Emitter<WCtx> {
       );
       this.streamTargets(root.root, assembled, s, ctx, policy);
     }
+  }
+
+  /** The context inside the `@endian` layers of `blocks` (outermost first). */
+  private blockEndian(blocks: readonly IrBlock[], ctx: WCtx): WCtx {
+    let x = ctx;
+    for (const b of blocks) {
+      for (let i = b.layers.length - 1; i >= 0; i--) {
+        const l = b.layers[i]!;
+        if (l.kind !== "endian") continue;
+        const e = this.code.fresh("en");
+        const le = this.code.fresh("le");
+        this.code.line(`var ${e} = ${this.expr(l.value, x).code};`);
+        this.code.line(`bool ${le} = ${e} == Rt.Endian.Le;`);
+        x = { ...x, endian: e, le };
+      }
+    }
+    return x;
   }
 
   /**

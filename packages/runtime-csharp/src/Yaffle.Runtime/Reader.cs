@@ -160,6 +160,7 @@ public sealed class Reader
     /// <summary>Ensures <paramref name="n"/> bytes are readable at <see cref="Pos"/> (EOF past the region end).</summary>
     public void Need(long n)
     {
+        if (n == 0) return;
         if (n < 0 || Pos + n > End)
             throw Error(ErrorCode.EOF, $"need {n} bytes at 0x{Pos:x}, region ends at 0x{End:x}", Pos);
     }
@@ -265,6 +266,8 @@ public sealed class Reader
     /// <summary><paramref name="n"/> bytes (a copy).</summary>
     public byte[] Bytes(long n)
     {
+        // nothing to read (an empty target may sit past the end)
+        if (n == 0) return Array.Empty<byte>();
         Need(n);
         var out_ = Span(Pos, (int)n).ToArray();
         Pos += (int)n;
@@ -382,9 +385,24 @@ public sealed class Reader
 
     private int CheckAddr(long addr)
     {
-        if (addr < 0 || addr > Size)
-            throw Error(ErrorCode.EOF, $"target address 0x{addr:x} is outside the data", Pos);
+        // An address past the end is an EOF error once the target reads a byte there; an empty
+        // target (`u8 data[0] at 0x10`) may sit anywhere.
+        if (addr < 0 || addr > int.MaxValue) throw Outside(addr);
         return (int)addr;
+    }
+
+    private YaffleException Outside(long addr) => Error(ErrorCode.EOF, $"target address 0x{addr:x} is outside the data", Pos);
+
+    /// <summary>
+    /// An error reading a target at <paramref name="addr"/>; past the end of the data, an EOF inside
+    /// is the target's own error (only an empty target may sit there). <paramref name="savePos"/>
+    /// is where the reader resumes.
+    /// </summary>
+    private Exception TargetFailed(int addr, int savePos, Exception e)
+    {
+        if (e is not YaffleException { Code: ErrorCode.EOF } || addr < Size) return e;
+        Pos = savePos;
+        return Outside(addr);
     }
 
     /// <summary>The value already read at (address, key); <paramref name="nonNull"/> ignores null entries.</summary>
@@ -447,6 +465,10 @@ public sealed class Reader
         {
             return Store(j.Key, read());
         }
+        catch (Exception e) when (TargetFailed(j.Key.Item1, j.Pos, e) is var x && x != e)
+        {
+            throw x;
+        }
         finally
         {
             inProgress.Remove(j.Key);
@@ -461,6 +483,10 @@ public sealed class Reader
         try
         {
             return Store(j.Key, await read().ConfigureAwait(false));
+        }
+        catch (Exception e) when (TargetFailed(j.Key.Item1, j.Pos, e) is var x && x != e)
+        {
+            throw x;
         }
         finally
         {
@@ -495,10 +521,12 @@ public sealed class Reader
             TargetRead(j.Key);
             return v;
         }
-        catch
+        catch (Exception e)
         {
             ident.Remove(j.Key);
-            throw;
+            var x = TargetFailed(j.Key.Item1, j.Pos, e);
+            if (x == e) throw;
+            throw x;
         }
         finally
         {
@@ -517,10 +545,12 @@ public sealed class Reader
             TargetRead(j.Key);
             return v;
         }
-        catch
+        catch (Exception e)
         {
             ident.Remove(j.Key);
-            throw;
+            var x = TargetFailed(j.Key.Item1, j.Pos, e);
+            if (x == e) throw;
+            throw x;
         }
         finally
         {
@@ -572,12 +602,17 @@ public sealed class Reader
     public T PeekAt<T>(long address, Func<T> read)
     {
         int savePos = Pos;
-        Pos = CheckAddr(address);
+        int addr = CheckAddr(address);
+        Pos = addr;
         try
         {
             var v = read();
             if (Pos > MaxEnd) MaxEnd = Pos;
             return v;
+        }
+        catch (Exception e) when (TargetFailed(addr, savePos, e) is var x && x != e)
+        {
+            throw x;
         }
         finally
         {
@@ -588,12 +623,17 @@ public sealed class Reader
     public async ValueTask<T> PeekAtAsync<T>(long address, Func<ValueTask<T>> read)
     {
         int savePos = Pos;
-        Pos = CheckAddr(address);
+        int addr = CheckAddr(address);
+        Pos = addr;
         try
         {
             var v = await read().ConfigureAwait(false);
             if (Pos > MaxEnd) MaxEnd = Pos;
             return v;
+        }
+        catch (Exception e) when (TargetFailed(addr, savePos, e) is var x && x != e)
+        {
+            throw x;
         }
         finally
         {

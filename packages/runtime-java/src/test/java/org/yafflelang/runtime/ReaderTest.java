@@ -49,7 +49,11 @@ public final class ReaderTest {
     eq(0, r.pos);
     Object c = r.target(4, "y", () -> new Object[] {r.u8()});
     check(c != a, "another key, another object");
-    fails(ErrorCode.EOF, () -> r.target(9, "x", () -> null));
+    // past the end: EOF once the target reads a byte; an empty target may sit there
+    fails(ErrorCode.EOF, () -> r.target(9, "x", () -> r.u8()));
+    eq(0, r.bytes(0).length);
+    check(r.target(9, "z", () -> r.bytes(0)).length == 0, "an empty target past the end");
+    eq(0, r.pos);
   }
 
   public static void testCyclesGetThePreRegisteredObject() {

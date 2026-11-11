@@ -476,7 +476,8 @@ public static class LayoutEngine
         var toEnd = new List<Placeable>();
         long origCursor = origRoot;
         long origEnd = policy.OrigSize ?? origRoot;
-        foreach (var p in old) origEnd = Math.Max(origEnd, p.Orig!.Value + (p.OrigSize ?? 0));
+        foreach (var p in old)
+            if (p.OrigSize != 0) origEnd = Math.Max(origEnd, p.Orig!.Value + (p.OrigSize ?? 0));
 
         foreach (var p in old)
         {

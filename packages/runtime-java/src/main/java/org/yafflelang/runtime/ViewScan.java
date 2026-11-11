@@ -117,7 +117,7 @@ public final class ViewScan {
   public Object lazyBytes(Reader r, int n) {
     int start = r.pos;
     if (n < 0) throw r.error(ErrorCode.RANGE, "invalid length " + n);
-    if ((long) start + n > r.end) {
+    if (n > 0 && (long) start + n > r.end) {
       throw r.error(ErrorCode.EOF, "need " + n + " bytes at 0x" + Integer.toHexString(start));
     }
     r.pos += n;
@@ -143,14 +143,17 @@ public final class ViewScan {
     String cacheKey = space.id + ":" + addr + ":" + key;
     return new Lazy(
         () -> {
-          if (addr < 0 || addr > space.length()) {
-            throw new YaffleException(
-                    ErrorCode.EOF,
-                    "target address 0x" + Long.toHexString(addr) + " is outside the data",
-                    space.outer >= 0 ? space.outer : addr)
-                .prefixAll(p)
-                .seal();
-          }
+          // past the end: an EOF error once the target reads a byte there (an empty one may sit
+          // anywhere)
+          Supplier<YaffleException> outside =
+              () ->
+                  new YaffleException(
+                          ErrorCode.EOF,
+                          "target address 0x" + Long.toHexString(addr) + " is outside the data",
+                          space.outer >= 0 ? space.outer : addr)
+                      .prefixAll(p)
+                      .seal();
+          if (addr < 0 || addr > Integer.MAX_VALUE) throw outside.get();
           // List views of shared targets are one object, so edits through either are the same.
           Object cached = root.lists.get(cacheKey);
           if (cached != null) return cached;
@@ -159,6 +162,8 @@ public final class ViewScan {
           try {
             v = Lazy.force(read.read(r2, new ViewScan(root, space, owner, p)));
           } catch (YaffleException e) {
+            // only an empty target may sit past the end
+            if (e.code() == ErrorCode.EOF && addr >= space.length()) throw outside.get();
             throw e.prefixAll(p).seal();
           }
           if (tracked) owner.targets.put(field, new int[] {(int) addr, r2.pos - (int) addr});

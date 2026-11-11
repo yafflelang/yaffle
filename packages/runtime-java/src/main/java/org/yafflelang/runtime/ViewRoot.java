@@ -102,6 +102,11 @@ public final class ViewRoot {
       ViewNode parent,
       List<Object> path) {
     String k = sp.id + ":" + pos + ":" + info.key + Arrays.toString(args);
+    // Same address and type is the same value, except for zero-size structs: those of different
+    // paths (the elements of `Z(0) zs[3]`) are distinct values.
+    ViewNode hit = nodes.get(k);
+    boolean zero = hit != null && (hit.info.staticSize == 0 || hit.extentEnd == hit.pos);
+    if (zero && !hit.path.equals(path)) k += "@" + path;
     return nodes.computeIfAbsent(
         k, x -> new ViewNode(this, sp, info, pos, args, base, end, index, strict, parent, path));
   }
