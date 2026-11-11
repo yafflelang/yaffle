@@ -244,6 +244,43 @@ function reportLayoutCycles(
     });
     return hit;
   };
+  // An argument of a struct-typed field computed from that field's own size or encoding
+  // (`u8 size = sizeof(s)  Stream(size) s`): its content depends on the argument.
+  const selfMeasure = (e: IrExpr, f: FieldResult, seen: Set<FieldResult>): boolean => {
+    let hit = false;
+    walkExpr(e, x => {
+      if (hit) return;
+      if (
+        x.kind === "call" &&
+        x.callee.kind === "builtin" &&
+        EXTENT_MEASURES.has(x.callee.name) &&
+        x.args[0]?.kind === "field" &&
+        x.args[0].name === f.sym.name
+      )
+        hit = true;
+      if (x.kind === "field")
+        for (const o of visibleFrom(byName.get(x.name), f.sym)) {
+          if (seen.has(o) || !o.ir.derive || o.ir.input === "required") continue;
+          seen.add(o);
+          if (selfMeasure(o.ir.derive, f, seen)) hit = true;
+        }
+    });
+    return hit;
+  };
+  for (const f of fields) {
+    if (!isIrField(f.ir)) continue;
+    const st = coreType(f.ir.type);
+    if (st.kind !== "struct") continue;
+    // args[0] is the endian argument
+    if (st.args.slice(1).some(a => selfMeasure(a, f, new Set()))) {
+      el.report(
+        ctx,
+        f.sym.nameSpan,
+        "layout-cycle",
+        `An argument of '${f.sym.name}' is computed from its own size or encoding, which depends on that argument. Drop the formula: the argument is derived where the struct measures it.`
+      );
+    }
+  }
   for (const f of fields) {
     if (!isIrField(f.ir) || f.ir.placement || f.ir.from) continue;
     for (const e of sizeExprs(f.ir.type)) {

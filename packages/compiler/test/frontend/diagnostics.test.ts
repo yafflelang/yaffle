@@ -630,6 +630,13 @@ describe("diagnostics: quick fixes and details", () => {
       "layout-cycle"
     );
   });
+  it("layout-cycle for an argument computed from the field's own size", () => {
+    expectDiag(
+      "struct B(u8 n) { u8 d[n] }\nstruct S { u8 size = sizeof(s)  B(size) ⟦s⟧ }",
+      "layout-cycle"
+    );
+    expectNoDiag("struct B(u8 n) { u8 d[n] }\nstruct S { u8 size  B(size) s }", "layout-cycle");
+  });
   it("type errors don't cascade", () => {
     const r = check("struct S { u32 a  u8 d[a + nope]  u8 e[d.length] }");
     expect(r.diagnostics.map(d => d.code)).toEqual(["unknown-name"]);
