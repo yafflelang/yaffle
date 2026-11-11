@@ -1206,12 +1206,33 @@ export class WriteGen {
       if (bf.name === null) continue;
       const info = declInfo(this.sm, bf);
       if (!late) body.push(`w.push_field(${strLit(bf.name)});`);
-      let x: string;
+      let value: CExpr;
+      const t = bf.type.kind === "layered" ? bf.type.inner : bf.type;
       if (bf.derive && bf.input !== "required") {
-        x = asInt(compile(this.ctx(env, mode), bf.derive));
+        value = compile(this.ctx(env, mode), bf.derive);
         if (late) reads.push(...this.lateReads(bf.derive, framesOf(this.sm, info)));
-      } else {
-        x = asInt(load(fieldPlace(info, "v"), info.shape));
+      } else if (t.kind === "transform" && !t.write) {
+        // a one-way transform keeps the raw bits
+        const p = fieldPlace(info, "v");
+        value = load(`${p}.raw`, this.m.shapeOfType(t.inner, ""));
+      } else value = load(fieldPlace(info, "v"), info.shape);
+      let x = asInt(value);
+      if (t.kind === "transform" && t.write) {
+        // `as` on a bit field: the bits hold `write(value)`, which must read back as the value
+        const innerShape = this.m.shapeOfType(t.inner, "");
+        const raw = tmp("raw");
+        const wctx = this.ctx(env, mode, { e: value });
+        body.push(
+          `let ${raw}: ${this.m.rustType(innerShape)} = ${toStored(wctx, compile(wctx, t.write), innerShape)};`
+        );
+        if (t.valueType.kind !== "float") {
+          const rctx = this.ctx(env, mode, { place: raw, shape: innerShape });
+          const back = compile(rctx, t.read);
+          body.push(
+            `if !${eqExpr(back, value)} { return Err(yr::YaffleError::input("the value does not round-trip through its transform")); }`
+          );
+        }
+        x = asInt(load(raw, innerShape));
       }
       const xv = tmp("bx");
       const signed =

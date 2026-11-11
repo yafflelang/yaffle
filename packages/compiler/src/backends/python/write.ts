@@ -1104,8 +1104,17 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     let v = value;
     if (t.kind === "transform") {
       if (t.write) {
+        const innerVt = valueTypeOf(this.model, t.inner);
         const w = this.expr(t.write, { ...ctx, it: { code: value, type: t.valueType } });
-        v = this.x.to(w, valueTypeOf(this.model, t.inner));
+        const raw = this.code.fresh("raw");
+        this.code.line(`${raw} = ${stripParens(this.x.to(w, innerVt))}`);
+        // read(write(v)) must give v back
+        const back = this.expr(t.read, { ...ctx, it: { code: raw, type: innerVt } });
+        if (t.valueType.kind !== "float")
+          this.code.line(
+            `_rt.check_round_trip(${stripParens(value)}, ${stripParens(this.x.to(back, t.valueType))})`
+          );
+        v = raw;
       }
       t = t.inner;
     }

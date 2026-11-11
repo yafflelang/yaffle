@@ -738,23 +738,40 @@ export class ReadGen {
       const info = this.sm.byDecl.get(bf)!;
       const target = info.conditional ? tmp("v") : info.local;
       const ty = this.m.rustType(info.shape);
-      let val: string;
+      /** The bits as a value of the plain type `t` (Rust type `rt`). */
+      const plain = (t: IrType, rt: string): string => {
+        if (t.kind === "layered") return plain(t.inner, rt);
+        if (t.kind === "bool") return `(${raw} != 0)`;
+        if (t.kind === "enum") {
+          const en = this.m.enum(t.enum);
+          const st = en.storage;
+          const rawT =
+            st.k === "int" && st.signed
+              ? `(yr::prim::sign_extend(${raw}, ${bf.width}) as ${st.rust})`
+              : `(${raw} as ${this.m.rustType(st)})`;
+          return `${en.name}::from_raw(${rawT}).ok_or_else(|| yr::YaffleError::check(${o}, "not a member of ${en.name}").in_field(${strLit(bf.name!)}))?`;
+        }
+        if (t.kind === "prim") {
+          const pinfo = primInfo(t.prim);
+          return pinfo.signed
+            ? `(yr::prim::sign_extend(${raw}, ${bf.width}) as ${rt})`
+            : `(${raw} as ${rt})`;
+        }
+        throw new BackendError(`unsupported bitfield type ${t.kind}`);
+      };
       const t = bf.type.kind === "layered" ? bf.type.inner : bf.type;
-      if (t.kind === "bool") val = `(${raw} != 0)`;
-      else if (t.kind === "enum") {
-        const en = this.m.enum(t.enum);
-        const st = en.storage;
-        const rawT =
-          st.k === "int" && st.signed
-            ? `(yr::prim::sign_extend(${raw}, ${bf.width}) as ${st.rust})`
-            : `(${raw} as ${this.m.rustType(st)})`;
-        val = `${en.name}::from_raw(${rawT}).ok_or_else(|| yr::YaffleError::check(${o}, "not a member of ${en.name}").in_field(${strLit(bf.name)}))?`;
-      } else if (t.kind === "prim") {
-        const pinfo = primInfo(t.prim);
-        val = pinfo.signed
-          ? `(yr::prim::sign_extend(${raw}, ${bf.width}) as ${ty})`
-          : `(${raw} as ${ty})`;
-      } else throw new BackendError(`unsupported bitfield type ${t.kind}`);
+      let val: string;
+      if (t.kind === "transform") {
+        // `as` on a bit field: the bits are the inner type's value, then `read` applies.
+        const it = tmp("it");
+        const innerShape = this.m.shapeOfType(t.inner, "");
+        const innerTy = this.m.rustType(innerShape);
+        const ctx = this.ctx(env, { place: it, shape: innerShape });
+        const v = toStored(ctx, compile(ctx, t.read), this.m.shapeOfValue(t.valueType, ""));
+        val = t.write
+          ? `{ let ${it}: ${innerTy} = ${plain(t.inner, innerTy)}; ${v} }`
+          : `{ let ${it}: ${innerTy} = ${plain(t.inner, innerTy)}; yr::OneWay { value: ${v}, raw: ${it} } }`;
+      } else val = plain(t, ty);
       this.emit(`let ${target}: ${ty} = ${val};`);
       this.checks(bf.checks, info, target, o, env);
       if (info.conditional) this.emit(`${info.local} = Some(${target});`);
