@@ -109,6 +109,12 @@
       "root": "Bounded",
       "input": { "h": 4, "head": "01020304", "body": "0506" },
       "bytes": "04 01020304 0506"
+    },
+    {
+      "name": "a sliced field read directly is written as given",
+      "root": "ReadDirectly",
+      "bytes": "11223344 00000000",
+      "json": { "raw": "11223344", "n": "00000000", "a": 13090 }
     }
   ]
 }

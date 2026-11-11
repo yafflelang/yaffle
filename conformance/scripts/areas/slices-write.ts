@@ -105,6 +105,14 @@ add(
   )
 );
 
+add(
+  parse("a sliced field read directly is written as given", "ReadDirectly", "11223344 00000000", {
+    raw: "11223344",
+    n: "00000000",
+    a: 0x3322
+  })
+);
+
 export default area(
   "slices-write",
   "Writable stream slices: a hidden or visible field assembled from its `from` slices, zero-filled gaps, a `[]` field in an @size window, overlapping slices that agree or disagree, slices of a codec's decoded side, and bounds from a field.",

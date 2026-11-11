@@ -64,3 +64,11 @@ export struct Bounded {
   u8 head[] from raw[0..h]
   u8 body[] from raw[h..6]
 }
+
+// A sliced field that is also read directly stays an input: written as given, bytes the slices
+// don't cover included.
+export struct ReadDirectly {
+  u8  raw[4]
+  u8  n[raw.length]
+  u16 a from raw[1..3]
+}

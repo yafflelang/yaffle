@@ -1471,6 +1471,11 @@ export class WriteEmitter {
         this.streamTargets(src, v, s, ctx, policy);
         continue;
       }
+      // Slices of a field that stays an input (it is also read directly): written as given.
+      if (root.root.kind === "field") {
+        const carrier = this.model.field(s, root.root.field)?.field;
+        if (carrier && carrier.input === "required") continue;
+      }
       // Slices: the stream is assembled from every slice field's encoding.
       const parts: string[] = [];
       for (const g of [...group].reverse()) {
