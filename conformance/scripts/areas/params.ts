@@ -225,7 +225,7 @@ add(
   parse("argument used per branch", "ArgPerBranch", "02 02 aabb", {
     kind: 2,
     n: 2,
-    p: { data: "aabb" }
+    p: { sized: "aabb" }
   }),
   ser(
     "argument derived in the branch taken",
@@ -236,7 +236,7 @@ add(
   ser(
     "argument derived in another branch",
     "ArgPerBranch",
-    { kind: 2, n: 9, p: { data: "aa" } },
+    { kind: 2, n: 9, p: { sized: "aa" } },
     "02 01 aa"
   ),
   ser(

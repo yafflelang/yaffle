@@ -118,7 +118,7 @@ export struct ArgFrom { u8 n  u8 raw[2] @hidden  FromArg(n) b from raw }
 struct Branchy(u8 kind, u8 n) {
   switch (kind) {
     case 1:  u8 data[n]
-    case 2:  u8 data[] @size(n)
+    case 2:  u8 sized[] @size(n)
     default: u8 other[2]
   }
 }

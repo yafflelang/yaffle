@@ -226,9 +226,8 @@ export class WriteGen {
         }
         const src = this.sources.get(name) ?? this.overrides.get(name);
         if (src) return { kind: "place", place: `(*${src})`, shape: f.shape };
-        // a bit field normalized on write (`= k == 1 ? d.length : it`): the value written
+        // a field normalized on write (`= k == 1 ? d.length : it`): the value written
         if (
-          f.bit &&
           f.derive &&
           f.input === "required" &&
           usesIt(f.derive) &&

@@ -361,7 +361,7 @@
       "name": "argument used per branch",
       "root": "ArgPerBranch",
       "bytes": "02 02 aabb",
-      "json": { "kind": 2, "n": 2, "p": { "data": "aabb" } }
+      "json": { "kind": 2, "n": 2, "p": { "sized": "aabb" } }
     },
     {
       "name": "argument derived in the branch taken",
@@ -372,7 +372,7 @@
     {
       "name": "argument derived in another branch",
       "root": "ArgPerBranch",
-      "input": { "kind": 2, "n": 9, "p": { "data": "aa" } },
+      "input": { "kind": 2, "n": 9, "p": { "sized": "aa" } },
       "bytes": "02 01 aa"
     },
     {
