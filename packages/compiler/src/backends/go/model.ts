@@ -28,6 +28,28 @@ export interface FieldRef {
   bit?: IrBitField;
   /** Inside an `if` without else, an if/else branch, or a switch case. */
   conditional: boolean;
+  /** The conditional branches the field sits in, outermost first. */
+  frames: Frame[];
+}
+
+/**
+ * A conditional branch: of a block with a condition (0 = then, 1 = else) or of a switch (the
+ * case index; `cases.length` = default). A field name may be declared again in an exclusive
+ * branch: a reference means the declaration whose branch it sits in (docs/IR.md §2.2).
+ */
+export interface Frame {
+  member: IrMember;
+  branch: number;
+}
+
+/** True if two frame paths are in different branches of a shared block or switch. */
+export function exclusiveFrames(a: readonly Frame[], b: readonly Frame[]): boolean {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    if (a[i]!.member !== b[i]!.member) return false;
+    if (a[i]!.branch !== b[i]!.branch) return true;
+  }
+  return false;
 }
 
 /** How a field is stored in the generated Go struct. */
@@ -47,7 +69,13 @@ export interface GoField {
   raw?: { go: string; type: string; valueType: string };
   conditional: boolean;
   hidden: boolean;
+  /** The first declaration stored here. */
   ref: FieldRef;
+  /**
+   * Every declaration stored here: a name declared again in an exclusive branch shares the Go
+   * field when its Go type is the same, and gets a field of its own (`Value2`) otherwise.
+   */
+  decls: FieldRef[];
 }
 
 /** A union Go type: its name and one field per variant. */
@@ -191,26 +219,28 @@ export class Model {
     return this.union(t.variants.map(v => ({ name: v.name, type: this.goType(v.type) })));
   }
 
-  /** Go fields of a struct, in declaration order (duplicates across branches merged). */
+  /**
+   * Go fields of a struct, in declaration order. Declarations of a name in exclusive branches
+   * share a Go field when their Go types agree; each other type gets one of its own (`Value2`).
+   */
   goFieldsOf(s: IrStruct): GoField[] {
     const hit = this.goFields.get(s.id);
     if (hit) return hit;
     const names = new NameSet(["yfl"]);
     const out: GoField[] = [];
-    const byName = new Map<string, GoField>();
+    const byKey = new Map<string, GoField>();
     for (const f of this.fields(s)) {
       const t = f.field ? f.field.type : f.bit!.type;
       const hidden = f.field ? !f.field.output : !f.bit!.output;
       const optionalInput = (f.field?.input ?? f.bit?.input) === "optional";
       const valueType = this.goType(t);
-      const prev = byName.get(f.name);
+      const tt = stripLayers(t);
+      const rawType = tt.kind === "transform" && !tt.write && !hidden ? tt.inner : undefined;
+      const key = `${f.name}:${valueType}:${rawType ? this.goType(rawType) : ""}`;
+      const prev = byKey.get(key);
       if (prev) {
-        if (prev.valueType !== valueType) {
-          throw new BackendError(
-            `not implemented: field ${f.name} of ${s.name} has different types in different branches`
-          );
-        }
         prev.conditional = true;
+        prev.decls.push(f);
         continue;
       }
       const nilable = isNilable(valueType);
@@ -225,24 +255,42 @@ export class Model {
         nilAbsent: wrap || (f.conditional && nilable),
         conditional: f.conditional,
         hidden,
-        ref: f
+        ref: f,
+        decls: [f]
       };
-      const tt = stripLayers(t);
-      if (tt.kind === "transform" && !tt.write && !hidden) {
-        const rv = this.goType(tt.inner);
+      if (rawType) {
+        const rv = this.goType(rawType);
         g.raw = { go: names.take(go + "Raw"), valueType: rv, type: wrap ? `*${rv}` : rv };
       }
-      byName.set(f.name, g);
+      byKey.set(key, g);
       out.push(g);
     }
     this.goFields.set(s.id, out);
     return out;
   }
 
-  goField(s: IrStruct, name: string): GoField {
-    const g = this.goFieldsOf(s).find(x => x.name === name);
-    if (!g) throw new BackendError(`unknown field ${name} of ${s.name}`);
+  /** The Go field a declaration is stored in. */
+  goFieldOf(s: IrStruct, f: FieldRef): GoField {
+    const g = this.goFieldsOf(s).find(x => x.decls.includes(f));
+    if (!g) throw new BackendError(`unknown field ${f.name} of ${s.name}`);
     return g;
+  }
+
+  /** The Go field of a declared field or bit field of the struct. */
+  goFieldOfDecl(s: IrStruct, decl: IrField | IrBitField): GoField {
+    return this.goFieldOf(s, this.refOf(s, decl));
+  }
+
+  /** The Go field of `name` as seen from `scope` (see field). */
+  goField(s: IrStruct, name: string, scope?: readonly Frame[]): GoField {
+    const f = this.field(s, name, scope);
+    if (!f) throw new BackendError(`unknown field ${name} of ${s.name}`);
+    return this.goFieldOf(s, f);
+  }
+
+  /** The Go fields of a name (several when exclusive branches declare it with other types). */
+  goFieldsNamed(s: IrStruct, name: string): GoField[] {
+    return this.goFieldsOf(s).filter(g => g.name === name);
   }
 
   // ── Go types ──────────────────────────────────────────────────────────────
@@ -397,28 +445,48 @@ export class Model {
     const hit = this.fieldsMemo.get(s.id);
     if (hit) return hit;
     const out: FieldRef[] = [];
-    const walk = (ms: readonly IrMember[], cond: boolean): void => {
+    const walk = (ms: readonly IrMember[], cond: boolean, frames: Frame[]): void => {
       for (const m of ms) {
-        if (m.kind === "field") out.push({ name: m.name, field: m, conditional: cond });
+        if (m.kind === "field") out.push({ name: m.name, field: m, conditional: cond, frames });
         else if (m.kind === "bits") {
           for (const b of m.fields)
-            if (b.name !== null) out.push({ name: b.name, bit: b, conditional: cond });
+            if (b.name !== null) out.push({ name: b.name, bit: b, conditional: cond, frames });
         } else if (m.kind === "block") {
-          walk(m.members, cond || m.condition !== undefined);
-          if (m.else) walk(m.else, true);
+          if (m.condition === undefined) walk(m.members, cond, frames);
+          else walk(m.members, true, [...frames, { member: m, branch: 0 }]);
+          if (m.else) walk(m.else, true, [...frames, { member: m, branch: 1 }]);
         } else {
-          for (const c of m.cases) walk(c.members, true);
-          if (m.default) walk(m.default, true);
+          m.cases.forEach((c, i) => walk(c.members, true, [...frames, { member: m, branch: i }]));
+          if (m.default) walk(m.default, true, [...frames, { member: m, branch: m.cases.length }]);
         }
       }
     };
-    walk(s.members, false);
+    walk(s.members, false, []);
     this.fieldsMemo.set(s.id, out);
     return out;
   }
 
-  field(s: IrStruct, name: string): FieldRef | undefined {
-    return this.fields(s).find(f => f.name === name);
+  /**
+   * The field `name` as seen from `scope` (the branches a reference sits in): the first
+   * declaration that isn't in a branch exclusive with it. Without a scope, the first declaration.
+   */
+  field(s: IrStruct, name: string, scope?: readonly Frame[]): FieldRef | undefined {
+    const all = this.fields(s);
+    if (scope)
+      for (const f of all) if (f.name === name && !exclusiveFrames(f.frames, scope)) return f;
+    return all.find(f => f.name === name);
+  }
+
+  /** Every declaration of `name` (several in exclusive branches) visible from `scope`. */
+  fieldsNamed(s: IrStruct, name: string, scope: readonly Frame[] = []): FieldRef[] {
+    return this.fields(s).filter(f => f.name === name && !exclusiveFrames(f.frames, scope));
+  }
+
+  /** The FieldRef of a declared field or bit field of the struct. */
+  refOf(s: IrStruct, decl: IrField | IrBitField): FieldRef {
+    const f = this.fields(s).find(x => x.field === decl || x.bit === decl);
+    if (!f) throw new BackendError(`unknown field ${decl.name ?? "_"} of ${s.name}`);
+    return f;
   }
 
   /** The element struct of an array-of-structs field (`arr` of `arr[*].field`). */

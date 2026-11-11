@@ -58,12 +58,12 @@ export class Names {
   }
 
   /** Hidden member holding the raw value of a one-way transform field (canonical JSON shows it). */
-  rawMember(s: IrStruct, field: string): string {
-    const key = `${s.id}.${field}`;
+  rawMember(s: IrStruct, slot: string): string {
+    const key = `${s.id}.${slot}`;
     const hit = this.raw.get(key);
     if (hit) return hit;
-    const taken = new Set(this.model.fields(s).map(f => this.model.member(f.name)));
-    let n = `${this.model.member(field)}_raw`;
+    const taken = new Set(this.model.uniqueFields(s).map(f => this.model.member(f.slot)));
+    let n = `${this.model.member(slot)}_raw`;
     while (taken.has(n)) n += "_";
     this.raw.set(key, n);
     return n;

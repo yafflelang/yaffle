@@ -1,5 +1,6 @@
 /** IR queries the C++ emitters share: walks over members, expressions and types, and field sets. */
 import type {
+  IrBitField,
   IrBits,
   IrExpr,
   IrLayer,
@@ -531,11 +532,11 @@ export function isChildSafe(s: IrStruct): boolean {
   return safe;
 }
 
-/** The bitfield group declaring a named bitfield. */
-export function findBits(ms: readonly IrMember[], name: string): IrBits | undefined {
+/** The bitfield group declaring a bitfield (by name: the first declaration). */
+export function findBits(ms: readonly IrMember[], field: string | IrBitField): IrBits | undefined {
   let found: IrBits | undefined;
   someMember(ms, m => {
-    if (m.kind === "bits" && m.fields.some(b => b.name === name)) found = m;
+    if (m.kind === "bits" && m.fields.some(b => b === field || b.name === field)) found = m;
     return found !== undefined;
   });
   return found;

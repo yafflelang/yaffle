@@ -1,9 +1,17 @@
 /** What the reader and writer emitters share: expression contexts, arguments, fills, slots. */
-import type { IrExpr, IrFill, IrParam, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
+import type {
+  IrExpr,
+  IrFill,
+  IrMember,
+  IrParam,
+  IrStruct,
+  IrType,
+  IrValueType
+} from "../../ir/index.ts";
 import { Code, funcLit, goStr, local } from "./code.ts";
 import { formatInt, type CExpr, type ExprCompiler, type ExprCtx } from "./expr.ts";
 import { usesIndex } from "./irutil.ts";
-import { BackendError, type Model } from "./model.ts";
+import { BackendError, type Frame, type Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 
 /** Where generated code is when it reads or writes a member. */
@@ -21,6 +29,13 @@ export interface EmitCtx {
   it?: CExpr | undefined;
   /** Go names of the lambda parameters in scope (fills). */
   lambdas?: Map<string, string> | undefined;
+  /** The conditional branches the code is in (which declaration a field name means). */
+  scope?: readonly Frame[] | undefined;
+}
+
+/** The context inside branch `branch` of a conditional block or switch. */
+export function inBranch<C extends EmitCtx>(ctx: C, member: IrMember, branch: number): C {
+  return { ...ctx, scope: [...(ctx.scope ?? []), { member, branch }] };
 }
 
 /** A context at the start of a struct's members. */
@@ -73,7 +88,7 @@ export abstract class Emitter<C extends EmitCtx> {
       externFn: id => this.mod.extern(id),
       hoist: (code, hint) => this.mod.hoist(code, hint),
       use: pkg => this.mod.use(pkg),
-      fieldType: name => this.model.field(s, name)?.field?.type
+      fieldType: name => this.model.field(s, name, ctx.scope)?.field?.type
     };
   }
 

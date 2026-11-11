@@ -151,24 +151,16 @@ export class ApiEmitter {
     code.block(
       `struct ${name}`,
       () => {
-        const seen = new Map<string, string>();
-        for (const f of model.fields(s)) {
-          const ct = types.type(f.field ? f.field.type : f.bit!.type);
-          const prev = seen.get(f.name);
-          if (prev !== undefined && prev !== ct)
-            throw new Error(
-              `not implemented: field ${f.name} of ${s.name} has different types in different branches`
-            );
-          seen.set(f.name, ct);
-        }
+        // One member per slot: a name declared again in an exclusive branch with another type
+        // gets a member of its own (`value2`).
         for (const f of model.uniqueFields(s)) {
           const t = f.field ? f.field.type : f.bit!.type;
-          const init = model.isOptionalMember(s, f.name) ? "" : types.defaultInit(t);
-          code.line(`${types.memberType(s, f.name, t)} ${model.member(f.name)}${init};`);
+          const init = model.isOptionalMember(s, f.slot) ? "" : types.defaultInit(t);
+          code.line(`${types.memberType(s, f.slot, t)} ${model.member(f.slot)}${init};`);
           if (f.field && isOneWay(f.field.type)) {
             const tt = stripLayers(f.field.type) as Extract<IrType, { kind: "transform" }>;
             code.line(
-              `std::optional<${types.type(tt.inner)}> ${names.rawMember(s, f.name)};  // raw value (canonical JSON)`
+              `std::optional<${types.type(tt.inner)}> ${names.rawMember(s, f.slot)};  // raw value (canonical JSON)`
             );
           }
         }
@@ -298,7 +290,10 @@ export class ApiEmitter {
     code.block(`${view} ${name}::view(yaffle::StorePtr source, const Options& o)`, () => {
       this.prelude(code, s);
       code.line(`auto doc = std::make_shared<yaffle::Doc>(std::move(source));`);
-      const args = s.params.map(p => (p.origin === "endian" ? "endian" : localName(p.name)));
+      // The scan starts inside the root: its arguments carry the endianness after the root's own
+      // `@endian` layers.
+      const endian = this.rootEndian(code, s);
+      const args = s.params.map(p => (p.origin === "endian" ? endian : localName(p.name)));
       code.line(
         `doc->root.args = std::make_shared<const ${name}_Args>(${name}_Args{${args.join(", ")}});`
       );
@@ -332,6 +327,28 @@ export class ApiEmitter {
       code.line(`return ${view}(doc, {}, true);`);
     });
     code.line("");
+  }
+
+  /** The root's endianness after its own `@endian` layers (outermost first), from `endian`. */
+  private rootEndian(c: Code, s: IrStruct): string {
+    let e = "endian";
+    for (let i = s.layers.length - 1; i >= 0; i--) {
+      const l = s.layers[i]!;
+      if (l.kind !== "endian") continue;
+      const ctx = {
+        s,
+        r: "r",
+        endian: e,
+        le: `(${e} == yaffle::Endian::le)`,
+        index: "-1",
+        depth: 0,
+        slot: s.id
+      };
+      const v = this.d.reader.expr(l.value, ctx).code;
+      e = c.fresh("root_endian");
+      c.line(`const yaffle::Endian ${e} = ${v};`);
+    }
+    return e;
   }
 
   private defineRootJson(code: Code, s: IrStruct): void {

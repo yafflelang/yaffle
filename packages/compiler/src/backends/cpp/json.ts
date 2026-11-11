@@ -2,10 +2,11 @@
  * Canonical JSON emitter (docs/CONFORMANCE.md §3): `to_json_X` / `from_json_X` per struct, and
  * `yaffle_struct_equal` (value equality of structs is equality of their canonical JSON).
  */
-import type { IrStruct, IrType, IrValueType } from "../../ir/index.ts";
+import type { IrLiteral, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
 import { isOneWay, stripLayers, valueTypeOf } from "./analysis.ts";
 import { Code, str } from "./code.ts";
-import type { FieldRef, Model } from "./model.ts";
+import type { ExprCompiler, ExprCtx } from "./expr.ts";
+import type { FieldRef, Frame, Model, SlotRef } from "./model.ts";
 import type { Names } from "./names.ts";
 import { intCppType, type TypeMapper } from "./types.ts";
 
@@ -15,12 +16,15 @@ export class JsonEmitter {
   readonly model: Model;
   readonly types: TypeMapper;
   readonly names: Names;
+  /** For branch tests (fields declared again in exclusive branches). */
+  readonly x: ExprCompiler | undefined;
   private code!: Code;
 
-  constructor(model: Model, types: TypeMapper, names: Names) {
+  constructor(model: Model, types: TypeMapper, names: Names, x?: ExprCompiler) {
     this.model = model;
     this.types = types;
     this.names = names;
+    this.x = x;
   }
 
   prototypes(s: IrStruct): string[] {
@@ -43,13 +47,38 @@ export class JsonEmitter {
   /** `to_json_X`, `from_json_X` and `yaffle_struct_equal`. */
   emitStruct(out: Code, s: IrStruct): void {
     const n = this.model.structName(s.id);
-    const fields = this.model
-      .uniqueFields(s)
-      .filter(f => (f.field ? f.field.output : f.bit!.output));
+    const output = (f: FieldRef): boolean => (f.field ? f.field.output : f.bit!.output);
+    const decls = this.model.fields(s).filter(output);
+    /** Output declarations of a name (several when exclusive branches declare it again). */
+    const named = (name: string): FieldRef[] => decls.filter(f => f.name === name);
     this.code = out;
     out.block(this.toPrototype(n), () => {
       out.line(`yaffle::Json o = yaffle::Json::object();`);
-      for (const f of fields) this.fieldToJson(s, f);
+      for (const f of decls) {
+        const slot = this.model.slotOf(s, f);
+        const all = named(f.name);
+        if (all.length > 1) {
+          // A name declared in exclusive branches: its key goes where the taken branch
+          // declares it, converted as that declaration says.
+          const tests = all.map(d => this.branchTest(s, d.frames, "v"));
+          if (tests.every(t => t !== undefined)) {
+            this.fieldToJson(s, f, slot, tests[all.indexOf(f)]);
+            continue;
+          }
+          // Not decidable from the value: each member at its first declaration, the first one
+          // set (a value from JSON may have several).
+          const slots = this.model.uniqueFields(s).filter(x => x.name === f.name);
+          const i = slots.findIndex(x => x.slot === slot);
+          if (slots[i]!.decls.find(output) !== f) continue;
+          const unset = slots
+            .slice(0, i)
+            .filter(x => this.model.isOptionalMember(s, x.slot))
+            .map(x => `!v.${this.model.member(x.slot)}.has_value()`);
+          this.fieldToJson(s, f, slot, unset.length ? unset.join(" && ") : undefined);
+          continue;
+        }
+        this.fieldToJson(s, f, slot);
+      }
       out.line("return o;");
     });
     out.line("");
@@ -57,7 +86,13 @@ export class JsonEmitter {
       out.line(`const yaffle::Json& s_ = yaffle::object_from_json(j);`);
       out.line(`yaffle::Frame fr;`);
       out.rethrow(() => {
-        for (const f of fields) this.fieldFromJson(s, f);
+        const done = new Set<string>();
+        for (const f of this.model.uniqueFields(s)) {
+          if (!output(f) || done.has(f.name)) continue;
+          done.add(f.name);
+          const slots = this.model.uniqueFields(s).filter(x => x.name === f.name && output(x));
+          this.fieldFromJson(s, slots);
+        }
       }, "e.prefix(fr);");
     });
     out.line("");
@@ -67,10 +102,71 @@ export class JsonEmitter {
     });
   }
 
-  private fieldToJson(s: IrStruct, f: FieldRef): void {
+  /**
+   * C++ code testing that the branches `frames` were taken, from the members of `obj`; undefined
+   * if that isn't decidable from the values (parameters, positions, sizes, …, and for JSON input
+   * `o` fields it may not give).
+   */
+  private branchTest(s: IrStruct, frames: readonly Frame[], obj: string): string | undefined {
+    const x = this.x;
+    if (!x) return undefined;
+    const fail = (): never => {
+      throw new Error("not decidable from the value");
+    };
+    try {
+      const present = new Set<string>();
+      const parts = frames.map((fr, i) => {
+        const scope = frames.slice(0, i);
+        const ctx: ExprCtx = {
+          field: (name, t) => {
+            const f = this.model.field(s, name, scope);
+            if (!f || (obj === "o" && !givenInJSON(f))) return fail();
+            const slot = this.model.slotOf(s, f);
+            const m = `${obj}.${this.model.member(slot)}`;
+            if (!this.model.isOptionalMember(s, slot)) return x.typed(m, t);
+            present.add(`${m}.has_value()`);
+            return x.typed(`(*${m})`, t);
+          },
+          param: fail,
+          it: fail,
+          lambda: fail,
+          builtin: fail,
+          sizeof: fail,
+          offsetof: fail,
+          encodedSize: fail,
+          bytesof: fail,
+          encode: fail,
+          externFn: fail,
+          fieldType: name => this.model.field(s, name, scope)?.field?.type
+        };
+        const m = fr.member;
+        if (m.kind === "block") {
+          const c = x.compile(m.condition!, ctx).code;
+          return fr.branch === 0 ? `(${c})` : `!(${c})`;
+        }
+        if (m.kind !== "switch") return fail();
+        const d = x.compile(m.discriminant, ctx);
+        const eq = (vals: readonly IrLiteral[]): string[] =>
+          vals.map(v => x.equality("==", d, x.literal(v, m.discriminant.type)));
+        if (fr.branch < m.cases.length) {
+          const conds = eq(m.cases[fr.branch]!.values);
+          return conds.length > 1 ? `(${conds.join(" || ")})` : (conds[0] ?? "false");
+        }
+        const conds = eq(m.cases.flatMap(c => c.values));
+        return conds.length ? `!(${conds.join(" || ")})` : "true";
+      });
+      const all = [...present, ...parts];
+      return all.length ? all.join(" && ") : "true";
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The key and value of one declaration of a field (stored in `slot`), under `test` if given. */
+  private fieldToJson(s: IrStruct, f: FieldRef, slot: string, test?: string): void {
     const c = this.code;
     const t = f.field ? f.field.type : f.bit!.type;
-    const m = `v.${this.model.member(f.name)}`;
+    const m = `v.${this.model.member(slot)}`;
     const path = `yaffle::ptr(p, ${str(f.name)})`;
     const set = (type: IrType, value: string): void => {
       c.line(`o.set(${str(f.name)}, ${this.toJson(type, value, path)});`);
@@ -81,31 +177,38 @@ export class JsonEmitter {
         return;
       }
       // A one-way transform shows its raw value when the value came from a parse.
-      const raw = `v.${this.names.rawMember(s, f.name)}`;
+      const raw = `v.${this.names.rawMember(s, slot)}`;
       const tt = stripLayers(f.field.type) as Transform;
       c.chain([
         [`if (${raw})`, () => set(tt.inner, `(*${raw})`)],
         ["else", () => set(tt, value)]
       ]);
     };
-    if (this.model.isOptionalMember(s, f.name)) c.block(`if (${m})`, () => emit(`(*${m})`));
-    else emit(m);
+    const conds = [
+      ...(this.model.isOptionalMember(s, slot) ? [`${m}.has_value()`] : []),
+      ...(test ? [test] : [])
+    ];
+    const value = this.model.isOptionalMember(s, slot) ? `(*${m})` : m;
+    if (conds.length) c.block(`if (${conds.join(" && ")})`, () => emit(value));
+    else emit(value);
   }
 
-  private fieldFromJson(s: IrStruct, f: FieldRef): void {
+  /** The members of a name (several when exclusive branches declare it with other types). */
+  private fieldFromJson(s: IrStruct, slots: readonly SlotRef[]): void {
     const c = this.code;
-    const t = f.field ? f.field.type : f.bit!.type;
+    const f = slots[0]!;
     const input = f.field ? f.field.input : f.bit!.input;
-    const m = `o.${this.model.member(f.name)}`;
-    const opt = this.model.isOptionalMember(s, f.name);
     const jf = c.fresh("jf");
     const path = `yaffle::ptr(p, ${str(f.name)})`;
     c.line(`fr.field = ${str(f.name)};`);
-    const lenient = input === "absent";
-    const assign = (): void => {
+    const assign = (f: SlotRef): void => {
+      const t = f.field ? f.field.type : f.bit!.type;
+      const input = f.field ? f.field.input : f.bit!.input;
+      const m = `o.${this.model.member(f.slot)}`;
+      const lenient = input === "absent";
       if (f.field && isOneWay(f.field.type) && !lenient) {
         // A one-way transform: the JSON holds the raw value.
-        const raw = `o.${this.names.rawMember(s, f.name)}`;
+        const raw = `o.${this.names.rawMember(s, f.slot)}`;
         c.line(`${raw}.emplace();`);
         this.fromJson(
           (stripLayers(f.field.type) as Transform).inner,
@@ -118,20 +221,62 @@ export class JsonEmitter {
         return;
       }
       let dst = m;
-      if (opt) {
+      if (this.model.isOptionalMember(s, f.slot)) {
         c.line(`${m}.emplace();`);
         dst = `(*${m})`;
       }
       this.fromJson(t, `(*${jf})`, dst, path, lenient, 0);
     };
+    const body = (): void => {
+      if (slots.length === 1) {
+        assign(f);
+        return;
+      }
+      // Members of different types: the branch the earlier fields select, else the shape of
+      // the JSON value.
+      const tests = slots.map(x => {
+        const ts = x.decls.map(d => this.branchTest(s, d.frames, "o"));
+        if (!ts.every(t => t !== undefined)) return undefined;
+        return ts.length > 1 ? ts.map(t => `(${t})`).join(" || ") : ts[0];
+      });
+      if (tests.every(t => t !== undefined)) {
+        c.chain(slots.map((x, i) => [`${i ? "else if" : "if"} (${tests[i]!})`, () => assign(x)]));
+        return;
+      }
+      // Not decidable from the value: every member the value converts to (the writer takes the
+      // one of its branch); the first one's error if none.
+      const err = c.fresh("err");
+      c.line(`std::optional<yaffle::Error> ${err};`);
+      const ok = c.fresh("ok");
+      c.line(`bool ${ok} = false;`);
+      for (const x of slots) {
+        c.chain([
+          [
+            "try",
+            () => {
+              assign(x);
+              c.line(`${ok} = true;`);
+            }
+          ],
+          [
+            "catch (yaffle::Error& e)",
+            () => {
+              c.line(`if (!${err}) ${err} = e;`);
+              c.line(`o.${this.model.member(x.slot)}.reset();`);
+            }
+          ]
+        ]);
+      }
+      c.line(`if (!${ok}) throw *${err};`);
+    };
     // Arrays carrying stream pieces may be left out (the @split policy creates them).
     const required =
       input === "required" &&
-      !opt &&
+      !this.model.isOptionalMember(s, f.slot) &&
       !(f.field?.hidden ?? false) &&
       !this.model.streamArrays.has(`${s.id}.${f.name}`);
     const parts: [string, () => void][] = [
-      [`if (const yaffle::Json* ${jf} = s_.find(${str(f.name)}))`, assign]
+      [`if (const yaffle::Json* ${jf} = s_.find(${str(f.name)}))`, body]
     ];
     if (required)
       parts.push([
@@ -601,4 +746,10 @@ function intFromJson(bits: number, signed: boolean, j: string, lenient: boolean)
   if (lenient)
     return `static_cast<${ct}>(${bits > 48 ? `yaffle::big_from_json(${j})` : `yaffle::int_from_json(${j})`})`;
   return `yaffle::int_from_json_as<${ct}>(${j}, ${bits}, ${signed})`;
+}
+
+/** True if JSON input gives the field's value (an output and a required input). */
+function givenInJSON(f: FieldRef): boolean {
+  const fld = f.field ?? f.bit!;
+  return fld.output && fld.input === "required";
 }

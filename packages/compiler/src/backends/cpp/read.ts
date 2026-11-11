@@ -89,9 +89,9 @@ export class ReadEmitter extends Emitter<RCtx> {
     return `static void scan_${name}(yaffle::Reader& r, [[maybe_unused]] yaffle::ScanCtx& sc, yaffle::NodeScan<${name}>& ns${this.params(s)})`;
   }
 
-  /** Index of a field in the struct's FieldScan table (declaration order of distinct names). */
-  fieldIndex(s: IrStruct, name: string): number {
-    return this.model.uniqueFields(s).findIndex(f => f.name === name);
+  /** Index of a slot in the struct's FieldScan table (declaration order of its members). */
+  fieldIndex(s: IrStruct, slot: string): number {
+    return this.model.uniqueFields(s).findIndex(f => f.slot === slot);
   }
 
   /** `read_X`, or with `scan` the view scan `scan_X`. */
@@ -200,7 +200,8 @@ export class ReadEmitter extends Emitter<RCtx> {
     };
     return {
       ...this.baseExprCtx(ctx),
-      field: (name, type) => this.x.typed(this.fieldValue(ctx.s, name), type),
+      field: (name, type) =>
+        this.x.typed(this.fieldValue(ctx.s, this.model.slotKey(ctx.s, name, ctx.scope)), type),
       builtin: name => {
         if (name === "offset") return `(${r}.pos - ${r}.base)`;
         if (name === "end") return `(${r}.end() - ${r}.base)`;
@@ -251,21 +252,21 @@ export class ReadEmitter extends Emitter<RCtx> {
           this.emitBlock(
             m,
             ctx,
-            () =>
+            bctx =>
               this.emitLayers(
                 m.layers,
-                ctx,
+                bctx,
                 inner => this.emitMembers(m.members, inner),
                 `${ctx.slot}.block`
               ),
-            els => this.emitMembers(els, ctx)
+            (els, bctx) => this.emitMembers(els, bctx)
           );
           break;
         case "switch":
           this.emitSwitch(
             m,
             ctx,
-            ms => this.emitMembers(ms, ctx),
+            (ms, bctx) => this.emitMembers(ms, bctx),
             `${ctx.r}.fail(yaffle::ErrorCode::Check, "no case matches");`
           );
           break;
@@ -273,10 +274,10 @@ export class ReadEmitter extends Emitter<RCtx> {
     }
   }
 
-  /** The destination lvalue of a field (emplacing optional members first). */
-  dest(name: string, ctx: RCtx): string {
-    const m = `v.${this.model.member(name)}`;
-    if (this.model.isOptionalMember(ctx.s, name)) {
+  /** The destination lvalue of a slot (emplacing optional members first). */
+  dest(slot: string, ctx: RCtx): string {
+    const m = `v.${this.model.member(slot)}`;
+    if (this.model.isOptionalMember(ctx.s, slot)) {
       this.code.line(`${m}.emplace();`);
       return `(*${m})`;
     }
@@ -287,11 +288,12 @@ export class ReadEmitter extends Emitter<RCtx> {
   private emitVirtual(f: IrField, ctx: RCtx): void {
     const c = this.code;
     c.line(`fr.field = ${str(f.name)};`);
+    const slot = this.model.slotOfDecl(ctx.s, f);
     if (ctx.scan) {
-      const fi = this.fieldIndex(ctx.s, f.name);
+      const fi = this.fieldIndex(ctx.s, slot);
       c.line(`ns.fields[${fi}].start = ns.fields[${fi}].end = ${ctx.r}.pos;`);
     }
-    const dst = this.dest(f.name, ctx);
+    const dst = this.dest(slot, ctx);
     const v = this.expr(f.virtual!.read, ctx);
     c.line(`${dst} = ${this.x.to(v, valueTypeOf(this.model, f.type))};`);
     this.emitChecks(f.checks, f.type, dst, `${ctx.r}.pos`, ctx);
@@ -320,7 +322,7 @@ export class ReadEmitter extends Emitter<RCtx> {
         c.line(`const std::int64_t ${start} = ${ctx.r}.pos;`);
       }
     }
-    const dst = this.dest(f.name, ctx);
+    const dst = this.dest(this.model.slotOfDecl(ctx.s, f), ctx);
     if (f.placement) {
       const { o, addr } = this.placementAddress(f, ctx);
       if (ext) c.line(`${ext.start} = ${addr};`);
@@ -377,7 +379,9 @@ export class ReadEmitter extends Emitter<RCtx> {
 
   /** Where a one-way transform field keeps its raw value. */
   rawDst(f: IrField, ctx: RCtx): string | undefined {
-    return isOneWay(f.type) && f.output ? `v.${this.names.rawMember(ctx.s, f.name)}` : undefined;
+    return isOneWay(f.type) && f.output
+      ? `v.${this.names.rawMember(ctx.s, this.model.slotOfDecl(ctx.s, f))}`
+      : undefined;
   }
 
   emitChecks(
@@ -401,10 +405,10 @@ export class ReadEmitter extends Emitter<RCtx> {
   private stream(s: IrStreamExpr, ctx: RCtx): string {
     switch (s.kind) {
       case "field":
-        return `yaffle::Bytes(${this.fieldValue(ctx.s, s.field)})`;
+        return `yaffle::Bytes(${this.fieldValue(ctx.s, this.model.slotKey(ctx.s, s.field, ctx.scope))})`;
       case "each": {
         const pf = this.pieceAccess(ctx.s, s.array, s.field);
-        return `yaffle::join_pieces(${this.fieldValue(ctx.s, s.array)}, [](const auto& e_) -> const yaffle::Bytes& { return ${pf}; })`;
+        return `yaffle::join_pieces(${this.fieldValue(ctx.s, this.model.slotKey(ctx.s, s.array, ctx.scope))}, [](const auto& e_) -> const yaffle::Bytes& { return ${pf}; })`;
       }
       case "slice": {
         const inner = this.stream(s.stream, ctx);
@@ -415,17 +419,18 @@ export class ReadEmitter extends Emitter<RCtx> {
     }
   }
 
-  /** Access to the current value of a field of the struct being read. */
-  private fieldValue(s: IrStruct, name: string): string {
-    const m = `v.${this.model.member(name)}`;
-    return this.model.isOptionalMember(s, name) ? `yaffle::obj(${m})` : m;
+  /** Access to the current value of a slot of the struct being read. */
+  private fieldValue(s: IrStruct, slot: string): string {
+    const m = `v.${this.model.member(slot)}`;
+    return this.model.isOptionalMember(s, slot) ? `yaffle::obj(${m})` : m;
   }
 
   /** `e_.piece` for an element of `arr` (a bytes field of the element struct). */
   private pieceAccess(s: IrStruct, array: string, field: string): string {
     const es = this.model.struct(streamElement(this.model, s, array));
-    const acc = `yaffle::obj(e_).${this.model.member(field)}`;
-    return this.model.isOptionalMember(es, field) ? `yaffle::obj(${acc})` : acc;
+    const slot = this.model.slotKey(es, field);
+    const acc = `yaffle::obj(e_).${this.model.member(slot)}`;
+    return this.model.isOptionalMember(es, slot) ? `yaffle::obj(${acc})` : acc;
   }
 
   // ── types ─────────────────────────────────────────────────────────────────
@@ -919,12 +924,13 @@ export class ReadEmitter extends Emitter<RCtx> {
         continue;
       }
       c.line(`fr.field = ${str(f.name)};`);
+      const slot = this.model.slotOfDecl(ctx.s, f);
       if (ctx.scan) {
-        const fi = this.fieldIndex(ctx.s, f.name);
+        const fi = this.fieldIndex(ctx.s, slot);
         c.line(`ns.fields[${fi}].start = ${s};`);
         c.line(`ns.fields[${fi}].end = ${s} + ${size};`);
       }
-      const dst = this.dest(f.name, ctx);
+      const dst = this.dest(slot, ctx);
       this.bitValue(f.type, raw, f.width, dst, ctx, s);
       this.emitChecks(f.checks, f.type, dst, s, ctx);
     }

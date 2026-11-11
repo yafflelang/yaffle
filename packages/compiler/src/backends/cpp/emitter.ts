@@ -2,7 +2,7 @@
 import type { IrExpr, IrFill, IrLayer, IrMember, IrStruct, IrValueType } from "../../ir/index.ts";
 import { localName, type Code } from "./code.ts";
 import type { CExpr, ExprCompiler, ExprCtx } from "./expr.ts";
-import type { Model } from "./model.ts";
+import type { Frame, Model } from "./model.ts";
 import type { Names } from "./names.ts";
 import type { TypeMapper } from "./types.ts";
 
@@ -20,6 +20,13 @@ export interface EmitCtx {
   slot: string;
   /** Expression of the Meta that remembers codec origins (undefined: none). */
   meta?: string | undefined;
+  /** The conditional branches the code is in (which declaration a field name means). */
+  scope?: readonly Frame[] | undefined;
+}
+
+/** The context inside branch `branch` of a conditional block or switch. */
+export function inBranch<C extends EmitCtx>(ctx: C, member: IrMember, branch: number): C {
+  return { ...ctx, scope: [...(ctx.scope ?? []), { member, branch }] };
 }
 
 type Block = Extract<IrMember, { kind: "block" }>;
@@ -64,7 +71,7 @@ export abstract class Emitter<C extends EmitCtx> {
       },
       lambda: name => ctx.lambdas?.get(name) ?? localName(name),
       externFn: id => this.names.extern(id),
-      fieldType: name => this.model.field(s, name)?.field?.type
+      fieldType: name => this.model.field(s, name, ctx.scope)?.field?.type
     };
   }
 
@@ -130,19 +137,28 @@ export abstract class Emitter<C extends EmitCtx> {
     return `yaffle::Fill::of([&](std::int64_t ${p}) -> yaffle::i128 { return ${this.x.asI128(body)}; })`;
   }
 
-  /** A conditional block (`if`/`else`) or a plain scope; `body` emits the block itself. */
-  emitBlock(m: Block, ctx: C, body: () => void, members: (ms: readonly IrMember[]) => void): void {
+  /**
+   * A conditional block (`if`/`else`) or a plain scope; `body` emits the block itself, both
+   * callbacks in the context of their branch.
+   */
+  emitBlock(
+    m: Block,
+    ctx: C,
+    body: (bctx: C) => void,
+    members: (ms: readonly IrMember[], bctx: C) => void
+  ): void {
     const c = this.code;
     if (!m.condition) {
-      c.block("", body);
+      c.block("", () => body(ctx));
       return;
     }
     const parts: [string, () => void][] = [
       [
         `if (${this.expr(m.condition, ctx).code})`,
         () => {
-          this.enterBranch(m.members, ctx);
-          body();
+          const bctx = inBranch(ctx, m, 0);
+          this.enterBranch(m.members, bctx);
+          body(bctx);
         }
       ]
     ];
@@ -151,31 +167,38 @@ export abstract class Emitter<C extends EmitCtx> {
       parts.push([
         "else",
         () => {
-          this.enterBranch(els, ctx);
-          members(els);
+          const bctx = inBranch(ctx, m, 1);
+          this.enterBranch(els, bctx);
+          members(els, bctx);
         }
       ]);
     c.chain(parts);
   }
 
   /** A switch: an if/else-if chain over the cases, then the default or the `noMatch` statement. */
-  emitSwitch(m: Switch, ctx: C, members: (ms: readonly IrMember[]) => void, noMatch: string): void {
+  emitSwitch(
+    m: Switch,
+    ctx: C,
+    members: (ms: readonly IrMember[], bctx: C) => void,
+    noMatch: string
+  ): void {
     const c = this.code;
     const d = c.fresh("d");
     const disc = this.expr(m.discriminant, ctx);
     c.line(`const auto ${d} = ${disc.code};`);
     const dExpr: CExpr = { ...disc, code: d };
-    const branch = (ms: readonly IrMember[]) => (): void => {
-      this.enterBranch(ms, ctx);
-      members(ms);
+    const branch = (ms: readonly IrMember[], i: number) => (): void => {
+      const bctx = inBranch(ctx, m, i);
+      this.enterBranch(ms, bctx);
+      members(ms, bctx);
     };
     const parts: [string, () => void][] = m.cases.map((cs, i) => {
       const conds = cs.values.map(v =>
         this.x.equality("==", dExpr, this.x.literal(v, m.discriminant.type))
       );
-      return [`${i ? "else if" : "if"} (${conds.join(" || ")})`, branch(cs.members)];
+      return [`${i ? "else if" : "if"} (${conds.join(" || ")})`, branch(cs.members, i)];
     });
-    const last = m.default ? branch(m.default) : () => c.line(noMatch);
+    const last = m.default ? branch(m.default, m.cases.length) : () => c.line(noMatch);
     if (parts.length) c.chain([...parts, ["else", last]]);
     else if (m.default) c.block("", last);
     else last();

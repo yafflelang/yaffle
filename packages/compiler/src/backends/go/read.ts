@@ -14,7 +14,7 @@ import type {
   IrType
 } from "../../ir/index.ts";
 import { Code, fixUnused, funcLit, goStr, local, stripParens } from "./code.ts";
-import { Emitter, paramList, structCtx, type EmitCtx } from "./emitter.ts";
+import { Emitter, inBranch, paramList, structCtx, type EmitCtx } from "./emitter.ts";
 import { encConst, formatInt, type ExprCtx } from "./expr.ts";
 import { isOneWay, literalInt, readSideExtents, stripLayers, usesIndex } from "./irutil.ts";
 import { BackendError, primGo, primSize, valueTypeOf, type GoField } from "./model.ts";
@@ -155,7 +155,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       ...this.commonExprCtx(ctx),
       mode: "read",
       field: (name, type) => {
-        const g = this.model.goField(ctx.s, name);
+        const g = this.model.goField(ctx.s, name, ctx.scope);
         return this.x.typed(this.value(g), type);
       },
       builtin: name => {
@@ -235,20 +235,27 @@ export class ReadEmitter extends Emitter<RCtx> {
 
   private emitBlock(m: Extract<IrMember, { kind: "block" }>, ctx: RCtx): void {
     const c = this.code;
-    const body = (): void => {
-      this.emitLayers(m.layers, m.layers.length - 1, ctx, `${ctx.slot}.block`, undefined, inner => {
-        this.emitMembers(m.members, inner);
-        return ASSIGNED;
-      });
+    const body = (bctx: RCtx): void => {
+      this.emitLayers(
+        m.layers,
+        m.layers.length - 1,
+        bctx,
+        `${ctx.slot}.block`,
+        undefined,
+        inner => {
+          this.emitMembers(m.members, inner);
+          return ASSIGNED;
+        }
+      );
     };
     if (m.condition) {
       const parts: [string, () => void][] = [
-        [`if ${stripParens(this.expr(m.condition, ctx).code)}`, body]
+        [`if ${stripParens(this.expr(m.condition, ctx).code)}`, () => body(inBranch(ctx, m, 0))]
       ];
       const els = m.else;
-      if (els) parts.push(["else", () => this.emitMembers(els, ctx)]);
+      if (els) parts.push(["else", () => this.emitMembers(els, inBranch(ctx, m, 1))]);
       c.chain(parts);
-    } else if (m.layers.length) c.block("", body);
+    } else if (m.layers.length) c.block("", () => body(ctx));
     else this.emitMembers(m.members, ctx);
   }
 
@@ -263,11 +270,14 @@ export class ReadEmitter extends Emitter<RCtx> {
         stripParens(this.x.equality("==", { ...disc, code: d }, this.x.literal(v, ectx), ectx))
       );
       const cond = conds.length > 1 ? conds.map(x => `(${x})`).join(" || ") : conds[0];
-      return [`${i ? "else if" : "if"} ${cond}`, () => this.emitMembers(cs.members, ctx)];
+      return [
+        `${i ? "else if" : "if"} ${cond}`,
+        () => this.emitMembers(cs.members, inBranch(ctx, m, i))
+      ];
     });
     const def = m.default;
     const last = def
-      ? () => this.emitMembers(def, ctx)
+      ? () => this.emitMembers(def, inBranch(ctx, m, m.cases.length))
       : () => c.line(`${ctx.r}.Fail(yaffle.CHECK, "no case matches %v", ${d})`);
     if (parts.length) c.chain([...parts, ["else", last]]);
     else last();
@@ -276,7 +286,7 @@ export class ReadEmitter extends Emitter<RCtx> {
   private emitField(f: IrField, ctx: RCtx): void {
     const c = this.code;
     c.line(`${ctx.r}.Field(fr, ${goStr(f.name)})`);
-    const g = this.model.goField(ctx.s, f.name);
+    const g = this.model.goFieldOfDecl(ctx.s, f);
     const fctx: RCtx = { ...ctx, slot: `${ctx.s.id}.${f.name}`, field: f.name };
     const ext = this.st.needExtent.has(f.name) ? this.extent(f.name, true) : undefined;
     let start = `${ctx.r}.Pos`;
@@ -405,9 +415,9 @@ export class ReadEmitter extends Emitter<RCtx> {
   private stream(st: IrStreamExpr, ctx: RCtx): string {
     switch (st.kind) {
       case "field":
-        return `yaffle.BytesStream(v.${this.model.goField(ctx.s, st.field).go})`;
+        return `yaffle.BytesStream(v.${this.model.goField(ctx.s, st.field, ctx.scope).go})`;
       case "each": {
-        const g = this.model.goField(ctx.s, st.array);
+        const g = this.model.goField(ctx.s, st.array, ctx.scope);
         const et = this.model.elementStruct(ctx.s, st.array);
         if (!et) throw new BackendError(`${st.array} is not an array of structs`);
         const pg = this.model.goField(et, st.field);
@@ -763,7 +773,7 @@ export class ReadEmitter extends Emitter<RCtx> {
         continue;
       }
       c.line(`${ctx.r}.Field(fr, ${goStr(f.name)})`);
-      const g = this.model.goField(ctx.s, f.name);
+      const g = this.model.goFieldOfDecl(ctx.s, f);
       c.line(this.assign(g, this.bitValue(f.type, raw, f.width, ctx, s)));
       this.emitChecks(f.checks, f.type, this.value(g), s, ctx);
     }

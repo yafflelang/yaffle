@@ -16,7 +16,7 @@ import {
   viaKidLayer
 } from "./analysis.ts";
 import { Code, localName, str } from "./code.ts";
-import type { FieldRef, Model } from "./model.ts";
+import type { Model, SlotRef } from "./model.ts";
 import type { ReadEmitter } from "./read.ts";
 import type { TypeMapper } from "./types.ts";
 import type { WriteEmitter } from "./write.ts";
@@ -68,22 +68,22 @@ export class ViewEmitter {
     return RESERVED.has(m) ? `${m}_` : m;
   }
 
-  outputFields(s: IrStruct): FieldRef[] {
+  outputFields(s: IrStruct): SlotRef[] {
     return this.model.uniqueFields(s).filter(f => (f.field ? f.field.output : f.bit!.output));
   }
 
   /** Whether (and how) a field has struct views: one child, or a sequence. */
-  viewKind(s: IrStruct, fr: FieldRef): ViewKind | undefined {
+  viewKind(s: IrStruct, fr: SlotRef): ViewKind | undefined {
     const vk = this.viewKindOf(s, fr);
     // A struct with its own codec layers lives in a decoded region: no child views.
     if (vk && this.model.struct(vk.target).layers.some(l => l.kind === "via")) return undefined;
     return vk;
   }
 
-  private viewKindOf(s: IrStruct, fr: FieldRef): ViewKind | undefined {
+  private viewKindOf(s: IrStruct, fr: SlotRef): ViewKind | undefined {
     const f = fr.field;
     if (!f) return undefined;
-    const optional = this.model.isOptionalMember(s, fr.name);
+    const optional = this.model.isOptionalMember(s, fr.slot);
     // A struct read from a stream, or through one codec: a child view in that byte space.
     if (f.from) {
       const t = f.type;
@@ -194,8 +194,8 @@ export class ViewEmitter {
     for (const fr of this.outputFields(s)) {
       const vk = this.viewKind(s, fr);
       if (!vk) continue;
-      const m = this.model.member(fr.name);
-      const fi = this.reader.fieldIndex(s, fr.name);
+      const m = this.model.member(fr.slot);
+      const fi = this.reader.fieldIndex(s, fr.slot);
       code.line(
         `[[maybe_unused]] static void* nav_${name}_${m}(void* p, [[maybe_unused]] std::int64_t i) { return yaffle::${vk.many ? `nav_elem(static_cast<${name}*>(p)->${m}, i)` : `nav_ptr(static_cast<${name}*>(p)->${m})`}; }`
       );
@@ -216,12 +216,15 @@ export class ViewEmitter {
     const layered = fieldsInLayeredBlocks(s.members);
     const layout = layoutArgFields(s);
     for (const fr of this.outputFields(s)) {
-      const input = fr.field ? fr.field.input : fr.bit!.input;
-      if (input === "absent" || fr.field?.hidden) continue;
+      const inputs = fr.decls.map(d => (d.field ? d.field.input : d.bit!.input));
+      if (inputs.includes("absent") || fr.decls.some(d => d.field?.hidden)) continue;
       if (derived.has(fr.name) || needed.has(fr.name) || layered.has(fr.name)) continue;
       if (layout.has(fr.name)) continue;
-      const enc = this.writer.encoderFor(s, fr.name);
-      if (enc) out.set(fr.name, enc);
+      // Declarations sharing the member (exclusive branches): patched in place only when every
+      // one encodes the same way.
+      const encs = fr.decls.map(d => this.writer.encoderFor(s, d));
+      const enc = encs.every(e => e === encs[0]) ? encs[0] : undefined;
+      if (enc) out.set(fr.slot, enc);
     }
     return out;
   }
@@ -270,9 +273,9 @@ export class ViewEmitter {
     });
   }
 
-  private materializeField(code: Code, s: IrStruct, fr: FieldRef): void {
-    const m = this.model.member(fr.name);
-    const meth = this.method(fr.name);
+  private materializeField(code: Code, s: IrStruct, fr: SlotRef): void {
+    const m = this.model.member(fr.slot);
+    const meth = this.method(fr.slot);
     const vk = this.viewKind(s, fr);
     const assign = (target: string): void => {
       if (vk?.many) code.line(`yaffle::mat_array(${target}, ${meth}_views(), mc_);`);
@@ -286,7 +289,7 @@ export class ViewEmitter {
         ]);
       } else code.line(`yaffle::mat_assign(${target}, ${meth}_view(), mc_);`);
     };
-    if (vk && this.model.isOptionalMember(s, fr.name)) {
+    if (vk && this.model.isOptionalMember(s, fr.slot)) {
       code.block(`if (ns_.v.${m})`, () => {
         code.line(`out_.${m}.emplace();`);
         assign(`(*out_.${m})`);
@@ -294,13 +297,13 @@ export class ViewEmitter {
     } else if (vk) assign(`out_.${m}`);
     else code.line(`out_.${m} = ${meth}();`);
     if (fr.field && isOneWay(fr.field.type)) {
-      const raw = this.reader.names.rawMember(s, fr.name);
+      const raw = this.reader.names.rawMember(s, fr.slot);
       code.line(`out_.${raw} = ns_.v.${raw};`);
     }
   }
 
   /** Fields with a setter: inputs that are not one-way transforms. */
-  private settable(fr: FieldRef): boolean {
+  private settable(fr: SlotRef): boolean {
     const input = fr.field ? fr.field.input : fr.bit!.input;
     return input !== "absent" && !(fr.field && isOneWay(fr.field.type));
   }
@@ -320,8 +323,8 @@ export class ViewEmitter {
         h.line(`using yaffle::ViewBase::ViewBase;`);
         for (const fr of this.outputFields(s)) {
           const t = fr.field ? fr.field.type : fr.bit!.type;
-          const mt = this.types.memberType(s, fr.name, t);
-          const meth = this.method(fr.name);
+          const mt = this.types.memberType(s, fr.slot, t);
+          const meth = this.method(fr.slot);
           h.line(`${mt} ${meth}() const;`);
           if (this.settable(fr)) h.line(`void set_${meth}(const ${mt}& value);`);
           const vk = this.viewKind(s, fr);
@@ -353,7 +356,7 @@ export class ViewEmitter {
     const obj = this.objOf(s);
     for (const fr of this.outputFields(s)) {
       this.defineGetter(code, s, fr);
-      if (this.settable(fr)) this.defineSetter(code, s, fr, encoders.has(fr.name));
+      if (this.settable(fr)) this.defineSetter(code, s, fr, encoders.has(fr.slot));
       const vk = this.viewKind(s, fr);
       if (vk) this.defineChildViews(code, s, fr, vk);
     }
@@ -370,16 +373,16 @@ export class ViewEmitter {
   }
 
   /** A getter: the materialized value, or the field from the scan (loading a lazy field). */
-  private defineGetter(code: Code, s: IrStruct, fr: FieldRef): void {
+  private defineGetter(code: Code, s: IrStruct, fr: SlotRef): void {
     const t = fr.field ? fr.field.type : fr.bit!.type;
-    const mt = this.types.memberType(s, fr.name, t);
-    const m = this.model.member(fr.name);
-    const fi = this.reader.fieldIndex(s, fr.name);
-    code.block(`${mt} ${this.viewName(s.id)}::${this.method(fr.name)}() const`, () => {
+    const mt = this.types.memberType(s, fr.slot, t);
+    const m = this.model.member(fr.slot);
+    const fi = this.reader.fieldIndex(s, fr.slot);
+    code.block(`${mt} ${this.viewName(s.id)}::${this.method(fr.slot)}() const`, () => {
       code.line(`if (doc_->materialized()) return ${this.objOf(s)}->${m};`);
       code.rethrow(() => {
         code.line(`auto& ns = ${this.scanOf(s)};`);
-        if (this.model.isOptionalMember(s, fr.name))
+        if (this.model.isOptionalMember(s, fr.slot))
           code.line(`if (ns.v.${m}) ns.load(${fi}, *ns.v.${m});`);
         else code.line(`ns.load(${fi}, ns.v.${m});`);
         code.line(`return ns.v.${m};`);
@@ -391,15 +394,15 @@ export class ViewEmitter {
    * A setter: an in-place patch when the field has an encoder and the new encoding has the old
    * size, else a structural edit of the materialized document.
    */
-  private defineSetter(code: Code, s: IrStruct, fr: FieldRef, patchable: boolean): void {
+  private defineSetter(code: Code, s: IrStruct, fr: SlotRef, patchable: boolean): void {
     const name = this.model.structName(s.id);
     const t = fr.field ? fr.field.type : fr.bit!.type;
-    const mt = this.types.memberType(s, fr.name, t);
-    const m = this.model.member(fr.name);
-    const fi = this.reader.fieldIndex(s, fr.name);
-    const optional = this.model.isOptionalMember(s, fr.name);
+    const mt = this.types.memberType(s, fr.slot, t);
+    const m = this.model.member(fr.slot);
+    const fi = this.reader.fieldIndex(s, fr.slot);
+    const optional = this.model.isOptionalMember(s, fr.slot);
     code.block(
-      `void ${this.viewName(s.id)}::set_${this.method(fr.name)}(const ${mt}& value)`,
+      `void ${this.viewName(s.id)}::set_${this.method(fr.slot)}(const ${mt}& value)`,
       () => {
         if (patchable) {
           const val = optional ? "*value" : "value";
@@ -434,12 +437,12 @@ export class ViewEmitter {
   }
 
   /** `f_view()` / `f_views()`: child views of the field's struct values. */
-  private defineChildViews(code: Code, s: IrStruct, fr: FieldRef, vk: ViewKind): void {
+  private defineChildViews(code: Code, s: IrStruct, fr: SlotRef, vk: ViewKind): void {
     const name = this.model.structName(s.id);
     const view = this.viewName(s.id);
-    const m = this.model.member(fr.name);
-    const meth = this.method(fr.name);
-    const fi = this.reader.fieldIndex(s, fr.name);
+    const m = this.model.member(fr.slot);
+    const meth = this.method(fr.slot);
+    const fi = this.reader.fieldIndex(s, fr.slot);
     const obj = this.objOf(s);
     const scan = this.scanOf(s);
     const cv = this.viewName(vk.target);

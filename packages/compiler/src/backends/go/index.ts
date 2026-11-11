@@ -108,7 +108,7 @@ export function generateGoWithInfo(
     const ctx = new ModuleCtx(model, runtime, externRefs);
     const reader = new ReadEmitter(model, x, ctx);
     const writer = new WriteEmitter(model, x, ctx);
-    const json = new JsonEmitter(model);
+    const json = new JsonEmitter(model, x, ctx);
     const api = new ApiEmitter(model, ctx, reader, writer, json);
     const viewer = new ViewEmitter(model, writer);
     reader.views = views;

@@ -32,6 +32,7 @@ export class TypeMapper {
 
   constructor(model: Model) {
     this.model = model;
+    model.cppTypeOf = t => this.type(t);
   }
 
   structRef(id: string): string {

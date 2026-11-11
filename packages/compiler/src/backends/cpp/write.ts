@@ -41,6 +41,7 @@ import {
 import { Code, intLit, localName, str } from "./code.ts";
 import { Emitter, sizeInside, type EmitCtx } from "./emitter.ts";
 import type { CExpr, ExprCtx } from "./expr.ts";
+import type { FieldRef, Frame } from "./model.ts";
 import { rootType } from "./read.ts";
 import { primCppType } from "./types.ts";
 
@@ -70,9 +71,16 @@ interface StructState {
   overrides: Map<string, string>;
 }
 
+/** The derive a reference to a declaration evaluates (fields that are not required inputs). */
+function inlinedDerive(f: FieldRef): IrExpr | undefined {
+  const d = f.field?.derive ?? f.bit?.derive;
+  const input = f.field?.input ?? f.bit?.input;
+  return input !== "required" ? d : undefined;
+}
+
 export class WriteEmitter extends Emitter<WCtx> {
   private st!: StructState;
-  private readonly classMemo = new Map<string, DeriveClass>();
+  private readonly classMemo = new Map<FieldRef, DeriveClass>();
   /** Layout constants by struct id. */
   readonly layouts = new Map<string, string>();
 
@@ -186,9 +194,9 @@ export class WriteEmitter extends Emitter<WCtx> {
    * const X& v_, const X_Args& a)`, or undefined when the field's encoding depends on positions,
    * sizes or targets (setting it is then a structural edit).
    */
-  encoderFor(s: IrStruct, name: string): string | undefined {
-    const fr = this.model.field(s, name);
-    if (!fr) return undefined;
+  encoderFor(s: IrStruct, fr: FieldRef): string | undefined {
+    const name = fr.name;
+    const slot = this.model.slotOf(s, fr);
     if (
       fr.field &&
       (fr.field.placement ||
@@ -211,7 +219,8 @@ export class WriteEmitter extends Emitter<WCtx> {
       depth: 0,
       deferred: false,
       slot: `${s.id}.${name}`,
-      fieldName: name
+      fieldName: name,
+      scope: fr.frames
     };
     let valType: string;
     try {
@@ -222,7 +231,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         this.emitWriteChecks(checks, "val", valueTypeOf(this.model, f.type), ctx, "Check");
         if (this.write(f.type, "val", ctx)) return undefined;
       } else {
-        const bits = findBits(s.members, name);
+        const bits = findBits(s.members, fr.bit!);
         if (!bits) return undefined;
         valType = this.types.type(fr.bit!.type);
         this.st.overrides.set(name, "val");
@@ -238,7 +247,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     const sname = this.model.structName(s.id);
     const out = new Code();
     out.block(
-      `[[maybe_unused]] static yaffle::Bytes enc_${sname}_${this.model.member(name)}(const ${valType}& val, const ${sname}& v_, [[maybe_unused]] const ${sname}_Args& a, [[maybe_unused]] std::int64_t index)`,
+      `[[maybe_unused]] static yaffle::Bytes enc_${sname}_${this.model.member(slot)}(const ${valType}& val, const ${sname}& v_, [[maybe_unused]] const ${sname}_Args& a, [[maybe_unused]] std::int64_t index)`,
       () => {
         out.line(`[[maybe_unused]] const ${sname}* const self = &v_;`);
         out.line(`[[maybe_unused]] const yaffle::Endian endian = a.endian;`);
@@ -284,7 +293,12 @@ export class WriteEmitter extends Emitter<WCtx> {
 
   // ── derive classification ─────────────────────────────────────────────────
 
-  deriveClass(s: IrStruct, e: IrExpr, seen: string[] = []): DeriveClass {
+  deriveClass(
+    s: IrStruct,
+    e: IrExpr,
+    seen: string[] = [],
+    scope: readonly Frame[] = []
+  ): DeriveClass {
     let cls: DeriveClass = "value";
     const rank = { value: 0, size: 1, position: 2, content: 3 };
     const bump = (c: DeriveClass): void => {
@@ -298,28 +312,31 @@ export class WriteEmitter extends Emitter<WCtx> {
         else if (n === "bytesof" || n === "encode") bump("content");
       } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end"))
         bump("position");
-      else if (x.kind === "field" && this.inlinedDerive(s, x.name) && !seen.includes(x.name))
-        bump(this.fieldClass(s, x.name, [...seen, x.name]));
+      else if (x.kind === "field" && !seen.includes(x.name)) {
+        // every declaration the reference may mean (one per exclusive branch)
+        for (const f of this.model.fieldsNamed(s, x.name, scope))
+          if (inlinedDerive(f)) bump(this.fieldClass(s, f, [...seen, x.name]));
+      }
     });
     return cls;
   }
 
-  /** The derive a reference to field `name` evaluates (fields that are not required inputs). */
-  private inlinedDerive(s: IrStruct, name: string): IrExpr | undefined {
-    const f = this.model.field(s, name);
-    const d = f?.field?.derive ?? f?.bit?.derive;
-    const input = f?.field?.input ?? f?.bit?.input;
-    return input !== "required" ? d : undefined;
+  /** The derive a reference to field `name` (seen from `scope`) evaluates, if any. */
+  private inlinedDerive(
+    s: IrStruct,
+    name: string,
+    scope: readonly Frame[] = []
+  ): IrExpr | undefined {
+    const f = this.model.field(s, name, scope);
+    return f && inlinedDerive(f);
   }
 
-  fieldClass(s: IrStruct, name: string, seen: string[] = []): DeriveClass {
-    const key = `${s.id}.${name}`;
-    const hit = this.classMemo.get(key);
+  fieldClass(s: IrStruct, f: FieldRef, seen: string[] = []): DeriveClass {
+    const hit = this.classMemo.get(f);
     if (hit) return hit;
-    const f = this.model.field(s, name);
-    const d = f?.field?.derive ?? f?.bit?.derive;
-    const c = d ? this.deriveClass(s, d, seen.length ? seen : [name]) : "value";
-    this.classMemo.set(key, c);
+    const d = f.field?.derive ?? f.bit?.derive;
+    const c = d ? this.deriveClass(s, d, seen.length ? seen : [f.name], f.frames) : "value";
+    this.classMemo.set(f, c);
     return c;
   }
 
@@ -347,22 +364,23 @@ export class WriteEmitter extends Emitter<WCtx> {
     return extentName(f);
   }
 
-  /** Access to the input member of a field (dereferenced when it is a std::optional). */
-  inputMember(s: IrStruct, name: string): string {
-    const m = `self->${this.model.member(name)}`;
-    return this.model.isOptionalMember(s, name) ? `(*${m})` : m;
+  /** Access to the input member of a slot (dereferenced when it is a std::optional). */
+  inputMember(s: IrStruct, slot: string): string {
+    const m = `self->${this.model.member(slot)}`;
+    return this.model.isOptionalMember(s, slot) ? `(*${m})` : m;
   }
 
   /** A field reference in the write context: the input value, or the inlined derive. */
   fieldRef(name: string, type: IrValueType, ctx: WCtx): CExpr {
     const override = this.st.overrides.get(name);
     if (override) return this.x.typed(override, type);
-    const f = this.model.field(ctx.s, name);
+    const f = this.model.field(ctx.s, name, ctx.scope ?? []);
     if (!f) throw new Error(`unknown field ${name} in ${ctx.s.name}`);
+    const slot = this.model.slotOf(ctx.s, f);
     const input = f.field ? f.field.input : f.bit!.input;
     const derive = f.field ? f.field.derive : f.bit!.derive;
     const hidden = f.field?.hidden ?? false;
-    const inputCode = (): CExpr => this.x.typed(this.inputMember(ctx.s, name), type);
+    const inputCode = (): CExpr => this.x.typed(this.inputMember(ctx.s, slot), type);
     if (input === "required" && !hidden) {
       if (derive && usesIt(derive)) {
         const i = inputCode();
@@ -377,7 +395,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     const d = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
     this.st.inlining.pop();
     if (input === "optional") {
-      const m = `self->${this.model.member(name)}`;
+      const m = `self->${this.model.member(slot)}`;
       const i = this.x.typed(`(*${m})`, type);
       if (d.repr === "int" && i.repr === "int") {
         const range: [bigint, bigint] = [
@@ -400,23 +418,24 @@ export class WriteEmitter extends Emitter<WCtx> {
 
   /** Presence checks of the required inputs of a conditional branch. */
   protected override enterBranch(ms: readonly IrMember[], ctx: WCtx): void {
-    const req: string[] = [];
+    const req: (IrField | IrBitField)[] = [];
     const collect = (list: readonly IrMember[]): void => {
       for (const m of list) {
         if (m.kind === "field") {
-          if (m.input === "required" && !m.hidden && !this.st.overrides.has(m.name))
-            req.push(m.name);
+          if (m.input === "required" && !m.hidden && !this.st.overrides.has(m.name)) req.push(m);
         } else if (m.kind === "bits") {
-          for (const b of m.fields) if (b.name !== null && b.input === "required") req.push(b.name);
+          for (const b of m.fields) if (b.name !== null && b.input === "required") req.push(b);
         } else if (m.kind === "block" && !m.condition) collect(m.members);
       }
     };
     collect(ms);
-    const opt = req.filter(n => this.model.isOptionalMember(ctx.s, n));
+    const opt = req
+      .map(f => ({ name: f.name!, slot: this.model.slotOfDecl(ctx.s, f) }))
+      .filter(f => this.model.isOptionalMember(ctx.s, f.slot));
     if (!opt.length) return;
     this.code.line(`fr.field = "";`);
-    for (const n of opt)
-      this.code.line(`if (!self->${this.model.member(n)}) yaffle::missing(${str(n)});`);
+    for (const f of opt)
+      this.code.line(`if (!self->${this.model.member(f.slot)}) yaffle::missing(${str(f.name)});`);
   }
 
   emitMembers(ms: readonly IrMember[], ctx: WCtx, L: string | undefined): void {
@@ -432,10 +451,10 @@ export class WriteEmitter extends Emitter<WCtx> {
           this.emitBlock(
             m,
             ctx,
-            () =>
+            bctx =>
               this.emitLayers(
                 m.layers,
-                ctx,
+                bctx,
                 inner => {
                   this.emitMembers(m.members, inner, L);
                   return null;
@@ -443,14 +462,14 @@ export class WriteEmitter extends Emitter<WCtx> {
                 `${ctx.slot}.block`,
                 undefined
               ),
-            els => this.emitMembers(els, ctx, L)
+            (els, bctx) => this.emitMembers(els, bctx, L)
           );
           break;
         case "switch":
           this.emitSwitch(
             m,
             ctx,
-            ms => this.emitMembers(ms, ctx, L),
+            (ms, bctx) => this.emitMembers(ms, bctx, L),
             `yaffle::fail(yaffle::ErrorCode::Check, "no case matches");`
           );
           break;
@@ -497,26 +516,25 @@ export class WriteEmitter extends Emitter<WCtx> {
     const vt = valueTypeOf(this.model, f.type);
     let value: string;
     let cls: DeriveClass = "value";
+    const ref = this.model.refOf(ctx.s, f);
+    const slot = this.model.slotOf(ctx.s, ref);
     const override = this.st.overrides.get(f.name);
     if (override) value = override;
     else if (isOneWay(f.type) && f.input !== "absent") {
       // One-way transform: the input is the raw value.
-      value = `yaffle::val(self->${this.names.rawMember(ctx.s, f.name)}, "raw value of ${f.name}")`;
+      value = `yaffle::val(self->${this.names.rawMember(ctx.s, slot)}, "raw value of ${f.name}")`;
     } else if (f.input === "required" && !f.hidden) {
       value =
         f.derive && usesIt(f.derive)
           ? this.x.to(this.fieldRef(f.name, vt, fctx), vt)
-          : this.inputMember(ctx.s, f.name);
+          : this.inputMember(ctx.s, slot);
     } else if (f.derive) {
-      cls = this.fieldClass(ctx.s, f.name);
+      cls = this.fieldClass(ctx.s, ref);
       if (f.input === "optional" && cls !== "value") {
         // Use the input when given, else compute after layout.
+        const m = `self->${this.model.member(slot)}`;
         c.chain([
-          [
-            `if (self->${this.model.member(f.name)})`,
-            () =>
-              this.emitFieldValue(f, `(*self->${this.model.member(f.name)})`, fctx, L, ext, "value")
-          ],
+          [`if (${m})`, () => this.emitFieldValue(f, `(*${m})`, fctx, L, ext, "value")],
           [
             "else",
             () => {
@@ -528,7 +546,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         return;
       }
       value = this.x.to(this.fieldRef(f.name, vt, fctx), vt);
-    } else value = this.inputMember(ctx.s, f.name);
+    } else value = this.inputMember(ctx.s, slot);
     this.emitFieldValue(f, value, fctx, L, ext, cls);
   }
 
@@ -860,7 +878,7 @@ export class WriteEmitter extends Emitter<WCtx> {
    * or positions, the check runs after layout instead and this returns undefined.
    */
   lengthCheck(e: IrExpr, ctx: WCtx, value: string): string | undefined {
-    if (this.deriveClass(ctx.s, e) === "value") return this.len(e, ctx);
+    if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const m = this.code.fresh("m");
     const sz = this.code.fresh("sz");
     this.code.line(`const yaffle::Mark ${m} = w.mark();`);
@@ -1083,9 +1101,9 @@ export class WriteEmitter extends Emitter<WCtx> {
     let v: string;
     const override = this.st.overrides.get(f.name!);
     if (override) v = override;
-    else if (f.input === "required") v = this.inputMember(ctx.s, f.name!);
+    else if (f.input === "required") v = this.inputMember(ctx.s, this.model.slotOfDecl(ctx.s, f));
     else if (f.derive) v = this.x.to(this.fieldRef(f.name!, vt, ctx), vt);
-    else v = this.inputMember(ctx.s, f.name!);
+    else v = this.inputMember(ctx.s, this.model.slotOfDecl(ctx.s, f));
     const checks = f.checks.filter(ch => !ch.strictOnly);
     if (checks.length) {
       const tmp = this.code.fresh("val");
@@ -1244,7 +1262,8 @@ export class WriteEmitter extends Emitter<WCtx> {
       for (const g of group) done.add(g.name);
       const encode = (g: IrField): string => {
         const enc = c.fresh("stream");
-        const value = this.st.overrides.get(g.name) ?? this.inputMember(s, g.name);
+        const value =
+          this.st.overrides.get(g.name) ?? this.inputMember(s, this.model.slotOfDecl(s, g));
         c.line(`fr.field = ${str(g.name)};`);
         const body = this.lambdaBody(() =>
           this.write(g.type, value, { ...ctx, fieldName: g.name })
@@ -1341,9 +1360,11 @@ export class WriteEmitter extends Emitter<WCtx> {
     const E = this.types.type(el.element);
     const ename = this.model.structName(et.struct);
     const shared = this.model.isShared(et.struct);
-    const pm = this.model.member(st.field);
-    const pieceOpt = this.model.isOptionalMember(es, st.field);
-    const sizeOpt = sizeField !== undefined && this.model.isOptionalMember(es, sizeField);
+    const pieceSlot = this.model.slotKey(es, st.field);
+    const sizeSlot = sizeField !== undefined ? this.model.slotKey(es, sizeField) : undefined;
+    const pm = this.model.member(pieceSlot);
+    const pieceOpt = this.model.isOptionalMember(es, pieceSlot);
+    const sizeOpt = sizeSlot !== undefined && this.model.isOptionalMember(es, sizeSlot);
     const local = c.fresh("els");
     const fit = c.fresh("fit");
     c.line(`std::optional<yaffle::FitPolicy<${E}>> ${fit};`);
@@ -1365,17 +1386,17 @@ export class WriteEmitter extends Emitter<WCtx> {
     const given = sizeField
       ? `[&](const ${E}& e_) -> std::optional<std::int64_t> { ${
           sizeOpt
-            ? `const auto& s_ = yaffle::obj(e_).${this.model.member(sizeField)}; if (!s_) return std::nullopt; return static_cast<std::int64_t>(*s_);`
-            : `return static_cast<std::int64_t>(yaffle::obj(e_).${this.model.member(sizeField)});`
+            ? `const auto& s_ = yaffle::obj(e_).${this.model.member(sizeSlot!)}; if (!s_) return std::nullopt; return static_cast<std::int64_t>(*s_);`
+            : `return static_cast<std::int64_t>(yaffle::obj(e_).${this.model.member(sizeSlot!)});`
         } }`
       : `[&](const ${E}&) -> std::optional<std::int64_t> { return std::nullopt; }`;
     const pieceOf = `[&](const ${E}& e_) -> const yaffle::Bytes& { return ${pieceOpt ? `yaffle::obj(yaffle::obj(e_).${pm})` : `yaffle::obj(e_).${pm}`}; }`;
     const mut = shared
       ? `auto c_ = std::make_shared<${ename}>(yaffle::obj(e_)); auto& o_ = *c_;`
       : `${E} c_ = e_; auto& o_ = c_;`;
-    const clear = sizeOpt ? ` if (clear_) o_.${this.model.member(sizeField!)}.reset();` : "";
+    const clear = sizeOpt ? ` if (clear_) o_.${this.model.member(sizeSlot!)}.reset();` : "";
     const withPiece = `[&](const ${E}& e_, yaffle::Bytes p_, [[maybe_unused]] bool clear_) -> ${E} { ${mut} o_.${pm} = std::move(p_);${clear} return c_; }`;
-    const elems = this.inputMember(s, st.array);
+    const elems = this.inputMember(s, this.model.slotKey(s, st.array));
     c.line(
       `const auto ${local} = std::make_shared<const std::vector<${E}>>(yaffle::split_stream<${E}>(${elems}, ${bytes}, ${sizeField !== undefined}, ${given}, ${pieceOf}, ${withPiece}, ${fit}));`
     );

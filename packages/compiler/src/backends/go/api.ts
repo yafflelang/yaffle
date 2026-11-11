@@ -4,7 +4,8 @@
  * parameters, endian, strict) and `XOptionsFromJSON`.
  */
 import type { IrParam, IrRoot, IrStruct } from "../../ir/index.ts";
-import { Code, NameSet, alignRows, exported, fixUnused, goStr, local } from "./code.ts";
+import { Code, NameSet, alignRows, exported, fixUnused, goStr, local, mentions } from "./code.ts";
+import { structCtx } from "./emitter.ts";
 import type { CExpr, ExprCtx } from "./expr.ts";
 import type { JsonEmitter } from "./json.ts";
 import type { Model } from "./model.ts";
@@ -136,9 +137,12 @@ export class ApiEmitter {
     code.line("");
   }
 
-  /** Locals for the root arguments: `endian` and one per option parameter (defaults applied). */
-  private prelude(c: Code, r: Root): void {
-    c.line(`endian := opts.Endian`);
+  /**
+   * Locals for the root arguments: `endian` (when `uses`, the code after it, reads it) and one
+   * per option parameter (defaults applied).
+   */
+  private prelude(c: Code, r: Root, uses: string): void {
+    if (mentions(uses, "endian")) c.line(`endian := opts.Endian`);
     for (const p of r.params) {
       const f = r.fieldOf.get(p.name)!;
       if (this.optionPtr(p) && p.default) {
@@ -200,7 +204,7 @@ export class ApiEmitter {
       fn => {
         const body = fn.child();
         const v = this.reader.rootRead(body, r.s);
-        this.prelude(fn, r);
+        this.prelude(fn, r, `${body.toString()}\n${v}`);
         fn.declareLe(body.toString());
         fn.append(body);
         fn.line(`return ${v}`);
@@ -228,7 +232,7 @@ export class ApiEmitter {
       fn => {
         const body = fn.child();
         const l = this.writer.rootWrite(body, r.s, "v");
-        this.prelude(fn, r);
+        this.prelude(fn, r, `${body.toString()}\n${l ?? ""}`);
         fn.declareLe(body.toString());
         fn.append(body);
         fn.line(l ? `return ${l}` : "return nil");
@@ -246,12 +250,21 @@ export class ApiEmitter {
     );
     fn.block(`func ${names.view}(data []byte, opts *${names.options}) (*${vn}, error)`, () => {
       fn.block("if opts == nil", () => fn.line(`opts = &${names.options}{}`));
-      this.prelude(fn, r);
       const rbody = fn.child();
       const rv = this.reader.rootRead(rbody, s);
       const wbody = fn.child();
       const wl = this.writer.rootWrite(wbody, s, "x");
-      const args = s.params.map(p => (p.origin === "endian" ? "endian" : local(p.name)));
+      // The root node's arguments (setters encode with them): the endianness after the root's
+      // own `@endian` layers.
+      const pre = fn.child();
+      const endian = this.rootEndian(pre, s);
+      const args = s.params.map(p => (p.origin === "endian" ? endian : local(p.name)));
+      this.prelude(
+        fn,
+        r,
+        [pre.toString(), rbody.toString(), rv, wbody.toString(), wl ?? "", ...args].join("\n")
+      );
+      fn.append(pre);
       fn.line("n, err := yaffle.OpenView(data, yaffle.RootSpec{");
       fn.indent(() => {
         fn.line("Strict: opts.Strict,");
@@ -279,6 +292,21 @@ export class ApiEmitter {
     });
     code.line(fixUnused(fn.toString()));
     code.line("");
+  }
+
+  /** The root's endianness after its own `@endian` layers (outermost first), from `endian`. */
+  private rootEndian(c: Code, s: IrStruct): string {
+    let e = "endian";
+    const name = this.model.structName(s.id);
+    for (let i = s.layers.length - 1; i >= 0; i--) {
+      const l = s.layers[i]!;
+      if (l.kind !== "endian") continue;
+      const ctx = { ...structCtx(s, "-1", name), r: "r", endian: e, le: `(${e} == yaffle.LE)` };
+      const v = this.reader.expr(l.value, ctx).code;
+      e = c.fresh("re");
+      c.line(`${e} := ${v}`);
+    }
+    return e;
   }
 
   private emitJSON(code: Code, r: Root): void {

@@ -244,7 +244,9 @@ export class ExprCompiler {
         if (ot.kind === "struct" || (ot.kind === "nullable" && ot.inner.kind === "struct")) {
           const sid = ot.kind === "struct" ? ot.struct : (ot.inner as { struct: string }).struct;
           const s = this.model.struct(sid);
-          if (this.model.isOptionalMember(s, e.name)) code = `yaffle::obj(${code})`;
+          const slot = this.model.slotKey(s, e.name);
+          code = `yaffle::obj(${o.code}).${this.model.member(slot)}`;
+          if (this.model.isOptionalMember(s, slot)) code = `yaffle::obj(${code})`;
         }
         return this.typed(code, e.type);
       }
@@ -257,10 +259,14 @@ export class ExprCompiler {
         const o = this.compile(e.array, ctx);
         const at = e.array.type;
         let opt = false;
+        let slot = e.field;
         const et = at.kind === "array" ? at.element : undefined;
-        if (et && et.kind === "struct")
-          opt = this.model.isOptionalMember(this.model.struct(et.struct), e.field);
-        const acc = `yaffle::obj(e_).${this.model.member(e.field)}`;
+        if (et && et.kind === "struct") {
+          const es = this.model.struct(et.struct);
+          slot = this.model.slotKey(es, e.field);
+          opt = this.model.isOptionalMember(es, slot);
+        }
+        const acc = `yaffle::obj(e_).${this.model.member(slot)}`;
         return {
           code: `yaffle::map_values(${o.code}, [&](const auto& e_) { return ${opt ? `yaffle::obj(${acc})` : acc}; })`,
           repr: "other",

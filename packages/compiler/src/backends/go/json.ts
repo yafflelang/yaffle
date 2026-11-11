@@ -1,17 +1,32 @@
 /** Canonical JSON emitter (docs/CONFORMANCE.md §3): `toJSONX` / `fromJSONX` per struct. */
-import type { IrStruct, IrType, IrValueType } from "../../ir/index.ts";
-import { Code, fixUnused, goStr } from "./code.ts";
-import { formatInt } from "./expr.ts";
+import type { IrLiteral, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
+import { Code, fixUnused, goStr, stripParens } from "./code.ts";
+import { formatInt, type ExprCompiler, type ExprCtx } from "./expr.ts";
 import { stripLayers } from "./irutil.ts";
-import { BackendError, isNilable, primGo, type GoField, type Model } from "./model.ts";
+import {
+  BackendError,
+  isNilable,
+  primGo,
+  type FieldRef,
+  type Frame,
+  type GoField,
+  type Model
+} from "./model.ts";
+import type { ModuleCtx } from "./module.ts";
 
 export class JsonEmitter {
   readonly model: Model;
   private counter = 0;
   private readonly pathMemo = new Map<string, boolean>();
 
-  constructor(model: Model) {
+  /** For branch tests (fields declared again in exclusive branches). */
+  private readonly x: ExprCompiler | undefined;
+  private readonly mod: ModuleCtx | undefined;
+
+  constructor(model: Model, x?: ExprCompiler, mod?: ModuleCtx) {
     this.model = model;
+    this.x = x;
+    this.mod = mod;
   }
 
   private v(prefix: string): string {
@@ -55,24 +70,118 @@ export class JsonEmitter {
     return v;
   }
 
+  /**
+   * Go code testing that the branches `frames` were taken, from the field values in `v`;
+   * undefined if that isn't decidable from the values (parameters, positions, sizes, …, and
+   * with `input` fields that JSON input may not give).
+   */
+  private branchTest(s: IrStruct, frames: readonly Frame[], input = false): string | undefined {
+    if (!this.x || !this.mod) return undefined;
+    const x = this.x;
+    const mod = this.mod;
+    const fail = (): never => {
+      throw new BackendError("not decidable from the value");
+    };
+    try {
+      const present = new Set<string>();
+      const parts = frames.map((fr, i) => {
+        const scope = frames.slice(0, i);
+        const ctx: ExprCtx = {
+          mode: "read",
+          field: (n, t) => {
+            const f = this.model.field(s, n, scope);
+            if (!f || (input && !givenInJSON(f))) return fail();
+            const g = this.model.goFieldOf(s, f);
+            if (g.ptr) present.add(`v.${g.go} != nil`);
+            return x.typed(g.ptr ? `(*v.${g.go})` : `v.${g.go}`, t);
+          },
+          param: fail,
+          it: fail,
+          lambda: fail,
+          builtin: fail,
+          sizeof: fail,
+          offsetof: fail,
+          encodedSize: fail,
+          bytesof: fail,
+          encode: fail,
+          externFn: fail,
+          hoist: (code, hint) => mod.hoist(code, hint),
+          use: pkg => mod.use(pkg),
+          fieldType: n => this.model.field(s, n, scope)?.field?.type
+        };
+        const m = fr.member;
+        if (m.kind === "block") {
+          const c = x.compile(m.condition!, ctx).code;
+          return fr.branch === 0 ? c : `!(${stripParens(c)})`;
+        }
+        if (m.kind !== "switch") return fail();
+        const d = x.compile(m.discriminant, ctx);
+        const eq = (vals: readonly IrLiteral[]): string[] =>
+          vals.map(v => x.equality("==", d, x.literal(v, ctx), ctx));
+        if (fr.branch < m.cases.length) {
+          const conds = eq(m.cases[fr.branch]!.values);
+          return conds.length ? `(${conds.map(stripParens).join(" || ")})` : "false";
+        }
+        const conds = eq(m.cases.flatMap(c => c.values));
+        return conds.length ? `!(${conds.map(stripParens).join(" || ")})` : "true";
+      });
+      const all = [...present, ...parts];
+      return all.length ? all.join(" && ") : "true";
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Writes the key and value of one declaration of a field (stored in g). */
+  private fieldToJSON(c: Code, g: GoField, f: FieldRef): void {
+    const { go, type } = jsonValue(g, f);
+    c.line(`j.Key(${goStr(f.name)})`);
+    this.toJSON(c, type, g.ptr ? `(*v.${go})` : `v.${go}`, `yaffle.JPtr(p, ${goStr(f.name)})`);
+  }
+
   emitStruct(code: Code, s: IrStruct): void {
     const name = this.model.structName(s.id);
-    const fields = this.model.goFieldsOf(s).filter(g => !g.hidden);
+    const output = (f: FieldRef): boolean => (f.field ? f.field.output : f.bit!.output);
+    const decls = this.model.fields(s).filter(output);
+    /** Output declarations of a name (several when exclusive branches declare it again). */
+    const named = (n: string): FieldRef[] => decls.filter(f => f.name === n);
     // toJSON
     const tj = new Code();
     tj.block(`func toJSON${name}(j *yaffle.JSONWriter, v *${name}, p string)`, () => {
       tj.line("j.BeginObject()");
-      for (const g of fields) {
-        const { go, type } = jsonValue(g);
-        const emit = (): void => {
-          tj.line(`j.Key(${goStr(g.name)})`);
-          this.toJSON(
-            tj,
-            type,
-            g.ptr ? `(*v.${go})` : `v.${go}`,
-            `yaffle.JPtr(p, ${goStr(g.name)})`
-          );
-        };
+      for (const f of decls) {
+        const g = this.model.goFieldOf(s, f);
+        const emit = (): void => this.fieldToJSON(tj, g, f);
+        const all = named(f.name);
+        if (all.length > 1) {
+          // A name declared in exclusive branches: its key goes where the taken branch
+          // declares it, converted as that declaration says.
+          const tests = all.map(d => this.branchTest(s, d.frames));
+          if (tests.every(t => t !== undefined)) {
+            const test = tests[all.indexOf(f)]!;
+            tj.block(`if ${g.nilAbsent ? `v.${g.go} != nil && ${test}` : stripParens(test)}`, emit);
+            continue;
+          }
+          // Not decidable from the value: each Go field at its first declaration, the first one
+          // set (a value from JSON may have several).
+          if (g.decls.find(output) !== f) continue;
+          const earlier = this.model
+            .goFieldsNamed(s, f.name)
+            .filter(
+              x =>
+                x.nilAbsent &&
+                x !== g &&
+                this.model.goFieldsOf(s).indexOf(x) < this.model.goFieldsOf(s).indexOf(g)
+            );
+          if (g.nilAbsent || earlier.length) {
+            const conds = [
+              ...(g.nilAbsent ? [`v.${g.go} != nil`] : []),
+              ...earlier.map(x => `v.${x.go} == nil`)
+            ];
+            tj.block(`if ${conds.join(" && ")}`, emit);
+          } else emit();
+          continue;
+        }
         if (g.nilAbsent) tj.block(`if v.${g.go} != nil`, emit);
         else emit();
       }
@@ -87,7 +196,10 @@ export class JsonEmitter {
       fj.line(`v := &${name}{}`);
       fj.line("c.Register(p, v)");
       fj.line("fr := c.PS.Enter()");
-      for (const g of fields) {
+      const done = new Set<string>();
+      for (const g of this.model.goFieldsOf(s)) {
+        if (g.hidden || done.has(g.name)) continue;
+        done.add(g.name);
         const f = g.ref;
         const input = f.field ? f.field.input : f.bit!.input;
         const required =
@@ -97,12 +209,41 @@ export class JsonEmitter {
           !this.model.streamSources.has(`${s.id}.${g.name}`);
         fj.line(`c.PS.Field(fr, ${goStr(g.name)})`);
         const x = this.v("x");
-        const { go, type } = jsonValue(g);
-        const conv = this.fromJSON(type, x, `yaffle.JPtr(p, ${goStr(g.name)})`);
-        const assign = g.ptr ? `v.${go} = yaffle.Ptr(${conv})` : `v.${go} = ${conv}`;
+        const all = named(g.name);
+        const assigns = all.map(d => {
+          const dg = this.model.goFieldOf(s, d);
+          const { go, type } = jsonValue(dg, d);
+          const conv = this.fromJSON(type, x, `yaffle.JPtr(p, ${goStr(g.name)})`);
+          return dg.ptr ? `v.${go} = yaffle.Ptr(${conv})` : `v.${go} = ${conv}`;
+        });
+        const body = (): void => {
+          if (assigns.every(a => a === assigns[0])) {
+            fj.line(assigns[0]!);
+            return;
+          }
+          // Declarations of different types: the branch the earlier fields select.
+          const tests = all.map(d => this.branchTest(s, d.frames, true));
+          if (tests.every(t => t !== undefined)) {
+            fj.chain(
+              all.map((_, i) => [
+                `${i ? "else if" : "if"} ${stripParens(tests[i]!)}`,
+                () => fj.line(assigns[i]!)
+              ])
+            );
+            return;
+          }
+          // Not decidable from the value: every Go field the value converts to (the writer
+          // takes the one of its branch); the first one's error if none.
+          const unique = [...new Set(assigns)];
+          const errs = unique.map(() => this.v("err"));
+          unique.forEach((a, i) => fj.line(`${errs[i]} := yaffle.Try(c.PS, func() { ${a} })`));
+          fj.block(`if ${errs.map(e => `${e} != nil`).join(" && ")}`, () =>
+            fj.line(`panic(${errs[0]!})`)
+          );
+        };
         if (required) {
           fj.chain([
-            [`if ${x}, ok := o[${goStr(g.name)}]; ok`, () => fj.line(assign)],
+            [`if ${x}, ok := o[${goStr(g.name)}]; ok`, body],
             [
               "else",
               () =>
@@ -112,7 +253,7 @@ export class JsonEmitter {
             ]
           ]);
         } else {
-          fj.block(`if ${x}, ok := o[${goStr(g.name)}]; ok`, () => fj.line(assign));
+          fj.block(`if ${x}, ok := o[${goStr(g.name)}]; ok`, body);
         }
       }
       fj.line("c.PS.Leave(fr)");
@@ -434,10 +575,19 @@ export class JsonEmitter {
   }
 }
 
-/** The Go field and IR type a field's JSON shows: the raw value of a one-way transform. */
-function jsonValue(g: GoField): { go: string; type: IrType } {
-  const t = g.ref.field ? g.ref.field.type : g.ref.bit!.type;
+/**
+ * The Go field and IR type the JSON of declaration f (stored in g) shows: the raw value of a
+ * one-way transform.
+ */
+function jsonValue(g: GoField, f: FieldRef): { go: string; type: IrType } {
+  const t = f.field ? f.field.type : f.bit!.type;
   if (!g.raw) return { go: g.go, type: t };
   const tt = stripLayers(t);
   return { go: g.raw.go, type: tt.kind === "transform" ? tt.inner : tt };
+}
+
+/** True if JSON input gives the field's value (an output and a required input). */
+function givenInJSON(f: FieldRef): boolean {
+  const fld = f.field ?? f.bit!;
+  return fld.output && fld.input === "required";
 }

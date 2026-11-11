@@ -84,10 +84,16 @@ export class ViewEmitter {
         entry.raw = { go: g.raw.go, getter: rawGetter };
       }
       mat.push(entry);
-      const input = f ? f.input : g.ref.bit!.input;
-      if (input !== "absent" && !g.raw && !f?.from) {
+      const inputs = g.decls.map(d => (d.field ? d.field.input : d.bit!.input));
+      if (inputs.some(i => i !== "absent") && !g.raw && !f?.from) {
         code.line("");
-        const patch = unpatchable.has(g.name) ? undefined : this.writer.encoderBody(s, g.name);
+        // Declarations sharing the Go field (exclusive branches): patched in place only when
+        // every one encodes the same way.
+        const patches =
+          unpatchable.has(g.name) || inputs.includes("absent")
+            ? [undefined]
+            : g.decls.map(d => this.writer.encoderBody(s, d));
+        const patch = patches.every(x => x === patches[0]) ? patches[0] : undefined;
         this.emitSetter(v, v.names.take(`Set${g.go}`), g, patch);
       }
       if (f) entry.view = this.emitViewGetter(v, g, f);

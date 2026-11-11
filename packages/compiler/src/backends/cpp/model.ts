@@ -32,6 +32,38 @@ export interface FieldRef {
   bit?: IrBitField;
   /** Inside an `if` without else, an if/else branch, or a switch case. */
   conditional: boolean;
+  /** The conditional branches the field sits in, outermost first. */
+  frames: Frame[];
+}
+
+/**
+ * A conditional branch: of a block with a condition (0 = then, 1 = else) or of a switch (the
+ * case index; `cases.length` = default). A field name may be declared again in an exclusive
+ * branch: a reference means the declaration whose branch it sits in (docs/IR.md §2.2).
+ */
+export interface Frame {
+  member: IrMember;
+  branch: number;
+}
+
+/** True if two frame paths are in different branches of a shared block or switch. */
+export function exclusiveFrames(a: readonly Frame[], b: readonly Frame[]): boolean {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    if (a[i]!.member !== b[i]!.member) return false;
+    if (a[i]!.branch !== b[i]!.branch) return true;
+  }
+  return false;
+}
+
+/**
+ * A C++ data member of a struct: the declarations of a name stored in it. Declarations of a name
+ * in exclusive branches share the member when their C++ types agree; each other type gets one of
+ * its own (`value2`). `slot` is the key of the member (the name for the first one).
+ */
+export interface SlotRef extends FieldRef {
+  slot: string;
+  decls: FieldRef[];
 }
 
 export class Model {
@@ -41,6 +73,9 @@ export class Model {
   readonly externs = new Map<string, IrExtern>();
   private readonly placeableMemo = new Map<string, boolean>();
   private readonly fieldsMemo = new Map<string, FieldRef[]>();
+  private readonly slotsMemo = new Map<string, { slots: SlotRef[]; of: Map<FieldRef, string> }>();
+  /** The C++ type of an IR type (set by the TypeMapper): which declarations share a member. */
+  cppTypeOf: ((t: IrType) => string) | undefined;
   private readonly sizeMemo = new Map<string, number | null>();
   private readonly structNames = new Map<string, string>();
   private readonly enumNames = new Map<string, string>();
@@ -271,51 +306,121 @@ export class Model {
     const hit = this.fieldsMemo.get(s.id);
     if (hit) return hit;
     const out: FieldRef[] = [];
-    const walk = (ms: readonly IrMember[], cond: boolean): void => {
+    const walk = (ms: readonly IrMember[], cond: boolean, frames: Frame[]): void => {
       for (const m of ms) {
-        if (m.kind === "field") out.push({ name: m.name, field: m, conditional: cond });
+        if (m.kind === "field") out.push({ name: m.name, field: m, conditional: cond, frames });
         else if (m.kind === "bits") {
           for (const b of m.fields)
-            if (b.name !== null) out.push({ name: b.name, bit: b, conditional: cond });
+            if (b.name !== null) out.push({ name: b.name, bit: b, conditional: cond, frames });
         } else if (m.kind === "block") {
-          walk(m.members, cond || m.condition !== undefined);
-          if (m.else) walk(m.else, true);
+          if (m.condition === undefined) walk(m.members, cond, frames);
+          else walk(m.members, true, [...frames, { member: m, branch: 0 }]);
+          if (m.else) walk(m.else, true, [...frames, { member: m, branch: 1 }]);
         } else {
-          for (const c of m.cases) walk(c.members, true);
-          if (m.default) walk(m.default, true);
+          m.cases.forEach((c, i) => walk(c.members, true, [...frames, { member: m, branch: i }]));
+          if (m.default) walk(m.default, true, [...frames, { member: m, branch: m.cases.length }]);
         }
       }
     };
-    walk(s.members, false);
+    walk(s.members, false, []);
     this.fieldsMemo.set(s.id, out);
     return out;
   }
 
-  /** Distinct field names in declaration order (a name in several branches appears once). */
-  uniqueFields(s: IrStruct): FieldRef[] {
-    const seen = new Map<string, FieldRef>();
+  private slotTable(s: IrStruct): { slots: SlotRef[]; of: Map<FieldRef, string> } {
+    const hit = this.slotsMemo.get(s.id);
+    if (hit) return hit;
+    const slots: SlotRef[] = [];
+    const of = new Map<FieldRef, string>();
+    const byType = new Map<string, SlotRef>();
+    const taken = new Set(this.fields(s).map(f => memberName(f.name)));
+    const typeOf = this.cppTypeOf ?? ((t: IrType) => JSON.stringify(t));
     for (const f of this.fields(s)) {
-      const prev = seen.get(f.name);
-      if (!prev) seen.set(f.name, { ...f });
-      else prev.conditional = true;
+      const key = `${f.name}:${typeOf(f.field ? f.field.type : f.bit!.type)}`;
+      const prev = byType.get(key);
+      if (prev) {
+        prev.conditional = true;
+        prev.decls.push(f);
+        of.set(f, prev.slot);
+        continue;
+      }
+      let slot = f.name;
+      if (slots.some(x => x.name === f.name)) {
+        // another type: a member of its own, `value2`
+        let n = 2;
+        while (taken.has(memberName(`${f.name}${n}`))) n++;
+        taken.add(memberName(`${f.name}${n}`));
+        slot = `${f.name}#${n}`;
+        for (const x of slots) if (x.name === f.name) x.conditional = true;
+      }
+      const sr: SlotRef = { ...f, slot, decls: [f] };
+      byType.set(key, sr);
+      slots.push(sr);
+      of.set(f, slot);
     }
-    return [...seen.values()];
+    const table = { slots, of };
+    this.slotsMemo.set(s.id, table);
+    return table;
   }
 
-  field(s: IrStruct, name: string): FieldRef | undefined {
-    return this.fields(s).find(f => f.name === name);
+  /** The C++ data members of a struct in declaration order, one per slot (see SlotRef). */
+  uniqueFields(s: IrStruct): SlotRef[] {
+    return this.slotTable(s).slots;
   }
 
-  /** True if the field's C++ member is a `std::optional` (conditional or an optional input). */
-  isOptionalMember(s: IrStruct, name: string): boolean {
-    const f = this.uniqueFields(s).find(x => x.name === name);
+  /** The slot (member key) a declaration is stored in. */
+  slotOf(s: IrStruct, f: FieldRef): string {
+    const k = this.slotTable(s).of.get(f);
+    if (k === undefined) throw new Error(`unknown field ${f.name} of ${s.name}`);
+    return k;
+  }
+
+  /** The slot of a declared field or bit field of the struct. */
+  slotOfDecl(s: IrStruct, decl: IrField | IrBitField): string {
+    return this.slotOf(s, this.refOf(s, decl));
+  }
+
+  /** The slot of the field `name` as seen from `scope` (see field). */
+  slotKey(s: IrStruct, name: string, scope?: readonly Frame[]): string {
+    const f = this.field(s, name, scope);
+    return f ? this.slotOf(s, f) : name;
+  }
+
+  /**
+   * The field `name` as seen from `scope` (the branches a reference sits in): the first
+   * declaration that isn't in a branch exclusive with it. Without a scope, the first declaration.
+   */
+  field(s: IrStruct, name: string, scope?: readonly Frame[]): FieldRef | undefined {
+    const all = this.fields(s);
+    if (scope)
+      for (const f of all) if (f.name === name && !exclusiveFrames(f.frames, scope)) return f;
+    return all.find(f => f.name === name);
+  }
+
+  /** Every declaration of `name` (several in exclusive branches) visible from `scope`. */
+  fieldsNamed(s: IrStruct, name: string, scope: readonly Frame[] = []): FieldRef[] {
+    return this.fields(s).filter(f => f.name === name && !exclusiveFrames(f.frames, scope));
+  }
+
+  /** The FieldRef of a declared field or bit field of the struct. */
+  refOf(s: IrStruct, decl: IrField | IrBitField): FieldRef {
+    const f = this.fields(s).find(x => x.field === decl || x.bit === decl);
+    if (!f) throw new Error(`unknown field ${decl.name ?? "_"} of ${s.name}`);
+    return f;
+  }
+
+  /** True if a slot's C++ member is a `std::optional` (conditional or an optional input). */
+  isOptionalMember(s: IrStruct, slot: string): boolean {
+    const f = this.uniqueFields(s).find(x => x.slot === slot);
     if (!f) return false;
     const input = f.field ? f.field.input : f.bit!.input;
-    return f.conditional || input === "optional" || this.splitSizeFields.has(`${s.id}.${name}`);
+    return f.conditional || input === "optional" || this.splitSizeFields.has(`${s.id}.${slot}`);
   }
 
-  member(name: string): string {
-    return memberName(name);
+  /** The C++ data member of a slot (a field name, or `value#2` for `value2`). */
+  member(slot: string): string {
+    const i = slot.lastIndexOf("#");
+    return memberName(i < 0 ? slot : slot.slice(0, i) + slot.slice(i + 1));
   }
 
   // ── placeables ─────────────────────────────────────────────────────────────

@@ -27,7 +27,8 @@ export class ScanEmitter {
     const c = rd.code;
     const r = ctx.r;
     c.line(`fr.field = ${str(f.name)};`);
-    const fi = rd.fieldIndex(ctx.s, f.name);
+    const slot = rd.model.slotOfDecl(ctx.s, f);
+    const fi = rd.fieldIndex(ctx.s, slot);
     const fs = `ns.fields[${fi}]`;
     const needed = rd.st.needed.has(f.name) || f.checks.length > 0 || hasOrigin(f.type);
     const lazy = !needed && (f.placement !== undefined || f.from !== undefined || lazyType(f.type));
@@ -46,7 +47,7 @@ export class ScanEmitter {
       if (ext) c.line(`${ext.start} = ${start};`);
     }
     c.line(`${fs}.start = ${r}.pos;`);
-    const dst = rd.dest(f.name, ctx);
+    const dst = rd.dest(slot, ctx);
     if (f.placement) {
       const { o, addr } = rd.placementAddress(f, ctx);
       if (ext) c.line(`${ext.start} = ${addr};`);
@@ -173,14 +174,17 @@ export class ScanEmitter {
     const c = rd.code;
     switch (st.kind) {
       case "field": {
-        const fi = rd.fieldIndex(ctx.s, st.field);
+        const fi = rd.fieldIndex(ctx.s, rd.model.slotKey(ctx.s, st.field, ctx.scope));
         return (ns, d) => `yaffle::field_store(${d}, ${ns}.fields[${fi}], ${str(st.field)})`;
       }
       case "each": {
-        const fa = rd.fieldIndex(ctx.s, st.array);
+        const fa = rd.fieldIndex(ctx.s, rd.model.slotKey(ctx.s, st.array, ctx.scope));
         const es = streamElement(rd.model, ctx.s, st.array);
         const E = rd.model.structName(es);
-        const pf = rd.fieldIndex(rd.model.struct(es), st.field);
+        const pf = rd.fieldIndex(
+          rd.model.struct(es),
+          rd.model.slotKey(rd.model.struct(es), st.field)
+        );
         return (ns, d) =>
           `yaffle::piece_store<${E}>(${d}, ${ns}.fields[${fa}].kids, ${str(es)}, scan_entry_${E}, ${pf}, ${str(st.array)}, ${str(st.field)})`;
       }
