@@ -6,6 +6,6 @@ struct S [S] (endian endian: endian = le)  {usesEndian}
   wide: string<utf16>[until 0]
   wider: string<utf32>[until 0]
   len: u8  = title.length [auto]  input absent
-  title: string<utf8>[len]
+  title: string<utf8>[len] exact
   latin: string<latin1>[4]
   units: string<utf16>[len]

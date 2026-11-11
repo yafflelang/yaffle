@@ -307,6 +307,11 @@ export interface IrStringType {
   /** Endianness of 2- and 4-byte units. */
   endian: IrEndianSpec;
   length: IrLength;
+  /**
+   * A counted string whose length field is derived from it (`u8 n  char s[n]`): the value is
+   * every code unit, NULs included, and a NUL in the value is written as is. Only with `count`.
+   */
+  exact?: true;
 }
 
 /** u8 arrays: the value is a byte array (Uint8Array, Vec<u8>, …). */

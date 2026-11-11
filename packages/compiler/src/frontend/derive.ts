@@ -14,7 +14,15 @@ import type { Ctx } from "./ctx.ts";
 import { removalFix, type Related } from "./diagnostics.ts";
 import type { Elaborator } from "./elaborate.ts";
 import { intLit, literalInt } from "./expr.ts";
-import type { IrBuiltinFn, IrExpr, IrField, IrLayer, IrType, IrValueType } from "../ir/index.ts";
+import type {
+  IrBuiltinFn,
+  IrExpr,
+  IrField,
+  IrLayer,
+  IrStringType,
+  IrType,
+  IrValueType
+} from "../ir/index.ts";
 import { fieldRefs, mapExpr, walkExpr } from "../ir/walk.ts";
 import { evalIr, invertLinear, irEqual, linear } from "./invert.ts";
 import type { FieldResult, StructResult } from "./model.ts";
@@ -33,6 +41,8 @@ interface Source {
   /** Normalized key of `measure` for sampling. */
   key: string;
   describe: string;
+  /** A counted string measured by a `len` source: exact once its length field is derived from it. */
+  string?: IrStringType;
 }
 
 /** `u16[lens[$index]] *lists[9] : u64`: `lens` is derived as `lengths(lists)`. */
@@ -121,6 +131,8 @@ function deriveFromSources(
       if (!isPrefix(src.field.frames, x.sym.frames)) continue;
       setDerived(x, invertLinear(lin, src.measure), src.describe);
       if (src.kind === "at") constrain(result, src, lin);
+      // the length is recovered from the string, so the string must keep every unit (NULs too)
+      if (src.string) src.string.exact = true;
     }
   }
 }
@@ -289,7 +301,8 @@ function collectSources(
         expr: core.length.expr,
         measure,
         key: `len:${f.sym.name}`,
-        describe: `${core.kind === "string" ? "length" : "element count"} of ${f.sym.name}`
+        describe: `${core.kind === "string" ? "length" : "element count"} of ${f.sym.name}`,
+        ...(core.kind === "string" ? { string: core } : {})
       });
     }
     if (ir.placement) {

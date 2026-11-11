@@ -92,10 +92,13 @@ add(
   parse("prefixed empty", "Prefixed", "00", { len: 0, text: "" }),
   ser("prefixed derives the length", "Prefixed", { text: "héllo" }, w().u8(6).text("héllo")),
   ser("prefixed derives zero", "Prefixed", { text: "" }, "00"),
-  parseOnly("prefixed stops at a NUL", "Prefixed", w().u8(4).raw("61006263"), {
+  // the length is derived from the text, so the text keeps every unit (a NUL too)
+  parse("prefixed keeps a NUL", "Prefixed", w().u8(4).raw("61006263"), {
     len: 4,
-    text: "a"
+    text: "a\u0000bc"
   }),
+  ser("prefixed writes a NUL", "Prefixed", { text: "\u0000\u0000" }, "02 0000"),
+  parse("prefixed16 keeps a NUL", "Prefixed16", "0200 0000 6100", { n: 2, text: "\u0000a" }),
   serr("prefixed length overflows u8", "Prefixed", { text: "x".repeat(256) }, "RANGE", ["len"]),
   ser(
     "prefixed 255 bytes fits",

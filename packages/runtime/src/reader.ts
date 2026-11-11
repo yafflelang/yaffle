@@ -375,11 +375,12 @@ export class Reader {
   // ── strings ───────────────────────────────────────────────────────────────
 
   /** Fixed length: `nUnits` code units, the value stops at the first NUL unit. */
-  str(nUnits: number, unit: StringUnit, enc: StringEncoding, le: boolean): string {
+  /** `nUnits` code units; the value stops at the first NUL unit unless `exact`. */
+  str(nUnits: number, unit: StringUnit, enc: StringEncoding, le: boolean, exact = false): string {
     const n = nUnits * unit;
     this.need(n);
     const p = this.pos - this.off0;
-    const nul = findNulUnit(this.buf, p, nUnits, unit);
+    const nul = exact ? -1 : findNulUnit(this.buf, p, nUnits, unit);
     const s = decodeString(this.buf, p, nul < 0 ? nUnits : nul, enc, le, this.at(this.pos));
     this.pos += n;
     return s;

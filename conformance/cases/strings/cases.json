@@ -266,11 +266,22 @@
     },
     { "name": "prefixed derives zero", "root": "Prefixed", "input": { "text": "" }, "bytes": "00" },
     {
-      "name": "prefixed stops at a NUL",
+      "name": "prefixed keeps a NUL",
       "root": "Prefixed",
-      "roundtrip": false,
       "bytes": "0461006263",
-      "json": { "len": 4, "text": "a" }
+      "json": { "len": 4, "text": "a\u0000bc" }
+    },
+    {
+      "name": "prefixed writes a NUL",
+      "root": "Prefixed",
+      "input": { "text": "\u0000\u0000" },
+      "bytes": "02 0000"
+    },
+    {
+      "name": "prefixed16 keeps a NUL",
+      "root": "Prefixed16",
+      "bytes": "0200 0000 6100",
+      "json": { "n": 2, "text": "\u0000a" }
     },
     {
       "name": "prefixed length overflows u8",

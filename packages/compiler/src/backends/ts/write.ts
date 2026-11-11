@@ -918,7 +918,8 @@ export class WriteEmitter {
         const le = t.unit === 1 ? "true" : this.leOf(t.endian, ctx);
         const mode = t.length.kind;
         const n = t.length.kind === "count" ? `, ${this.len(t.length.expr, ctx)}` : "";
-        c.line(`$w.str(${value}, ${t.unit}, ${str(t.encoding)}, ${le}, ${str(mode)}${n});`);
+        const exact = t.exact ? ", true" : "";
+        c.line(`$w.str(${value}, ${t.unit}, ${str(t.encoding)}, ${le}, ${str(mode)}${n}${exact});`);
         return null;
       }
       case "bytes": {

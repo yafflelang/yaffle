@@ -613,7 +613,8 @@ export class ReadEmitter {
       case "string": {
         const le = t.unit === 1 ? "true" : this.leOf(t.endian, ctx);
         if (t.length.kind === "count") {
-          return `${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${str(t.encoding)}, ${le})`;
+          const exact = t.exact ? ", true" : "";
+          return `${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${str(t.encoding)}, ${le}${exact})`;
         }
         if (t.length.kind === "until") return `${r}.strUntil(${t.unit}, ${str(t.encoding)}, ${le})`;
         return `${r}.strRest(${t.unit}, ${str(t.encoding)}, ${le})`;

@@ -121,11 +121,18 @@ export function decodeString(
 }
 
 /** Encodes text without any terminator or padding. */
-export function encodeString(s: unknown, enc: StringEncoding, le: boolean): Uint8Array {
+/** Encodes a string; a NUL is an INPUT error unless `allowNul` (exact counted strings). */
+export function encodeString(
+  s: unknown,
+  enc: StringEncoding,
+  le: boolean,
+  allowNul = false
+): Uint8Array {
   if (typeof s !== "string") return fail("INPUT", `expected a string, got ${typeof s}`);
+
   switch (enc) {
     case "utf8": {
-      if (s.includes("\0")) fail("INPUT", "string contains NUL");
+      if (!allowNul && s.includes("\0")) fail("INPUT", "string contains NUL");
       if (!isWellFormed(s)) fail("INPUT", "string is not well-formed UTF-16 (lone surrogate)");
       return utf8Encoder.encode(s);
     }
@@ -135,7 +142,7 @@ export function encodeString(s: unknown, enc: StringEncoding, le: boolean): Uint
       const out = new Uint8Array(s.length);
       for (let i = 0; i < s.length; i++) {
         const c = s.charCodeAt(i);
-        if (c === 0) fail("INPUT", "string contains NUL");
+        if (c === 0 && !allowNul) fail("INPUT", "string contains NUL");
         if (c >= lim) fail("INPUT", `character U+${c.toString(16).padStart(4, "0")} is not ${enc}`);
         out[i] = c;
       }
@@ -146,7 +153,7 @@ export function encodeString(s: unknown, enc: StringEncoding, le: boolean): Uint
       const out = new Uint8Array(s.length * 2);
       for (let i = 0; i < s.length; i++) {
         const c = s.charCodeAt(i);
-        if (c === 0) fail("INPUT", "string contains NUL");
+        if (c === 0 && !allowNul) fail("INPUT", "string contains NUL");
         out[i * 2 + (le ? 0 : 1)] = c & 0xff;
         out[i * 2 + (le ? 1 : 0)] = c >> 8;
       }
@@ -159,7 +166,7 @@ export function encodeString(s: unknown, enc: StringEncoding, le: boolean): Uint
       const out = new Uint8Array(cps.length * 4);
       const dv = new DataView(out.buffer);
       cps.forEach((cp, i) => {
-        if (cp === 0) fail("INPUT", "string contains NUL");
+        if (cp === 0 && !allowNul) fail("INPUT", "string contains NUL");
         dv.setUint32(i * 4, cp, le);
       });
       return out;

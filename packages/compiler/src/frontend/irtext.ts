@@ -106,7 +106,7 @@ function typeText(t: IrType): string {
     case "bool":
       return "bool";
     case "string":
-      return `string<${t.encoding}${t.unit > 1 && t.endian !== "inherit" ? " " + t.endian : ""}>${len(t.length)}`;
+      return `string<${t.encoding}${t.unit > 1 && t.endian !== "inherit" ? " " + t.endian : ""}>${len(t.length)}${t.exact ? " exact" : ""}`;
     case "bytes":
       return `bytes${len(t.length)}`;
     case "array":

@@ -95,7 +95,8 @@ char   title[len]   // lengths count code units, never characters
 
 `char` is UTF-8 by default; `@encoding("latin1" | "ascii")` changes it. Other encodings go through
 `extern`. Data after the `\0` in a fixed `char[n]` is dropped by a parse (views keep it); use
-`u8[n]` if it matters.
+`u8[n]` if it matters. A string whose length field is derived from it (`title` above) is counted:
+it keeps every unit, NULs included, so it is rebuilt byte-exact.
 
 ### 2.4 Constants and checks
 

@@ -15,6 +15,6 @@ struct R [R] (endian endian: endian = le)
   flags: u8
 struct K [K] (endian endian: endian = le)
   len: u8  = name.length [auto]  input absent
-  name: string<utf8>[len]
+  name: string<utf8>[len] exact
 struct M [M] (endian endian: endian = le)
   x: u8

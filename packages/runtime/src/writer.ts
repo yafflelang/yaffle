@@ -683,9 +683,10 @@ export class Writer {
     enc: StringEncoding,
     le: boolean,
     mode: "count" | "until" | "rest",
-    n = 0
+    n = 0,
+    exact = false
   ): void {
-    const bytes = encodeString(v, enc, le);
+    const bytes = encodeString(v, enc, le, exact);
     if (mode === "count") {
       if (bytes.length > n * unit) {
         fail("INPUT", `string of ${bytes.length / unit} units exceeds the length ${n}`);
