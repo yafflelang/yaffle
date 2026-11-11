@@ -421,8 +421,9 @@ function stickyLayout(region: Region, policy: StickyPolicy): void {
   const toEnd: Placeable[] = [];
   let origCursor = origRoot;
   let origEnd = policy.origSize ?? origRoot;
-  for (const p of old)
-    if (p.origSize !== 0) origEnd = Math.max(origEnd, p.orig! + (p.origSize ?? 0));
+  // an empty target past the original end (its offset points anywhere) doesn't extend it
+  const pastEnd = (p: Placeable): boolean => p.origSize === 0 && p.orig! > origEnd;
+  for (const p of old) if (!pastEnd(p)) origEnd = Math.max(origEnd, p.orig! + (p.origSize ?? 0));
 
   for (const p of old) {
     const size = p.block.size;
@@ -436,6 +437,7 @@ function stickyLayout(region: Region, policy: StickyPolicy): void {
     // under "splice", which shifts everything after a size change.
     if (size === 0 && origSize === 0 && policy.grow !== "splice" && fits(p, req, p.orig!)) {
       p.block.pos = p.orig!;
+      p.block.kept = pastEnd(p);
       continue;
     }
     if (grows && (policy.grow === "default" || policy.grow === "append")) {

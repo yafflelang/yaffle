@@ -140,9 +140,9 @@ public final class Region {
   /** The end of the last block, padded by the region's {@code @alignEnd}s. */
   private long paddedSize() {
     long size = 0;
-    // an empty target may sit past the end (it keeps a stored offset) without extending it
+    // an empty target kept at its stored offset (view commits) doesn't extend the region
     for (Block b : blocks) {
-      if (b.pos >= 0 && (b.size > 0 || b == root)) size = Math.max(size, (long) b.pos + b.size);
+      if (b.pos >= 0 && (b.size > 0 || !b.kept)) size = Math.max(size, (long) b.pos + b.size);
     }
     size = Layout.alignUp(size, alignEnd);
     // Several alignments with offsets: pad until all hold (they may need several rounds).

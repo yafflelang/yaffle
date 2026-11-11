@@ -29,6 +29,8 @@ public final class Block {
   Integer fixedAt;
   /** Base-relative position, assigned by layout (-1 until then). The region root is at 0. */
   int pos = -1;
+  /** An empty target kept at its original offset past the end by a view commit. */
+  boolean kept;
   final Region region;
 
   Block(Region region) {

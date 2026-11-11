@@ -476,8 +476,11 @@ public static class LayoutEngine
         var toEnd = new List<Placeable>();
         long origCursor = origRoot;
         long origEnd = policy.OrigSize ?? origRoot;
+        long origEnd0 = origEnd;
+        // an empty target past the original end (its offset points anywhere) doesn't extend it
+        bool PastEnd(Placeable p) => p.OrigSize == 0 && p.Orig!.Value > origEnd0;
         foreach (var p in old)
-            if (p.OrigSize != 0) origEnd = Math.Max(origEnd, p.Orig!.Value + (p.OrigSize ?? 0));
+            if (!PastEnd(p)) origEnd = Math.Max(origEnd, p.Orig!.Value + (p.OrigSize ?? 0));
 
         foreach (var p in old)
         {
@@ -503,6 +506,7 @@ public static class LayoutEngine
                 // An empty target overlaps nothing: it keeps its offset (which may equal the start
                 // of a struct placed just before it).
                 p.Block.Pos = orig;
+                p.Block.Kept = PastEnd(p);
                 continue;
             }
             if (policy.Grow == Grow.Splice)

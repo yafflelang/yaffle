@@ -422,8 +422,11 @@ public final class Layout {
     Set<Placeable> toEnd = new LinkedHashSet<>();
     long origCursor = origRoot;
     long origEnd = policy.origSize() >= 0 ? policy.origSize() : origRoot;
+    final long origEnd0 = origEnd;
+    // an empty target past the original end (its offset points anywhere) doesn't extend it
     for (Placeable p : old) {
-      if (p.origSize != 0) origEnd = Math.max(origEnd, (long) p.orig + Math.max(p.origSize, 0));
+      if (!(p.origSize == 0 && p.orig > origEnd0))
+        origEnd = Math.max(origEnd, (long) p.orig + Math.max(p.origSize, 0));
     }
 
     for (Placeable p : old) {
@@ -449,6 +452,7 @@ public final class Layout {
         // An empty target overlaps nothing: it keeps its offset, which may equal
         // the start of a target placed just before it (e.g. empty lists).
         p.block.pos = p.orig;
+        p.block.kept = p.origSize == 0 && p.orig > origEnd0;
         continue;
       }
       if (policy.grow() == Grow.SPLICE) {

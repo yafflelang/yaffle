@@ -145,6 +145,8 @@ public sealed class Block
     public long? FixedAt;
     /// <summary>Base-relative position, assigned by layout (-1 until then). The region root is at 0.</summary>
     public long Pos = -1;
+    /// <summary>An empty target kept at its original offset past the end by a view commit.</summary>
+    public bool Kept;
     public readonly Region Region;
 
     public Block(Region region) => Region = region;
@@ -439,8 +441,8 @@ public sealed class Region
         long size = 0;
         foreach (var b in Blocks)
         {
-            // an empty target may sit past the end (it keeps a stored offset) without extending it
-            if (b.Pos < 0 || (b.Size == 0 && b != Root)) continue;
+            // an empty target kept at its stored offset (view commits) doesn't extend the region
+            if (b.Pos < 0 || (b.Size == 0 && b.Kept)) continue;
             size = Math.Max(size, b.Pos + b.Size);
         }
         size = Layouts.AlignUp(size, AlignEnd);

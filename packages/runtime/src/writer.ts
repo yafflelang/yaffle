@@ -143,6 +143,8 @@ export class Block {
   fixedAt: number | undefined;
   /** Base-relative position, assigned by layout (-1 until then). The region root is at 0. */
   pos = -1;
+  /** An empty target kept at its original offset by a view commit (may lie past the end). */
+  kept = false;
   readonly region: Region;
   constructor(region: Region) {
     this.region = region;
@@ -413,8 +415,8 @@ export class Region {
     layoutRegion(this);
     let size = 0;
     for (const b of this.blocks) {
-      // an empty target may sit past the end (it keeps a stored offset) without extending it
-      if (b.pos < 0 || (b.size === 0 && b !== this.root)) continue;
+      // an empty target kept at its stored offset (view commits) doesn't extend the region
+      if (b.pos < 0 || (b.size === 0 && b.kept)) continue;
       size = Math.max(size, b.pos + b.size);
     }
     if (this.alignEnd > 1) size = Math.ceil(size / this.alignEnd) * this.alignEnd;
