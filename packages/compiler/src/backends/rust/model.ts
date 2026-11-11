@@ -142,14 +142,53 @@ export interface VariantModel {
   caseIndex: number;
 }
 
+/**
+ * A conditional branch: of a block with a condition (0 = then, 1 = else) or of a switch (the
+ * case index; `cases.length` = default). A field name may be declared again in an exclusive
+ * branch: a reference means the declaration whose branch it sits in (docs/IR.md §2.2).
+ */
+export interface Frame {
+  member: IrMember;
+  branch: number;
+}
+
+/** True if two frame paths are in different branches of a shared block or switch. */
+export function exclusiveFrames(a: readonly Frame[], b: readonly Frame[]): boolean {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    if (a[i]!.member !== b[i]!.member) return false;
+    if (a[i]!.branch !== b[i]!.branch) return true;
+  }
+  return false;
+}
+
+/** One declaration of a field name. */
+export interface DeclModel {
+  decl: IrField | IrBitField;
+  name: string;
+  /**
+   * The declaration's own view of its storage: the storage's identifiers and shape (shared by
+   * same-shaped declarations in exclusive branches), with this declaration's formula, input,
+   * output and type.
+   */
+  info: FieldInfo;
+  /** The conditional branches the declaration sits in, outermost first. */
+  frames: Frame[];
+}
+
 export interface StructModel {
   ir: IrStruct;
   name: string;
   params: ParamModel[];
   /** First declaration of every field name. */
   fields: Map<string, FieldInfo>;
-  /** Every declaration (switch cases may redeclare a name with another type). */
+  /**
+   * The storage of every declaration (switch cases may redeclare a name with another type;
+   * same-shaped declarations share one).
+   */
   byDecl: Map<IrField | IrBitField, FieldInfo>;
+  /** Every declaration, in declaration order. */
+  decls: DeclModel[];
   members: RMember[];
   switches: SwitchModel[];
   /** Holds a codec reuse cache (`__cache`). */
@@ -191,7 +230,7 @@ export class Model {
   refKeys = new Set<string>();
   /** Structs that pointers target: their values carry an identity (`__id`). */
   identStructs = new Set<string>();
-  private lateMemo = new Map<string, boolean>();
+  private lateMemo = new Map<FieldInfo, boolean>();
   private bearingMemo = new Map<string, boolean>();
   private sharedMemo = new Map<string, boolean>();
 
@@ -264,6 +303,7 @@ export class Model {
         params: [],
         fields: new Map(),
         byDecl: new Map(),
+        decls: [],
         members: [],
         switches: [],
         hasCache: false
@@ -548,6 +588,8 @@ export class Model {
       "from_json_with"
     ]);
     const locals = new NameSet();
+    /** Field identifiers of each switch variant (by case key). */
+    const variantIdents = new Map<string, NameSet>();
     const declare = (
       name: string,
       shape: Shape,
@@ -559,8 +601,14 @@ export class Model {
       extra: Partial<FieldInfo>
     ): FieldInfo => {
       const same = JSON.stringify(shape);
+      // Same-shaped declarations in the same place (top level, or the same switch) share storage.
       const prev = [...sm.byDecl.values()].find(
-        f => f.name === name && JSON.stringify(f.shape) === same
+        f =>
+          f.name === name &&
+          JSON.stringify(f.shape) === same &&
+          f.optionalTop === optionalTop &&
+          f.switches.length === switches.length &&
+          f.switches.every((x, i) => x === switches[i])
       );
       const first = sm.fields.get(name);
       if (prev) {
@@ -568,14 +616,12 @@ export class Model {
         sm.byDecl.set(decl, prev);
         return prev;
       }
-      if (first && !(first.caseKey !== "" && caseKey !== "" && first.caseKey !== caseKey)) {
-        throw new BackendError(
-          `${s.name}.${name}: declared with different types in different branches (only switch cases may do that in the Rust backend)`
-        );
-      }
+      // A name declared again in an exclusive branch with another type gets storage of its own.
+      let variantNames = variantIdents.get(caseKey);
+      if (!variantNames) variantIdents.set(caseKey, (variantNames = new NameSet()));
       const info: FieldInfo = {
         name,
-        ident: switches.length > 0 ? snake(name) : idents.take(snake(name)),
+        ident: switches.length > 0 ? variantNames.take(snake(name)) : idents.take(snake(name)),
         acc: switches.length > 0 ? accs.take(snake(name)) : "",
         local: locals.take("f_" + sanitize(name)),
         caseKey,
@@ -592,12 +638,14 @@ export class Model {
       return info;
     };
     let switchCount = 0;
+    const frameOf = new Map<IrField | IrBitField, Frame[]>();
     const group = (
       members: IrMember[],
       optional: boolean,
       conditional: boolean,
       switches: SwitchModel[],
-      caseKey: string
+      caseKey: string,
+      frames: Frame[]
     ): RMember[] => {
       const out: RMember[] = [];
       const push = (m: RMember) => {
@@ -621,6 +669,7 @@ export class Model {
             type: decl.type
           }
         );
+        frameOf.set(decl, frames);
         if (keep) push({ k: "field", info, optional: optional || decl.input === "optional" });
       };
       for (const m of members) {
@@ -630,10 +679,13 @@ export class Model {
           for (const b of m.fields) if (b.name !== null) field(b, b.name, b.output);
         } else if (m.kind === "block") {
           if (m.condition) {
-            for (const x of group(m.members, true, true, switches, caseKey)) push(x);
-            for (const x of group(m.else ?? [], true, true, switches, caseKey)) push(x);
+            const then = [...frames, { member: m, branch: 0 }];
+            for (const x of group(m.members, true, true, switches, caseKey, then)) push(x);
+            const els = [...frames, { member: m, branch: 1 }];
+            for (const x of group(m.else ?? [], true, true, switches, caseKey, els)) push(x);
           } else {
-            for (const x of group(m.members, optional, conditional, switches, caseKey)) push(x);
+            for (const x of group(m.members, optional, conditional, switches, caseKey, frames))
+              push(x);
           }
         } else {
           const idx = switchCount++;
@@ -656,13 +708,19 @@ export class Model {
           const vn = new NameSet(["Default"]);
           const cases = m.cases.map((c, ci) => ({
             name: vn.take(variantName(c.values, this)),
-            members: group(c.members, false, true, inner, `${idx}:${ci}`),
+            members: group(c.members, false, true, inner, `${idx}:${ci}`, [
+              ...frames,
+              { member: m, branch: ci }
+            ]),
             caseIndex: ci
           }));
           if (m.default)
             cases.push({
               name: "Default",
-              members: group(m.default, false, true, inner, `${idx}:d`),
+              members: group(m.default, false, true, inner, `${idx}:d`, [
+                ...frames,
+                { member: m, branch: m.cases.length }
+              ]),
               caseIndex: -1
             });
           swm.variants = cases;
@@ -687,7 +745,22 @@ export class Model {
       }
       return out;
     };
-    sm.members = group(s.members, false, false, [], "");
+    sm.members = group(s.members, false, false, [], "", []);
+    // Per-declaration views, once the shared storage is final.
+    for (const [decl, frames] of frameOf) {
+      const shared = sm.byDecl.get(decl)!;
+      let info = shared;
+      if (shared.ir !== decl && shared.bit !== decl) {
+        info = { ...shared, output: decl.output, input: decl.input, type: decl.type };
+        delete info.ir;
+        delete info.bit;
+        delete info.derive;
+        if ("kind" in decl) info.ir = decl;
+        else info.bit = decl;
+        if (decl.derive) info.derive = decl.derive;
+      }
+      sm.decls.push({ decl, name: decl.name!, info, frames });
+    }
     sm.hasCache = this.structNeedsCache(s);
   }
 
@@ -732,19 +805,18 @@ export class Model {
 
   // ─── Write-side analyses ───────────────────────────────────────────────────
 
-  /** A derived field whose value depends on positions, sizes or final bytes. */
-  isLateField(sm: StructModel, name: string): boolean {
-    const key = `${sm.ir.id}.${name}`;
-    const memo = this.lateMemo.get(key);
+  /** A derived declaration whose value depends on positions, sizes or final bytes. */
+  isLateDecl(sm: StructModel, f: FieldInfo): boolean {
+    const memo = this.lateMemo.get(f);
     if (memo !== undefined) return memo;
-    this.lateMemo.set(key, false);
-    const f = sm.fields.get(name);
-    const late = !!f?.derive && f.input !== "required" && this.isLateExpr(sm, f.derive);
-    this.lateMemo.set(key, late);
+    this.lateMemo.set(f, false);
+    const late =
+      !!f.derive && f.input !== "required" && this.isLateExpr(sm, f.derive, framesOf(sm, f));
+    this.lateMemo.set(f, late);
     return late;
   }
 
-  isLateExpr(sm: StructModel, e: IrExpr): boolean {
+  isLateExpr(sm: StructModel, e: IrExpr, scope: readonly Frame[] = []): boolean {
     let late = false;
     walkExpr(e, x => {
       if (late) return;
@@ -761,7 +833,10 @@ export class Model {
           late = true;
         if ((n === "crc32" || n === "adler32") && x.args[0] && x.args[0].type.kind !== "bytes")
           late = true;
-      } else if (x.kind === "field" && this.isLateField(sm, x.name)) late = true;
+      } else if (x.kind === "field") {
+        // every declaration the reference may mean (one per exclusive branch)
+        if (fieldsAt(sm, x.name, scope).some(f => this.isLateDecl(sm, f))) late = true;
+      }
     });
     return late;
   }
@@ -988,6 +1063,44 @@ export function allBits(members: IrMember[]): IrBits[] {
 
 export function findField(members: IrMember[], name: string): IrField | undefined {
   return allFields(members).find(f => f.name === name);
+}
+
+/**
+ * The field `name` as seen from `scope` (the branches a reference sits in): the first declaration
+ * that isn't in a branch exclusive with it. Without a scope, the first declaration.
+ */
+export function fieldAt(
+  sm: StructModel,
+  name: string,
+  scope?: readonly Frame[]
+): FieldInfo | undefined {
+  if (scope)
+    for (const d of sm.decls)
+      if (d.name === name && !exclusiveFrames(d.frames, scope)) return d.info;
+  return sm.decls.find(d => d.name === name)?.info;
+}
+
+/** Every declaration of `name` (several in exclusive branches) visible from `scope`. */
+export function fieldsAt(sm: StructModel, name: string, scope: readonly Frame[] = []): FieldInfo[] {
+  return sm.decls
+    .filter(d => d.name === name && !exclusiveFrames(d.frames, scope))
+    .map(d => d.info);
+}
+
+/** The declaration's own view of its storage (its formula, input and type). */
+export function declInfo(sm: StructModel, decl: IrField | IrBitField): FieldInfo {
+  const d = sm.decls.find(x => x.decl === decl);
+  if (!d) throw new BackendError(`${sm.name}: unknown declaration ${decl.name ?? ""}`);
+  return d.info;
+}
+
+/** `env` inside branch `branch` of a conditional block or switch. */
+export function inBranch<E extends { scope?: readonly Frame[] | undefined }>(
+  env: E,
+  member: IrMember,
+  branch: number
+): E {
+  return { ...env, scope: [...(env.scope ?? []), { member, branch }] };
 }
 
 /** The expressions of layers: sizes, codec arguments, alignments, padding, fills. */
@@ -1373,4 +1486,9 @@ export function effectiveLayers(m: Model, t: IrType): { inner: IrType; layers: I
     return { inner: nested.inner, layers: [...nested.layers, ...layers] };
   }
   return { inner, layers };
+}
+
+/** The branches a declaration sits in. */
+export function framesOf(sm: StructModel, info: FieldInfo): Frame[] {
+  return sm.decls.find(d => d.info === info)?.frames ?? [];
 }

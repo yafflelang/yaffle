@@ -8,7 +8,9 @@ import type { IrExpr, IrLiteral, IrValueType } from "../../ir/index.ts";
 import {
   BackendError,
   argName,
+  fieldAccess,
   fieldPlace,
+  fieldsAt,
   literalInt,
   type Model,
   type Shape,
@@ -98,6 +100,24 @@ export function load(place: string, shape: Shape): CExpr {
   }
 }
 
+/**
+ * The value of a field declared in several exclusive branches with different storage, read from
+ * outside the branches: whichever declaration was taken (each `opt` is an `Option<&T>` of a
+ * declaration's value); absent from all is an `INPUT` error. Undefined if the declarations'
+ * values have different Rust types.
+ */
+export function takenValue(name: string, opts: { opt: string; shape: Shape }[]): CExpr | undefined {
+  const vals = opts.map(o => load("(*__x)", o.shape));
+  const t = JSON.stringify(vals[0]!.t);
+  if (vals.some(v => JSON.stringify(v.t) !== t)) return undefined;
+  const parts = opts
+    .slice(0, -1)
+    .map((o, i) => `if let Some(__x) = ${o.opt} { ${vals[i]!.code} } else `);
+  const last = opts[opts.length - 1]!;
+  const tail = `{ let __x = yr::present(${last.opt}, ${strLit(name)})?; ${vals[vals.length - 1]!.code} }`;
+  return { code: `(${parts.join("")}${tail})`, t: vals[0]!.t };
+}
+
 /** Loads through a reference expression `&T` (e.g. a param of reference type, `it`). */
 export function loadRef(refExpr: string, shape: Shape): CExpr {
   return load(`(*${refExpr})`, shape);
@@ -175,6 +195,16 @@ function memberAccess(ctx: ExprCtx, obj: CExpr, name: string): CExpr {
   if (!f) throw new BackendError(`${sm.name} has no field ${name}`);
   if (!f.output)
     throw new BackendError(`${sm.name}.${name} is hidden and cannot be accessed from outside`);
+  // A name declared in exclusive branches with different storage: the declaration taken.
+  const stores = [...new Set(fieldsAt(sm, name).map(d => sm.byDecl.get(d.ir ?? d.bit!)!))];
+  if (stores.length > 1) {
+    const opts = stores.map(d => {
+      const acc = fieldAccess(d, `(*${obj.code})`);
+      return { opt: acc.opt ? acc.code : `Some(&${acc.code})`, shape: d.shape };
+    });
+    const v = takenValue(name, opts);
+    if (v) return v;
+  }
   return load(fieldPlace(f, `(*${obj.code})`), f.shape);
 }
 

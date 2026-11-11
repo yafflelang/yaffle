@@ -3,8 +3,9 @@
  */
 import type { IrStruct, IrType, IrValueType } from "../../ir/index.ts";
 import { isNullablePointer, isOneWay } from "./analysis.ts";
-import { pyBool, pyStr, type Code } from "./code.ts";
-import { unlayer, type Model } from "./model.ts";
+import { paren, pyBool, pyStr, type Code } from "./code.ts";
+import { ExprCompiler, detachedCtx, type ExprCtx } from "./expr.ts";
+import { unlayer, type FieldRef, type Frame, type Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 import type { Names } from "./names.ts";
 
@@ -17,11 +18,13 @@ export class JsonEmitter {
   readonly mod: ModuleCtx;
   /** Numbers the lambda parameters within one field's conversion. */
   private depth = 0;
+  private readonly x: ExprCompiler;
 
   constructor(model: Model, names: Names, mod: ModuleCtx) {
     this.model = model;
     this.names = names;
     this.mod = mod;
+    this.x = new ExprCompiler(model);
   }
 
   /** Fresh lambda parameter names: an element and its JSON pointer. */
@@ -36,15 +39,77 @@ export class JsonEmitter {
     return `lambda ${e}, ${q}: ${conv(e, q)}`;
   }
 
+  /**
+   * Code testing that the branches `frames` were taken, from the field values of `obj`;
+   * undefined if that isn't decidable from the values (parameters, positions, …).
+   */
+  private branchTest(s: IrStruct, frames: readonly Frame[], obj: string): string | undefined {
+    const fail = (): never => {
+      throw new Error("not decidable from the value");
+    };
+    const x = this.x;
+    const ctx: ExprCtx = {
+      ...detachedCtx(fail),
+      ...this.mod.exprBase(),
+      field: (n, t) => x.typed(`getattr(${obj}, ${pyStr(this.names.attr(s, n))}, None)`, t),
+      fieldType: n => this.model.field(s, n)?.field?.type
+    };
+    try {
+      const parts = frames.map(fr => {
+        const m = fr.member;
+        if (m.kind === "block") {
+          const c = paren(x.compile(m.condition!, ctx).code);
+          return fr.branch === 0 ? c : `not ${c}`;
+        }
+        if (m.kind !== "switch") return fail();
+        const d = paren(x.compile(m.discriminant, ctx).code);
+        const eq = (vals: (typeof m.cases)[number]["values"]): string =>
+          vals.map(v => `${d} == ${x.literal(v, m.discriminant.type, ctx).code}`).join(" or ");
+        if (fr.branch < m.cases.length) return `(${eq(m.cases[fr.branch]!.values) || "False"})`;
+        const all = eq(m.cases.flatMap(c => c.values));
+        return all ? `not (${all})` : "True";
+      });
+      return `_rt.branch_taken(lambda: ${parts.length ? parts.join(" and ") : "True"})`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** A runtime test that a value has the JSON-relevant shape of `t`, if one exists. */
+  private shapeTest(t: IrType, v: string): string | undefined {
+    switch (t.kind) {
+      case "prim":
+        return t.prim[0] === "f"
+          ? `isinstance(${v}, float)`
+          : `(isinstance(${v}, int) and not isinstance(${v}, bool))`;
+      case "bool":
+        return `isinstance(${v}, bool)`;
+      case "string":
+        return `isinstance(${v}, str)`;
+      case "struct":
+      case "union":
+        return `not isinstance(${v}, (bool, int, float, str, bytes, bytearray, list, tuple))`;
+      case "transform":
+        return t.write ? undefined : this.shapeTest(t.inner, v);
+      case "layered":
+        return this.shapeTest(t.inner, v);
+      default:
+        return undefined;
+    }
+  }
+
   emitStruct(code: Code, s: IrStruct): void {
     const cls = this.names.structClass(s.id);
-    const fields = this.model.fields(s).filter(f => (f.field ?? f.bit!).output);
-    const typeOf = (f: (typeof fields)[number]): IrType => (f.field ?? f.bit!).type;
+    const output = (f: FieldRef): boolean => (f.field ?? f.bit!).output;
+    const fields = this.model.fields(s).filter(output);
+    const typeOf = (f: FieldRef): IrType => (f.field ?? f.bit!).type;
+    // Every declaration of a name (several in exclusive branches) shares one key.
+    const declsOf = new Map<string, FieldRef[]>();
+    for (const f of fields) declsOf.set(f.name, [...(declsOf.get(f.name) ?? []), f]);
     code.block(
       `def _to_json_${cls}(_v: ${cls}, _c: _rt.ToJsonCtx, _q: str) -> dict[str, _t.Any]`,
       () => {
         code.line(`_o: dict[str, _t.Any] = {}`);
-        const done = new Set<string>();
         for (const f of fields) {
           const t = typeOf(f);
           const attr = this.names.attr(s, f.name);
@@ -55,20 +120,45 @@ export class JsonEmitter {
             code.line(`_o[${key}] = ${this.fieldToJson(t, `_v.${attr}`, path, attr)}`);
             continue;
           }
-          // Several branches may declare the field (with different types): convert with the
-          // first one whose shape matches.
-          if (done.has(f.name)) continue;
-          done.add(f.name);
-          const alts = fields.filter(g => g.name === f.name).map(typeOf);
+          const decls = declsOf.get(f.name)!;
           const x = code.fresh("x");
+          const present = (ts: IrType[]): string =>
+            ts.some(a => isNullablePointer(unlayer(a)))
+              ? `_rt.has_field(_v, ${pyStr(attr)})`
+              : `${x} is not None`;
+          if (decls.length > 1) {
+            // A name declared in exclusive branches: its key goes where the taken branch
+            // declares it, converted as that declaration says.
+            const tests = decls.map(d => this.branchTest(s, d.frames, "_v"));
+            if (tests.every(tt => tt !== undefined)) {
+              code.line(`${x} = getattr(_v, ${pyStr(attr)}, None)`);
+              const test = tests[decls.indexOf(f)]!;
+              code.line(
+                `if ${present([t])} and ${test}: _o[${key}] = ${this.fieldToJson(t, x, path, attr)}`
+              );
+              continue;
+            }
+            if (f !== decls[0]) continue;
+          }
+          // Branches not decidable from the value: the shape of the value decides.
+          const alts = decls.map(typeOf);
           code.line(`${x} = getattr(_v, ${pyStr(attr)}, None)`);
-          const present = alts.some(a => isNullablePointer(unlayer(a)))
-            ? `_rt.has_field(_v, ${pyStr(attr)})`
-            : `${x} is not None`;
-          const conv = alts.every(a => this.model.typeKey(a) === this.model.typeKey(alts[0]!))
-            ? this.fieldToJson(t, x, path, attr)
-            : `_rt.first_of([${alts.map(a => `lambda: ${this.toJson(a, x, path)}`).join(", ")}])`;
-          code.line(`if ${present}: _o[${key}] = ${conv}`);
+          const convs = alts.map(a => this.fieldToJson(a, x, path, attr));
+          if (convs.every(cv => cv === convs[0])) {
+            code.line(`if ${present(alts)}: _o[${key}] = ${convs[0]!}`);
+            continue;
+          }
+          // Declarations whose shape is testable first; the others in declaration order.
+          const tested = alts.map((a, i) => ({ test: this.shapeTest(a, x), conv: convs[i]! }));
+          const order = [...tested.filter(a => a.test), ...tested.filter(a => !a.test)];
+          code.block(`if ${present(alts)}`, () =>
+            code.chain(
+              order.map((a, i): [string, () => void] => [
+                i === order.length - 1 ? "else" : `${i ? "elif" : "if"} ${a.test ?? "True"}`,
+                () => code.line(`_o[${key}] = ${a.conv}`)
+              ])
+            )
+          );
         }
         code.line("return _o");
       }
@@ -80,23 +170,39 @@ export class JsonEmitter {
       code.line(`_c.register(_q, _o)`);
       code.line(`_f = ""`);
       code.block("try", () => {
-        // The distinct types each field is declared with.
-        const byName = new Map<string, IrType[]>();
-        for (const f of fields) {
-          const list = byName.get(f.name) ?? [];
-          const key = this.model.typeKey(typeOf(f));
-          if (!list.some(x => this.model.typeKey(x) === key)) list.push(typeOf(f));
-          byName.set(f.name, list);
-        }
-        for (const [fname, ts] of byName) {
+        for (const [fname, decls] of declsOf) {
+          // The distinct types the field is declared with.
+          const ts: IrType[] = [];
+          for (const d of decls) {
+            const k = this.model.typeKey(typeOf(d));
+            if (!ts.some(x => this.model.typeKey(x) === k)) ts.push(typeOf(d));
+          }
           const key = pyStr(fname);
           const attr = this.names.attr(s, fname);
           const j = `_s[${key}]`;
           const path = `_rt.ptr(_q, ${key})`;
           code.line(`_f = ${key}`);
           this.depth = 0;
-          const fr = this.model.field(s, fname)?.field;
-          if (ts.length === 1 && fr && isOneWay(fr.type)) {
+          const fr = decls[0]!.field;
+          const tests = decls.map(d => this.branchTest(s, d.frames, "_o"));
+          if (ts.length > 1 && tests.every(t => t !== undefined)) {
+            // Declarations of different types: the branch the earlier fields select.
+            code.block(`if ${key} in _s`, () => {
+              const parts = decls.map((d, i): [string, () => void] => [
+                `${i ? "elif" : "if"} ${tests[i]!}`,
+                () => {
+                  this.depth = 0;
+                  code.line(`_o.${attr} = ${this.fromJson(typeOf(d), j, path)}`);
+                }
+              ]);
+              const alts = ts.map(t => `lambda: ${this.fromJson(t, j, path)}`);
+              parts.push([
+                "else",
+                () => code.line(`_o.${attr} = _rt.first_of([${alts.join(", ")}])`)
+              ]);
+              code.chain(parts);
+            });
+          } else if (ts.length === 1 && fr && isOneWay(fr.type)) {
             // The JSON holds the raw value of a one-way transform: kept only if it converts.
             code.block(`if ${key} in _s`, () => {
               code.block("try", () =>

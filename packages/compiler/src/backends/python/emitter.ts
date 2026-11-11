@@ -5,7 +5,7 @@
 import type { IrExpr, IrFill, IrLayer, IrStruct, IrValueType } from "../../ir/index.ts";
 import { Code, closureParams, pyBool, pyIdent, stripParens } from "./code.ts";
 import type { CExpr, ExprCompiler, ExprCtx } from "./expr.ts";
-import type { Model } from "./model.ts";
+import type { Frame, Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 import type { Names } from "./names.ts";
 import type { TypeEmitter } from "./types.ts";
@@ -27,6 +27,8 @@ export interface EmitCtx {
   lambdas?: Map<string, string> | undefined;
   /** Codec-reuse slot of the value (reader and writer must agree). */
   slot: string;
+  /** The conditional branches being emitted (which declaration a field name means). */
+  scope?: readonly Frame[] | undefined;
 }
 
 export interface EmitState {
@@ -73,7 +75,7 @@ export abstract class Emitter<C extends EmitCtx, S extends EmitState> {
         return this.x.typed(ctx.it.code, ctx.it.type ?? type);
       },
       lambda: name => ctx.lambdas?.get(name) ?? name,
-      fieldType: name => this.model.field(s, name)?.field?.type,
+      fieldType: name => this.model.field(s, name, ctx.scope)?.field?.type,
       ...this.sideCtx(ctx)
     };
   }

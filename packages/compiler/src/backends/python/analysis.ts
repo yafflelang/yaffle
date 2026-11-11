@@ -4,6 +4,7 @@
  * They mirror the TS backend's helpers so both targets agree.
  */
 import type {
+  IrBitField,
   IrBits,
   IrExpr,
   IrLayer,
@@ -380,9 +381,10 @@ export function patchableType(t: IrType): boolean {
   }
 }
 
-export function findBits(ms: readonly IrMember[], name: string): IrBits | undefined {
+/** The bits member declaring the bitfield `bit`. */
+export function findBits(ms: readonly IrMember[], bit: IrBitField): IrBits | undefined {
   for (const m of allMembers(ms)) {
-    if (m.kind === "bits" && m.fields.some(b => b.name === name)) return m;
+    if (m.kind === "bits" && m.fields.includes(bit)) return m;
   }
   return undefined;
 }
@@ -407,7 +409,9 @@ export function structuralFields(s: IrStruct): Set<string> {
     });
   const own = new Map<string, Set<IrExpr>>();
   for (const m of allMembers(s.members)) {
-    if (m.kind === "field") own.set(m.name, new Set(m.checks.map(c => c.expr)));
+    // a name declared in several exclusive branches: the checks of every declaration
+    if (m.kind === "field")
+      own.set(m.name, new Set([...(own.get(m.name) ?? []), ...m.checks.map(c => c.expr)]));
   }
   const allOwn = new Set<IrExpr>([...own.values()].flatMap(set => [...set]));
   forEachReadExpr(s, e => {

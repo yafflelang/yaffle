@@ -5,7 +5,7 @@
  * and writer functions. Root parameters become keyword arguments.
  */
 import type { IrParam, IrRoot, IrStruct } from "../../ir/index.ts";
-import { pyStr, pyTuple, type Code } from "./code.ts";
+import { pyStr, pyTuple, stripParens, type Code } from "./code.ts";
 import { detachedCtx, type ExprCompiler } from "./expr.ts";
 import type { JsonEmitter } from "./json.ts";
 import type { Model } from "./model.ts";
@@ -169,7 +169,27 @@ export class ApiEmitter {
     const spec = (args: string[]): string => {
       const writer = `lambda _w, _value: ${writeFn}(${["_w", "_value", ...args].join(", ")})`;
       const [sync, async] = isAsync ? ["None", writer] : [writer, "None"];
-      return `_rt.RootSpec(${this.mod.structFn(s.id, "view")}, ${pyTuple(args)}, strict, ${layout}, ${sync}, ${async}, cls.to_json)`;
+      // The view scans the root directly: its own `@endian` layers (which a parse and the
+      // writer apply around it) give the root's endian argument.
+      let endian = "endian";
+      for (let i = s.layers.length - 1; i >= 0; i--) {
+        const l = s.layers[i]!;
+        if (l.kind !== "endian") continue;
+        const outer = endian;
+        const v = this.x.compile(l.value, {
+          ...detachedCtx(),
+          ...this.mod.exprBase(),
+          param: (n, t) => {
+            const p = s.params.find(q => q.name === n);
+            if (n === "endian" || p?.origin === "endian") return { code: outer, kind: "other" };
+            return this.x.typed(p ? option(p) : "None", t);
+          }
+        });
+        endian = `_endian${i}`;
+        code.line(`${endian} = ${stripParens(v.code)}`);
+      }
+      const scanArgs = s.params.map((p, i) => (p.origin === "endian" ? endian : args[i]!));
+      return `_rt.RootSpec(${this.mod.structFn(s.id, "view")}, ${pyTuple(scanArgs)}, strict, ${layout}, ${sync}, ${async}, cls.to_json)`;
     };
     method(`def view(cls, source: _rt.Source, *, ${kw(true)}) -> _t.Any`, () => {
       doc(

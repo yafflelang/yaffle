@@ -15,10 +15,11 @@ from typing import Any, Callable, Mapping
 from .errors import YaffleError, describe, fail
 
 __all__ = [
-    "FromJsonCtx", "ToJsonCtx", "Variant", "big_from_json", "bool_from_json", "enum_from_json",
-    "enum_of", "enum_to_json", "field_value", "first_of", "float_from_json", "float_to_json",
-    "from_hex", "get_raw", "has_field", "int_from_json", "object_from_json", "ptr", "set_hidden",
-    "set_raw", "string_from_json", "to_hex", "union_from_json", "union_to_json",
+    "FromJsonCtx", "ToJsonCtx", "Variant", "big_from_json", "bool_from_json", "branch_taken",
+    "enum_from_json", "enum_of", "enum_to_json", "field_value", "first_of", "float_from_json",
+    "float_to_json", "from_hex", "get_raw", "has_field", "int_from_json", "object_from_json",
+    "ptr", "set_hidden", "set_raw", "string_from_json", "to_hex", "union_from_json",
+    "union_to_json",
 ]  # fmt: skip
 
 _SPACE = re.compile(r"\s+")
@@ -265,6 +266,15 @@ def first_of(fs: list[Callable[[], Any]]) -> Any:
             last = e
     assert last is not None
     raise last
+
+
+def branch_taken(test: Callable[[], Any]) -> bool:
+    """Whether the values select a branch (a name declared in several exclusive branches). A
+    test over fields that are missing (None) selects nothing."""
+    try:
+        return bool(test())
+    except (TypeError, AttributeError, YaffleError):
+        return False
 
 
 # ── side data on struct values ─────────────────────────────────────────────────

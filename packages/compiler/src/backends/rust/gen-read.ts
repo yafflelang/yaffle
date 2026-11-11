@@ -22,6 +22,7 @@ import {
   toParamValue,
   toStored,
   encodingRust,
+  takenValue,
   type CExpr,
   type ExprCtx,
   type FieldRef
@@ -31,6 +32,9 @@ import {
   byReference,
   allFields,
   effectiveLayers,
+  fieldAt,
+  fieldsAt,
+  inBranch,
   localPlace,
   measuredFields,
   memberExprs,
@@ -39,6 +43,7 @@ import {
   typeKey,
   walkExpr,
   type FieldInfo,
+  type Frame,
   type Model,
   type ParamModel,
   type RMember,
@@ -100,6 +105,8 @@ export interface Env {
   indices: string[];
   /** The field being read (for codec cache keys). */
   field: string;
+  /** The conditional branches being read (which declaration a field name means). */
+  scope?: readonly Frame[] | undefined;
 }
 
 /** A field being read: its model and environments, and the locals the read uses. */
@@ -177,8 +184,17 @@ export class ReadGen {
       sm,
       mode: "read",
       field: name => {
-        const f = sm.fields.get(name);
+        const f = fieldAt(sm, name, env.scope ?? []);
         if (!f) throw new BackendError(`${sm.name} has no field ${name}`);
+        // Outside the branches of a name declared in several with different storage: the
+        // declaration taken.
+        const locals = [...new Set(fieldsAt(sm, name, env.scope ?? []).map(d => d.local))];
+        if (locals.length > 1) {
+          const stores = locals.map(l => sm.decls.find(d => d.info.local === l)!.info);
+          const opts = stores.map(d => ({ opt: `${d.local}.as_ref()`, shape: d.shape }));
+          const v = stores.every(d => d.conditional) ? takenValue(name, opts) : undefined;
+          if (v) return { kind: "expr", e: v };
+        }
         return { kind: "place", place: localPlace(f, f.conditional), shape: f.shape };
       },
       param: name => {
@@ -318,10 +334,13 @@ export class ReadGen {
           const saved = this.out;
           const thenL: string[] = [];
           this.out = thenL;
-          this.blockLayers(mem.layers, env, e => this.members(mem.members, e, true));
+          const thenEnv = inBranch(env, mem, 0);
+          this.blockLayers(mem.layers, thenEnv, e => this.members(mem.members, e, true));
           const elseL: string[] = [];
           this.out = elseL;
-          if (mem.else) this.blockLayers(mem.layers, env, e => this.members(mem.else!, e, true));
+          const elseEnv = inBranch(env, mem, 1);
+          if (mem.else)
+            this.blockLayers(mem.layers, elseEnv, e => this.members(mem.else!, e, true));
           this.out = saved;
           this.emit(`if ${c} {`, ...indent(thenL));
           if (elseL.length) this.emit("} else {", ...indent(elseL));
@@ -347,7 +366,7 @@ export class ReadGen {
       const body: string[] = [];
       this.out = body;
       this.emit(`${cv} = ${i};`);
-      this.members(c.members, env, true);
+      this.members(c.members, inBranch(env, sw, i), true);
       this.out = saved;
       this.emit(
         `${first ? "if" : "} else if"} ${conds.join(" || ") || "false"} {`,
@@ -359,7 +378,7 @@ export class ReadGen {
     this.out = def;
     if (sw.default) {
       this.emit(`${cv} = -1;`);
-      this.members(sw.default, env, true);
+      this.members(sw.default, inBranch(env, sw, sw.cases.length), true);
     } else {
       this.emit(`return Err(yr::YaffleError::check(${env.rv}.pos, "no switch case matches"));`);
     }
@@ -745,12 +764,12 @@ export class ReadGen {
   private streamBytes(st: IrStreamExpr, env: Env): string {
     switch (st.kind) {
       case "field": {
-        const f = this.sm.fields.get(st.field);
+        const f = fieldAt(this.sm, st.field, env.scope ?? []);
         if (!f) throw new BackendError(`unknown stream field ${st.field}`);
         return `${localPlace(f, f.conditional)}.clone()`;
       }
       case "each": {
-        const f = this.sm.fields.get(st.array);
+        const f = fieldAt(this.sm, st.array, env.scope ?? []);
         if (!f || f.shape.k !== "array" || f.shape.elem.k !== "struct")
           throw new BackendError(`stream ${st.array}[*] is not an array of structs`);
         const esm = this.m.struct(f.shape.elem.id);

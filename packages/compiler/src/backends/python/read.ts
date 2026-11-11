@@ -33,7 +33,16 @@ import {
 import { pyBool, pyInt, pyStr, pyTuple, paren, stripParens, type Code } from "./code.ts";
 import { Emitter, type EmitCtx, type EmitState, type SideCtx } from "./emitter.ts";
 import { detachedCtx, type CExpr, type ExprCompiler, type ExprCtx } from "./expr.ts";
-import { elementStructOf, literalInt, primSize, stripType, unlayer, type Model } from "./model.ts";
+import {
+  elementStructOf,
+  inBranch,
+  literalInt,
+  primSize,
+  stripType,
+  unlayer,
+  type Frame,
+  type Model
+} from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 import type { Names } from "./names.ts";
 import type { TypeEmitter } from "./types.ts";
@@ -216,10 +225,12 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
     };
     return {
       field: (name, type) => {
-        const hidden = this.st.hidden.get(name);
+        const decl = this.model.field(s, name, ctx.scope);
+        const hidden = decl && !(decl.field ?? decl.bit!).output && this.st.hidden.get(name);
         if (hidden) return this.x.typed(hidden, type);
         const v = `_v.${this.attr(s, name)}`;
-        return this.x.typed(ctx.scan && this.lazyField(s, name) ? `_rt.force(${v})` : v, type);
+        const lazy = ctx.scan && this.lazyField(s, name, ctx.scope);
+        return this.x.typed(lazy ? `_rt.force(${v})` : v, type);
       },
       builtin: name => {
         if (name === "offset") return `(${r}.pos - ${r}.base)`;
@@ -264,11 +275,11 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
           break;
         case "block": {
           const c = this.code;
-          const body = (): void => {
+          const body = (bctx: RCtx = ctx): void => {
             this.emitLayers(
               m.layers,
               m.layers.length - 1,
-              ctx,
+              bctx,
               inner => {
                 this.emitMembers(m.members, inner);
                 return null;
@@ -281,10 +292,10 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
             break;
           }
           const parts: [string, () => void][] = [
-            [`if ${stripParens(this.expr(m.condition, ctx).code)}`, body]
+            [`if ${stripParens(this.expr(m.condition, ctx).code)}`, () => body(inBranch(ctx, m, 0))]
           ];
           const els = m.else;
-          if (els) parts.push(["else", () => this.emitMembers(els, ctx)]);
+          if (els) parts.push(["else", () => this.emitMembers(els, inBranch(ctx, m, 1))]);
           c.chain(parts);
           break;
         }
@@ -298,12 +309,12 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
             );
             return [
               `${i ? "elif" : "if"} ${conds.join(" or ")}`,
-              () => this.emitMembers(cs.members, ctx)
+              () => this.emitMembers(cs.members, inBranch(ctx, m, i))
             ];
           });
           const def = m.default;
           const last = def
-            ? () => this.emitMembers(def, ctx)
+            ? () => this.emitMembers(def, inBranch(ctx, m, m.cases.length))
             : () => c.line(`${ctx.r}.fail("CHECK", f"no case matches {${d}!r}")`);
           if (parts.length) c.chain([...parts, ["else", last]]);
           else last();
@@ -317,12 +328,17 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
     return ctx.s.strict ? "True" : `${ctx.r}.strict`;
   }
 
+  /** The local of a hidden field (a name may be hidden in one branch and output in another). */
+  private hiddenLocal(f: IrField): string | undefined {
+    return f.output ? undefined : this.st.hidden.get(f.name);
+  }
+
   private target(f: IrField, s: IrStruct): string {
-    return this.st.hidden.get(f.name) ?? `_v.${this.attr(s, f.name)}`;
+    return this.hiddenLocal(f) ?? `_v.${this.attr(s, f.name)}`;
   }
 
   private assignTarget(f: IrField, s: IrStruct, value: string): void {
-    const hidden = this.st.hidden.get(f.name);
+    const hidden = this.hiddenLocal(f);
     if (hidden) this.assignState(hidden, value);
     else this.code.line(`_v.${this.attr(s, f.name)} = ${value}`);
   }
@@ -421,7 +437,8 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
       if (ext) this.assignState(ext.end, `${ctx.r}.pos`);
       if (ctx.scan) c.line(`_R[${pyStr(attr)}] = (${start}, ${ctx.r}.pos)`);
     }
-    const checkValue = ctx.scan && this.lazyField(ctx.s, f.name) ? `_rt.force(${tgt})` : tgt;
+    const checkValue =
+      ctx.scan && this.lazyField(ctx.s, f.name, ctx.scope) ? `_rt.force(${tgt})` : tgt;
     this.emitChecks(f.checks, f.type, checkValue, start, ctx);
   }
 
@@ -451,8 +468,8 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
   }
 
   /** In scan mode, values of this field may be lazy (bytes, targets, codec regions, streams). */
-  private lazyField(s: IrStruct, name: string): boolean {
-    const f = this.model.field(s, name)?.field;
+  private lazyField(s: IrStruct, name: string, scope?: readonly Frame[]): boolean {
+    const f = this.model.field(s, name, scope)?.field;
     if (!f) return false;
     if (f.placement || f.from) return true;
     const visit = (t: IrType): boolean => {
@@ -484,13 +501,13 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
   private stream(s: IrStreamExpr, ctx: RCtx): string {
     switch (s.kind) {
       case "field": {
-        const f = this.model.field(ctx.s, s.field)?.field;
+        const f = this.model.field(ctx.s, s.field, ctx.scope)?.field;
         if (!f) throw new Error(`unknown stream field ${s.field}`);
         // Views read a window of the field's space when it is lazy (ranged regions, sources).
         return ctx.scan ? `_rt.stream_field(${this.target(f, ctx.s)})` : this.target(f, ctx.s);
       }
       case "each": {
-        const f = this.model.field(ctx.s, s.array)?.field;
+        const f = this.model.field(ctx.s, s.array, ctx.scope)?.field;
         if (!f) throw new Error(`unknown stream array ${s.array}`);
         const esId = elementStructOf(f.type);
         const es = esId ? this.model.struct(esId) : undefined;

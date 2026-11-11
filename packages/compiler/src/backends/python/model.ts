@@ -26,6 +26,37 @@ export interface FieldRef {
   bit?: IrBitField;
   /** Inside an `if` without else, an if/else branch, or a switch case. */
   conditional: boolean;
+  /** The conditional branches the field sits in, outermost first. */
+  frames: Frame[];
+}
+
+/**
+ * A conditional branch: of a block with a condition (0 = then, 1 = else) or of a switch (the
+ * case index; `cases.length` = default). A field name may be declared again in an exclusive
+ * branch: a reference means the declaration whose branch it sits in (docs/IR.md §2.2).
+ */
+export interface Frame {
+  member: IrMember;
+  branch: number;
+}
+
+/** True if two frame paths are in different branches of a shared block or switch. */
+export function exclusiveFrames(a: readonly Frame[], b: readonly Frame[]): boolean {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    if (a[i]!.member !== b[i]!.member) return false;
+    if (a[i]!.branch !== b[i]!.branch) return true;
+  }
+  return false;
+}
+
+/** `ctx` inside branch `branch` of a conditional block or switch. */
+export function inBranch<C extends { scope?: readonly Frame[] | undefined }>(
+  ctx: C,
+  member: IrMember,
+  branch: number
+): C {
+  return { ...ctx, scope: [...(ctx.scope ?? []), { member, branch }] };
 }
 
 export type Range = [bigint, bigint];
@@ -184,28 +215,52 @@ export class Model {
     const hit = this.fieldsMemo.get(s.id);
     if (hit) return hit;
     const out: FieldRef[] = [];
-    const walk = (ms: readonly IrMember[], cond: boolean): void => {
+    const walk = (ms: readonly IrMember[], cond: boolean, frames: Frame[]): void => {
       for (const m of ms) {
-        if (m.kind === "field") out.push({ name: m.name, field: m, conditional: cond });
+        if (m.kind === "field") out.push({ name: m.name, field: m, conditional: cond, frames });
         else if (m.kind === "bits") {
           for (const b of m.fields)
-            if (b.name !== null) out.push({ name: b.name, bit: b, conditional: cond });
+            if (b.name !== null) out.push({ name: b.name, bit: b, conditional: cond, frames });
         } else if (m.kind === "block") {
-          walk(m.members, cond || m.condition !== undefined);
-          if (m.else) walk(m.else, true);
+          if (m.condition === undefined) walk(m.members, cond, frames);
+          else walk(m.members, true, [...frames, { member: m, branch: 0 }]);
+          if (m.else) walk(m.else, true, [...frames, { member: m, branch: 1 }]);
         } else {
-          for (const c of m.cases) walk(c.members, true);
-          if (m.default) walk(m.default, true);
+          m.cases.forEach((c, i) => walk(c.members, true, [...frames, { member: m, branch: i }]));
+          if (m.default) walk(m.default, true, [...frames, { member: m, branch: m.cases.length }]);
         }
       }
     };
-    walk(s.members, false);
+    walk(s.members, false, []);
     this.fieldsMemo.set(s.id, out);
     return out;
   }
 
-  field(s: IrStruct, name: string): FieldRef | undefined {
-    return this.fields(s).find(f => f.name === name);
+  /**
+   * The field `name` as seen from `scope` (the branches a reference sits in): the first
+   * declaration that isn't in a branch exclusive with it. Without a scope, the first declaration.
+   */
+  field(s: IrStruct, name: string, scope?: readonly Frame[]): FieldRef | undefined {
+    const all = this.fields(s);
+    if (scope)
+      for (const f of all) if (f.name === name && !exclusiveFrames(f.frames, scope)) return f;
+    return all.find(f => f.name === name);
+  }
+
+  /** Every declaration of `name` (several in exclusive branches) visible from `scope`. */
+  fieldsNamed(s: IrStruct, name: string, scope: readonly Frame[] = []): FieldRef[] {
+    return this.fields(s).filter(f => f.name === name && !exclusiveFrames(f.frames, scope));
+  }
+
+  /** One entry per field name, at its first declaration, with every declaration of the name. */
+  fieldsByName(s: IrStruct): { first: FieldRef; all: FieldRef[] }[] {
+    const out = new Map<string, { first: FieldRef; all: FieldRef[] }>();
+    for (const f of this.fields(s)) {
+      const e = out.get(f.name);
+      if (e) e.all.push(f);
+      else out.set(f.name, { first: f, all: [f] });
+    }
+    return [...out.values()];
   }
 
   // ── placeables ────────────────────────────────────────────────────────────

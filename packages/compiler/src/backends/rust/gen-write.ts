@@ -39,6 +39,11 @@ import {
 import {
   BackendError,
   allFields,
+  declInfo,
+  fieldAt,
+  fieldsAt,
+  framesOf,
+  inBranch,
   layoutExprs,
   measuredFields,
   memberExprs,
@@ -53,6 +58,7 @@ import {
   typeKey,
   walkExpr,
   type FieldInfo,
+  type Frame,
   type Model,
   type Shape,
   type StructModel
@@ -101,6 +107,8 @@ interface WEnv {
   selfArgs?: boolean;
   /** Compiled outside a writer (views): positions, `$index` and measurements are errors. */
   noWriter?: boolean;
+  /** The conditional branches being written (which declaration a field name means). */
+  scope?: readonly Frame[] | undefined;
 }
 
 /** Whether values of this type contain generated structs (written by reference, borrowed for 'a). */
@@ -172,7 +180,7 @@ export class WriteGen {
       sm,
       mode,
       field: (name): FieldRef => {
-        const f = sm.fields.get(name);
+        const f = fieldAt(sm, name, env.scope ?? []);
         if (!f) throw new BackendError(`${sm.name} has no field ${name}`);
         if (f.derive && f.input !== "required") {
           if (visiting.has(name))
@@ -350,7 +358,7 @@ export class WriteGen {
     const froms = allFields(this.sm.ir.members).filter(f => f.from);
     const done = new Set<IrField>();
     const encode = (mem: IrField): string => {
-      const place = fieldPlace(this.sm.fields.get(mem.name)!, "v");
+      const place = fieldPlace(this.sm.byDecl.get(mem)!, "v");
       const sx = tmp("sx");
       const inner = this.capture(() =>
         this.writeType(
@@ -551,11 +559,15 @@ export class WriteGen {
       else if (mem.kind === "block") {
         if (mem.condition) {
           const c = asBool(compile(this.ctx(env, "eager"), mem.condition));
+          const thenEnv = inBranch(env, mem, 0);
           const thenL = this.capture(() =>
-            this.blockLayers(mem.layers, env, e => this.members(mem.members, e))
+            this.blockLayers(mem.layers, thenEnv, e => this.members(mem.members, e))
           );
+          const elseEnv = inBranch(env, mem, 1);
           const elseL = mem.else
-            ? this.capture(() => this.blockLayers(mem.layers, env, e => this.members(mem.else!, e)))
+            ? this.capture(() =>
+                this.blockLayers(mem.layers, elseEnv, e => this.members(mem.else!, e))
+              )
             : [];
           this.emit(`if ${c} {`, ...indent(thenL));
           if (elseL.length) this.emit("} else {", ...indent(elseL));
@@ -591,7 +603,8 @@ export class WriteGen {
           ? `${swm.enumName}::${variant.name}`
           : `${swm.enumName}::${variant.name} { .. }`;
       const members = variant.caseIndex === -1 ? sw.default! : sw.cases[variant.caseIndex]!.members;
-      const body = this.capture(() => this.members(members, env));
+      const branch = variant.caseIndex === -1 ? sw.cases.length : variant.caseIndex;
+      const body = this.capture(() => this.members(members, inBranch(env, sw, branch)));
       arms.push(`(${variant.caseIndex}, Some(${pat})) => {`, ...indent(body), "}");
     }
     arms.push(`(_, None) => return Err(yr::YaffleError::input("missing switch value")),`);
@@ -650,7 +663,7 @@ export class WriteGen {
         return;
       case "size": {
         // A size that depends on the layout is not known while encoding: no window.
-        if (this.m.isLateExpr(this.sm, l.size)) return next(env);
+        if (this.m.isLateExpr(this.sm, l.size, env.scope)) return next(env);
         const s = tmp("s");
         this.emit(`let ${s} = w.mark();`);
         next(env);
@@ -782,7 +795,7 @@ export class WriteGen {
   private virtualField(f: IrField, env: WEnv): void {
     this.emit(`w.push_field(${strLit(f.name)});`);
     const self: IrExpr = { kind: "field", name: f.name, type: { kind: "bigint" } };
-    const late = this.m.isLateExpr(this.sm, f.virtual!.read);
+    const late = this.m.isLateExpr(this.sm, f.virtual!.read, env.scope);
     const mode = late ? "late" : "eager";
     const ctx = this.ctx({ ...env, field: f.name }, mode);
     const cond = eqExpr(compile(ctx, f.virtual!.read), compile(ctx, self));
@@ -801,7 +814,7 @@ export class WriteGen {
   private field(f: IrField, env: WEnv): void {
     if (f.from) return;
     if (f.virtual) return this.virtualField(f, env);
-    const info = this.sm.byDecl.get(f)!;
+    const info = declInfo(this.sm, f);
     const fenv: WEnv = {
       ...env,
       field: f.name,
@@ -811,7 +824,7 @@ export class WriteGen {
       self: { field: f.name, depth: env.indices.length }
     };
     this.emit(`w.push_field(${strLit(f.name)});`);
-    const late = !!f.derive && f.input !== "required" && this.m.isLateField(this.sm, f.name);
+    const late = this.m.isLateDecl(this.sm, info);
     let type: IrType = f.type;
     let val: Val;
     if (late) {
@@ -909,7 +922,7 @@ export class WriteGen {
   ): void {
     for (const c of checks) {
       if (c.strictOnly) continue;
-      if (late || this.m.isLateExpr(this.sm, c.expr)) {
+      if (late || this.m.isLateExpr(this.sm, c.expr, env.scope)) {
         const lctx = this.ctx(
           env,
           "late",
@@ -940,7 +953,7 @@ export class WriteGen {
   }
 
   /** Late byte-reads (slots read by bytesof/encode/crc of non-bytes) of an expression, transitively. */
-  private lateReads(e: IrExpr, seen = new Set<string>()): string[] {
+  private lateReads(e: IrExpr, scope: readonly Frame[], seen = new Set<string>()): string[] {
     const out: string[] = [];
     walkExpr(e, x => {
       if (x.kind === "call" && x.callee.kind === "builtin") {
@@ -952,10 +965,11 @@ export class WriteGen {
           if (n === "encode") out.push(this.slotVar(a.name, 0));
         }
       } else if (x.kind === "field" && !seen.has(x.name)) {
-        const f = this.sm.fields.get(x.name);
-        if (f?.derive && f.input !== "required" && this.m.isLateField(this.sm, x.name)) {
+        // every declaration the reference may mean (one per exclusive branch)
+        for (const f of fieldsAt(this.sm, x.name, scope)) {
+          if (!f.derive || !this.m.isLateDecl(this.sm, f)) continue;
           seen.add(x.name);
-          out.push(...this.lateReads(f.derive, seen));
+          out.push(...this.lateReads(f.derive, framesOf(this.sm, f), seen));
         }
       }
     });
@@ -1004,7 +1018,7 @@ export class WriteGen {
     }
     const all = allSlots[0];
     // The offset expression must agree with where the layout put the target.
-    if (!pl.fixed && this.m.isLateExpr(this.sm, pl.offset)) {
+    if (!pl.fixed && this.m.isLateExpr(this.sm, pl.offset, env.scope)) {
       const sv = all ?? this.slotVars.get(`${f.name}|all`);
       if (sv) {
         const lctx = this.ctx(env, "late");
@@ -1030,11 +1044,11 @@ export class WriteGen {
     this.emit(`let mut ${u}: u64 = 0;`);
     for (const bf of b.fields) {
       if (bf.name === null) continue;
-      const info = this.sm.byDecl.get(bf)!;
+      const info = declInfo(this.sm, bf);
       this.emit(`w.push_field(${strLit(bf.name)});`);
       let x: string;
       if (bf.derive && bf.input !== "required") {
-        if (this.m.isLateField(this.sm, bf.name))
+        if (this.m.isLateDecl(this.sm, info))
           throw new BackendError(
             `${this.sm.name}.${bf.name}: layout-dependent bitfields are not supported`
           );
@@ -1257,7 +1271,7 @@ export class WriteGen {
   private latePlain(t: IrType, env: WEnv): void {
     const info = env.late!.field;
     const e = this.lateValue(info, env);
-    const reads = info.derive ? this.lateReads(info.derive) : [];
+    const reads = info.derive ? this.lateReads(info.derive, framesOf(this.sm, info)) : [];
     let width: number;
     let enc: string;
     if (t.kind === "prim") {
@@ -1291,7 +1305,7 @@ export class WriteGen {
   }
 
   private lengthCheck(expr: IrExpr, actual: string, env: WEnv): void {
-    if (this.m.isLateExpr(this.sm, expr)) {
+    if (this.m.isLateExpr(this.sm, expr, env.scope)) {
       // Checked after layout; the actual length is captured now.
       const n = tmp("ln");
       const lctx = this.ctx(env, "late");

@@ -23,8 +23,12 @@ import { WriteGen } from "./gen-write.ts";
 import {
   BackendError,
   allFields,
+  declInfo,
   effectiveLayers,
   endianVar,
+  fieldAt,
+  fieldsAt,
+  framesOf,
   rootType,
   fieldAccess,
   layoutExprs,
@@ -147,8 +151,15 @@ export class ViewGen {
     ];
   }
 
-  private env(field: string): Env {
-    return { rv: "r", endian: "__sp_endian", indices: [], field };
+  /** The read environment of declaration `f` (its branches decide what field names mean). */
+  private env(f: IrField): Env {
+    return {
+      rv: "r",
+      endian: "__sp_endian",
+      indices: [],
+      field: f.name,
+      scope: framesOf(this.sm, declInfo(this.sm, f))
+    };
   }
 
   /** The span of declaration `f` (`__sp`), or a `no_span` error. */
@@ -193,11 +204,17 @@ export class ViewGen {
       });
     }
     const out: string[] = [];
-    for (const n of names) {
-      const f = this.sm.fields.get(n);
-      if (!f) throw new BackendError(`${this.name} has no field ${n}`);
+    const scope = framesOf(this.sm, declInfo(this.sm, self));
+    // Every storage the name may mean from `self` (one per differently typed declaration).
+    const stores = [...names].flatMap(n => {
+      const decls = fieldsAt(this.sm, n, scope);
+      if (!decls.length) throw new BackendError(`${this.name} has no field ${n}`);
+      return [...new Set(decls.map(d => this.sm.byDecl.get(d.ir ?? d.bit!)!))];
+    });
+    for (const f of stores) {
+      const n = f.name;
       const ty = this.m.rustType(f.shape);
-      const decl = this.firstDecl(n);
+      const decl = this.declsOf(f)[0];
       const lazy = !!decl && decl !== self && (this.m.lazyField(decl) || !f.output);
       if (lazy && decl && !f.conditional) {
         this.getters.add(decl);
@@ -219,7 +236,7 @@ export class ViewGen {
       else out.push(`let ${f.local}: ${ty} = self.state.borrow().value.${f.ident}.clone();`);
     }
     for (const n of measured) {
-      const decl = this.firstDecl(n);
+      const decl = fieldAt(this.sm, n, scope)?.ir;
       const k = decl ? this.idx(decl) : undefined;
       const span = k === undefined ? "None" : `self.state.borrow().spans[${k}]`;
       out.push(
@@ -613,7 +630,7 @@ export class ViewGen {
       [...typeExprs(f.type, false), ...(f.placement ? [f.placement.offset] : [])],
       f
     );
-    const expr = scanner.readType(f.type, this.env(f.name));
+    const expr = scanner.readType(f.type, this.env(f));
     const scanTy = `yr::Scan<${vn}, ${vn}__Args>`;
     const { pre, start } = this.startOf(f, "Vec::new()");
     if (n === "one")
@@ -659,7 +676,7 @@ export class ViewGen {
     const binds = this.localBinds(typeExprs(f.type, false), f);
     const scanTy = `yr::Scan<${vn}, ${vn}__Args>`;
     if (n === "one") {
-      const expr = scanner.readType(t.target, this.env(f.name));
+      const expr = scanner.readType(t.target, this.env(f));
       return [
         `fn __tview_${k}(&self) -> yr::Result<Option<${vn}View>> {`,
         ...indent([
@@ -676,7 +693,7 @@ export class ViewGen {
         "}"
       ];
     }
-    const expr = scanner.readType(f.type, this.env(f.name));
+    const expr = scanner.readType(f.type, this.env(f));
     const nullable = t.nullValue !== undefined;
     const elTy = nullable ? `Option<Rc<${scanTy}>>` : `Rc<${scanTy}>`;
     const { pre, start } = this.startOf(f, "Vec::new()");
@@ -703,7 +720,7 @@ export class ViewGen {
   private readGetter(f: IrField, head: string[]): string[] {
     const info = this.sm.byDecl.get(f)!;
     const ty = this.m.rustType(info.shape);
-    const env = this.env(f.name);
+    const env = this.env(f);
     const binds = this.localBinds(
       [
         ...typeExprs(f.type, false),
@@ -764,7 +781,7 @@ export class ViewGen {
     const ck = new ReadGen(this.m, esm).fieldIndex.get(carrier)!;
     const ev = `${esm.name}View`;
     const target = viewStruct(this.m, f.type);
-    const env = this.env(f.name);
+    const env = this.env(f);
     let read: string[];
     if (target) {
       const tvn = this.m.struct(target).name;
@@ -820,7 +837,7 @@ export class ViewGen {
     }
     if (!size)
       return [`fn __piece_len_${k}(&self) -> yr::Result<Option<usize>> {`, "    Ok(None)", "}"];
-    const env = this.env(f.name);
+    const env = this.env(f);
     let code: string;
     try {
       code = this.reads.lengthOf(size, env);

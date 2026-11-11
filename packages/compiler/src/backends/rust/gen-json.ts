@@ -1,9 +1,10 @@
 /** Canonical JSON (docs/CONFORMANCE.md §3): `to_json_with` / `from_json_with`. */
 
 import { indent } from "./emit.ts";
-import { compile, eqExpr, literal, tmp, type ExprCtx } from "./expr.ts";
+import { asBool, compile, eqExpr, literal, tmp, type ExprCtx } from "./expr.ts";
 import {
   BackendError,
+  fieldsAt,
   localPlace,
   walkExpr,
   type FieldInfo,
@@ -234,8 +235,11 @@ class FromJsonGen {
       sm,
       mode: "json",
       field: name => {
-        const f = sm.fields.get(name);
-        if (!f || !this.declared.has(f)) return no();
+        // the declaration read so far (a name may be declared in several exclusive branches)
+        const f = fieldsAt(sm, name)
+          .map(d => sm.byDecl.get(d.ir ?? d.bit!)!)
+          .find(x => this.declared.has(x));
+        if (!f) return no();
         return { kind: "place", place: localPlace(f, this.optionalLocals.has(f)), shape: f.shape };
       },
       param: no,
@@ -254,8 +258,13 @@ class FromJsonGen {
     const read = `{ j.push(${name}); let __r = (|| -> yr::Result<${t}> { Ok(${conv}) })(); j.pop(); yr::ResultExt::wf(__r, ${name}) }`;
     if (optional) {
       const guard = f.shape.k === "option" ? "" : " if !__m.is_null()";
+      const taken = this.taken(f);
+      // Another branch declares the key with another type: read only when this one is taken
+      // (lenient when that isn't decidable from the fields read so far).
+      const value = taken === null ? `${read}.ok()` : `Some(${read}?)`;
+      const m = `match __v.get(${name}) { Some(__m)${guard} => ${value}, _ => None }`;
       return [
-        `let ${f.local}: Option<${t}> = match __v.get(${name}) { Some(__m)${guard} => Some(${read}?), _ => None };`
+        `let ${f.local}: Option<${t}> = ${taken ? `if ${taken} { ${m} } else { None }` : m};`
       ];
     }
     if (f.input === "required" && this.m.streamArrays.has(`${this.sm.ir.id}.${f.name}`))
@@ -269,6 +278,34 @@ class FromJsonGen {
     return [
       `let ${f.local}: ${t} = match __v.get(${name}) { Some(__m) => ${read}.unwrap_or_default(), None => Default::default() };`
     ];
+  }
+
+  /**
+   * For storage that shares its key with differently typed declarations of other branches: a
+   * test that one of its declarations' conditional blocks was taken, over the fields read so far
+   * (switch cases are told apart by the variants); `null` if that isn't decidable. Undefined
+   * for a key with one storage.
+   */
+  private taken(f: FieldInfo): string | null | undefined {
+    const sm = this.sm;
+    const stores = new Set(fieldsAt(sm, f.name).map(d => sm.byDecl.get(d.ir ?? d.bit!)));
+    if (stores.size < 2) return undefined;
+    try {
+      const ctx = this.ctx();
+      const tests = sm.decls
+        .filter(d => sm.byDecl.get(d.decl) === f)
+        .map(d => {
+          const parts = d.frames.flatMap(fr => {
+            if (fr.member.kind !== "block" || !fr.member.condition) return [];
+            const c = asBool(compile(ctx, fr.member.condition));
+            return [fr.branch === 0 ? c : `!${c}`];
+          });
+          return parts.length ? parts.join(" && ") : "true";
+        });
+      return `(|| -> yr::Result<bool> { Ok(${tests.map(x => `(${x})`).join(" || ")}) })().unwrap_or(false)`;
+    } catch {
+      return null;
+    }
   }
 
   /** The statements reading a member group, and the struct (or variant) initializers. */
@@ -292,8 +329,12 @@ class FromJsonGen {
     return { lines, inits };
   }
 
-  /** The case index chosen by the discriminant over the fields read so far, if it compiles. */
-  private discriminant(sw: SwitchModel): string | undefined {
+  /**
+   * The case index chosen by the discriminant over the fields read so far, if it compiles. An
+   * optional switch whose discriminant reads absent fields (its block not taken) has none (-2).
+   */
+  private discriminant(sw: SwitchModel, optional: boolean): string | undefined {
+    const none = optional ? "-2" : "-1";
     let ok = true;
     walkExpr(sw.ir.discriminant, x => {
       if (x.kind === "param" || x.kind === "builtinValue" || x.kind === "it") ok = false;
@@ -307,7 +348,7 @@ class FromJsonGen {
         (c, i) =>
           `if ${c.values.map(v => eqExpr({ code: dv, t: d.t }, literal(ctx, v))).join(" || ") || "false"} { ${i} }`
       );
-      return `(|| -> yr::Result<i32> { let ${dv} = ${d.code}; Ok(${conds.length ? conds.join(" else ") + " else { -1 }" : "-1"}) })().unwrap_or(-1)`;
+      return `(|| -> yr::Result<i32> { let ${dv} = ${d.code}; Ok(${conds.length ? conds.join(" else ") + " else { -1 }" : "-1"}) })().unwrap_or(${none})`;
     } catch {
       return undefined;
     }
@@ -316,7 +357,7 @@ class FromJsonGen {
   private switch_(sw: SwitchModel, optional: boolean): { lines: string[]; value: string } {
     const lines: string[] = [];
     const cv = tmp("case");
-    const disc = this.discriminant(sw);
+    const disc = this.discriminant(sw, optional);
     if (disc) {
       lines.push(`let ${cv}: i32 = ${disc};`);
     } else {

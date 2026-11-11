@@ -36,7 +36,16 @@ import {
 import { pyBool, pyInt, pyStr, pyTuple, paren, stripParens, type Code } from "./code.ts";
 import { Emitter, type EmitCtx, type EmitState, type SideCtx } from "./emitter.ts";
 import type { CExpr } from "./expr.ts";
-import { literalInt, someExpr, stripType, unlayer, walkExpr } from "./model.ts";
+import {
+  inBranch,
+  literalInt,
+  someExpr,
+  stripType,
+  unlayer,
+  walkExpr,
+  type FieldRef,
+  type Frame
+} from "./model.ts";
 import { pathSlots } from "./read.ts";
 
 export interface WCtx extends EmitCtx {
@@ -85,7 +94,7 @@ function freshState(): WriteState {
 }
 
 export class WriteEmitter extends Emitter<WCtx, WriteState> {
-  private readonly classMemo = new Map<string, DeriveClass>();
+  private readonly classMemo = new Map<FieldRef, DeriveClass>();
 
   private rootCtx(s: IrStruct, async: boolean, slot: string, fieldName = ""): WCtx {
     return { s, endian: "endian", le: "_le", async, index: "-1", depth: 0, slot, fieldName };
@@ -219,12 +228,15 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
    * `(_val, _v, *params) -> bytes` into `out` and returns its name, or undefined if the field's
    * encoding depends on sizes, positions or targets (then setting it is structural).
    */
-  encoderFor(out: Code, s: IrStruct, name: string): string | undefined {
-    const fr = this.model.field(s, name);
+  encoderFor(out: Code, s: IrStruct, name: string, decl?: FieldRef): string | undefined {
+    const fr = decl ?? this.model.field(s, name);
     if (!fr) return undefined;
     const f = fr.field;
     if (f && (f.placement || f.from || !patchableType(f.type))) return undefined;
-    const ctx = this.rootCtx(s, false, `${this.names.structClass(s.id)}.${name}`, name);
+    const ctx: WCtx = {
+      ...this.rootCtx(s, false, `${this.names.structClass(s.id)}.${name}`, name),
+      scope: fr.frames
+    };
     const body = out.child();
     const ok = this.isolated(body, () => {
       if (f) {
@@ -232,7 +244,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         this.emitWriteChecks(checks, "_val", valueTypeOf(this.model, f.type), ctx, "CHECK");
         return this.write(f.type, "_val", ctx) === null;
       }
-      const bits = findBits(s.members, name);
+      const bits = fr.bit && findBits(s.members, fr.bit);
       if (bits) this.emitBits(bits, ctx);
       return bits !== undefined;
     });
@@ -295,7 +307,12 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
 
   // ── derive classification ─────────────────────────────────────────────────
 
-  private deriveClass(s: IrStruct, e: IrExpr, seen: string[] = []): DeriveClass {
+  private deriveClass(
+    s: IrStruct,
+    e: IrExpr,
+    seen: string[] = [],
+    scope: readonly Frame[] = []
+  ): DeriveClass {
     let cls: DeriveClass = "value";
     const bump = (c: DeriveClass): void => {
       if (RANK[c] > RANK[cls]) cls = c;
@@ -309,25 +326,25 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end"))
         bump("position");
       else if (x.kind === "field") {
-        const f = this.model.field(s, x.name);
-        const d = f?.field?.derive ?? f?.bit?.derive;
-        const input = f?.field?.input ?? f?.bit?.input;
-        if (d && input !== "required" && !seen.includes(x.name)) {
-          bump(this.fieldClass(s, x.name, [...seen, x.name]));
+        // every declaration the reference may mean (one per exclusive branch)
+        for (const f of this.model.fieldsNamed(s, x.name, scope)) {
+          const d = f.field?.derive ?? f.bit?.derive;
+          const input = f.field?.input ?? f.bit?.input;
+          if (d && input !== "required" && !seen.includes(x.name)) {
+            bump(this.fieldClass(s, f, [...seen, x.name]));
+          }
         }
       }
     });
     return cls;
   }
 
-  private fieldClass(s: IrStruct, name: string, seen: string[] = []): DeriveClass {
-    const key = `${s.id}.${name}`;
-    const hit = this.classMemo.get(key);
+  private fieldClass(s: IrStruct, f: FieldRef, seen: string[] = []): DeriveClass {
+    const hit = this.classMemo.get(f);
     if (hit) return hit;
-    const f = this.model.field(s, name);
-    const d = f?.field?.derive ?? f?.bit?.derive;
-    const c = d ? this.deriveClass(s, d, seen.length ? seen : [name]) : "value";
-    this.classMemo.set(key, c);
+    const d = f.field?.derive ?? f.bit?.derive;
+    const c = d ? this.deriveClass(s, d, seen.length ? seen : [f.name], f.frames) : "value";
+    this.classMemo.set(f, c);
     return c;
   }
 
@@ -354,7 +371,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
   private fieldRef(name: string, type: IrValueType, ctx: WCtx): CExpr {
     const override = this.st.overrides.get(name);
     if (override) return this.x.typed(override, type);
-    const f = this.model.field(ctx.s, name);
+    const f = this.model.field(ctx.s, name, ctx.scope ?? []);
     if (!f) throw new Error(`unknown field ${name} in ${ctx.s.name}`);
     const { input, derive } = f.field ?? f.bit!;
     const hidden = f.field?.hidden ?? false;
@@ -400,8 +417,8 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
           this.emitBits(m, ctx);
           break;
         case "block": {
-          const body = (): void => {
-            this.emitLayers(m.layers, m.layers.length - 1, ctx, inner => {
+          const body = (bctx: WCtx = ctx): void => {
+            this.emitLayers(m.layers, m.layers.length - 1, bctx, inner => {
               this.emitMembers(m.members, inner, L);
               return null;
             });
@@ -415,7 +432,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
               `if ${stripParens(this.expr(m.condition, ctx).code)}`,
               () => {
                 this.needFields(m.members, ctx.s);
-                body();
+                body(inBranch(ctx, m, 0));
               }
             ]
           ];
@@ -425,7 +442,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
               "else",
               () => {
                 this.needFields(els, ctx.s);
-                this.emitMembers(els, ctx, L);
+                this.emitMembers(els, inBranch(ctx, m, 1), L);
               }
             ]);
           }
@@ -435,19 +452,19 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         case "switch": {
           const d = c.fresh("d");
           c.line(`${d} = ${stripParens(this.expr(m.discriminant, ctx).code)}`);
-          const branch = (members: readonly IrMember[]): void => {
+          const branch = (members: readonly IrMember[], i: number): void => {
             this.needFields(members, ctx.s);
-            this.emitMembers(members, ctx, L);
+            this.emitMembers(members, inBranch(ctx, m, i), L);
           };
           const parts = m.cases.map((cs, i): [string, () => void] => {
             const conds = cs.values.map(
               v => `${d} == ${this.x.literal(v, m.discriminant.type, this.exprCtx(ctx)).code}`
             );
-            return [`${i ? "elif" : "if"} ${conds.join(" or ")}`, () => branch(cs.members)];
+            return [`${i ? "elif" : "if"} ${conds.join(" or ")}`, () => branch(cs.members, i)];
           });
           const def = m.default;
           const last = def
-            ? () => branch(def)
+            ? () => branch(def, m.cases.length)
             : () => c.line(`_rt.fail("CHECK", f"no case matches {${d}!r}")`);
           if (parts.length) c.chain([...parts, ["else", last]]);
           else last();
@@ -481,7 +498,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
           ? this.x.to(this.fieldRef(f.name, vt, fctx), vt)
           : `_v.${attr}`;
     } else if (f.derive) {
-      cls = this.fieldClass(ctx.s, f.name);
+      cls = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
       if (f.input === "optional" && cls !== "value") {
         // The input when given, else computed after layout.
         c.block(`if getattr(_v, ${pyStr(attr)}, None) is not None`, () =>
@@ -513,7 +530,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       const back = stripParens(this.expr(read, fctx).code);
       this.code.line(`if not _rt.equals(${back}, ${val}): _rt.fail("DERIVE", ${pyStr(msg)})`);
     };
-    if (this.deriveClass(ctx.s, read) === "value") {
+    if (this.deriveClass(ctx.s, read, [], ctx.scope) === "value") {
       emitCheck();
       return;
     }
@@ -826,7 +843,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
    * this returns undefined.
    */
   private lengthCheck(e: IrExpr, ctx: WCtx, value: string): string | undefined {
-    if (this.deriveClass(ctx.s, e) === "value") return this.len(e, ctx);
+    if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const m = this.code.fresh("m");
     this.code.line(`${m} = _w.mark()`);
     const n = this.len(e, {

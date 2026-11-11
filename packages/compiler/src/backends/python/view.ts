@@ -6,7 +6,7 @@
 import type { IrStruct } from "../../ir/index.ts";
 import { childSafe, derivedFrom, structuralFields } from "./analysis.ts";
 import { pyBool, pyStr, type Code } from "./code.ts";
-import type { Model } from "./model.ts";
+import type { FieldRef, Model } from "./model.ts";
 import type { Names } from "./names.ts";
 import type { WriteEmitter } from "./write.ts";
 
@@ -23,16 +23,26 @@ export function emitViewInfo(
   const size = s.base ? undefined : model.structStaticSize(s.id);
   const fields: string[] = [];
   const encoders: string[] = [];
-  const seen = new Set<string>();
-  for (const f of model.fields(s)) {
-    const { output, input } = f.field ?? f.bit!;
-    if (!output || seen.has(f.name)) continue;
-    seen.add(f.name);
-    const attr = names.attr(s, f.name);
+  for (const g of model.fieldsByName(s)) {
+    // A name declared in exclusive branches: one entry, patched in place only when every
+    // declaration encodes the same way.
+    const decls = g.all.filter(f => (f.field ?? f.bit!).output);
+    if (!decls.length) continue;
+    const name = g.first.name;
+    const inputs = decls.map(f => (f.field ?? f.bit!).input);
+    const input = inputs.includes("required")
+      ? "required"
+      : inputs.includes("optional")
+        ? "optional"
+        : "absent";
+    const same = decls.every(f => sameEncoding(f, decls[0]!));
+    const attr = names.attr(s, name);
     const enc =
-      input === "absent" || derived.has(f.name) ? undefined : writer.encoderFor(code, s, f.name);
+      inputs.includes("absent") || derived.has(name) || !same
+        ? undefined
+        : writer.encoderFor(code, s, name, decls[0]);
     fields.push(
-      `${pyStr(attr)}: _rt.FieldInfo(${pyStr(f.name)}, ${pyStr(input)}, ${pyBool(structural.has(f.name))})`
+      `${pyStr(attr)}: _rt.FieldInfo(${pyStr(name)}, ${pyStr(input)}, ${pyBool(structural.has(name))})`
     );
     if (enc) encoders.push(`${pyStr(attr)}: ${enc}`);
   }
@@ -48,4 +58,13 @@ export function emitViewInfo(
     code.line(`encode={${encoders.join(", ")}},`);
   });
   code.line(")");
+}
+
+/** Two declarations of a name that encode their values the same way (type and checks). */
+function sameEncoding(a: FieldRef, b: FieldRef): boolean {
+  if (a === b) return true;
+  // a bitfield patch re-encodes its whole bits member
+  if (a.bit || b.bit) return false;
+  const enc = (f: FieldRef): string => JSON.stringify([f.field!.type, f.field!.checks]);
+  return enc(a) === enc(b);
 }
