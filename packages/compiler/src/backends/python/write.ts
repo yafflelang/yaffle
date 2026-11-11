@@ -20,7 +20,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { boundStructLayers } from "../../ir/walk.ts";
+import { blocksAround, boundStructLayers } from "../../ir/walk.ts";
 import {
   alignEnds,
   decodedSize,
@@ -932,6 +932,11 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       const fn = this.mod.structFn(id, isAsync ? "write_async" : "write");
       const argCode = this.args(args, s.params, inner);
       const callExpr = `${isAsync ? "await " : ""}${fn}(${["_w", stripParens(value), ...argCode].join(", ")})`;
+      // a value pointers or `at` fields may refer to: they point here instead of writing a copy
+      if (this.model.identityStructs.has(id) && !s.base)
+        this.code.line(
+          `_w.anchor(${stripParens(value)}, ${pyStr(this.model.typeKey({ kind: "struct", struct: id, args: [] }))}, ${pyStr(inner.fieldName)})`
+        );
       if (!this.model.structHasPlaceables(id)) {
         this.code.line(callExpr);
         return null;
@@ -1056,7 +1061,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     // the whole unit is computed after layout.
     let cls: DeriveClass = "value";
     for (const f of b.fields) {
-      if (f.name === null || !f.derive || f.input === "required") continue;
+      if (f.name === null || !f.derive || (f.input === "required" && !usesIt(f.derive))) continue;
       const fr = this.model.fields(ctx.s).find(x => x.bit === f);
       const fc = fr ? this.fieldClass(ctx.s, fr) : "value";
       if (RANK[fc] > RANK[cls]) cls = fc;
@@ -1086,8 +1091,9 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
 
   private bitFieldValue(f: IrBitField, ctx: WCtx): string {
     const vt = valueTypeOf(this.model, f.type);
+    // a normalizing formula (`= k == 1 ? d.length : it`) applies to the input
     const v =
-      f.input !== "required" && f.derive
+      f.derive && (f.input !== "required" || usesIt(f.derive))
         ? this.x.to(this.fieldRef(f.name!, vt, ctx), vt)
         : `_v.${this.attr(ctx.s, f.name!)}`;
     const checks = f.checks.filter(ch => !ch.strictOnly);
@@ -1238,6 +1244,23 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
    * `from` fields: encode the value, then hand the bytes to the stream's source fields (they are
    * written with these overrides).
    */
+  /** The context inside the `@endian` layers of `blocks` (outermost first). */
+  private blockEndian(blocks: readonly Extract<IrMember, { kind: "block" }>[], ctx: WCtx): WCtx {
+    let x = ctx;
+    for (const b of blocks) {
+      for (let i = b.layers.length - 1; i >= 0; i--) {
+        const l = b.layers[i]!;
+        if (l.kind !== "endian") continue;
+        const e = this.code.fresh("en");
+        const le = this.code.fresh("le");
+        this.code.line(`${e} = ${stripParens(this.expr(l.value, x).code)}`);
+        this.code.line(`${le} = ${e} == "le"`);
+        x = { ...x, endian: e, le };
+      }
+    }
+    return x;
+  }
+
   private emitStreamPrepass(s: IrStruct, ctx: WCtx): void {
     const c = this.code;
     /** Slice carrier field → `(start, end, bytes)` tuples of its slices. */
@@ -1252,8 +1275,10 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       // A slice of a field that stays an input is read-only (its value isn't written).
       if (st.kind === "slice" && !carrier) continue;
       c.line(`_p[0] = ${pyStr(fld.name)}`);
+      // the `@endian` of the blocks the field sits in
+      const gctx = this.blockEndian(blocksAround(s.members, fld) ?? [], ctx);
       const fn = this.closure(ctx.async, () =>
-        this.write(fld.type, `_v.${this.attr(s, fld.name)}`, { ...ctx, fieldName: fld.name })
+        this.write(fld.type, `_v.${this.attr(s, fld.name)}`, { ...gctx, fieldName: fld.name })
       );
       const enc = c.fresh("stream");
       // A `from` field in a conditional branch is encoded only when its branch is taken.

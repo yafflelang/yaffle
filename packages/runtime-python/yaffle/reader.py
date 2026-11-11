@@ -307,7 +307,7 @@ class Reader:
     def bytes(self, n: int) -> builtins.bytes:
         p = self.pos
         e = p + n
-        if n < 0 or e > self.end:
+        if n < 0 or (n > 0 and e > self.end):
             self._eof(n)
         self.pos = e
         out = self.buf[p:e]
@@ -404,7 +404,14 @@ class Reader:
         return self.ident[k]
 
     def _check_addr(self, addr: int) -> None:
-        if not isinstance(addr, int) or addr < 0 or addr > self.size:
+        # past the end: an EOF once the target reads a byte there (an empty one may sit anywhere)
+        if not isinstance(addr, int) or addr < 0:
+            self.fail("EOF", f"target address 0x{addr:x} is outside the data")
+
+    def _target_failed(self, addr: int, saved: tuple[int, int], e: BaseException) -> None:
+        """Past the end of the data, an EOF inside a target is the target's own error."""
+        if isinstance(e, YaffleError) and e.code == "EOF" and addr > self.size:
+            self.pos = saved[0]
             self.fail("EOF", f"target address 0x{addr:x} is outside the data")
 
     def _move(self, addr: int) -> tuple[int, int]:
@@ -443,6 +450,9 @@ class Reader:
             v = self.ident[k] = read()
             self._read_end(k)
             return v
+        except YaffleError as e:
+            self._target_failed(addr, saved, e)
+            raise
         finally:
             self._end(k, saved)
 
@@ -455,6 +465,9 @@ class Reader:
             v = self.ident[k] = await read()
             self._read_end(k)
             return v
+        except YaffleError as e:
+            self._target_failed(addr, saved, e)
+            raise
         finally:
             self._end(k, saved)
 
@@ -477,8 +490,9 @@ class Reader:
             v = read()
             self._read_end(k)
             return v
-        except BaseException:
+        except BaseException as e:
             del self.ident[k]
+            self._target_failed(addr, saved, e)
             raise
         finally:
             self.into = None
@@ -495,8 +509,9 @@ class Reader:
             v = await read()
             self._read_end(k)
             return v
-        except BaseException:
+        except BaseException as e:
             del self.ident[k]
+            self._target_failed(addr, saved, e)
             raise
         finally:
             self.into = None

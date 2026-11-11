@@ -104,6 +104,26 @@ class Block:
             self.data += bytes(fill_byte(fill, i) for i in range(n))
 
 
+class AnchorBlock(Block):
+    """The (empty) block of an inline struct value a pointer or ``at`` field refers to: its
+    position is where the value was written, and layout never moves it."""
+
+    __slots__ = ("anchor",)
+
+    def __init__(self, region: Region, anchor: Mark) -> None:
+        super().__init__(region)
+        self.anchor = anchor
+
+    @property  # type: ignore[override]
+    def pos(self) -> int:
+        b = self.anchor.block
+        return -1 if b.pos < 0 else b.pos + self.anchor.at
+
+    @pos.setter
+    def pos(self, _value: int) -> None:
+        pass
+
+
 class Fixup:
     """A value computed once the region is laid out. Phase 0 runs first (sizes, positions,
     pointers), then `@ref` pointers are resolved, then phase 2 (content: checksums), innermost
@@ -772,6 +792,17 @@ class Writer:
             entry = self.region.identity.setdefault(id(value), (value, {}))
             hit = entry[1].get(key)
             if hit is not None:
+                if isinstance(hit.block, AnchorBlock):
+                    # an inline value: it must sit at the fixed offset, if any
+                    if fixed is not None:
+                        h, at = hit, fixed
+
+                        def check() -> None:
+                            if h.block.pos != at:
+                                fail("OVERLAP", f"{h.name} is at 0x{h.block.pos:x}, not at 0x{at:x}")
+
+                        self.defer_check(check)
+                    return hit, False
                 if hit.fixed == fixed:
                     return hit, False
                 entry = None
@@ -779,6 +810,16 @@ class Writer:
         if entry is not None:
             entry[1][key] = p
         return p, True
+
+    def anchor(self, value: Any, key: Any, name: builtins.str) -> None:
+        """Records an inline struct value written here, so pointers and ``at`` fields whose value
+        is the same object point at it instead of writing a copy (and a struct that is its own
+        target doesn't recurse)."""
+        if not _shareable(value):
+            return
+        entry = self.region.identity.setdefault(id(value), (value, {}))
+        if key not in entry[1]:
+            entry[1][key] = Placeable(AnchorBlock(self.region, self.mark()), name)
 
     def _begin_fill(self, p: Placeable, value: Any, owner: Any) -> tuple[Block, int]:
         """Switches to a new placeable's block; returns the block and index to restore."""

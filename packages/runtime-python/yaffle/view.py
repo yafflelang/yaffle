@@ -700,7 +700,7 @@ def lazy_bytes(r: Reader, n: int) -> Any:
     start = r.pos
     if not isinstance(n, int) or n < 0:
         r.fail("RANGE", f"invalid length {n}")
-    if start + n > r.end:
+    if n > 0 and start + n > r.end:
         r.fail("EOF", f"need {n} bytes at 0x{start:x}")
     r.pos += n
     space = c.space
@@ -728,10 +728,16 @@ def lazy_target(r: Reader, addr: int, key: Any, read: Callable[[Reader], Any], s
         hit = c.root.targets.get(k, _MISSING)
         if hit is not _MISSING:
             return hit
-        if not isinstance(addr, int) or addr < 0 or addr > c.space.size:
+        # past the end: an EOF once the target reads a byte there (an empty one may sit anywhere)
+        if not isinstance(addr, int) or addr < 0:
             fail("EOF", f"target address 0x{addr:x} is outside the data", addr)
         r2 = c.space.reader(addr, base, end, strict)
-        v = _with_scan(_ScanCtx(c.root, c.space, None, path), lambda: force(read(r2)))
+        try:
+            v = _with_scan(_ScanCtx(c.root, c.space, None, path), lambda: force(read(r2)))
+        except YaffleError as e:
+            if e.code == "EOF" and addr > c.space.size:
+                fail("EOF", f"target address 0x{addr:x} is outside the data", addr)
+            raise
         if v is not None and not isinstance(v, (int, float, str, bool)):
             c.root.set_origin(v, addr, r2.pos - addr, c.space)
         c.root.targets[k] = v
@@ -958,7 +964,12 @@ class ViewRoot:
         )
 
     def node(self, space: Space, pos: int, info: StructInfo, args: Sequence[Any], ctx: NodeCtx) -> StructNode:
-        k = (space.id, pos, info.key, tuple(a if isinstance(a, (int, str, float, bool)) else "o" for a in args))
+        k: Any = (space.id, pos, info.key, tuple(a if isinstance(a, (int, str, float, bool)) else "o" for a in args))
+        # Same address and type is the same value, except for zero-size structs: those of different
+        # paths (the elements of `Z(0) zs[3]`) are distinct values.
+        hit = self.nodes.get(k)
+        if hit is not None and (info.static_size == 0 or hit.extent_end == hit.pos) and hit.ctx.path != ctx.path:
+            k = (*k, tuple(ctx.path))
         n = self.nodes.get(k)
         if n is None:
             n = self.nodes[k] = StructNode(self, space, info, pos, args, ctx)
