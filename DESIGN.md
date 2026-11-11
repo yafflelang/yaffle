@@ -109,7 +109,8 @@ str  ver in /v\d\.\d{1,2}/        // portable regex subset (RE2-style: no backre
 u32  size where it % 4 == 0       // any condition; `it` = this field's value
 ```
 
-Checks apply in both directions: a violation is a `CHECK` error on parse and on serialize.
+Checks apply in both directions: a violation is a `CHECK` error on parse and on serialize. They check
+the field's value, after any `as` transform (`u8 level as it - 0x30 in (1..9)`).
 
 ### 2.5 Literals
 
