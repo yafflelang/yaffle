@@ -232,7 +232,10 @@ export interface IrBitField {
   /** Bit position of the field's least significant bit within the storage unit (0 = LSB), already resolved from bitOrder. */
   shift: number;
   width: number;
-  /** prim (unsigned or signed: sign-extended), bool (width 1) or enum. */
+  /**
+   * prim (unsigned or signed: sign-extended), bool (width 1) or enum, possibly as the inner type of a
+   * `transform` (`u8 w : 4 as it + 1`: the bits hold the raw value).
+   */
   type: IrType;
   derive?: IrExpr;
   deriveKind?: "constant" | "formula" | "auto";

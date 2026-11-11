@@ -96,3 +96,13 @@ export struct BitsSized {
   }
   u8 body[] @size(n)
 }
+
+// `as` on a bit field: the bits hold the raw value.
+export struct BitsTransform {
+  bits u8 {
+    u8 w : 4 as it + 1
+    u8 h : 4
+  }
+  u8 lo : 4 as it * 2
+  u8 hi : 4
+}

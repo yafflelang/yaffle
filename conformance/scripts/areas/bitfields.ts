@@ -167,6 +167,14 @@ add(
   )
 );
 
+add(
+  parse("as on a bit field", "BitsTransform", "23 13", { w: 4, h: 2, lo: 6, hi: 1 }),
+  ser("as on a bit field on write", "BitsTransform", { w: 1, h: 15, lo: 0, hi: 0 }, "f0 00"),
+  serr("as on a bit field: no raw value", "BitsTransform", { w: 1, h: 0, lo: 3, hi: 0 }, "INPUT", [
+    "lo"
+  ])
+);
+
 export default area(
   "bitfields",
   "bits blocks (lsb/msb, bool/enum/signed members, reserved, constants, derived counts), C-style runs.",

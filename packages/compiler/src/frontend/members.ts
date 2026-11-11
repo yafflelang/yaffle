@@ -1414,7 +1414,15 @@ class BodyLowerer {
           );
       }
       let width = this.bitfieldWidth(ctx, f);
-      const { type, value, maxWidth } = this.bitfieldType(ctx, f, storage, endian, width);
+      const bt = this.bitfieldType(ctx, f, storage, endian, width);
+      const maxWidth = bt.maxWidth;
+      let { type, value } = bt;
+      // `u8 w : 4 as it + 1`: the bits are the raw value
+      if (f.clauses.asRead) {
+        const t = el.lowerTransform(ctx, type, value, f.clauses.asRead, undefined);
+        type = t.ir;
+        value = t.value;
+      }
       if (f.bitWidth && (width < 0 || (width === 0 && fs.name) || width > maxWidth)) {
         el.report(
           ctx,
@@ -1598,7 +1606,7 @@ class BodyLowerer {
   private lowerTransformWrite(p: PendingField, fr: FieldResult, rctx: Ctx, wctx: Ctx): void {
     const { el } = this;
     const f = p.decl;
-    const tr = isIrField(p.ir) ? coreTransform(p.ir.type) : undefined;
+    const tr = coreTransform(p.ir.type);
     if (!tr) return;
     const innerValue = valueTypeOf(tr.inner, undefined, el.externValueType);
     if (f.clauses.asWrite) {

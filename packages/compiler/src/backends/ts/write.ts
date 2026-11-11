@@ -1293,8 +1293,15 @@ export class WriteEmitter {
     let t = f.type;
     if (t.kind === "layered") t = t.inner;
     if (t.kind === "transform" && t.write) {
+      const innerVt = valueTypeOf(this.model, t.inner);
       const w = this.expr(t.write, { ...ctx, it: { code: value, type: t.valueType } });
-      return this.bitsOfType(t.inner, this.x.to(w, valueTypeOf(this.model, t.inner)), f.width, big);
+      const raw = this.code.fresh("$raw");
+      this.code.line(`const ${raw} = ${this.x.to(w, innerVt)};`);
+      // read(write(v)) must give v back
+      const back = this.expr(t.read, { ...ctx, it: { code: raw, type: innerVt } });
+      if (t.valueType.kind !== "float")
+        this.code.line(`$rt.checkRoundTrip(${value}, ${this.x.to(back, t.valueType)});`);
+      return this.bitsOfType(t.inner, raw, f.width, big);
     }
     if (t.kind === "transform") t = t.inner;
     return this.bitsOfType(t, value, f.width, big);

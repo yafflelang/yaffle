@@ -144,8 +144,9 @@ padding run), keeping the low 8 bits.
 ### 2.5 Bits
 
 Read the storage unit (prim, endianness per `endian`). Field value = `(unit >> shift) & mask(width)`,
-sign-extended for signed prims, converted for bool/enum. Reserved fields (`name: null`) must be
-zero in strict mode.
+sign-extended for signed prims, converted for bool/enum. A `transform` bit field reads its inner
+type that way, then applies `read` (and on write stores `write(value)` in the bits). Reserved fields
+(`name: null`) must be zero in strict mode.
 
 ### 2.6 Switch and blocks
 

@@ -206,6 +206,24 @@
       "root": "BitsSized",
       "input": { "tag": 1, "body": "aabbcc" },
       "bytes": "13 aabbcc"
+    },
+    {
+      "name": "as on a bit field",
+      "root": "BitsTransform",
+      "bytes": "23 13",
+      "json": { "w": 4, "h": 2, "lo": 6, "hi": 1 }
+    },
+    {
+      "name": "as on a bit field on write",
+      "root": "BitsTransform",
+      "input": { "w": 1, "h": 15, "lo": 0, "hi": 0 },
+      "bytes": "f0 00"
+    },
+    {
+      "name": "as on a bit field: no raw value",
+      "root": "BitsTransform",
+      "input": { "w": 1, "h": 0, "lo": 3, "hi": 0 },
+      "error": { "phase": "serialize", "code": "INPUT", "path": ["lo"] }
     }
   ]
 }
