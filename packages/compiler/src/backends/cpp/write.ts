@@ -21,7 +21,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { boundStructLayers } from "../../ir/walk.ts";
+import { blocksAround, boundStructLayers } from "../../ir/walk.ts";
 import {
   elementUsesIndex,
   exprUses,
@@ -1034,6 +1034,11 @@ export class WriteEmitter extends Emitter<WCtx> {
       const c = this.code;
       const args = this.structArgs(t.struct, t.args, inner);
       const callExpr = `write_${this.model.structName(t.struct)}(${["w", obj, ...args].join(", ")})`;
+      // a value pointers or `at` fields may refer to: they point here instead of writing a copy
+      if (this.model.isShared(t.struct) && !s.base)
+        c.line(
+          `w.anchor((${value}).get(), ${str(this.model.typeKey({ kind: "struct", struct: t.struct, args: [] }))}, ${str(inner.fieldName)});`
+        );
       if (this.returnsL(s)) {
         const l = c.fresh("l");
         c.line(`auto ${l} = ${callExpr};`);
@@ -1191,7 +1196,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     let cls: DeriveClass = "value";
     const rank = { value: 0, size: 1, position: 2, content: 3 };
     for (const f of b.fields) {
-      if (f.name === null || !f.derive || f.input === "required") continue;
+      if (f.name === null || !f.derive || (f.input === "required" && !usesIt(f.derive))) continue;
       const fc = this.fieldClass(ctx.s, this.model.refOf(ctx.s, f));
       if (rank[fc] > rank[cls]) cls = fc;
     }
@@ -1235,7 +1240,9 @@ export class WriteEmitter extends Emitter<WCtx> {
     let v: string;
     const override = this.st.overrides.get(f.name!);
     if (override) v = override;
-    else if (f.input === "required") v = this.inputMember(ctx.s, this.model.slotOfDecl(ctx.s, f));
+    // a normalizing formula (`= k == 1 ? d.length : it`) applies to the input
+    else if (f.input === "required" && !(f.derive && usesIt(f.derive)))
+      v = this.inputMember(ctx.s, this.model.slotOfDecl(ctx.s, f));
     else if (f.derive) v = this.x.to(this.fieldRef(f.name!, vt, ctx), vt);
     else v = this.inputMember(ctx.s, this.model.slotOfDecl(ctx.s, f));
     const checks = f.checks.filter(ch => !ch.strictOnly);
@@ -1252,8 +1259,16 @@ export class WriteEmitter extends Emitter<WCtx> {
     let t = f.type;
     if (t.kind === "layered") t = t.inner;
     if (t.kind === "transform" && t.write) {
+      const innerVt = valueTypeOf(this.model, t.inner);
       const w = this.expr(t.write, { ...ctx, it: { code: value, type: t.valueType } });
-      return this.bitsOfType(t.inner, this.x.to(w, valueTypeOf(this.model, t.inner)), f.width);
+      const raw = this.code.fresh("raw");
+      this.code.line(`const ${this.types.type(t.inner)} ${raw} = ${this.x.to(w, innerVt)};`);
+      // read(write(v)) must give v back
+      if (t.valueType.kind !== "float") {
+        const back = this.expr(t.read, { ...ctx, it: { code: raw, type: innerVt } });
+        this.code.line(`yaffle::check_round_trip(${value}, ${this.x.to(back, t.valueType)});`);
+      }
+      return this.bitsOfType(t.inner, raw, f.width);
     }
     if (t.kind === "transform") t = t.inner;
     return this.bitsOfType(t, value, f.width);
@@ -1380,6 +1395,25 @@ export class WriteEmitter extends Emitter<WCtx> {
   // ── streams ───────────────────────────────────────────────────────────────
 
   /** `from` fields: encode the value, then hand the bytes to the stream's source fields. */
+  /** The context inside the `@endian` layers of `blocks` (outermost first). */
+  private blockEndian(blocks: readonly Extract<IrMember, { kind: "block" }>[], ctx: WCtx): WCtx {
+    let x = ctx;
+    for (const b of blocks) {
+      for (let i = b.layers.length - 1; i >= 0; i--) {
+        const l = b.layers[i]!;
+        if (l.kind !== "endian") continue;
+        const e = this.code.fresh("e");
+        const le = this.code.fresh("le");
+        this.code.line(
+          `[[maybe_unused]] const yaffle::Endian ${e} = ${this.expr(l.value, x).code};`
+        );
+        this.code.line(`[[maybe_unused]] const bool ${le} = ${e} == yaffle::Endian::le;`);
+        x = { ...x, endian: e, le };
+      }
+    }
+    return x;
+  }
+
   private emitStreamPrepass(s: IrStruct, ctx: WCtx): void {
     const c = this.code;
     const refs = this.model.fields(s).filter(f => f.field?.from !== undefined);
@@ -1405,8 +1439,10 @@ export class WriteEmitter extends Emitter<WCtx> {
         const value =
           this.st.overrides.get(g.name) ?? this.inputMember(s, this.model.slotOfDecl(s, g));
         c.line(`fr.field = ${str(g.name)};`);
+        // the `@endian` of the blocks the field sits in
+        const gctx = this.blockEndian(blocksAround(s.members, g) ?? [], ctx);
         const body = this.lambdaBody(() =>
-          this.write(g.type, value, { ...ctx, fieldName: g.name })
+          this.write(g.type, value, { ...gctx, fieldName: g.name })
         );
         const sub = `w.sub_region(nullptr, [&]() -> yaffle::LEntry ${body})`;
         const cond = taken.get(g);
@@ -1438,6 +1474,11 @@ export class WriteEmitter extends Emitter<WCtx> {
               : `yaffle::val(${bytes}, ${str(fld.name)})`;
         this.streamTargets(src, v, s, ctx, policy);
         continue;
+      }
+      // Slices of a field that stays an input (it is also read directly): written as given.
+      if (root.root.kind === "field") {
+        const carrier = this.model.field(s, root.root.field)?.field;
+        if (carrier && carrier.input === "required") continue;
       }
       // Slices: the stream is assembled from every slice field's encoding (of the taken ones).
       const list = c.fresh("parts");

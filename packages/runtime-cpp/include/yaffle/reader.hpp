@@ -132,6 +132,7 @@ class Reader {
   // ── bounds and windows ────────────────────────────────────────────────────
 
   void need(std::int64_t n) {
+    if (n == 0) return;
     if (n < 0 || n > end_ - pos) eof(n);
     if (pos < wstart_ || pos + n > wend_) refill(pos, n);
   }
@@ -187,6 +188,7 @@ class Reader {
 
   Bytes bytes(std::int64_t n) {
     need(n);
+    if (n == 0) return Bytes();
     const std::uint8_t* p = here();
     pos += n;
     return Bytes(p, p + n);
@@ -235,13 +237,14 @@ class Reader {
     auto obj = std::make_shared<T>();
     ident_[k] = IdentEntry{obj, addr, true};
     {
+      const std::int64_t from = pos;
       Restore<std::int64_t> rp(pos, addr);
       Restore<std::int64_t> ri(index, -1);
       try {
         read(*obj);
       } catch (...) {
         ident_.erase(k);
-        throw;
+        target_failed(addr, from);
       }
       IdentEntry& e = ident_[k];
       e.end = pos;
@@ -257,9 +260,16 @@ class Reader {
   template <class F>
   auto target_value(std::int64_t addr, F&& read) -> decltype(read()) {
     check_addr(addr);
+    const std::int64_t from = pos;
     Restore<std::int64_t> rp(pos, addr);
     Restore<std::int64_t> ri(index, -1);
-    auto v = read();
+    auto v = [&] {
+      try {
+        return read();
+      } catch (...) {
+        target_failed(addr, from);
+      }
+    }();
     last_target_end = pos;
     if (pos > max_end) max_end = pos;
     return v;
@@ -369,8 +379,21 @@ class Reader {
     k += key;
     return k;
   }
+  /// A target address: past the end is an EOF only once the target reads a byte there (an empty
+  /// one may sit anywhere).
   void check_addr(std::int64_t addr) {
-    if (addr < 0 || !covers(addr)) fail(ErrorCode::Eof, "target address " + hex(addr) + " is outside the data");
+    if (addr < 0) fail(ErrorCode::Eof, "target address " + hex(addr) + " is outside the data");
+  }
+  /// Rethrows an error reading the target at `addr`: past the end of the data, an EOF inside is
+  /// the target's own error.
+  [[noreturn]] void target_failed(std::int64_t addr, std::int64_t at) {
+    try {
+      throw;
+    } catch (const Error& e) {
+      if (e.code == ErrorCode::Eof && !covers(addr))
+        fail_at(ErrorCode::Eof, "target address " + hex(addr) + " is outside the data", at);
+      throw;
+    }
   }
 };
 

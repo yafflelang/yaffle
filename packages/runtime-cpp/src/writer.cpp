@@ -56,7 +56,7 @@ std::int64_t Extent::size() const {
 
 std::int64_t Extent::pos() const {
   if (!block) fail(ErrorCode::Derive, "position of a field that was not written");
-  if (placeable) return empty_is_null && placeable->block->size() == 0 ? 0 : placeable->block->pos;
+  if (placeable) return empty_is_null && placeable->block->size() == 0 ? 0 : placeable->position();
   if (block->pos < 0) fail(ErrorCode::Derive, "position used before layout");
   return block->pos + start;
 }
@@ -452,6 +452,18 @@ Placeable* Writer::place(std::string name, const std::function<LEntry()>& write,
   if (identity) {
     auto k = std::make_pair(identity, key);
     auto it = region->identity.find(k);
+    if (it != region->identity.end() && it->second->anchor_block) {
+      // an inline value: it must sit at the fixed offset, if any
+      Placeable* hit = it->second;
+      if (opts.fixed) {
+        std::int64_t fixed = *opts.fixed;
+        defer_check([hit, fixed] {
+          if (hit->position() != fixed)
+            fail(ErrorCode::Overlap, hit->name + " is not at its fixed offset");
+        });
+      }
+      return hit;
+    }
     if (it != region->identity.end() && it->second->fixed == opts.fixed) return it->second;
     Placeable* p = new_placeable(std::move(name), opts);
     if (it == region->identity.end()) region->identity.emplace(k, p);
@@ -463,6 +475,18 @@ Placeable* Writer::place(std::string name, const std::function<LEntry()>& write,
   note_origin(p, nullptr, owner);
   fill_placeable(p, write);
   return p;
+}
+
+void Writer::anchor(const void* identity, const std::string& key, std::string name) {
+  if (!identity) return;
+  auto k = std::make_pair(identity, key);
+  if (region->identity.count(k)) return;
+  region->anchor_blocks.push_back(std::make_unique<Block>(region));
+  region->anchors.push_back(std::make_unique<Placeable>(region->anchor_blocks.back().get(), std::move(name), PlaceOptions{}));
+  Placeable* p = region->anchors.back().get();
+  p->anchor_block = b;
+  p->anchor_at = b->size();
+  region->identity.emplace(k, p);
 }
 
 void Writer::pointer(Prim kind, bool le, Placeable* p, bool relative, std::optional<i128> null_value,
@@ -477,9 +501,9 @@ void Writer::pointer(Prim kind, bool le, Placeable* p, bool relative, std::optio
     return;
   }
   reserve(size, 0, [kind, le, p, relative, null_value, origin = std::move(origin)](Bytes& out, std::int64_t abs) {
-    if (p->block->pos < 0) fail(ErrorCode::Derive, "target " + p->name + " was not placed");
+    if (p->position() < 0) fail(ErrorCode::Derive, "target " + p->name + " was not placed");
     std::int64_t o = origin ? origin() : 0;
-    write_offset(out, abs, kind, le, (relative ? p->block->pos - abs : p->block->pos) - o, null_value);
+    write_offset(out, abs, kind, le, (relative ? p->position() - abs : p->position()) - o, null_value);
   });
 }
 

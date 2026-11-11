@@ -137,7 +137,16 @@ class Placeable {
   std::string name;
   /// The extent of the field that placed it first (its recorded layer sizes).
   std::shared_ptr<Extent> extent;
-  bool placed() const { return block->pos >= 0; }
+  /// An inline struct value a pointer or `at` field refers to: it sits where it was written
+  /// (block and offset), and layout never moves it.
+  Block* anchor_block = nullptr;
+  std::int64_t anchor_at = 0;
+  bool placed() const { return anchor_block || block->pos >= 0; }
+  /// Base-relative position (after layout), -1 before.
+  std::int64_t position() const {
+    if (anchor_block) return anchor_block->pos < 0 ? -1 : anchor_block->pos + anchor_at;
+    return block->pos;
+  }
 };
 
 /// An open `@size(n)` window: `$end` inside it is its end. `size` is set when it closes.
@@ -244,6 +253,9 @@ class Region {
   std::vector<std::unique_ptr<Placeable>> placeables;
   std::vector<Fixup> fixups;
   std::map<std::pair<const void*, std::string>, Placeable*> identity;
+  /// Inline values pointers point at (`Writer::anchor`), with their (unplaced) blocks.
+  std::vector<std::unique_ptr<Placeable>> anchors;
+  std::vector<std::unique_ptr<Block>> anchor_blocks;
   std::vector<RefSite> ref_sites;
   std::vector<RefUse> ref_uses;
   std::shared_ptr<LStruct> lroot;
@@ -438,6 +450,10 @@ class Writer {
   Placeable* place(std::string name, const std::function<LEntry()>& write,
                    const PlaceOptions& opts = {}, const void* owner = nullptr,
                    const void* identity = nullptr, const std::string& key = {});
+  /// Records an inline struct value written here, so pointers and `at` fields whose value is the
+  /// same object point at it instead of writing a copy (and a struct that is its own target
+  /// doesn't recurse).
+  void anchor(const void* identity, const std::string& key, std::string name);
   /// Writes an owned pointer: the offset of `p` (null → `null_value`).
   void pointer(Prim kind, bool le, Placeable* p, bool relative, std::optional<i128> null_value,
                std::function<std::int64_t()> origin = {});
