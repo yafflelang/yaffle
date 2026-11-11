@@ -88,6 +88,14 @@ interface StructState {
   overrides: Map<string, string>;
 }
 
+/** A value type holding struct values (a struct, or arrays or nullables of them). */
+function holdsStruct(t: IrValueType): boolean {
+  if (t.kind === "struct") return true;
+  if (t.kind === "array") return holdsStruct(t.element);
+  if (t.kind === "nullable") return holdsStruct(t.inner);
+  return false;
+}
+
 /** The context inside branch `branch` of a conditional block or switch. */
 function inBranch<C extends { scope?: readonly Frame[] | undefined }>(
   ctx: C,
@@ -186,7 +194,10 @@ export class WriteEmitter {
     this.emitMembers(s.members, ctx, hasL ? "$L" : undefined);
     const dynLayout = hasL ? this.dynamicLayout(s, ctx) : undefined;
 
-    const params = s.params.map(p => `${ident(p.name)}: ${this.types.valueType(p.type, "out")}`);
+    // struct-typed parameters get what the caller writes: an input value (a parse result works too)
+    const params = s.params.map(
+      p => `${ident(p.name)}: ${this.types.valueType(p.type, holdsStruct(p.type) ? "in" : "out")}`
+    );
     const fn = async ? `writeAsync_${name}` : `write_${name}`;
     const exported = !s.base && hasL;
     const ret = exported ? "$rt.LStruct" : "void";
@@ -474,7 +485,11 @@ export class WriteEmitter {
     const derive = f.field ? f.field.derive : f.bit!.derive;
     const hidden = f.field?.hidden ?? false;
     const inputCode = (): CExpr => {
-      const code = prop("$v", name);
+      // a name declared in several branches has the union of their types in `$v`
+      const code =
+        f.field && this.model.fieldsNamed(ctx.s, name).length > 1
+          ? `(${prop("$v", name)} as ${this.types.fieldType(f.field, "in")})`
+          : prop("$v", name);
       const c = this.x.typed(code, type);
       if (c.repr === "big") return { ...c, code: `$rt.big(${code})` };
       return c;
@@ -650,7 +665,8 @@ export class WriteEmitter {
       // `u8 flags = it | 0x80`: the input is normalized by the formula on write.
       value = f.derive && usesIt(f.derive) ? this.x.to(this.fieldRef(f.name, vt, fctx), vt) : own;
       // A normalizing formula that measures sizes, positions or content is computed after layout.
-      if (f.derive && usesIt(f.derive))
+      // (A value of variable size can't wait for layout: it is computed where it is written.)
+      if (f.derive && usesIt(f.derive) && this.deferrable(f.type))
         deferredClass = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
       // One-way transforms take the raw value: a parse result or a view holds the transformed
       // one and remembers the raw value it was read from.
@@ -777,6 +793,15 @@ export class WriteEmitter {
   }
 
   /** Writes a derived value whose computation needs sizes/positions/content (a fixup). */
+  /** Whether a value of type `t` can be written as a fixup (its size known without its value). */
+  private deferrable(t: IrType): boolean {
+    const x = stripLayers(t);
+    if (x.kind === "transform") return this.deferrable(x.inner);
+    if (x.kind === "prim" || x.kind === "bool" || x.kind === "enum" || x.kind === "pointer")
+      return true;
+    return (x.kind === "bytes" || x.kind === "string") && this.model.staticSize(x) !== undefined;
+  }
+
   private writeDeferred(
     t: IrType,
     value: string,
@@ -1490,7 +1515,8 @@ export class WriteEmitter {
         const src = fld.from!.stream;
         const v =
           conditional && src.kind === "field" ? `(${bytes} ?? ${prop("$v", src.field)})` : bytes;
-        this.streamTargets(src, v, s, ctx, policy);
+        // `arr[*].piece` of a consumer in a branch not taken: the pieces are the input's
+        this.streamTargets(src, v, s, ctx, policy, conditional && src.kind === "each");
         continue;
       }
       // Slices of a field that stays an input (it is also read directly): written as given.
@@ -1606,7 +1632,9 @@ export class WriteEmitter {
     bytes: string,
     s: IrStruct,
     ctx: WCtx,
-    policy: string | undefined
+    policy: string | undefined,
+    /** The bytes may be undefined (a consumer in a branch not taken): then the input's pieces. */
+    maybe = false
   ): void {
     const c = this.code;
     if (st.kind === "field") {
@@ -1647,8 +1675,9 @@ export class WriteEmitter {
       });
       fit = `{ offset: ($k: number) => ${off}, size: ($e: unknown) => $w.encodeAlone(() => ${call}).length }`;
     }
+    const split = `$rt.splitStream(${prop("$v", st.array)}, ${str(st.field)}, ${bytes}, ${sizeField ? str(sizeField) : "undefined"}, ${fit})`;
     c.line(
-      `const ${local} = $rt.splitStream(${prop("$v", st.array)}, ${str(st.field)}, ${bytes}, ${sizeField ? str(sizeField) : "undefined"}, ${fit});`
+      `const ${local} = ${maybe ? `${bytes} !== undefined ? ${split} : ${prop("$v", st.array)}` : split};`
     );
     this.st.overrides.set(st.array, local);
   }

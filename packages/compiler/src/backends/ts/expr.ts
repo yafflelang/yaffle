@@ -261,15 +261,22 @@ export class ExprCompiler {
         };
       case "member": {
         const o = this.compile(e.object, ctx);
-        return this.typed(
-          `${this.memberObject(o.code, e.object.type, e.name)}${propAccess(e.name)}`,
-          e.type
-        );
+        const code = `${this.memberObject(o.code, e.object.type, e.name)}${propAccess(e.name)}`;
+        // a 64-bit field of an input value may be given as a number
+        if (ctx.mode === "write" && this.reprOf(e.type) === "big")
+          return this.typed(`$rt.big(${code})`, e.type);
+        return this.typed(code, e.type);
       }
       case "index": {
         const o = this.compile(e.object, ctx);
         const i = this.compile(e.index, ctx);
-        return this.typed(`$rt.at(${o.code}, ${this.asLen(i, "index")})`, e.type);
+        // an untyped object (a conditional field read through `as any`): name the element type
+        const r = this.reprOf(e.type);
+        const targ =
+          o.code.includes(" as any)") && (r === "num" || r === "big" || r === "bool" || r === "str")
+            ? `<${{ num: "number", big: "bigint", bool: "boolean", str: "string" }[r]}>`
+            : "";
+        return this.typed(`$rt.at${targ}(${o.code}, ${this.asLen(i, "index")})`, e.type);
       }
       case "map": {
         const o = this.compile(e.array, ctx);
@@ -471,7 +478,11 @@ export class ExprCompiler {
         !isSimpleLiteral(a.code) &&
         !isSimpleLiteral(b.code));
     if (structural) return `${neg ? "!" : ""}$rt.equals(${a.code}, ${b.code})`;
-    return `(${a.code} ${neg ? "!==" : "==="} ${b.code})`;
+    // a value compared with a literal (an enum member name): TS may have narrowed the value's type
+    // in a matching branch, so compare it untyped
+    const loose = (x: CExpr, y: CExpr): string =>
+      isSimpleLiteral(y.code) && !isSimpleLiteral(x.code) ? `(${x.code} as unknown)` : x.code;
+    return `(${loose(a, b)} ${neg ? "!==" : "==="} ${loose(b, a)})`;
   }
 
   private asFloat(c: CExpr): string {
@@ -766,6 +777,9 @@ export class ExprCompiler {
       }
       case "concat": {
         const xs = e.args.map(a => this.compile(a, ctx).code);
+        // byte arrays joined are bytes
+        if (e.type.kind === "bytes")
+          return { code: `$rt.toBytes($rt.concat(${xs.join(", ")}))`, repr: "bytes" };
         return { code: `$rt.concat(${xs.join(", ")})`, repr: "other" };
       }
       case "isNull": {

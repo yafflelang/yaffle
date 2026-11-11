@@ -161,3 +161,19 @@ export function relImport(fromFile: string, toFile: string): string {
   const rest = to.slice(i).join("/");
   return (up === 0 ? "./" : "../".repeat(up)) + rest;
 }
+
+/** Names `Object.prototype` declares: typed as its members on an index-signature object. */
+const PROTO_NAMES = new Set(Object.getOwnPropertyNames(Object.prototype));
+
+/**
+ * Property access on an object with an index signature (`{ [key: string]: unknown }`): a field
+ * named like an `Object.prototype` member (`constructor`) goes through the index signature.
+ */
+export function indexProp(obj: string, name: string): string {
+  return PROTO_NAMES.has(name) ? `${obj}[${JSON.stringify(name)} as string]` : prop(obj, name);
+}
+
+/** An object literal key, through the index signature for `Object.prototype` names. */
+export function indexKey(name: string): string {
+  return PROTO_NAMES.has(name) ? `[${JSON.stringify(name)} as string]` : propKey(name);
+}

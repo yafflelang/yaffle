@@ -2,7 +2,7 @@
  * Canonical JSON emitter (docs/CONFORMANCE.md §3): `toJson_X` / `fromJson_X` per struct.
  */
 import type { IrStruct, IrType, IrValueType } from "../../ir/index.ts";
-import { Code, group, prop, propKey, str } from "./code.ts";
+import { Code, group, indexProp, prop, propKey, str } from "./code.ts";
 import { ExprCompiler, constCtx, type ExprCtx } from "./expr.ts";
 import { isOneWay, stripLayers, type FieldRef, type Frame, type Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
@@ -127,7 +127,7 @@ export class JsonEmitter {
           const g = groups.find(x => x.first.name === f.name)!;
           const v = prop("$x", f.name);
           if (g.all.length === 1) {
-            const assign = `${prop("$o", f.name)} = ${this.fieldToJson(f, false)};`;
+            const assign = `${indexProp("$o", f.name)} = ${this.fieldToJson(f, false)};`;
             if (f.conditional) code.line(`if (${v} !== undefined) ${assign}`);
             else code.line(assign);
             continue;
@@ -138,7 +138,7 @@ export class JsonEmitter {
           if (tests.every(t => t !== undefined)) {
             const test = tests[g.all.indexOf(f)]!;
             code.line(
-              `if (${v} !== undefined && ${test}) ${prop("$o", f.name)} = ${this.fieldToJson(f, true)};`
+              `if (${v} !== undefined && ${test}) ${indexProp("$o", f.name)} = ${this.fieldToJson(f, true)};`
             );
             continue;
           }
@@ -146,13 +146,13 @@ export class JsonEmitter {
           // Branches not decidable from the value: the shape of the value decides.
           const convs = g.all.map(d => this.fieldToJson(d, false));
           if (convs.every(c => c === convs[0])) {
-            code.line(`if (${v} !== undefined) ${prop("$o", f.name)} = ${convs[0]!};`);
+            code.line(`if (${v} !== undefined) ${indexProp("$o", f.name)} = ${convs[0]!};`);
             continue;
           }
           const parts: [string, () => void][] = [];
           g.all.forEach(d => {
             const test = this.shapeTest(d.field?.type ?? d.bit!.type, v) ?? "true";
-            const assign = `${prop("$o", f.name)} = ${this.fieldToJson(d, true)};`;
+            const assign = `${indexProp("$o", f.name)} = ${this.fieldToJson(d, true)};`;
             parts.push([
               `${parts.length ? "else if" : "if"} (${v} !== undefined && ${test})`,
               () => code.line(assign)

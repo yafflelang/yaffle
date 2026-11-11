@@ -3,7 +3,7 @@
  * function, static size, which fields can be patched in place, which are structural).
  */
 import type { IrExpr, IrStruct } from "../../ir/index.ts";
-import { Code, propKey, str } from "./code.ts";
+import { Code, indexKey, str } from "./code.ts";
 import {
   allMembers,
   forEachDerive,
@@ -104,9 +104,9 @@ export class ViewEmitter {
       const enc = encs.every(e => e === encs[0]) ? encs[0] : undefined;
       const patch = enc !== undefined && !inputs.includes("absent") && !derived.has(name);
       fields.push(
-        `${propKey(name)}: { input: ${str(input)}, patch: ${patch}, structural: ${structural.has(name)} }`
+        `${indexKey(name)}: { input: ${str(input)}, patch: ${patch}, structural: ${structural.has(name)} }`
       );
-      if (enc && patch) encoders.push(`${propKey(name)}: ${enc.replace(/\n/g, "\n    ")}`);
+      if (enc && patch) encoders.push(`${indexKey(name)}: ${enc.replace(/\n/g, "\n    ")}`);
     }
     code.line(`/** View descriptor of ${s.name} (lazy views, in-place patches). */`);
     code.block(
