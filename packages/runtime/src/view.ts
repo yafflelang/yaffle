@@ -823,7 +823,7 @@ export function child<T = object>(
 ): T {
   const c = current();
   const path = pathIn(c, seg());
-  const node = c.root.node(c.space, r.pos, info, args, {
+  const node = c.root.node(c.space, r.pos, info, args, path, {
     base: r.base,
     end: r.rawEnd,
     index: r.index,
@@ -1348,8 +1348,20 @@ export class ViewRoot {
   /** The root view: always resolves to the current root node (also after `$commit`). */
   readonly view: object = structProxy(() => this.rootNode);
 
-  node(space: Space, pos: number, info: StructInfo, args: unknown[], ctx: NodeCtx): StructNode {
-    const k = nodeKey(space, pos, info, args);
+  node(
+    space: Space,
+    pos: number,
+    info: StructInfo,
+    args: unknown[],
+    path: readonly PathSegment[],
+    ctx: NodeCtx
+  ): StructNode {
+    let k = nodeKey(space, pos, info, args);
+    // Same address and type is the same value, except for zero-size structs: those of different
+    // paths (the elements of `Z(0) zs[3]`) are distinct values.
+    const hit = this.nodes.get(k);
+    const zero = hit && (hit.info.staticSize === 0 || hit.extentEnd === hit.pos);
+    if (hit && zero && hit.ctx.path.join("/") !== path.join("/")) k += `@${path.join("/")}`;
     let n = this.nodes.get(k);
     if (!n) {
       n = new StructNode(this, space, info, pos, args, ctx);

@@ -164,6 +164,13 @@ add(
   serr("signed count overflow", "SignedCount", { b: hexOf(128) }, "RANGE", ["n"])
 );
 
+add(
+  parse("zero-size elements are distinct values", "ZeroSizeElements", "07", {
+    zs: [{ d: "" }, { d: "" }, { d: "" }],
+    after: 7
+  })
+);
+
 export default area(
   "arrays",
   "Counts, until, rest, derived/shared counts, derivable count arithmetic with divisibility, non-derivable counts.",

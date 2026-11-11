@@ -45,3 +45,7 @@ export struct Nested { u8 n  Row rows[n] }
 
 // A negative count.
 export struct SignedCount { i8 n  u8 b[n] }
+
+// Zero-size elements share an address but are distinct values.
+struct Sized(u8 k) { u8 d[k] }
+export struct ZeroSizeElements { Sized(0) zs[3]  u8 after }
