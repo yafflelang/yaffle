@@ -485,3 +485,25 @@ describe("a field name declared in exclusive branches", () => {
     expect(toHex(m.Z.serialize({ k: 2, b: { v: 7 } }))).toBe("020107");
   });
 });
+
+describe("member access to conditional fields", () => {
+  it("typechecks (tsc --strict) when the field is in a branch, derived, or behind a nullable pointer", async () => {
+    const m = await buildSource(
+      "condmember",
+      `struct Head { u8 kind  switch (kind) { case 1: { u8 major  u8 minor }  default: u8 spec } }
+       struct Rec { u8 size  u8 data[size] }
+       struct P { u8 v }
+       export struct S {
+         Head head
+         P *p : u8 @nullable
+         Rec recs[2]
+         if (head.kind != 1) { u8 x[2] at head.spec }
+         u8 total = recs[0].size + recs[1].size
+         if (p != null) { u8 pv = p.v }
+       }`
+    );
+    const v = m.S.parse(hex("02 08 00 01aa 01bb 02 ccdd"));
+    expect(m.S.toJson(v)).toMatchObject({ head: { kind: 2, spec: 8 }, x: "ccdd", total: 2 });
+    expect(toHex(m.S.serialize(v))).toBe("020800" + "01aa01bb" + "02" + "ccdd");
+  });
+});

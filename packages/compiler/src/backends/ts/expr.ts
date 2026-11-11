@@ -218,6 +218,24 @@ export class ExprCompiler {
     return this.to(c, t);
   }
 
+  /**
+   * The object of a member access. A conditional field (a branch of an if/else or switch) isn't
+   * on every alternative of the struct's type, and is optional: the frontend has checked it is
+   * present here, so the access goes through an untyped view of the object.
+   */
+  private memberObject(code: string, t: IrValueType, name: string): string {
+    // a @nullable pointer's target: the frontend has checked the access is guarded
+    if (t.kind === "nullable") return this.memberObject(`${code}!`, t.inner, name);
+    if (t.kind !== "struct") return code;
+    const s = this.model.structs.get(t.struct);
+    const decls = s ? this.model.fields(s).filter(f => f.name === name) : [];
+    // also fields the input type leaves out (derived, computed): a parse result has them
+    const loose = decls.some(
+      f => f.conditional || (f.field ?? f.bit)!.input !== "required" || !(f.field ?? f.bit)!.output
+    );
+    return loose || decls.length > 1 ? `(${code} as any)` : code;
+  }
+
   // ── compile ───────────────────────────────────────────────────────────────
 
   compile(e: IrExpr, ctx: ExprCtx): CExpr {
@@ -243,7 +261,10 @@ export class ExprCompiler {
         };
       case "member": {
         const o = this.compile(e.object, ctx);
-        return this.typed(`${o.code}${propAccess(e.name)}`, e.type);
+        return this.typed(
+          `${this.memberObject(o.code, e.object.type, e.name)}${propAccess(e.name)}`,
+          e.type
+        );
       }
       case "index": {
         const o = this.compile(e.object, ctx);
@@ -252,7 +273,9 @@ export class ExprCompiler {
       }
       case "map": {
         const o = this.compile(e.array, ctx);
-        return { code: `${o.code}.map(($e) => $e${propAccess(e.field)})`, repr: "other" };
+        const et = e.array.type.kind === "array" ? e.array.type.element : e.array.type;
+        const el = this.memberObject("$e", et, e.field);
+        return { code: `${o.code}.map(($e) => ${el}${propAccess(e.field)})`, repr: "other" };
       }
       case "unary":
         return this.unary(e.op, this.compile(e.operand, ctx), e.type);
