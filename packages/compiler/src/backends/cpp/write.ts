@@ -51,6 +51,8 @@ import { primCppType } from "./types.ts";
 interface WCtx extends EmitCtx {
   /** The value is the raw (inner) value of a one-way transform (field level). */
   raw?: boolean | undefined;
+  /** Inside a codec's decoded region (finished before the layers around the codec). */
+  inCodec?: boolean | undefined;
   /** Inside a fixup lambda: positions and sizes are final. */
   deferred: boolean;
   /** Extent variable of the field being written (stage recording). */
@@ -492,8 +494,30 @@ export class WriteEmitter extends Emitter<WCtx> {
    * derive from it); its checks apply, and the read expression over the parts must give it back.
    */
   private emitVirtual(f: IrField, ctx: WCtx): void {
+    this.code.line(`fr.field = ${str(f.name)};`);
+    // derived from a size or position (`virtual u8 next = nextHigh * 4` used `at next`): the
+    // value and its checks come after layout
+    if (
+      f.derive &&
+      f.input === "absent" &&
+      this.fieldClass(ctx.s, this.model.refOf(ctx.s, f)) !== "value"
+    ) {
+      const saved = this.code;
+      const body = saved.child();
+      this.code = body;
+      try {
+        body.block("[=, &w]()", () => this.emitVirtualChecks(f, { ...ctx, deferred: true }));
+      } finally {
+        this.code = saved;
+      }
+      saved.line(`w.defer_check(${body.toString().trim()});`);
+      return;
+    }
+    this.emitVirtualChecks(f, ctx);
+  }
+
+  private emitVirtualChecks(f: IrField, ctx: WCtx): void {
     const c = this.code;
-    c.line(`fr.field = ${str(f.name)};`);
     const fctx: WCtx = { ...ctx, slot: `${ctx.s.id}.${f.name}`, fieldName: f.name };
     const vt = valueTypeOf(this.model, f.type);
     const value = this.x.to(this.fieldRef(f.name, vt, fctx), vt);
@@ -901,7 +925,9 @@ export class WriteEmitter extends Emitter<WCtx> {
     const sz = this.code.fresh("sz");
     this.code.line(`const std::int64_t ${sz} = yaffle::size_of(${value});`);
     const n = this.int(e, this.deferredCtx(ctx));
-    this.code.line(`w.defer_check([=, &w]() { yaffle::check_length(${sz}, ${n}); });`);
+    // inside a codec region, the check may read sizes of the layers around it: run it last
+    const defer = ctx.inCodec ? "w.defer_check_late" : "w.defer_check";
+    this.code.line(`${defer}([=, &w]() { yaffle::check_length(${sz}, ${n}); });`);
     return undefined;
   }
 
@@ -912,9 +938,9 @@ export class WriteEmitter extends Emitter<WCtx> {
    */
   private deferredCtx(ctx: WCtx): WCtx {
     const m = this.code.fresh("m");
-    this.code.line(`const yaffle::Mark ${m} = w.mark();`);
+    this.code.line(`[[maybe_unused]] const yaffle::Mark ${m} = w.mark();`);
     const end = this.code.fresh("end");
-    this.code.line(`const auto ${end} = w.end_at();`);
+    this.code.line(`[[maybe_unused]] const auto ${end} = w.end_at();`);
     return { ...ctx, deferred: true, offsetCode: `${m}.abs()`, endCode: `${end}()` };
   }
 
@@ -1359,7 +1385,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         const args = this.args(codec.params, l.args, ctx);
         const plain = c.fresh("plain");
         const body = this.lambdaBody(() =>
-          this.emitLayers(layers, ctx, inner, slot, extent, idx - 1)
+          this.emitLayers(layers, { ...ctx, inCodec: true }, inner, slot, extent, idx - 1)
         );
         c.line(
           `const yaffle::Bytes ${plain} = w.sub_region(nullptr, [&]() -> yaffle::LEntry ${body});`

@@ -219,7 +219,7 @@ void Region::resolve_refs(Bytes& out) {
 
 // ── writer ─────────────────────────────────────────────────────────────────────
 
-Writer::Writer(Region* r) : b(r->root), region(r) {}
+Writer::Writer(Region* r) : b(r->root), region(r), root_region(r) {}
 
 std::vector<PathSeg> Writer::path() const {
   std::vector<PathSeg> out;
@@ -399,6 +399,11 @@ void Writer::defer_bytes(std::int64_t n, std::function<Bytes()> compute, int pha
 void Writer::defer_check(std::function<void()> run, int phase) {
   region->fixups.push_back(
       Fixup{b, 0, phase, depth, path(), [run = std::move(run)](Bytes&, std::int64_t) { run(); }});
+}
+
+void Writer::defer_check_late(std::function<void()> run) {
+  root_region->fixups.push_back(Fixup{root_region->root, 0, 2, depth, path(),
+                                      [run = std::move(run)](Bytes&, std::int64_t) { run(); }});
 }
 
 Placeable* Writer::new_placeable(std::string name, const PlaceOptions& opts) {

@@ -310,6 +310,8 @@ class Writer {
   Block* b;
   /// Current base region.
   Region* region;
+  /// The root region (checks that run once the whole output is laid out).
+  Region* root_region;
   /// Struct nesting depth (orders content-dependent fixups).
   int depth = 0;
   std::int64_t index = -1;
@@ -436,6 +438,9 @@ class Writer {
   void defer_bytes(std::int64_t n, std::function<Bytes()> compute, int phase = 0);
   /// A check evaluated after layout.
   void defer_check(std::function<void()> run, int phase = 0);
+  /// A check evaluated once the whole output is laid out (a check inside a codec's region that
+  /// reads sizes of the layers around the codec).
+  void defer_check_late(std::function<void()> run);
 
   // ── targets ───────────────────────────────────────────────────────────────
 
