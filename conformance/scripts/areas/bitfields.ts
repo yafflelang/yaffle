@@ -175,6 +175,26 @@ add(
   ])
 );
 
+add(
+  parse("normalizing formula on a bit field", "BitsNormalized", "05 aabb", {
+    k: 1,
+    n: 2,
+    d: "aabb"
+  }),
+  ser(
+    "normalizing formula on a bit field on write",
+    "BitsNormalized",
+    { k: 1, n: 2, d: "aabbccdd" },
+    "09 aabbccdd"
+  ),
+  ser(
+    "normalizing formula on a bit field keeps the input",
+    "BitsNormalized",
+    { k: 0, n: 2, d: "aabb" },
+    "04 aabb"
+  )
+);
+
 export default area(
   "bitfields",
   "bits blocks (lsb/msb, bool/enum/signed members, reserved, constants, derived counts), C-style runs.",

@@ -106,3 +106,12 @@ export struct BitsTransform {
   u8 lo : 4 as it * 2
   u8 hi : 4
 }
+
+// A normalizing formula (`= … it …`) on a bit field applies on write.
+export struct BitsNormalized {
+  bits u8 {
+    u8 k : 1
+    u8 n : 7 = k == 1 ? d.length : it
+  }
+  u8 d[n]
+}

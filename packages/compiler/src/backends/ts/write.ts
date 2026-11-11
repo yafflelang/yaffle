@@ -1239,7 +1239,7 @@ export class WriteEmitter {
     let cls: DeriveClass = "value";
     const rank = { value: 0, size: 1, position: 2, content: 3 };
     for (const f of b.fields) {
-      if (f.name === null || !f.derive || f.input === "required") continue;
+      if (f.name === null || !f.derive || (f.input === "required" && !usesIt(f.derive))) continue;
       const fr = this.model.fields(ctx.s).find(x => x.bit === f);
       const fc = fr ? this.fieldClass(ctx.s, fr) : "value";
       if (rank[fc] > rank[cls]) cls = fc;
@@ -1276,7 +1276,9 @@ export class WriteEmitter {
   private bitFieldValue(f: IrBitField, ctx: WCtx): string {
     const vt = valueTypeOf(this.model, f.type);
     let v: string;
-    if (f.input === "required") v = prop("$v", f.name!);
+    // a normalizing formula (`= k == 1 ? d.length : it`) applies to the input
+    const normalized = f.derive !== undefined && usesIt(f.derive);
+    if (f.input === "required" && !normalized) v = prop("$v", f.name!);
     else if (f.derive) v = this.x.to(this.fieldRef(f.name!, vt, ctx), vt);
     else v = prop("$v", f.name!);
     const checks = f.checks.filter(ch => !ch.strictOnly);

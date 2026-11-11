@@ -224,6 +224,24 @@
       "root": "BitsTransform",
       "input": { "w": 1, "h": 0, "lo": 3, "hi": 0 },
       "error": { "phase": "serialize", "code": "INPUT", "path": ["lo"] }
+    },
+    {
+      "name": "normalizing formula on a bit field",
+      "root": "BitsNormalized",
+      "bytes": "05 aabb",
+      "json": { "k": 1, "n": 2, "d": "aabb" }
+    },
+    {
+      "name": "normalizing formula on a bit field on write",
+      "root": "BitsNormalized",
+      "input": { "k": 1, "n": 2, "d": "aabbccdd" },
+      "bytes": "09 aabbccdd"
+    },
+    {
+      "name": "normalizing formula on a bit field keeps the input",
+      "root": "BitsNormalized",
+      "input": { "k": 0, "n": 2, "d": "aabb" },
+      "bytes": "04 aabb"
     }
   ]
 }
