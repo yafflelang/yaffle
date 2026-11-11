@@ -51,6 +51,8 @@ interface WCtx extends EmitCtx {
   /** Extent variable of the field being written (stage recording). */
   extent?: string | undefined;
   fieldName: string;
+  /** Inside a codec's decoded region (finished before the layers around the codec). */
+  inCodec?: boolean | undefined;
   /** Code of the value inside the current layers when it is a struct (codec reuse). */
   reuse?: string | undefined;
   /** Inside an array: targets have no owner field. */
@@ -549,6 +551,23 @@ export class WriteEmitter extends Emitter<WCtx> {
    * read from derive from it, and reading it back from them must give the value again.
    */
   private emitVirtual(f: IrField, ctx: WCtx): void {
+    // derived from a size or position (`virtual u8 next = nextHigh * 4` used `at next`): the
+    // value and its checks come after layout
+    if (
+      f.derive &&
+      f.input === "absent" &&
+      this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!) !== "value"
+    ) {
+      const { inner } = this.capture(() => this.emitVirtualChecks(f, ctx, true));
+      this.code.line("w.DeferCheck(0, func() {");
+      this.code.indent(() => this.code.append(inner));
+      this.code.line("})");
+      return;
+    }
+    this.emitVirtualChecks(f, ctx, false);
+  }
+
+  private emitVirtualChecks(f: IrField, ctx: WCtx, late: boolean): void {
     const c = this.code;
     const vt = valueTypeOf(this.model, f.type);
     const value = this.fieldRef(f.name, vt, ctx);
@@ -559,7 +578,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     const back = this.expr(f.virtual!.read, ctx);
     const eq = this.x.equality("!=", this.x.typed(tmp, vt), back, this.exprCtx(ctx));
     const fail = `yaffle.FailMsg(yaffle.DERIVE, ${goStr(`${f.name} does not read back from the fields it is made of`)})`;
-    if (this.deriveClass(ctx.s, f.virtual!.read, [], ctx.scope) === "value") {
+    if (late || this.deriveClass(ctx.s, f.virtual!.read, [], ctx.scope) === "value") {
       c.block(`if ${stripParens(eq)}`, () => c.line(fail));
     } else {
       c.line(`w.DeferCheck(0, func() {`);
@@ -917,7 +936,12 @@ export class WriteEmitter extends Emitter<WCtx> {
     if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const d = this.deferredCtx(ctx);
     const n = d.used(this.len(e, d.ctx));
-    this.code.line(`w.DeferCheck(0, func() { yaffle.CheckLength(len(${value}), ${n}) })`);
+    // inside a codec region, the check may read sizes of the layers around it: run it last
+    this.code.line(
+      ctx.inCodec
+        ? `w.DeferCheckLate(func() { yaffle.CheckLength(len(${value}), ${n}) })`
+        : `w.DeferCheck(0, func() { yaffle.CheckLength(len(${value}), ${n}) })`
+    );
     return undefined;
   }
 
@@ -1332,7 +1356,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     const args = this.args(l.args, codec.params, ctx);
     const plain = c.fresh("pln");
     const body = this.entryClosure(() =>
-      this.emitLayers(layers, idx - 1, ctx, slot, extent, inner)
+      this.emitLayers(layers, idx - 1, { ...ctx, inCodec: true }, slot, extent, inner)
     );
     c.line(`${plain} := w.EncodeAlone(${body})`);
     if (extent) {

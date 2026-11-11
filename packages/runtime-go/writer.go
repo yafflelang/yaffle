@@ -400,6 +400,16 @@ func (w *Writer) DeferCheck(phase int, check func()) {
 	w.addFixup(0, 0, phase, func([]byte, int) { check() })
 }
 
+// DeferCheckLate runs check once the whole output is laid out (a check inside a codec's region
+// that reads sizes of the layers around the codec).
+func (w *Writer) DeferCheckLate(check func()) {
+	root := w.rootRg
+	if root == nil {
+		root = w.Region
+	}
+	root.fixups = append(root.fixups, &fixup{block: root.Root, at: 0, phase: 2, depth: w.depth, path: w.PS.Snapshot(), run: func([]byte, int) { check() }})
+}
+
 // ── checks ──────────────────────────────────────────────────────────────────
 
 // Need fails with INPUT (path: the field) when a required value is missing.
