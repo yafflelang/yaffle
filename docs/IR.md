@@ -206,6 +206,10 @@ consumed by a stream and slice carriers are `input: "absent"` without a `derive`
 - `sizeof` / `encodedSize` / `bytesof` / `encode` take the field's final encoding.
 - `offsetof` takes the field's final position (from the base).
 - `$index` is the element index, and params are as on read.
+- `$end` is the end of the enclosing `@size` window or region once it is written, so expressions
+  using it are evaluated after layout. A block condition using `$end` takes the branch whose input
+  fields are given (the then-branch when any of its input fields is present), and must agree once
+  `$end` is known (`DERIVE` otherwise).
 
 A derived field's final value can depend on positions that are only known after layout, e.g.
 `u64 tableOfs` derived from `offsetof(table)`. **Recommended writer shape (relocation style):**

@@ -234,6 +234,14 @@ export interface Mark {
   at: number;
 }
 
+/** An open `@size(n)` window: `$end` inside it is its end. `size` is set when it closes. */
+export interface SizeWindow {
+  block: Block;
+  at: number;
+  size: number | undefined;
+  outer: SizeWindow | undefined;
+}
+
 /** Start/end of a field's encoding, for sizeof/offsetof/bytesof. */
 export class Extent {
   block: Block;
@@ -512,6 +520,8 @@ export class Writer {
   index = -1;
   private readonly frames: (() => PathSegment[])[] = [];
   private readonly rootRegion: Region;
+  /** The innermost open `@size` window of the current region. */
+  private window: SizeWindow | undefined;
 
   constructor(region = new Region()) {
     this.region = region;
@@ -729,8 +739,34 @@ export class Writer {
     this.b.fill(size - used, fill);
   }
 
-  /** Closes a `size(n)` window opened at `start`: content longer than n is DERIVE, shorter is padded. */
-  sizeWindow(start: number, n: number): void {
+  /** Opens a `size(n)` window at the current offset (`$end` inside it is its end). */
+  openWindow(): SizeWindow {
+    this.window = { block: this.b, at: this.b.size, size: undefined, outer: this.window };
+    return this.window;
+  }
+
+  /**
+   * `$end` on write, as a function evaluated after layout: the end of the innermost `@size`
+   * window open now, else of the current region (both base-relative).
+   */
+  endAt(): () => number {
+    const win = this.window;
+    const region = this.region;
+    return () => {
+      if (win && win.size !== undefined) return Math.max(win.block.pos, 0) + win.at + win.size;
+      return region.output ? region.output.length : region.root.size;
+    };
+  }
+
+  /**
+   * Closes a `size(n)` window opened at `start` (and `win`, if it was opened with
+   * `openWindow`): content longer than n is DERIVE, shorter is padded.
+   */
+  sizeWindow(start: number, n: number, win?: SizeWindow): void {
+    if (win) {
+      win.size = n;
+      this.window = win.outer;
+    }
     if (!Number.isSafeInteger(n) || n < 0) fail("RANGE", `invalid size ${n}`);
     const used = this.b.size - start;
     if (used > n) fail("DERIVE", `content of ${used} bytes does not fit size ${n}`);
@@ -1067,7 +1103,14 @@ export class Writer {
     const region = new Region();
     region.layout = layout;
     region.escalate = anchored;
-    const saved = { region: this.region, b: this.b, index: this.index, base: this.originBase };
+    const saved = {
+      region: this.region,
+      b: this.b,
+      index: this.index,
+      base: this.originBase,
+      window: this.window
+    };
+    this.window = undefined;
     const sticky = this.region.sticky;
     if (sticky) {
       const o = value !== undefined ? this.regionOrigin?.(value) : undefined;
@@ -1085,6 +1128,7 @@ export class Writer {
       this.b = saved.b;
       this.index = saved.index;
       this.originBase = saved.base;
+      this.window = saved.window;
     };
   }
 

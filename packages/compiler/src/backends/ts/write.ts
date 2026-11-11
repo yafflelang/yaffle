@@ -344,6 +344,29 @@ export class WriteEmitter {
     this.emitMembers(ms, ctx, L);
   }
 
+  /**
+   * Whether the input takes the then-branch of a conditional block, from the fields it gives
+   * (for conditions only known after writing): any input field of the then-branch, else none of
+   * the else-branch's.
+   */
+  private branchPresence(m: Extract<IrMember, { kind: "block" }>): string {
+    const inputs = (ms: readonly IrMember[]): string[] => {
+      const out: string[] = [];
+      for (const x of allMembers(ms)) {
+        if (x.kind === "field" && x.input !== "absent" && !x.hidden) out.push(x.name);
+        else if (x.kind === "bits")
+          for (const b of x.fields) if (b.name !== null && b.input !== "absent") out.push(b.name);
+      }
+      return out;
+    };
+    const present = (names: string[]): string =>
+      names.map(n => `${prop("$v", n)} !== undefined`).join(" || ");
+    const then = inputs(m.members);
+    if (then.length) return group(present(then));
+    const els = inputs(m.else ?? []);
+    return els.length ? `!(${present(els)})` : "true";
+  }
+
   /** Required input fields of the unconditional part of a member list. */
   requiredFields(ms: readonly IrMember[]): string[] {
     const out: string[] = [];
@@ -520,7 +543,32 @@ export class WriteEmitter {
               undefined
             );
           };
-          if (m.condition) {
+          if (
+            m.condition &&
+            someExpr(m.condition, e => e.kind === "builtinValue" && e.name === "end")
+          ) {
+            // `$end` is only known once the region is written: the input's fields choose the
+            // branch, and the condition must agree once it is known.
+            const taken = c.fresh("$taken");
+            c.line(`const ${taken} = ${this.branchPresence(m)};`);
+            const dctx = this.deferredCtx(ctx);
+            const cond = this.expr(m.condition, dctx).code;
+            c.line(
+              `$w.deferCheck(() => { if (${group(cond)} !== ${taken}) $rt.fail("DERIVE", ${str("a condition on $end disagrees with the fields given")}); });`
+            );
+            const parts: [string, () => void][] = [
+              [
+                `if (${taken})`,
+                () => {
+                  this.needBranchFields(m.members);
+                  body(inBranch(ctx, m, 0));
+                }
+              ]
+            ];
+            const els = m.else;
+            if (els) parts.push(["else", () => this.emitBranch(els, inBranch(ctx, m, 1), L)]);
+            c.chain(parts);
+          } else if (m.condition) {
             const cond = this.expr(m.condition, ctx).code;
             const parts: [string, () => void][] = [
               [
@@ -976,16 +1024,27 @@ export class WriteEmitter {
    */
   lengthCheck(e: IrExpr, ctx: WCtx, value: string): string | undefined {
     if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
+    const n = this.len(e, this.deferredCtx(ctx));
+    this.code.line(`$w.deferCheck(() => $rt.checkLength($rt.arrayValue(${value}).length, ${n}));`);
+    return undefined;
+  }
+
+  /**
+   * A context for expressions evaluated after layout (in a fixup or deferred check) that read
+   * `$offset` and `$end` as they are here: the current position and the end of the enclosing
+   * `@size` window or region.
+   */
+  deferredCtx(ctx: WCtx): WCtx {
     const m = this.code.fresh("$m");
     this.code.line(`const ${m} = $w.mark();`);
-    const n = this.len(e, {
+    const end = this.code.fresh("$end");
+    this.code.line(`const ${end} = $w.endAt();`);
+    return {
       ...ctx,
       deferred: true,
       offsetCode: `(${m}.block.pos + ${m}.at)`,
-      endCode: `${m}.block.region.output!.length`
-    });
-    this.code.line(`$w.deferCheck(() => $rt.checkLength($rt.arrayValue(${value}).length, ${n}));`);
-    return undefined;
+      endCode: `${end}()`
+    };
   }
 
   leOf(e: "le" | "be" | "inherit", ctx: WCtx): string {
@@ -1261,8 +1320,11 @@ export class WriteEmitter {
       case "size": {
         const s = c.fresh("$s");
         c.line(`const ${s} = $w.offset;`);
+        // `$end` inside is the window's end
+        const win = c.fresh("$win");
+        c.line(`const ${win} = $w.openWindow();`);
         const e = next(ctx);
-        c.line(`$w.sizeWindow(${s}, ${this.len(l.size, ctx)});`);
+        c.line(`$w.sizeWindow(${s}, ${this.len(l.size, ctx)}, ${win});`);
         return e;
       }
       case "via": {

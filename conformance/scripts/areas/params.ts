@@ -1,5 +1,5 @@
 /** Cases for conformance/cases/params. */
-import { area, parse, parseOnly, perr, ser, serr, type Case } from "../lib.ts";
+import { area, parse, perr, ser, serr, type Case } from "../lib.ts";
 
 const cases: Case[] = [];
 const add = (...c: Case[]) => cases.push(...c);
@@ -94,8 +94,8 @@ add(
     0,
     "vals"
   ]),
-  parseOnly("offset and end", "Offsets", "05 aa bbcc 07", { a: 5, b: "aa", rest: "bbcc", last: 7 }),
-  parseOnly("offset and end with nothing in between", "Offsets", "05 aa 07", {
+  parse("offset and end", "Offsets", "05 aa bbcc 07", { a: 5, b: "aa", rest: "bbcc", last: 7 }),
+  parse("offset and end with nothing in between", "Offsets", "05 aa 07", {
     a: 5,
     b: "aa",
     rest: "",
@@ -167,6 +167,37 @@ add(
     { k: 2, es: [{ data: "aa" }, { data: "ccdd" }] },
     "DERIVE"
   )
+);
+
+add(
+  parse("condition on $end, taken", "EndCond", "0401 0200", { tag: 0x104, extra: 2 }),
+  parse("condition on $end, not taken", "EndCond", "0401", { tag: 0x104 }),
+  ser("condition on $end on write", "EndCond", { tag: 1, extra: 2 }, "0100 0200"),
+  parse("condition on $end in a window", "EndCondFixed", "0100 0200", { e: { tag: 1, extra: 2 } }),
+  serr(
+    "condition on $end disagrees with the fields given",
+    "EndCondFixed",
+    { e: { tag: 1 } },
+    "DERIVE"
+  ),
+  parse("$end inside a @size window", "EndInWindow", "04 01 aabb 00 77", {
+    n: 4,
+    p: { pad: 1, data: "aabb", padding: "00" },
+    after: 0x77
+  }),
+  ser(
+    "$end inside a @size window on write",
+    "EndInWindow",
+    { p: { pad: 2, data: "cc", padding: "0000" }, after: 1 },
+    "04 02 cc 0000 01"
+  ),
+  parse("$end inside @size windows of array elements", "EndInArray", "03 01 aa 00 02 00 bb ff", {
+    items: [
+      { n: 3, p: { pad: 1, data: "aa", padding: "00" } },
+      { n: 2, p: { pad: 0, data: "bb", padding: "" } }
+    ],
+    after: 255
+  })
 );
 
 export default area(

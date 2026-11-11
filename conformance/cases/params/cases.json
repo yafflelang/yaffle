@@ -162,14 +162,12 @@
     {
       "name": "offset and end",
       "root": "Offsets",
-      "roundtrip": false,
       "bytes": "05 aa bbcc 07",
       "json": { "a": 5, "b": "aa", "rest": "bbcc", "last": 7 }
     },
     {
       "name": "offset and end with nothing in between",
       "root": "Offsets",
-      "roundtrip": false,
       "bytes": "05 aa 07",
       "json": { "a": 5, "b": "aa", "rest": "", "last": 7 }
     },
@@ -268,6 +266,60 @@
       "root": "BoundArray",
       "input": { "k": 2, "es": [{ "data": "aa" }, { "data": "ccdd" }] },
       "error": { "phase": "serialize", "code": "DERIVE" }
+    },
+    {
+      "name": "condition on $end, taken",
+      "root": "EndCond",
+      "bytes": "0401 0200",
+      "json": { "tag": 260, "extra": 2 }
+    },
+    {
+      "name": "condition on $end, not taken",
+      "root": "EndCond",
+      "bytes": "0401",
+      "json": { "tag": 260 }
+    },
+    {
+      "name": "condition on $end on write",
+      "root": "EndCond",
+      "input": { "tag": 1, "extra": 2 },
+      "bytes": "0100 0200"
+    },
+    {
+      "name": "condition on $end in a window",
+      "root": "EndCondFixed",
+      "bytes": "0100 0200",
+      "json": { "e": { "tag": 1, "extra": 2 } }
+    },
+    {
+      "name": "condition on $end disagrees with the fields given",
+      "root": "EndCondFixed",
+      "input": { "e": { "tag": 1 } },
+      "error": { "phase": "serialize", "code": "DERIVE" }
+    },
+    {
+      "name": "$end inside a @size window",
+      "root": "EndInWindow",
+      "bytes": "04 01 aabb 00 77",
+      "json": { "n": 4, "p": { "pad": 1, "data": "aabb", "padding": "00" }, "after": 119 }
+    },
+    {
+      "name": "$end inside a @size window on write",
+      "root": "EndInWindow",
+      "input": { "p": { "pad": 2, "data": "cc", "padding": "0000" }, "after": 1 },
+      "bytes": "04 02 cc 0000 01"
+    },
+    {
+      "name": "$end inside @size windows of array elements",
+      "root": "EndInArray",
+      "bytes": "03 01 aa 00 02 00 bb ff",
+      "json": {
+        "items": [
+          { "n": 3, "p": { "pad": 1, "data": "aa", "padding": "00" } },
+          { "n": 2, "p": { "pad": 0, "data": "bb", "padding": "" } }
+        ],
+        "after": 255
+      }
     }
   ]
 }

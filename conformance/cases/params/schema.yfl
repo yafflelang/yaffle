@@ -75,3 +75,22 @@ export struct BoundArray {
   u8   $k
   Elem es[2]
 }
+
+// $end on write: the end of the region or `@size` window, known once it is written. A condition
+// on it takes the branch whose fields are given, and must agree once the end is known.
+export struct EndCond {
+  u16 tag
+  if ($end - $offset >= 2) { u16 extra }
+}
+
+struct EndCondInner {
+  u16 tag
+  if ($end - $offset >= 2) { u16 extra }
+}
+export struct EndCondFixed { EndCondInner e @size(4) }
+
+struct Padded { u8 pad  u8 data[$end - $offset - pad]  u8 padding[pad] }
+export struct EndInWindow { u8 n  Padded p @size(n)  u8 after }
+
+struct SizedPadded { u8 n  Padded p @size(n) }
+export struct EndInArray { SizedPadded items[2]  u8 after }

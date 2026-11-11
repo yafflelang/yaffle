@@ -348,7 +348,8 @@ struct Strict(u32 $version) { … }          // optional: pins the type, so the 
 - **Every path is checked:** a path that reaches a `$version` read without a binding is a compile
   error naming the path.
 - **Built-ins:** `$endian`, `$offset` (current position), `$end` (end of the enclosing region),
-  `$index` (index in the enclosing array). A length using `$end` stays an input on write.
+  `$index` (index in the enclosing array). A length using `$end` stays an input on write, and a
+  condition on `$end` takes the branch whose fields are given (checked once the end is known).
 - A root struct's parameters, and the bound values it reads, are arguments to parse.
 
 ### 5.3 Types, generics and bitfields
