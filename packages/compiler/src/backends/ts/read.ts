@@ -15,6 +15,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
+import { boundStructLayers } from "../../ir/walk.ts";
 import { Code, group, ident, prop, str, ungroup } from "./code.ts";
 import { ExprCompiler, constCtx, formatInt, type CExpr, type ExprCtx } from "./expr.ts";
 import {
@@ -733,7 +734,11 @@ export class ReadEmitter {
       return s.async && inner.async ? `await ${callExpr}` : callExpr;
     };
     // A base's `@alignEnd` is applied inside its reader (relative to its own start).
-    const layers = s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers;
+    const layers = boundStructLayers(
+      s,
+      args,
+      s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers
+    );
     if (!layers.length) return call(ctx);
     return this.emitLayers(layers, layers.length - 1, ctx, call, `${ctx.slot}#${s.name}`);
   }

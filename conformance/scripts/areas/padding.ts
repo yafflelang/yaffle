@@ -275,6 +275,28 @@ add(
   )
 );
 
+add(
+  parse("struct layer reading the struct's parameter", "StructLayerParam", "01 000000 09", {
+    l: { a: 1 },
+    after: 9
+  }),
+  ser(
+    "struct layer reading the struct's parameter on write",
+    "StructLayerParam",
+    { l: { a: 2 }, after: 7 },
+    "02 000000 07"
+  ),
+  parse(
+    "struct layer parameter in array elements",
+    "StructLayerParamArray",
+    "01 000000 02 000000 09",
+    {
+      items: [{ v: 1 }, { v: 2 }],
+      z: 9
+    }
+  )
+);
+
 export default area(
   "padding",
   "@padBefore/@padAfter/@align/@padUntil/@alignEnd/@size, fill bytes and functions, @strict, attribute order.",

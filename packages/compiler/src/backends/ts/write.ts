@@ -21,6 +21,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
+import { boundStructLayers } from "../../ir/walk.ts";
 import { Code, group, ident, prop, str, ungroup } from "./code.ts";
 import { ExprCompiler, formatInt, type CExpr, type ExprCtx } from "./expr.ts";
 import {
@@ -1072,8 +1073,12 @@ export class WriteEmitter {
     layersOverride?: readonly IrLayer[]
   ): string | null {
     const s = this.model.struct(id);
-    const layers =
-      layersOverride ?? (s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers);
+    // struct layers apply here, reading this use site's arguments
+    const layers = boundStructLayers(
+      s,
+      args,
+      layersOverride ?? (s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers)
+    );
     const call = (inner: WCtx): string | null => {
       // Layers may run this inside a closure (codec regions): emit into the current builder.
       const c = this.code;

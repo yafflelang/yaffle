@@ -97,7 +97,8 @@ export interface IrStruct {
   /**
    * Layers that apply to the struct as a whole wherever it is used (`struct H @padUntil(0x80) {`),
    * innermost first. Backends apply them exactly as if they were written on every use site,
-   * inside any use-site layers.
+   * inside any use-site layers. Their expressions may read the struct's parameters, which there
+   * mean the use site's arguments (`boundStructLayers` in walk.ts substitutes them).
    */
   layers: IrLayer[];
   /** `layout { … }`: ordering of this struct's own pointer/`at` targets on write. See IR.md §4. */

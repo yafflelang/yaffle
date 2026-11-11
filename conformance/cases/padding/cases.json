@@ -401,6 +401,24 @@
       "root": "PaddedElements",
       "input": { "es": [{ "v": 1 }, { "v": 2 }, { "v": 3 }], "after": 4 },
       "bytes": "01000000020000000300000004"
+    },
+    {
+      "name": "struct layer reading the struct's parameter",
+      "root": "StructLayerParam",
+      "bytes": "01 000000 09",
+      "json": { "l": { "a": 1 }, "after": 9 }
+    },
+    {
+      "name": "struct layer reading the struct's parameter on write",
+      "root": "StructLayerParam",
+      "input": { "l": { "a": 2 }, "after": 7 },
+      "bytes": "02 000000 07"
+    },
+    {
+      "name": "struct layer parameter in array elements",
+      "root": "StructLayerParamArray",
+      "bytes": "01 000000 02 000000 09",
+      "json": { "items": [{ "v": 1 }, { "v": 2 }], "z": 9 }
     }
   ]
 }

@@ -6,6 +6,7 @@ import type {
   IrBitField,
   IrExpr,
   IrField,
+  IrFill,
   IrLayer,
   IrLayoutItem,
   IrLength,
@@ -226,6 +227,55 @@ export function visitLayer(l: IrLayer, v: Visitor): void {
     case "strict":
       return;
   }
+}
+
+/** A copy of a layer with every expression rewritten by `fn` (via `mapExpr`). */
+export function mapLayer(l: IrLayer, fn: (e: IrExpr) => IrExpr): IrLayer {
+  const m = (e: IrExpr): IrExpr => mapExpr(e, fn);
+  const fill = (f: IrFill): IrFill => (f.kind === "fn" ? { ...f, expr: m(f.expr) } : f);
+  switch (l.kind) {
+    case "size":
+      return { ...l, size: m(l.size) };
+    case "via":
+      return { ...l, args: l.args.map(m) };
+    case "align":
+    case "alignEnd":
+      return {
+        ...l,
+        to: m(l.to),
+        fill: fill(l.fill),
+        ...(l.offset ? { offset: m(l.offset) } : {})
+      };
+    case "padBefore":
+    case "padAfter":
+      return { ...l, count: m(l.count), fill: fill(l.fill) };
+    case "padUntil":
+      return { ...l, size: m(l.size), fill: fill(l.fill) };
+    case "endian":
+      return { ...l, value: m(l.value) };
+    case "strict":
+      return l;
+  }
+}
+
+/**
+ * A struct's own layers as they apply at a use site: its parameters replaced by the use site's
+ * arguments (`args`, one per `s.params` entry). Struct layers are applied where the struct is
+ * used, around the call, so they read the arguments, not the callee's parameters.
+ */
+export function boundStructLayers(
+  s: IrStruct,
+  args: readonly IrExpr[],
+  layers: readonly IrLayer[] = s.layers
+): IrLayer[] {
+  if (!layers.length) return [];
+  return layers.map(l =>
+    mapLayer(l, e => {
+      if (e.kind !== "param") return e;
+      const i = s.params.findIndex(p => p.name === e.name);
+      return i >= 0 && args[i] ? args[i] : e;
+    })
+  );
 }
 
 export function visitMembers(members: IrMember[], v: Visitor): void {

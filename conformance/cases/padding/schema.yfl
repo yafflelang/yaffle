@@ -58,3 +58,9 @@ export struct AlignArray { u8 a  Pt2 pts[2] @align(4) }
 
 struct E4 @alignEnd(4) { u8 v }
 export struct PaddedElements { E4 es[3]  u8 after }
+
+// Struct-level layers may read the struct's own parameters: the arguments of each use.
+struct ParamPad(u8 n) @padUntil(n) { u8 a }
+export struct StructLayerParam { ParamPad(4) l  u8 after }
+struct ParamAlignEnd(u8 to) @alignEnd(to) { u8 v }
+export struct StructLayerParamArray { ParamAlignEnd(4) items[2]  u8 z }
