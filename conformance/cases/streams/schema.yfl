@@ -43,6 +43,19 @@ export struct MiniFrag {
   u8   content[] from frags[*].data @split(fit)
 }
 
+// Pieces of a fixed decoded size: only the encoded size is stored, so the writer cuts the stream
+// every 3 bytes (the last piece shorter).
+struct Block {
+  u8 n
+  u8 data[] @via(xor(0x20)) @size(n)
+}
+
+export struct EveryThree {
+  u8    count
+  Block blocks[count]
+  u8    content[] from blocks[*].data @split(every: 3)
+}
+
 // A `from` field in a conditional branch reads (and on write, rebuilds) its stream only when its
 // branch is taken. Elsewhere the stream's field is the input's value.
 struct Pair { u8 a  u8 b }

@@ -210,8 +210,37 @@ add(
   ser("from inside an @endian block on write", "FromInEndianBlock", { w: { v: 0x304 } }, "0304")
 );
 
+// @split(every: 3): pieces of 3 decoded bytes, each xor-ed behind its encoded size (G6)
+const everyThree = w()
+  .u8(2)
+  .u8(3)
+  .raw(xorBytes([1, 2, 3], 0x20))
+  .u8(2)
+  .raw(xorBytes([4, 5], 0x20));
+add(
+  parse("pieces of a fixed size", "EveryThree", everyThree, {
+    count: 2,
+    blocks: [
+      { n: 3, data: "010203" },
+      { n: 2, data: "0405" }
+    ],
+    content: "0102030405"
+  }),
+  ser("split every 3 bytes", "EveryThree", { content: "0102030405" }, everyThree),
+  ser(
+    "split every 3 bytes, a whole number of pieces",
+    "EveryThree",
+    { content: "010203" },
+    w()
+      .u8(1)
+      .u8(3)
+      .raw(xorBytes([1, 2, 3], 0x20))
+  ),
+  ser("split every 3 bytes, no content", "EveryThree", { content: "" }, "00")
+);
+
 export default area(
   "streams",
-  "`from` fields, joined pieces, split by input sizes or @split(fit), a miniature fragmented stream.",
+  "`from` fields, joined pieces, split by input sizes, @split(fit) or @split(every: n), a miniature fragmented stream.",
   cases
 );

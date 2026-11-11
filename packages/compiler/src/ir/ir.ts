@@ -506,9 +506,11 @@ export interface IrFrom {
    * How the writer splits the encoded value into pieces when the stream joins several:
    * - "sizes": use the pieces' size fields from the input (each piece's `derive` is then optional).
    * - "fit":   largest piece whose encoded (outer) form fits the space before the next piece's placement.
+   * - "every": pieces of `every` decoded bytes (the last one shorter), as many as the stream needs.
+   * Size fields given in the input win under every policy.
    * Present only when the stream joins several pieces.
    */
-  split?: { policy: "fit" | "sizes" };
+  split?: { policy: "fit" | "sizes" } | { policy: "every"; every: number };
 }
 
 export type IrStreamExpr =

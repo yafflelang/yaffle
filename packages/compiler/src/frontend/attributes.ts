@@ -163,8 +163,9 @@ const DEFINITIONS: Record<string, AttrDefinition> = {
   },
   split: {
     targets: ["field"],
-    args: [{ name: "policy", kind: "word", words: ["fit", "sizes"] }],
-    doc: "How the writer splits a `from arr[*].field` stream into pieces: `fit` (largest piece whose encoded form fits its block) or `sizes` (the pieces' size fields from the input)."
+    args: [{ name: "policy", kind: "word", words: ["fit", "sizes"], optional: true }],
+    named: [{ name: "every", kind: "int", optional: true }],
+    doc: "How the writer splits a `from arr[*].field` stream into pieces: `fit` (largest piece whose encoded form fits its block), `sizes` (the pieces' size fields from the input) or `every: n` (pieces of n decoded bytes, the last one shorter). Size fields given in the input win."
   },
   open: {
     targets: ["enum"],

@@ -222,7 +222,7 @@ struct Node {
 | `@nullable`, `@nullable(empty)`  | pointer, `at` array (`empty`) | a null value; an empty array as null                | 6.1 |
 | `@ref`                           | pointer                       | points at an equal value placed elsewhere           | 6.3 |
 | `@origin(expr)`                  | pointer                       | the offset counts from base + origin                | 6.1 |
-| `@split(fit \| sizes)`           | `from` field                  | how a stream is cut into pieces on write            | 6.4 |
+| `@split(fit \| sizes \| every)`  | `from` field                  | how a stream is cut into pieces on write            | 6.4 |
 
 ## 4. Values
 
@@ -506,6 +506,8 @@ struct Overlay {
 - **Splitting on write:** the pieces' size fields, when given in the input, win (byte-exact);
   otherwise the `@split` policy decides. `sizes` (the default) requires them. `fit` means the
   largest piece whose encoded form fits its block, and overlap checks enforce the fit.
+  `every: n` cuts pieces of n decoded bytes (the last one shorter), for formats whose blocks hold
+  a fixed amount of data (SquashFS metadata: `@split(every: 8192)`); n is a constant.
 - **Slice writes:** the sliced field is assembled from every `from` slice of it, zero-filled
   elsewhere. Overlapping slices must agree (a warning when they provably overlap). It stays an
   input when it is also read directly, when its slices don't provably cover it and it isn't

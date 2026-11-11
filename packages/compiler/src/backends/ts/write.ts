@@ -13,6 +13,7 @@ import type {
   IrExpr,
   IrField,
   IrFill,
+  IrFrom,
   IrLayer,
   IrLayoutItem,
   IrMember,
@@ -1532,7 +1533,7 @@ export class WriteEmitter {
       };
       // where no consumer is taken, the stream's source is the input's value
       const conditional = group.some(g => taken.get(g) !== undefined);
-      const policy = group.find(g => g.from!.split)?.from!.split?.policy;
+      const policy = group.find(g => g.from!.split)?.from!.split;
       if (group.length === 1 && fld.from!.stream.kind !== "slice") {
         const bytes = encode(fld);
         const src = fld.from!.stream;
@@ -1655,7 +1656,7 @@ export class WriteEmitter {
     bytes: string,
     s: IrStruct,
     ctx: WCtx,
-    policy: string | undefined,
+    policy: IrFrom["split"],
     /** The bytes may be undefined (a consumer in a branch not taken): then the input's pieces. */
     maybe = false
   ): void {
@@ -1673,7 +1674,8 @@ export class WriteEmitter {
       throw new Error("internal: a stream slice reached streamTargets");
     }
     // each: split into the elements' bytes fields, by the pieces' size fields from the input,
-    // else by the @split policy (fit: the longest piece whose element fits before the next one).
+    // else by the @split policy (fit: the longest piece whose element fits before the next one;
+    // every: pieces of a fixed size).
     const arr = this.model.field(s, st.array)?.field;
     if (!arr) throw new Error(`unknown stream array ${st.array}`);
     let el = arr.type;
@@ -1687,7 +1689,8 @@ export class WriteEmitter {
     const sizeField = piece ? innerSizeField(piece.type) : undefined;
     const local = c.fresh("$els");
     let fit = "undefined";
-    if (policy === "fit" && el.elementPlacement) {
+    if (policy?.policy === "every") fit = `{ every: ${policy.every} }`;
+    if (policy?.policy === "fit" && el.elementPlacement) {
       const off = this.num(el.elementPlacement, { ...ctx, index: "$k" });
       const elemT = this.types.type(el.element, "in");
       const call = this.closureOf(() => {

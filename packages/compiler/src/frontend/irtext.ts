@@ -140,7 +140,7 @@ function membersText(ms: IrMember[], indent: string, out: string[]): void {
         }
         if (m.from)
           parts.push(
-            `from ${streamText(m.from.stream)}${m.from.split ? ` split ${m.from.split.policy}` : ""}`
+            `from ${streamText(m.from.stream)}${m.from.split ? ` split ${m.from.split.policy}${m.from.split.policy === "every" ? ` ${m.from.split.every}` : ""}` : ""}`
           );
         if (m.virtual) parts.push(`virtual ${ex(m.virtual.read)}`);
         if (m.derive) parts.push(`= ${ex(m.derive)} [${m.deriveKind}]`);

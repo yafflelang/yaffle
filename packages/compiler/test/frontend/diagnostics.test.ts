@@ -649,6 +649,25 @@ describe("diagnostics: quick fixes and details", () => {
     );
     expect(d.message).toMatch(/@base struct/);
   });
+  it("invalid-attribute-argument for @split(every: n)", () => {
+    const pieces = "struct B { u8 n  u8 data[] @size(n) }\n";
+    expectDiag(
+      `${pieces}struct S { B bs[2]  u8 c[] from bs[*].data @split(every: ⟦0⟧) }`,
+      "invalid-attribute-argument"
+    );
+    expectDiag(
+      `${pieces}struct S { u8 k  B bs[2]  u8 c[] from bs[*].data @split(every: ⟦k⟧) }`,
+      "invalid-attribute-argument"
+    );
+    expectDiag(
+      `${pieces}struct S { B bs[2]  u8 c[] from bs[*].data ⟦@split(fit, every: 3)⟧ }`,
+      "invalid-attribute-argument"
+    );
+    expectNoDiag(
+      `${pieces}struct S { B bs[2]  u8 c[] from bs[*].data @split(every: 0x2000) }`,
+      "invalid-attribute-argument"
+    );
+  });
   it("type errors don't cascade", () => {
     const r = check("struct S { u32 a  u8 d[a + nope]  u8 e[d.length] }");
     expect(r.diagnostics.map(d => d.code)).toEqual(["unknown-name"]);

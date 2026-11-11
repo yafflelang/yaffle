@@ -1,5 +1,5 @@
 {
-  "description": "`from` fields, joined pieces, split by input sizes or @split(fit), a miniature fragmented stream.",
+  "description": "`from` fields, joined pieces, split by input sizes, @split(fit) or @split(every: n), a miniature fragmented stream.",
   "generatedBy": "conformance/scripts/areas/streams.ts",
   "cases": [
     {
@@ -210,6 +210,37 @@
       "root": "FromInEndianBlock",
       "input": { "w": { "v": 772 } },
       "bytes": "0304"
+    },
+    {
+      "name": "pieces of a fixed size",
+      "root": "EveryThree",
+      "bytes": "0203212223022425",
+      "json": {
+        "count": 2,
+        "blocks": [
+          { "n": 3, "data": "010203" },
+          { "n": 2, "data": "0405" }
+        ],
+        "content": "0102030405"
+      }
+    },
+    {
+      "name": "split every 3 bytes",
+      "root": "EveryThree",
+      "input": { "content": "0102030405" },
+      "bytes": "0203212223022425"
+    },
+    {
+      "name": "split every 3 bytes, a whole number of pieces",
+      "root": "EveryThree",
+      "input": { "content": "010203" },
+      "bytes": "0103212223"
+    },
+    {
+      "name": "split every 3 bytes, no content",
+      "root": "EveryThree",
+      "input": { "content": "" },
+      "bytes": "00"
     }
   ]
 }

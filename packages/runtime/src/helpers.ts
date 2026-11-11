@@ -268,7 +268,9 @@ export function splitStream(
   field: string,
   data: Uint8Array,
   sizeField: string | undefined,
-  fit: { offset: (k: number) => number; size: (el: unknown) => number } | undefined
+  /** `fit`: the block of each piece and an element's encoded size; `every`: a fixed piece size. */
+  fit:
+    { offset: (k: number) => number; size: (el: unknown) => number } | { every: number } | undefined
 ): Record<string, unknown>[] {
   const els = elements === undefined || elements === null ? undefined : arrayValue(elements);
   if (els && els.length && sizeField) {
@@ -287,8 +289,15 @@ export function splitStream(
   for (let k = 0; pos < data.length; k++) {
     const base: Record<string, unknown> = els && k < els.length ? { ...objectValue(els[k]) } : {};
     if (sizeField) delete base[sizeField];
-    const cap = fit.offset(k + 1) - fit.offset(k);
     const left = data.length - pos;
+    if ("every" in fit) {
+      const n = Math.min(left, fit.every);
+      const orig = els && k < els.length ? fieldValue(objectValue(els[k]), field) : undefined;
+      out.push({ ...base, [field]: samePiece(orig, data.subarray(pos, pos + n)) });
+      pos += n;
+      continue;
+    }
+    const cap = fit.offset(k + 1) - fit.offset(k);
     // A piece too large for one of the element's fields (a RANGE error) does not fit either.
     const fits = (n: number): boolean => {
       try {

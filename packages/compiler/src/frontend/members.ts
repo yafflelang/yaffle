@@ -154,7 +154,13 @@ interface Flags {
   ref?: A.Attribute;
   encoding?: "utf8" | "ascii" | "latin1";
   encodingAttr?: A.Attribute;
-  split?: { attr: A.Attribute; policy: "fit" | "sizes" };
+  split?:
+    | { attr: A.Attribute; policy: "fit" | "sizes" }
+    | {
+        attr: A.Attribute;
+        policy: "every";
+        every: number;
+      };
 }
 
 /** The struct a layout item's path is resolved in. */
@@ -664,16 +670,22 @@ class BodyLowerer {
           break;
         }
         case "split": {
-          const v = a.args?.[0] && unparen(a.args[0].value);
-          if (v && v.kind === "Name" && (v.name === "fit" || v.name === "sizes"))
+          const args = a.args ?? [];
+          const every = args.find(x => x.name?.name === "every");
+          const v = args[0] && !args[0].name ? unparen(args[0].value) : undefined;
+          const bad = (span: Span, msg: string): void =>
+            el.report(ctx, span, "invalid-attribute-argument", msg);
+          if (every) {
+            // `every: n`: a constant piece size
+            const e = lowerExpr(el, { ...ctx, side: "const" }, every.value, BIGINT);
+            const n = isError(e) ? undefined : constInt(e);
+            if (args.length > 1) bad(a.span, "@split(every: n) takes no policy word.");
+            else if (n === undefined || n < 1 || n > 0x7fffffff)
+              bad(every.value.span, "@split(every: n) takes a constant piece size of at least 1.");
+            else flags.split = { attr: a, policy: "every", every: n };
+          } else if (v && v.kind === "Name" && (v.name === "fit" || v.name === "sizes"))
             flags.split = { attr: a, policy: v.name };
-          else
-            el.report(
-              ctx,
-              a.args?.[0]?.value.span ?? a.span,
-              "invalid-attribute-argument",
-              "@split takes `fit` or `sizes`."
-            );
+          else bad(args[0]?.value.span ?? a.span, "@split takes `fit`, `sizes` or `every: n`.");
           break;
         }
       }
@@ -812,7 +824,13 @@ class BodyLowerer {
       const stream = this.lowerStream(ctx, f.clauses.from);
       if (stream) {
         irField.from = { stream };
-        if (stream.kind === "each") irField.from.split = { policy: flags.split?.policy ?? "sizes" };
+        if (stream.kind === "each") {
+          const sp = flags.split;
+          irField.from.split =
+            sp?.policy === "every"
+              ? { policy: "every", every: sp.every }
+              : { policy: sp?.policy ?? "sizes" };
+        }
       }
     }
     if (flags.split && !(irField.from && irField.from.stream.kind === "each")) {
