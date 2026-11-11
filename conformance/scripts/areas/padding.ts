@@ -297,6 +297,16 @@ add(
   )
 );
 
+add(
+  parse("size of a block", "BlockSized", "03 aa bbcc 01", { n: 3, x: 0xaa, y: "bbcc", z: 1 }),
+  ser(
+    "size of a block derived on write",
+    "BlockSized",
+    { x: 1, y: "020304", z: 5 },
+    "04 01 020304 05"
+  )
+);
+
 export default area(
   "padding",
   "@padBefore/@padAfter/@align/@padUntil/@alignEnd/@size, fill bytes and functions, @strict, attribute order.",

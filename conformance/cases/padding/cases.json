@@ -419,6 +419,18 @@
       "root": "StructLayerParamArray",
       "bytes": "01 000000 02 000000 09",
       "json": { "items": [{ "v": 1 }, { "v": 2 }], "z": 9 }
+    },
+    {
+      "name": "size of a block",
+      "root": "BlockSized",
+      "bytes": "03 aa bbcc 01",
+      "json": { "n": 3, "x": 170, "y": "bbcc", "z": 1 }
+    },
+    {
+      "name": "size of a block derived on write",
+      "root": "BlockSized",
+      "input": { "x": 1, "y": "020304", "z": 5 },
+      "bytes": "04 01 020304 05"
     }
   ]
 }

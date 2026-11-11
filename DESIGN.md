@@ -558,7 +558,7 @@ struct Overlay {
   sometimes is `formula-mismatch`, lossy is `lossy-formula`, and equal to the derived value is
   `redundant-formula`.
 - **What makes a field derived:** the first read-side use that is linear in the field (a length,
-  an `@size` layer, an `at` offset, with placement constraints, or a struct argument: `Blob(len) c`
+  an `@size` layer (also on a block of plain fields: the sum of their sizes), an `at` offset, with placement constraints, or a struct argument: `Blob(len) c`
   derives `len` from `Blob`'s own derivation). Later uses are consistency checks.
 
 ## 9. Extensibility

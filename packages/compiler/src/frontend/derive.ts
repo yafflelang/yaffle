@@ -82,6 +82,7 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
   }
   const elementwise: Elementwise[] = [];
   const sources = collectSources(el, fields, elementwise);
+  sources.push(...blockSizeSources(result, fields));
   deriveFromSources(result, sources, byName);
   deriveElementwise(elementwise, byName);
   markFixedPlacements(fields, byName);
@@ -452,6 +453,53 @@ function elementwiseTarget(e: IrExpr): string | undefined {
 function isPrefix(a: FieldSym["frames"], b: FieldSym["frames"]): boolean {
   if (a.length > b.length) return false;
   return a.every((f, i) => f.member === b[i]!.member && f.branch === b[i]!.branch);
+}
+
+/**
+ * `@size(n) { u8 x  u8 y[] }`: a block's size is the sum of its fields' sizes, when it holds only
+ * named inline fields (the innermost layer; `n` is then derived like a field's `@size`).
+ */
+function blockSizeSources(result: StructResult, fields: FieldResult[]): Source[] {
+  const out: Source[] = [];
+  const symOf = new Map(fields.map(f => [f.ir, f]));
+  const visit = (ms: readonly IrMember[]): void => {
+    for (const m of ms) {
+      if (m.kind === "block") {
+        visit(m.members);
+        if (m.else) visit(m.else);
+        const l = m.layers[0];
+        if (!l || l.kind !== "size" || !m.members.length) continue;
+        const inline = m.members.every(
+          x => x.kind === "field" && !x.placement && !x.from && !x.virtual && symOf.has(x)
+        );
+        if (!inline) continue;
+        const parts = (m.members as IrField[]).map((x): IrExpr =>
+          call("sizeof", [{ kind: "field", name: x.name, type: symOf.get(x)!.value }])
+        );
+        const measure = parts.reduce((a, b): IrExpr => ({
+          kind: "binary",
+          op: "+",
+          left: a,
+          right: b,
+          type: BIGINT
+        }));
+        const first = symOf.get(m.members[0] as IrField)!;
+        out.push({
+          kind: "size",
+          field: first.sym,
+          expr: l.size,
+          measure,
+          key: `block:${first.sym.name}`,
+          describe: `size of the block starting at ${first.sym.name}`
+        });
+      } else if (m.kind === "switch") {
+        for (const c of m.cases) visit(c.members);
+        if (m.default) visit(m.default);
+      }
+    }
+  };
+  visit(result.ir.members);
+  return out;
 }
 
 function collectSources(

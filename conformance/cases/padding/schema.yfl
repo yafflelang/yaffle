@@ -64,3 +64,13 @@ struct ParamPad(u8 n) @padUntil(n) { u8 a }
 export struct StructLayerParam { ParamPad(4) l  u8 after }
 struct ParamAlignEnd(u8 to) @alignEnd(to) { u8 v }
 export struct StructLayerParamArray { ParamAlignEnd(4) items[2]  u8 z }
+
+// `@size(n)` on a block of plain fields: n is derived as the sum of their sizes.
+export struct BlockSized {
+  u8 n
+  @size(n) {
+    u8 x
+    u8 y[]
+  }
+  u8 z
+}
