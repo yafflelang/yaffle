@@ -636,6 +636,11 @@ describe("diagnostics: quick fixes and details", () => {
       "layout-cycle"
     );
     expectNoDiag("struct B(u8 n) { u8 d[n] }\nstruct S { u8 size  B(size) s }", "layout-cycle");
+    // its own position is known before its content
+    expectNoDiag(
+      "struct B(u32 o) { u8 d[2] }\nstruct S { u32 o = offsetof(s)  B(o) s }",
+      "layout-cycle"
+    );
   });
   it("type errors don't cascade", () => {
     const r = check("struct S { u32 a  u8 d[a + nope]  u8 e[d.length] }");

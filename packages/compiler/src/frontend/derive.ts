@@ -254,6 +254,7 @@ function reportLayoutCycles(
         x.kind === "call" &&
         x.callee.kind === "builtin" &&
         EXTENT_MEASURES.has(x.callee.name) &&
+        x.callee.name !== "offsetof" && // its position doesn't depend on its content
         x.args[0]?.kind === "field" &&
         x.args[0].name === f.sym.name
       )
