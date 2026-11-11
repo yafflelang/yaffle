@@ -1089,6 +1089,11 @@ export class WriteEmitter {
       const isAsync = s.async && inner.async;
       const fn = this.mod.structFn(id, isAsync ? "writeAsync" : "write");
       const callExpr = `${isAsync ? "await " : ""}${fn}(${["$w", value, ...argCode].join(", ")})`;
+      // a value pointers or `at` fields may refer to: they point here instead of writing a copy
+      if (this.model.identityStructs.has(id) && !s.base)
+        c.line(
+          `$w.anchor(${value}, ${str(this.model.typeKey({ kind: "struct", struct: id, args: [] }))}, ${str(inner.fieldName)});`
+        );
       if (this.model.structHasPlaceables(id)) {
         const l = c.fresh("$l");
         c.line(`const ${l} = ${callExpr};`);

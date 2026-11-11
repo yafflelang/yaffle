@@ -416,6 +416,15 @@ add(
   perr("a non-empty at array past the end", "EmptyAtPastEnd", "01 10", "EOF", ["data"])
 );
 
+add(
+  parse("an at target that is the struct itself", "SelfTarget", "01 00", {
+    n: { k: 1, o: 0, me: { $ref: "/n" } }
+  }),
+  parse("a pointer to the struct holding it", "SelfPointer", "00 00", {
+    n: { o: 0, me: { $ref: "/n" } }
+  })
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

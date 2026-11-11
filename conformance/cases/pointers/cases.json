@@ -553,6 +553,18 @@
       "root": "EmptyAtPastEnd",
       "bytes": "01 10",
       "error": { "phase": "parse", "code": "EOF", "path": ["data"] }
+    },
+    {
+      "name": "an at target that is the struct itself",
+      "root": "SelfTarget",
+      "bytes": "01 00",
+      "json": { "n": { "k": 1, "o": 0, "me": { "$ref": "/n" } } }
+    },
+    {
+      "name": "a pointer to the struct holding it",
+      "root": "SelfPointer",
+      "bytes": "00 00",
+      "json": { "n": { "o": 0, "me": { "$ref": "/n" } } }
     }
   ]
 }

@@ -100,3 +100,9 @@ export struct NullableCounted { u8 size  u8[size] *data : u8 @nullable }
 
 // An empty `at` array may point past the end of the data.
 export struct EmptyAtPastEnd { u8 n  u8 ofs  u8 data[n] at ofs }
+
+// A pointer or `at` field whose target is the inline struct holding it points at it (no copy).
+struct SelfAt { u8 k  u8 o  if (k == 1) { SelfAt me at o } }
+export struct SelfTarget { SelfAt n }
+struct SelfPtr { u8 o  SelfPtr *me : u8 @nullable(0xff) }
+export struct SelfPointer { SelfPtr n }

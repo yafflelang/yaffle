@@ -88,6 +88,29 @@ export class Placeable {
   get placed(): boolean {
     return this.block.pos >= 0;
   }
+  /** Base-relative position (after layout), -1 before. */
+  get pos(): number {
+    return this.block.pos;
+  }
+}
+
+/**
+ * An inline struct value that a pointer or `at` field refers to (a pointer back to its own
+ * container, or an `at` target that is the struct itself): its position is where the inline value
+ * was written, and layout never moves it.
+ */
+export class AnchoredPlaceable extends Placeable {
+  readonly anchor: Mark;
+  constructor(block: Block, anchor: Mark, name: string) {
+    super(block, name);
+    this.anchor = anchor;
+  }
+  override get placed(): boolean {
+    return true;
+  }
+  override get pos(): number {
+    return this.anchor.block.pos < 0 ? -1 : this.anchor.block.pos + this.anchor.at;
+  }
 }
 
 export type LEntry = LStruct | LArray | Placeable;
@@ -270,7 +293,7 @@ export class Extent {
   /** Base-relative position (valid after layout). */
   get pos(): number {
     if (this.placeable)
-      return this.emptyIsNull && this.placeable.block.size === 0 ? 0 : this.placeable.block.pos;
+      return this.emptyIsNull && this.placeable.block.size === 0 ? 0 : this.placeable.pos;
     if (this.block.pos < 0) fail("DERIVE", "position used before layout");
     return this.block.pos + this.start;
   }
@@ -883,10 +906,41 @@ export class Writer {
     key?: string
   ): Placeable {
     const shared = key === undefined ? {} : this.sharedTarget(value, key);
-    if (shared.hit && shared.hit.fixed === opts?.fixed) return shared.hit;
+    if (shared.hit && this.reuses(shared.hit, opts)) return shared.hit;
     const p = this.newPlaceable(name, opts, value, owner);
     if (!shared.hit) shared.register?.(p);
     return this.fillPlaceable(p, write);
+  }
+
+  /**
+   * Whether an `at` field reuses the target its value already has: the same fixed offset, or an
+   * inline value (checked after layout to sit at the fixed offset, if any).
+   */
+  private reuses(hit: Placeable, opts: PlaceOptions | undefined): boolean {
+    if (hit instanceof AnchoredPlaceable) {
+      const fixed = opts?.fixed;
+      if (fixed !== undefined)
+        this.deferCheck(() => {
+          if (hit.pos !== fixed)
+            fail(
+              "OVERLAP",
+              `${hit.name} is at 0x${hit.pos.toString(16)}, not at 0x${fixed.toString(16)}`
+            );
+        });
+      return true;
+    }
+    return hit.fixed === opts?.fixed;
+  }
+
+  /**
+   * Records an inline struct value written here, so pointers and `at` fields whose value is the
+   * same object point at it instead of writing a copy (and a struct that is its own target
+   * doesn't recurse).
+   */
+  anchor(value: unknown, key: string, name: string): void {
+    const shared = this.sharedTarget(value, key);
+    if (shared.hit) return;
+    shared.register?.(new AnchoredPlaceable(new Block(this.region), this.mark(), name));
   }
 
   async placeAsync(
@@ -898,7 +952,7 @@ export class Writer {
     key?: string
   ): Promise<Placeable> {
     const shared = key === undefined ? {} : this.sharedTarget(value, key);
-    if (shared.hit && shared.hit.fixed === opts?.fixed) return shared.hit;
+    if (shared.hit && this.reuses(shared.hit, opts)) return shared.hit;
     const p = this.newPlaceable(name, opts, value, owner);
     if (!shared.hit) shared.register?.(p);
     return this.fillPlaceableAsync(p, write);
@@ -990,8 +1044,8 @@ export class Writer {
       return;
     }
     this.fixup(PRIMS[kind].size, 0, (out, abs) => {
-      if (p.block.pos < 0) fail("DERIVE", `target ${p.name} was not placed`);
-      const value = (relative ? p.block.pos - abs : p.block.pos) - (origin ? origin() : 0);
+      if (p.pos < 0) fail("DERIVE", `target ${p.name} was not placed`);
+      const value = (relative ? p.pos - abs : p.pos) - (origin ? origin() : 0);
       writeOffset(out, abs, kind, le, value, nullValue);
     });
   }
