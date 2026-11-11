@@ -19,8 +19,8 @@ public static class Check
     {
         // An empty target reads back the same wherever its offset points.
         if (p.Block.Size == 0) return;
-        if (offset != p.Block.Pos)
-            throw new YaffleException(ErrorCode.DERIVE, $"{name} was placed at {p.Block.Pos} but its offset expression gives {offset}");
+        if (offset != p.Pos)
+            throw new YaffleException(ErrorCode.DERIVE, $"{name} was placed at {p.Pos} but its offset expression gives {offset}");
     }
 
     /// <summary>A virtual field's read expression must give the input value back (DERIVE).</summary>

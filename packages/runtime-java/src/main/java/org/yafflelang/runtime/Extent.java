@@ -35,7 +35,7 @@ public final class Extent {
   public int pos() {
     if (regionOf != null) return 0;
     if (placeable != null) {
-      return emptyIsNull && placeable.block.size == 0 ? 0 : placeable.block.pos;
+      return emptyIsNull && placeable.block.size == 0 ? 0 : (int) placeable.pos();
     }
     if (block == null || block.pos < 0) {
       throw new YaffleException(ErrorCode.DERIVE, "position used before layout");

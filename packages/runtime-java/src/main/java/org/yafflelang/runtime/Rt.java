@@ -161,10 +161,10 @@ public final class Rt {
 
   /** A placed field whose read-side offset expression disagrees with where it was placed. */
   public static void checkPlacement(long offset, Placeable p, String name) {
-    if (p.block.size != 0 && offset != p.block.pos) {
+    if (p.block.size != 0 && offset != p.pos()) {
       throw new YaffleException(
           ErrorCode.DERIVE,
-          name + " was placed at " + p.block.pos + " but its offset expression gives " + offset);
+          name + " was placed at " + p.pos() + " but its offset expression gives " + offset);
     }
   }
 

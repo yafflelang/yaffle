@@ -1040,6 +1040,11 @@ export class WriteEmitter extends Emitter<WCtx> {
     const call = (inner: WCtx): string | null => {
       const argCode = this.argCodes(s.params, args, inner);
       const callExpr = `${this.model.className(id)}.write(${["$w", value, ...argCode].join(", ")})`;
+      // a value pointers or `at` fields may refer to: they point here instead of writing a copy
+      if (this.model.identityStructs.has(id) && !s.base)
+        this.code.line(
+          `$w.anchor(${value}, ${str(this.model.typeKey({ kind: "struct", struct: id, args: [] }))}, ${str(inner.fieldName)});`
+        );
       if (!this.returnsL(s)) {
         this.code.line(`${callExpr};`);
         return null;
@@ -1191,7 +1196,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     // the whole unit is computed after layout.
     let cls: DeriveClass = "value";
     for (const f of b.fields) {
-      if (f.name === null || !f.derive || f.input === "required") continue;
+      if (f.name === null || !f.derive || (f.input === "required" && !usesIt(f.derive))) continue;
       const fr = this.model.fields(ctx.s).find(x => x.bit === f);
       const fc = fr ? this.fieldClass(ctx.s, fr) : "value";
       if (RANK[fc] > RANK[cls]) cls = fc;
@@ -1229,8 +1234,9 @@ export class WriteEmitter extends Emitter<WCtx> {
 
   private bitFieldValue(f: IrBitField, ctx: WCtx): string {
     const vt = this.model.valueTypeOf(f.type);
+    // a normalizing formula (`= k == 1 ? d.length : it`) applies to the input
     const v =
-      f.input !== "required" && f.derive
+      f.derive && (f.input !== "required" || usesIt(f.derive))
         ? this.x.to(this.fieldRef(f.name!, vt, ctx), vt, this.exprCtx(ctx))
         : this.inputExpr(ctx.s, f.name!, vt).code;
     const checks = f.checks.filter(ch => !ch.strictOnly);
@@ -1247,7 +1253,19 @@ export class WriteEmitter extends Emitter<WCtx> {
     if (t.kind === "transform" && t.write) {
       const innerVt = this.model.valueTypeOf(t.inner);
       const w = this.expr(t.write, { ...ctx, it: { code: value, type: t.valueType } });
-      return this.bitsOfType(t.inner, this.x.to(w, innerVt, this.exprCtx(ctx)), f.width);
+      const ectx = this.exprCtx(ctx);
+      const raw = this.code.fresh("$raw");
+      this.code.line(
+        `final ${this.model.javaValueType(innerVt)} ${raw} = ${this.x.to(w, innerVt, ectx)};`
+      );
+      // read(write(v)) must give v back
+      if (t.valueType.kind !== "float") {
+        const back = this.expr(t.read, { ...ctx, it: { code: raw, type: innerVt } });
+        this.code.line(
+          `${this.use("Rt")}.checkRoundTrip(${value}, ${this.x.to(back, t.valueType, ectx)});`
+        );
+      }
+      return this.bitsOfType(t.inner, raw, f.width);
     }
     if (t.kind === "transform") t = t.inner;
     return this.bitsOfType(t, value, f.width);

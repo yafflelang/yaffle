@@ -116,7 +116,16 @@ public sealed class Placeable : LEntry
         if (opts?.Fixed is long f) block.FixedAt = f;
     }
 
-    public bool Placed => Block.Pos >= 0;
+    /// <summary>
+    /// An inline struct value a pointer or <c>at</c> field refers to: it sits where it was written,
+    /// and layout never moves it.
+    /// </summary>
+    public Mark? Anchor;
+
+    public bool Placed => Anchor is not null || Block.Pos >= 0;
+
+    /// <summary>Base-relative position (after layout), -1 before.</summary>
+    public long Pos => Anchor is Mark m ? (m.Block.Pos < 0 ? -1 : m.Block.Pos + m.At) : Block.Pos;
 }
 
 /// <summary>Provenance of a part copied unchanged from a source (views and codec reuse).</summary>
@@ -296,7 +305,7 @@ public class Extent
         get
         {
             if (Placeable is not null)
-                return EmptyIsNull && Placeable.Block.Size == 0 ? 0 : Placeable.Block.Pos;
+                return EmptyIsNull && Placeable.Block.Size == 0 ? 0 : Placeable.Pos;
             if (Block.Pos < 0) throw new YaffleException(ErrorCode.DERIVE, "position used before layout");
             return Block.Pos + Start;
         }

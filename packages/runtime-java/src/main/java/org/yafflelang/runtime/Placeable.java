@@ -32,8 +32,20 @@ public final class Placeable implements LEntry {
     }
   }
 
+  /**
+   * An inline struct value a pointer or {@code at} field refers to: it sits where it was written,
+   * and layout never moves it. Null for an ordinary target.
+   */
+  Writer.Mark anchor;
+
   boolean placed() {
-    return block.pos >= 0;
+    return anchor != null || block.pos >= 0;
+  }
+
+  /** Base-relative position (after layout), -1 before. */
+  long pos() {
+    if (anchor != null) return anchor.block().pos < 0 ? -1 : anchor.pos();
+    return block.pos;
   }
 
   /**

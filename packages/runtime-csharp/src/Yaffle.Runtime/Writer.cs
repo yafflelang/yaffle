@@ -442,6 +442,18 @@ public sealed class Writer
         if (!Region.Identity.TryGetValue(value!, out var byKey)) Region.Identity[value!] = byKey = new Dictionary<string, Placeable>();
         if (byKey.TryGetValue(key, out var hit))
         {
+            if (hit.Anchor is not null)
+            {
+                // an inline value: it must sit at the fixed offset, if any
+                if (opts?.Fixed is long fixedAt)
+                    DeferCheck(() =>
+                    {
+                        if (hit.Pos != fixedAt)
+                            throw new YaffleException(ErrorCode.OVERLAP, $"{hit.Name} is at {hit.Pos}, not at its fixed offset {fixedAt}");
+                    });
+                created = false;
+                return hit;
+            }
             if (hit.Fixed == opts?.Fixed)
             {
                 created = false;
@@ -450,6 +462,19 @@ public sealed class Writer
             return new Placeable(Region.NewBlock(), name, opts);
         }
         return byKey[key] = new Placeable(Region.NewBlock(), name, opts);
+    }
+
+    /// <summary>
+    /// Records an inline struct value written here, so pointers and <c>at</c> fields whose value is
+    /// the same object point at it instead of writing a copy (and a struct that is its own target
+    /// doesn't recurse).
+    /// </summary>
+    public void Anchor(object? value, string key, string name)
+    {
+        if (!Values.HasIdentity(value)) return;
+        if (!Region.Identity.TryGetValue(value!, out var byKey)) Region.Identity[value!] = byKey = new Dictionary<string, Placeable>();
+        if (byKey.ContainsKey(key)) return;
+        byKey[key] = new Placeable(new Block(Region), name) { Anchor = Mark() };
     }
 
     private void Place(Placeable p, Func<LEntry?> write, object? value, object? owner)
@@ -501,9 +526,9 @@ public sealed class Writer
         }
         Reserve(size, 0, (out_, abs) =>
         {
-            if (p.Block.Pos < 0) throw new YaffleException(ErrorCode.DERIVE, $"target {p.Name} was not placed");
+            if (p.Pos < 0) throw new YaffleException(ErrorCode.DERIVE, $"target {p.Name} was not placed");
             long o = origin?.Invoke() ?? 0;
-            WriteOffset(out_, abs, kind, le, (relative ? p.Block.Pos - abs : p.Block.Pos) - o, nullValue);
+            WriteOffset(out_, abs, kind, le, (relative ? p.Pos - abs : p.Pos) - o, nullValue);
         });
     }
 

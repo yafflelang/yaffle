@@ -479,11 +479,41 @@ public final class Writer {
             ? region.identity.computeIfAbsent(value, v -> new HashMap<>())
             : null;
     Placeable hit = byKey != null ? byKey.get(key) : null;
+    if (hit != null && hit.anchor != null) {
+      // an inline value: it must sit at the fixed offset, if any
+      Long fixed = opts != null ? opts.fixed() : null;
+      if (fixed != null) {
+        final Placeable h = hit;
+        deferCheck(
+            () -> {
+              if (h.pos() != fixed) {
+                throw new YaffleException(
+                    ErrorCode.OVERLAP, h.name + " is at " + h.pos() + ", not at " + fixed);
+              }
+            },
+            0);
+      }
+      return hit;
+    }
     if (hit != null && Objects.equals(hit.fixed, opts != null ? opts.fixed() : null)) return hit;
     Placeable p = new Placeable(region.newBlock(), name, opts);
     if (byKey != null && hit == null) byKey.put(key, p);
     fill(p, write, value, owner);
     return p;
+  }
+
+  /**
+   * Records an inline struct value written here, so pointers and {@code at} fields whose value is
+   * the same object point at it instead of writing a copy (and a struct that is its own target
+   * doesn't recurse).
+   */
+  public void anchor(Object value, String key, String name) {
+    if (!Codecs.trackable(value)) return;
+    Map<String, Placeable> byKey = region.identity.computeIfAbsent(value, v -> new HashMap<>());
+    if (byKey.containsKey(key)) return;
+    Placeable p = new Placeable(new Block(region), name, null);
+    p.anchor = mark();
+    byKey.put(key, p);
   }
 
   /** Writes a placeable's content into its own block. */
@@ -525,11 +555,11 @@ public final class Writer {
         kind.size,
         0,
         (out, abs) -> {
-          if (p.block.pos < 0) {
+          if (p.pos() < 0) {
             throw new YaffleException(ErrorCode.DERIVE, "target " + p.name + " was not placed");
           }
           long o = origin != null ? origin.getAsLong() : 0;
-          long target = relative ? (long) p.block.pos - abs : p.block.pos;
+          long target = relative ? p.pos() - abs : p.pos();
           writeOffset(out, abs, kind, le, target - o, nullValue);
         });
   }
