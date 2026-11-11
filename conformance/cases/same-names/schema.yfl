@@ -1,0 +1,54 @@
+// A field name declared again in exclusive branches (DESIGN.md §8): one key, where the taken
+// branch declares it; each declaration keeps its own type, formula and derivation.
+struct Str { u8 n  char s[n] }
+export struct SameName {
+  u8 t
+  switch (t) {
+    case 1:  u8  value
+    case 2:  Str value
+    default: u16 value
+  }
+  u8 after
+}
+
+export struct SameFormula {
+  u8 a
+  if (a != 0) { u8 b = 1 } else { u8 b = 2 }
+}
+
+export struct SameDerived {
+  u8 t
+  switch (t) {
+    case 1:  { u8 n  u8 x[n] }
+    case 2:  { u16 n  u16 y[n] }
+    default: { u8 n  u8 data[n]  u8 tail }
+  }
+}
+
+// The key goes where the taken branch declares it.
+export struct SameOrder {
+  u8 k
+  switch (k) {
+    case 1:  u16 data[2]
+    default: { u8 n  u16 data[n] }
+  }
+}
+
+struct Small { u8 v }
+export struct SameSize {
+  u8 k
+  switch (k) {
+    case 1: { u8 n = sizeof(a)  Small a }
+    case 2: { u8 n  Small b @size(n) }
+  }
+}
+
+// Read after the switch: every branch declares it, so each declaration is derived from the use.
+export struct SameAfter {
+  u8 t
+  switch (t) {
+    case 1:  { u8 n  u8 x }
+    default: u8 n
+  }
+  u8 tail[n]
+}

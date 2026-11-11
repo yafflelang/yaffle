@@ -212,6 +212,8 @@ export class TypeEmitter {
       }
     };
     collect(s.members, false, shape.fields);
+    shape.fields = mergeFields(shape.fields);
+    shape.unions = shape.unions.map(u => u.map(mergeFields));
     return shape;
   }
 
@@ -293,6 +295,27 @@ export class TypeEmitter {
         .join(", ")}]);`
     );
   }
+}
+
+/**
+ * One property per name: a name declared in several exclusive branches has the union of their
+ * types, optional if any declaration is.
+ */
+function mergeFields(fields: Shape["fields"]): Shape["fields"] {
+  const out: Shape["fields"] = [];
+  const byName = new Map<string, Shape["fields"][number]>();
+  for (const f of fields) {
+    const prev = byName.get(f.name);
+    if (!prev) {
+      const copy = { ...f };
+      byName.set(f.name, copy);
+      out.push(copy);
+      continue;
+    }
+    if (prev.type !== f.type) prev.type = `${prev.type} | ${f.type}`;
+    prev.optional ||= f.optional;
+  }
+  return out;
 }
 
 function arrayElem(t: string): string {

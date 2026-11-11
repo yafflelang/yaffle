@@ -76,6 +76,12 @@ under its name. Blocks and switches don't introduce a scope: their fields are vi
 as if declared inline. A field from a branch not taken is "absent": reading it in an expression is
 a frontend error unless the expression is guarded. The frontend guarantees this.
 
+A name may be declared again in an exclusive branch (another case of the same switch, the other
+branch of an if/else). Those are distinct fields sharing one key: each has its own type, checks,
+`derive` and `input`. A `field` reference means the declaration whose branch the reference sits
+in; from outside the branches it means whichever declaration was taken (the frontend allows that
+only when their value types agree).
+
 - **Inline field:** read its type at `pos` and advance `pos` by the bytes consumed.
 - **`placement`:** evaluate `offset` and read the type at `base + offset` without moving `pos`. The
   region's `end` stays the same. With `emptyIsNull` (an array target), a stored offset of 0 reads

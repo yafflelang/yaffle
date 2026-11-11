@@ -2,8 +2,9 @@
  * Canonical JSON emitter (docs/CONFORMANCE.md §3): `toJson_X` / `fromJson_X` per struct.
  */
 import type { IrStruct, IrType, IrValueType } from "../../ir/index.ts";
-import { Code, prop, propKey, str } from "./code.ts";
-import { isOneWay, stripLayers, type Model } from "./model.ts";
+import { Code, group, prop, propKey, str } from "./code.ts";
+import { ExprCompiler, constCtx, type ExprCtx } from "./expr.ts";
+import { isOneWay, stripLayers, type FieldRef, type Frame, type Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 import type { TypeEmitter } from "./types.ts";
 
@@ -19,33 +20,145 @@ export class JsonEmitter {
     this.mod = mod;
   }
 
+  /** Code testing that the branches `frames` were taken, from the values in `obj`; undefined if unknown. */
+  private branchTest(frames: readonly Frame[], obj: string): string | undefined {
+    const x = new ExprCompiler(this.model);
+    const fail = (): never => {
+      throw new Error("not decidable from the value");
+    };
+    const ctx: ExprCtx = {
+      ...constCtx({ extern: fail, hoist: (code, hint) => this.mod.hoist(code, hint) }),
+      field: (n, t) => x.typed(prop(obj, n), t),
+      param: fail,
+      it: fail,
+      builtin: fail,
+      sizeof: fail,
+      offsetof: fail,
+      encodedSize: fail,
+      bytesof: fail,
+      encode: fail
+    };
+    try {
+      const parts = frames.map(fr => {
+        const m = fr.member;
+        if (m.kind === "block") {
+          const c = x.compile(m.condition!, ctx).code;
+          return fr.branch === 0 ? group(c) : `!${group(c)}`;
+        }
+        if (m.kind !== "switch") return fail();
+        const d = x.compile(m.discriminant, ctx);
+        const eq = (vals: (typeof m.cases)[number]["values"]): string =>
+          vals.map(v => x.equality("==", d, x.literal(v, m.discriminant.type, ctx))).join(" || ");
+        if (fr.branch < m.cases.length) return group(eq(m.cases[fr.branch]!.values) || "false");
+        const all = eq(m.cases.flatMap(c => c.values));
+        return all ? `!(${all})` : "true";
+      });
+      return parts.length ? parts.join(" && ") : "true";
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** A runtime test that a value has the JSON-relevant shape of `t`, if one exists. */
+  private shapeTest(t: IrType, v: string): string | undefined {
+    switch (t.kind) {
+      case "prim":
+        return t.prim[0] !== "f" && Number(t.prim.slice(1)) > 48
+          ? `typeof ${v} === "bigint"`
+          : `typeof ${v} === "number"`;
+      case "bool":
+        return `typeof ${v} === "boolean"`;
+      case "string":
+        return `typeof ${v} === "string"`;
+      case "bytes":
+        return `${v} instanceof Uint8Array`;
+      case "array":
+        return `Array.isArray(${v})`;
+      case "struct":
+      case "union":
+        return `(typeof ${v} === "object" && ${v} !== null && !Array.isArray(${v}) && !(${v} instanceof Uint8Array))`;
+      case "transform":
+        return t.write ? undefined : this.shapeTest(t.inner, v);
+      case "layered":
+        return this.shapeTest(t.inner, v);
+      default:
+        return undefined;
+    }
+  }
+
+  /** The toJson conversion of one declaration of a field. */
+  private fieldToJson(f: FieldRef, redeclared: boolean): string {
+    const t = f.field ? f.field.type : f.bit!.type;
+    // a name declared in several branches has the union of their types in `$x`
+    const v = redeclared
+      ? `(${prop("$x", f.name)} as ${this.types.type(t, "out")})`
+      : prop("$x", f.name);
+    this.depth = 0;
+    let conv = this.toJson(t, v, `$rt.ptr($p, ${str(f.name)})`);
+    const tt = f.field && stripLayers(f.field.type);
+    if (tt?.kind === "transform" && !tt.write) {
+      // One-way transforms: the raw value, when the value came from a parse.
+      const rawT = this.types.type(tt.inner, "out");
+      const raw = this.toJson(
+        tt.inner,
+        `($rt.getRaw($v, ${str(f.name)}) as ${rawT})`,
+        `$rt.ptr($p, ${str(f.name)})`
+      );
+      conv = `($rt.getRaw($v, ${str(f.name)}) !== undefined ? ${raw} : ${conv})`;
+    }
+    return conv;
+  }
+
   emitStruct(code: Code, s: IrStruct): void {
     const name = this.model.structName(s.id);
-    const fields = this.model.fields(s).filter(f => (f.field ? f.field.output : f.bit!.output));
+    const output = (f: FieldRef): boolean => (f.field ? f.field.output : f.bit!.output);
+    // One key per name, at its first declaration (a name may be declared in exclusive branches).
+    const groups = this.model
+      .fieldsByName(s)
+      .map(g => ({ first: g.first, all: g.all.filter(output) }))
+      .filter(g => g.all.length);
+    const fields = this.model.fields(s).filter(output);
     code.block(
       `export function toJson_${name}($v: ${name}, $c: $rt.ToJsonCtx, $p: string): { [key: string]: unknown }`,
       () => {
         code.line(`const $x = $v as unknown as ${name}$R;`);
         code.line(`const $o: { [key: string]: unknown } = {};`);
         for (const f of fields) {
-          const t = f.field ? f.field.type : f.bit!.type;
+          const g = groups.find(x => x.first.name === f.name)!;
           const v = prop("$x", f.name);
-          this.depth = 0;
-          let conv = this.toJson(t, v, `$rt.ptr($p, ${str(f.name)})`);
-          const tt = f.field && stripLayers(f.field.type);
-          if (tt?.kind === "transform" && !tt.write) {
-            // One-way transforms: the raw value, when the value came from a parse.
-            const rawT = this.types.type(tt.inner, "out");
-            const raw = this.toJson(
-              tt.inner,
-              `($rt.getRaw($v, ${str(f.name)}) as ${rawT})`,
-              `$rt.ptr($p, ${str(f.name)})`
-            );
-            conv = `($rt.getRaw($v, ${str(f.name)}) !== undefined ? ${raw} : ${conv})`;
+          if (g.all.length === 1) {
+            const assign = `${prop("$o", f.name)} = ${this.fieldToJson(f, false)};`;
+            if (f.conditional) code.line(`if (${v} !== undefined) ${assign}`);
+            else code.line(assign);
+            continue;
           }
-          const assign = `${prop("$o", f.name)} = ${conv};`;
-          if (f.conditional) code.line(`if (${v} !== undefined) ${assign}`);
-          else code.line(assign);
+          // A name declared in exclusive branches: its key goes where the taken branch declares
+          // it, converted as that declaration says.
+          const tests = g.all.map(d => this.branchTest(d.frames, "$x"));
+          if (tests.every(t => t !== undefined)) {
+            const test = tests[g.all.indexOf(f)]!;
+            code.line(
+              `if (${v} !== undefined && ${test}) ${prop("$o", f.name)} = ${this.fieldToJson(f, true)};`
+            );
+            continue;
+          }
+          if (f !== g.first) continue;
+          // Branches not decidable from the value: the shape of the value decides.
+          const convs = g.all.map(d => this.fieldToJson(d, false));
+          if (convs.every(c => c === convs[0])) {
+            code.line(`if (${v} !== undefined) ${prop("$o", f.name)} = ${convs[0]!};`);
+            continue;
+          }
+          const parts: [string, () => void][] = [];
+          g.all.forEach(d => {
+            const test = this.shapeTest(d.field?.type ?? d.bit!.type, v) ?? "true";
+            const assign = `${prop("$o", f.name)} = ${this.fieldToJson(d, true)};`;
+            parts.push([
+              `${parts.length ? "else if" : "if"} (${v} !== undefined && ${test})`,
+              () => code.line(assign)
+            ]);
+          });
+          code.chain(parts);
         }
         code.line("return $o;");
       }
@@ -75,7 +188,21 @@ export class JsonEmitter {
                 code.line(`$f = ${str(fname)};`);
                 this.depth = 0;
                 const fr = this.model.field(s, fname)?.field;
-                if (ts.length === 1 && fr && isOneWay(fr.type)) {
+                const decls = fields.filter(f => f.name === fname);
+                const tests = decls.map(f => this.branchTest(f.frames, "$o"));
+                if (ts.length > 1 && tests.every(t => t !== undefined)) {
+                  // Declarations of different types: the branch the earlier fields select.
+                  const parts: [string, () => void][] = decls.map((f, i) => [
+                    `${i ? "else if" : "if"} (${j} !== undefined && ${tests[i]!})`,
+                    () => {
+                      this.depth = 0;
+                      code.line(
+                        `${prop("$o", fname)} = ${this.fromJson(f.field?.type ?? f.bit!.type, j, path)};`
+                      );
+                    }
+                  ]);
+                  code.chain(parts);
+                } else if (ts.length === 1 && fr && isOneWay(fr.type)) {
                   // One-way transform: the JSON holds the transformed value; accept the raw value if given.
                   code.line(
                     `if (${j} !== undefined) ${prop("$o", fname)} = $rt.tryOr(() => ${this.fromJson(ts[0]!, j, path)}, undefined) as never;`

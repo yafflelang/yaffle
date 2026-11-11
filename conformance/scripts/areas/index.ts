@@ -20,6 +20,7 @@ import padding from "./padding.ts";
 import params from "./params.ts";
 import pointers from "./pointers.ts";
 import primitives from "./primitives.ts";
+import sameNames from "./same-names.ts";
 import slicesWrite from "./slices-write.ts";
 import streamsHidden from "./streams-hidden.ts";
 import streamsSlices from "./streams-slices.ts";
@@ -42,6 +43,7 @@ export const areas: Area[] = [
   pointers,
   layout,
   conditionals,
+  sameNames,
   codecs,
   params,
   generics,

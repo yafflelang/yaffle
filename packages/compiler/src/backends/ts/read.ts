@@ -28,7 +28,8 @@ import {
   someExpr,
   stripLayers,
   usesIndex,
-  valueTypeOf
+  valueTypeOf,
+  type Frame
 } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 import type { TypeEmitter } from "./types.ts";
@@ -58,6 +59,13 @@ export interface RCtx {
   field?: string | undefined;
   /** Where the field's value goes (pointers with `@origin` assign it after the members). */
   lvalue?: string | undefined;
+  /** The conditional branches being read (which declaration a field name means). */
+  scope?: readonly Frame[] | undefined;
+}
+
+/** The context inside branch `branch` of a conditional block or switch. */
+function inBranch(ctx: RCtx, member: IrMember, branch: number): RCtx {
+  return { ...ctx, scope: [...(ctx.scope ?? []), { member, branch }] };
 }
 
 interface StructState {
@@ -223,7 +231,7 @@ export class ReadEmitter {
       field: (name, type) => {
         const hidden = this.st.hidden.get(name);
         if (hidden) return this.x.typed(hidden, type);
-        if (ctx.scan && this.lazyField(s, name))
+        if (ctx.scan && this.lazyField(s, name, ctx.scope))
           return this.x.typed(`$rt.force(${prop("$v", name)})`, type);
         return this.x.typed(prop("$v", name), type);
       },
@@ -264,7 +272,7 @@ export class ReadEmitter {
       },
       externFn: id => this.mod.extern(id),
       hoist: (code, hint) => this.mod.hoist(code, hint),
-      fieldType: name => this.model.field(s, name)?.field?.type
+      fieldType: name => this.model.field(s, name, ctx.scope)?.field?.type
     };
   }
 
@@ -310,11 +318,11 @@ export class ReadEmitter {
           break;
         case "block": {
           const c = this.code;
-          const body = (): void => {
+          const body = (bctx: RCtx): void => {
             this.emitLayers(
               m.layers,
               m.layers.length - 1,
-              ctx,
+              bctx,
               inner => {
                 this.emitMembers(m.members, inner);
                 return "undefined";
@@ -324,11 +332,13 @@ export class ReadEmitter {
           };
           if (m.condition) {
             const cond = this.expr(m.condition, ctx).code;
-            const parts: [string, () => void][] = [[`if (${ungroup(cond)})`, body]];
+            const parts: [string, () => void][] = [
+              [`if (${ungroup(cond)})`, () => body(inBranch(ctx, m, 0))]
+            ];
             const els = m.else;
-            if (els) parts.push(["else", () => this.emitMembers(els, ctx)]);
+            if (els) parts.push(["else", () => this.emitMembers(els, inBranch(ctx, m, 1))]);
             c.chain(parts);
-          } else c.block("", body);
+          } else c.block("", () => body(ctx));
           break;
         }
         case "switch": {
@@ -338,20 +348,20 @@ export class ReadEmitter {
           c.line(`const ${d} = ${disc.code};`);
           const dExpr: CExpr = { ...disc, code: d };
           const parts: [string, () => void][] = [];
-          for (const cs of m.cases) {
+          for (const [i, cs] of m.cases.entries()) {
             const conds = cs.values.map(v =>
               this.x.equality("==", dExpr, this.x.literal(v, m.discriminant.type, this.constCtx))
             );
             parts.push([
               `${parts.length ? "else if" : "if"} (${conds.join(" || ")})`,
-              () => this.emitMembers(cs.members, ctx)
+              () => this.emitMembers(cs.members, inBranch(ctx, m, i))
             ]);
           }
           const def = m.default;
           const fail = (): void => {
             c.line(`${ctx.r}.fail("CHECK", \`no case matches \${String(${d})}\`);`);
           };
-          const last = def ? () => this.emitMembers(def, ctx) : fail;
+          const last = def ? () => this.emitMembers(def, inBranch(ctx, m, m.cases.length)) : fail;
           if (parts.length) c.chain([...parts, ["else", last]]);
           else if (def) c.block("", last);
           else last();
@@ -472,13 +482,14 @@ export class ReadEmitter {
       if (ext) c.line(`${ext.end} = ${ctx.r}.pos;`);
       if (ctx.scan) c.line(`$R[${str(f.name)}] = [${start}, ${ctx.r}.pos];`);
     }
-    const checkValue = ctx.scan && this.lazyField(ctx.s, f.name) ? `$rt.force(${tgt})` : tgt;
+    const checkValue =
+      ctx.scan && this.lazyField(ctx.s, f.name, ctx.scope) ? `$rt.force(${tgt})` : tgt;
     this.emitChecks(f.checks, f.type, checkValue, start, ctx);
   }
 
   /** In scan mode, values of this field may be `Lazy` (bytes, targets, codec regions, streams). */
-  lazyField(s: IrStruct, name: string): boolean {
-    const f = this.model.field(s, name)?.field;
+  lazyField(s: IrStruct, name: string, scope?: readonly Frame[]): boolean {
+    const f = this.model.field(s, name, scope)?.field;
     if (!f) return false;
     if (f.placement || f.from) return true;
     const visit = (t: IrType): boolean => {

@@ -84,16 +84,29 @@ export class ViewEmitter {
     const size = s.base ? undefined : this.model.structStaticSize(s.id);
     const fields: string[] = [];
     const encoders: string[] = [];
-    for (const f of this.model.fields(s)) {
-      const output = f.field ? f.field.output : f.bit!.output;
-      if (!output) continue;
-      const input = f.field ? f.field.input : f.bit!.input;
-      const enc = input === "absent" ? undefined : this.writer.encoderFor(s, f.name);
-      const patch = enc !== undefined && !derived.has(f.name);
-      fields.push(
-        `${propKey(f.name)}: { input: ${str(input)}, patch: ${patch}, structural: ${structural.has(f.name)} }`
+    for (const g of this.model.fieldsByName(s)) {
+      // A name declared in exclusive branches: one entry, patched in place only when every
+      // declaration encodes the same way.
+      const decls = g.all.filter(f => (f.field ? f.field.output : f.bit!.output));
+      if (!decls.length) continue;
+      const name = g.first.name;
+      const inputs = decls.map(f => (f.field ? f.field.input : f.bit!.input));
+      const input = inputs.includes("required")
+        ? "required"
+        : inputs.includes("optional")
+          ? "optional"
+          : "absent";
+      const encs = decls.map(f =>
+        (f.field ? f.field.input : f.bit!.input) === "absent"
+          ? undefined
+          : this.writer.encoderFor(s, name, f)
       );
-      if (enc && patch) encoders.push(`${propKey(f.name)}: ${enc.replace(/\n/g, "\n    ")}`);
+      const enc = encs.every(e => e === encs[0]) ? encs[0] : undefined;
+      const patch = enc !== undefined && !inputs.includes("absent") && !derived.has(name);
+      fields.push(
+        `${propKey(name)}: { input: ${str(input)}, patch: ${patch}, structural: ${structural.has(name)} }`
+      );
+      if (enc && patch) encoders.push(`${propKey(name)}: ${enc.replace(/\n/g, "\n    ")}`);
     }
     code.line(`/** View descriptor of ${s.name} (lazy views, in-place patches). */`);
     code.block(

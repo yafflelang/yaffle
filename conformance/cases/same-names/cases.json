@@ -1,0 +1,126 @@
+{
+  "description": "A field name declared again in exclusive branches: one key where the taken branch declares it, each declaration with its own type, formula and derivation.",
+  "generatedBy": "conformance/scripts/areas/same-names.ts",
+  "cases": [
+    {
+      "name": "first declaration",
+      "root": "SameName",
+      "bytes": "01 05 09",
+      "json": { "t": 1, "value": 5, "after": 9 }
+    },
+    {
+      "name": "struct-typed declaration",
+      "root": "SameName",
+      "bytes": "02 02 6162 09",
+      "json": { "t": 2, "value": { "n": 2, "s": "ab" }, "after": 9 }
+    },
+    {
+      "name": "default declaration",
+      "root": "SameName",
+      "bytes": "03 3412 09",
+      "json": { "t": 3, "value": 4660, "after": 9 }
+    },
+    {
+      "name": "on write",
+      "root": "SameName",
+      "input": { "t": 2, "value": { "s": "xyz" }, "after": 1 },
+      "bytes": "02 03 78797a 01"
+    },
+    {
+      "name": "each branch its own formula (then)",
+      "root": "SameFormula",
+      "input": { "a": 1 },
+      "bytes": "01 01"
+    },
+    {
+      "name": "each branch its own formula (else)",
+      "root": "SameFormula",
+      "input": { "a": 0 },
+      "bytes": "00 02"
+    },
+    {
+      "name": "else formula on read",
+      "root": "SameFormula",
+      "bytes": "00 02",
+      "json": { "a": 0, "b": 2 }
+    },
+    {
+      "name": "per-branch types",
+      "root": "SameDerived",
+      "bytes": "02 0200 0100 0200",
+      "json": { "t": 2, "n": 2, "y": [1, 2] }
+    },
+    {
+      "name": "derived in the first branch",
+      "root": "SameDerived",
+      "input": { "t": 1, "x": "aabb" },
+      "bytes": "01 02 aabb"
+    },
+    {
+      "name": "derived in the second branch",
+      "root": "SameDerived",
+      "input": { "t": 2, "y": [1, 2, 3] },
+      "bytes": "02 0300 0100 0200 0300"
+    },
+    {
+      "name": "derived in the default branch",
+      "root": "SameDerived",
+      "input": { "t": 7, "data": "cc", "tail": 1 },
+      "bytes": "07 01 cc 01"
+    },
+    {
+      "name": "key order of the first branch",
+      "root": "SameOrder",
+      "bytes": "01 0100 0200",
+      "json": { "k": 1, "data": [1, 2] }
+    },
+    {
+      "name": "key order of a later branch",
+      "root": "SameOrder",
+      "bytes": "02 01 0300",
+      "json": { "k": 2, "n": 1, "data": [3] }
+    },
+    {
+      "name": "formula in one branch",
+      "root": "SameSize",
+      "bytes": "01 01 07",
+      "json": { "k": 1, "n": 1, "a": { "v": 7 } }
+    },
+    {
+      "name": "size derived in another branch",
+      "root": "SameSize",
+      "bytes": "02 01 07",
+      "json": { "k": 2, "n": 1, "b": { "v": 7 } }
+    },
+    {
+      "name": "formula on write",
+      "root": "SameSize",
+      "input": { "k": 1, "a": { "v": 7 } },
+      "bytes": "01 01 07"
+    },
+    {
+      "name": "size derived on write",
+      "root": "SameSize",
+      "input": { "k": 2, "b": { "v": 7 } },
+      "bytes": "02 01 07"
+    },
+    {
+      "name": "read after the switch",
+      "root": "SameAfter",
+      "bytes": "01 02 aa 0102",
+      "json": { "t": 1, "n": 2, "x": 170, "tail": "0102" }
+    },
+    {
+      "name": "derived from a use after the switch",
+      "root": "SameAfter",
+      "input": { "t": 1, "x": 1, "tail": "ab" },
+      "bytes": "01 01 01 ab"
+    },
+    {
+      "name": "derived from a use after the switch (default)",
+      "root": "SameAfter",
+      "input": { "t": 2, "tail": "abcd" },
+      "bytes": "02 02 abcd"
+    }
+  ]
+}

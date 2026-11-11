@@ -20,7 +20,7 @@ import type {
 } from "../ir/index.ts";
 import { printExpr } from "./printer.ts";
 import type { Span } from "./source.ts";
-import type { FieldSym, LambdaParamSym } from "./symbols.ts";
+import { exclusive, type FieldSym, type LambdaParamSym } from "./symbols.ts";
 import {
   BIGINT,
   BOOL,
@@ -606,6 +606,10 @@ export function lowerFieldRef(
     }
     candidates = candidates.filter(c => c !== ctx.self);
   }
+  // A name declared in several exclusive branches means the declaration of the branch the use
+  // sits in (the others are never present together with it).
+  const reachable = candidates.filter(c => !exclusive(c.frames, ctx.frames));
+  if (reachable.length) candidates = reachable;
   if (ctx.side === "read") {
     const visible = candidates.filter(c => c.order < ctx.position);
     if (!visible.length) {

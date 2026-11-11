@@ -20,7 +20,7 @@ import { evalIr, invertLinear, irEqual, linear } from "./invert.ts";
 import type { FieldResult, StructResult } from "./model.ts";
 import { printIrExpr } from "./printer.ts";
 import { widenLeft } from "./source.ts";
-import type { FieldSym } from "./symbols.ts";
+import { exclusive, type FieldSym } from "./symbols.ts";
 import { BIGINT, STRING, coreType, isIntType, isIrField, valueTypeOf } from "./types.ts";
 
 interface Source {
@@ -71,7 +71,9 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
   if (ctx.report) {
     for (const x of fields) {
       if (x.ir.deriveKind !== "formula" || !x.ir.derive || x.ir.input === "required") continue;
-      const src = sources.find(s => fieldRefs(s.expr).has(x.sym.name));
+      const src = sources.find(
+        s => fieldRefs(s.expr).has(x.sym.name) && !exclusive(s.field.frames, x.sym.frames)
+      );
       if (src) analyzeFormula(el, ctx, x, x.ir.derive, src);
     }
     // reported once every struct is checked (program.ts): a field consumed by a stream
@@ -112,34 +114,42 @@ function deriveFromSources(
   for (const src of sources) {
     const lin = linear(src.expr);
     if (!lin || !lin.x || lin.a === 0n) continue;
-    const cands = byName.get(lin.x.name);
-    if (!cands || cands.length !== 1) continue;
-    const x = cands[0]!;
-    // an explicit formula, or already derived by an earlier source (shared count)
-    if (!derivable(x) || x.ir.derive) continue;
-    if (!isPrefix(src.field.frames, x.sym.frames)) continue;
-    setDerived(x, invertLinear(lin, src.measure), src.describe);
-    if (src.kind !== "at") continue;
-    const placement = (result.fields.get(src.field)?.ir as IrField | undefined)?.placement;
-    const m = lin.a < 0n ? -lin.a : lin.a;
-    if (placement && m > 1n)
-      placement.constraint = {
-        modulus: m.toString(),
-        remainder: (((lin.b % m) + m) % m).toString()
-      };
+    // A name declared in several exclusive branches: each declaration the source can see
+    for (const x of visibleFrom(byName.get(lin.x.name), src.field)) {
+      // an explicit formula, or already derived by an earlier source (shared count)
+      if (!derivable(x) || x.ir.derive) continue;
+      if (!isPrefix(src.field.frames, x.sym.frames)) continue;
+      setDerived(x, invertLinear(lin, src.measure), src.describe);
+      if (src.kind === "at") constrain(result, src, lin);
+    }
   }
+}
+
+/** The declarations of a name that a use in `at` can refer to (not in an exclusive branch). */
+function visibleFrom(cands: FieldResult[] | undefined, at: FieldSym): FieldResult[] {
+  return (cands ?? []).filter(c => !exclusive(c.sym.frames, at.frames));
+}
+
+/** `at sector * 0x800`: the placement constraint of a derived linear offset. */
+function constrain(result: StructResult, src: Source, lin: { a: bigint; b: bigint }): void {
+  const placement = (result.fields.get(src.field)?.ir as IrField | undefined)?.placement;
+  const m = lin.a < 0n ? -lin.a : lin.a;
+  if (placement && m > 1n)
+    placement.constraint = {
+      modulus: m.toString(),
+      remainder: (((lin.b % m) + m) % m).toString()
+    };
 }
 
 function deriveElementwise(elementwise: Elementwise[], byName: Map<string, FieldResult[]>): void {
   for (const ew of elementwise) {
-    const cands = byName.get(ew.target);
-    if (!cands || cands.length !== 1) continue;
-    const x = cands[0]!;
-    if (x.ir.derive || !isIrField(x.ir) || x.ir.placement || x.ir.from) continue;
-    const t = coreType(x.ir.type);
-    if (t.kind !== "array" || !isIntType(valueTypeOf(t.element))) continue;
-    if (!isPrefix(ew.field.frames, x.sym.frames)) continue;
-    setDerived(x, ew.measure, `element lengths of ${ew.field.name}`);
+    for (const x of visibleFrom(byName.get(ew.target), ew.field)) {
+      if (x.ir.derive || !isIrField(x.ir) || x.ir.placement || x.ir.from) continue;
+      const t = coreType(x.ir.type);
+      if (t.kind !== "array" || !isIntType(valueTypeOf(t.element))) continue;
+      if (!isPrefix(ew.field.frames, x.sym.frames)) continue;
+      setDerived(x, ew.measure, `element lengths of ${ew.field.name}`);
+    }
   }
 }
 

@@ -1,6 +1,6 @@
 /** Blocks, switches, unions, transforms, parameters, layers and built-in values. */
 import { describe, expect, it } from "vitest";
-import { build, errorOf, hex, toHex } from "./harness.ts";
+import { build, buildSource, errorOf, hex, toHex } from "./harness.ts";
 import * as ir from "./ir.ts";
 
 const {
@@ -448,5 +448,40 @@ describe("big integer arithmetic", () => {
     expect(() => m.Big.serialize({ a: 0n, b: 0x10000000, tail: new Uint8Array(0) })).toThrow(
       /length expression/
     );
+  });
+});
+
+describe("a field name declared in exclusive branches", () => {
+  it("is one key; each branch keeps its own type, formula and derivation", async () => {
+    const m = await buildSource(
+      "samename",
+      `struct Str { u8 n  char s[n] }
+       struct B { u8 v }
+       export struct S { u8 t  switch (t) { case 1: u8 value  case 2: Str value  default: u16 value }  u8 after }
+       export struct F { u8 a  if (a != 0) { u8 b = 1 } else { u8 b = 2 } }
+       export struct G { u8 t  switch (t) { case 1: { u8 n  u8 x[n] }  case 2: { u8 n  u16 y[n] } } }
+       export struct Z { u8 k  switch (k) { case 1: { u8 n = sizeof(a)  B a }  case 2: { u8 n  B b @size(n) } } }`
+    );
+    const S = m.S;
+    // the generated types have one property per name (the module typechecks)
+    expect(S.toJson(S.parse(hex("01 05 09")))).toEqual({ t: 1, value: 5, after: 9 });
+    expect(S.toJson(S.parse(hex("02 02 6162 09")))).toEqual({
+      t: 2,
+      value: { n: 2, s: "ab" },
+      after: 9
+    });
+    expect(S.toJson(S.parse(hex("03 3412 09")))).toEqual({ t: 3, value: 0x1234, after: 9 });
+    for (const h of ["010509", "0202616209", "03341209"]) {
+      expect(toHex(S.serialize(S.fromJson(S.toJson(S.parse(hex(h))))))).toBe(h);
+      const v = S.view(hex(h));
+      expect(S.toJson(v)).toEqual(S.toJson(S.parse(hex(h))));
+      expect(toHex(v.$commit({ rewrite: true }))).toBe(h);
+    }
+    expect(toHex(m.F.serialize({ a: 0 }))).toBe("0002");
+    expect(toHex(m.F.serialize({ a: 1 }))).toBe("0101");
+    expect(toHex(m.G.serialize({ t: 1, x: hex("aabb") }))).toBe("0102aabb");
+    expect(toHex(m.G.serialize({ t: 2, y: [1, 2] }))).toBe("020201000200");
+    expect(toHex(m.Z.serialize({ k: 1, a: { v: 7 } }))).toBe("010107");
+    expect(toHex(m.Z.serialize({ k: 2, b: { v: 7 } }))).toBe("020107");
   });
 });
