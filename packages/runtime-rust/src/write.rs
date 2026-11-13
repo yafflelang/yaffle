@@ -57,7 +57,8 @@ impl WFill<'_> {
 
 enum PadKind {
     Align(Align),
-    Until { start: Mark, size: u64 },
+    /// `exact`: content shorter than `size` is an error (a window its content reads to the end of).
+    Until { start: Mark, size: u64, exact: bool },
 }
 
 /// An alignment: pad until `(pos - origin + offset) % to == 0`, where the origin is the base
@@ -654,6 +655,10 @@ impl<'a> Writer<'a> {
     }
     /// Padding after content starting at `start` until it occupies `size` bytes.
     pub fn pad_until(&mut self, start: Mark, size: u64, fill: WFill<'a>) -> Result<()> {
+        self.pad_until_exact(start, size, fill, false)
+    }
+
+    fn pad_until_exact(&mut self, start: Mark, size: u64, fill: WFill<'a>, exact: bool) -> Result<()> {
         let now = self.mark();
         if start.unit == now.unit && start.pads == now.pads {
             // No variable padding in between: size it now.
@@ -663,11 +668,14 @@ impl<'a> Writer<'a> {
                     "content is {used} bytes, larger than the padded size {size}"
                 )));
             }
+            if exact && used < size {
+                return Err(YaffleError::derive(format!("content of {used} bytes reads to the end of its window: shorter than size {size}")));
+            }
             return self.fill((size - used) as usize, &fill);
         }
         let path = self.path.clone();
         let u = &mut self.units[self.cur];
-        u.pads.push(Pad { at: u.buf.len(), kind: PadKind::Until { start, size }, fill, path });
+        u.pads.push(Pad { at: u.buf.len(), kind: PadKind::Until { start, size, exact }, fill, path });
         Ok(())
     }
 
@@ -696,7 +704,17 @@ impl<'a> Writer<'a> {
     }
 
     pub fn size_end(&mut self, start: Mark, size: u64) -> Result<()> {
-        self.pad_until(start, size, WFill::Byte(0)).map_err(|mut e| {
+        self.size_end_exact(start, size, false)
+    }
+
+    /// Ends a `@size(n)` window whose content reads to its end: padding would read back as
+    /// content, so content shorter than `n` is a `DERIVE` error too.
+    pub fn size_end_filled(&mut self, start: Mark, size: u64) -> Result<()> {
+        self.size_end_exact(start, size, true)
+    }
+
+    fn size_end_exact(&mut self, start: Mark, size: u64, exact: bool) -> Result<()> {
+        self.pad_until_exact(start, size, WFill::Byte(0), exact).map_err(|mut e| {
             if e.code == ErrorCode::Input {
                 e.code = ErrorCode::Derive;
             }
@@ -1033,8 +1051,14 @@ impl<'a> Writer<'a> {
             let pos = start + p.at as u64 + prefix[k];
             let size = match &p.kind {
                 PadKind::Align(a) => a.pad(pos, origin).map_err(|e| e.or_path(&p.path))?,
-                PadKind::Until { start: m, size } => {
+                PadKind::Until { start: m, size, exact } => {
                     let used = pos - (start + m.off as u64 + prefix[m.pads]);
+                    if *exact && used < *size {
+                        return Err(YaffleError::derive(format!(
+                            "content of {used} bytes reads to the end of its window: shorter than size {size}"
+                        ))
+                        .or_path(&p.path));
+                    }
                     size.checked_sub(used).ok_or_else(|| {
                         YaffleError::input(format!("content is {used} bytes, larger than the padded size {size}"))
                             .or_path(&p.path)

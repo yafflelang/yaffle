@@ -428,7 +428,8 @@ class Writer {
   /// Closes a `size(n)` window opened at `start`: longer content is DERIVE, shorter is padded.
   /// Closes a `size(n)` window opened at `start` (and `win`, if opened with `open_window`):
   /// content longer than n is DERIVE, shorter is padded.
-  void size_window(std::int64_t start, i128 n, const WindowPtr& win = nullptr);
+  /// `fills`: the content reads to the window's end, so shorter content is an error, not padded.
+  void size_window(std::int64_t start, i128 n, const WindowPtr& win = nullptr, bool fills = false);
   /// Opens a `size(n)` window at the current offset (`$end` inside it is its end).
   WindowPtr open_window() {
     window_ = std::make_shared<SizeWindow>(SizeWindow{b, b->size(), -1, window_});

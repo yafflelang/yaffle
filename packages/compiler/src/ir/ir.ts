@@ -438,8 +438,12 @@ export interface IrLayeredType {
 }
 
 export type IrLayer =
-  /** Exactly N bytes. The inner content is read within this window; bytes after it are padding (fill 0, checked in strict mode). */
-  | { kind: "size"; size: IrExpr }
+  /**
+   * Exactly N bytes. The inner content is read within this window; bytes after it are padding (fill 0, checked in strict mode).
+   * `fills`: the content reads to the window's end (`u8 d[] @size(n)`, a struct ending in such a field), so padding
+   * would read back as content: on write, content shorter than N is a `DERIVE` error instead of being padded.
+   */
+  | { kind: "size"; size: IrExpr; fills?: true }
   /** A codec (`@via`). The inner bytes are the codec's decoded side, the outer bytes its encoded side. */
   | { kind: "via"; codec: ExternId; args: IrExpr[] }
   /**

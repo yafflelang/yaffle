@@ -1397,7 +1397,8 @@ export class WriteEmitter extends Emitter<WCtx> {
         const win = c.fresh("win");
         c.line(`const yaffle::WindowPtr ${win} = w.open_window();`);
         const e = next(ctx);
-        c.line(`w.size_window(${s}, ${this.int(l.size, ctx)}, ${win});`);
+        // content that reads to the window's end can't be padded (it would read back longer)
+        c.line(`w.size_window(${s}, ${this.int(l.size, ctx)}, ${win}${l.fills ? ", true" : ""});`);
         return e;
       }
       case "via": {

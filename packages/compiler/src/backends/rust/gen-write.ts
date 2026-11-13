@@ -844,7 +844,8 @@ export class WriteGen {
         this.emit(
           `let ${n} = yr::int::to::<u64>(${asInt(compile(ctx, l.size))})?;`,
           `w.close_window(${win}, ${n});`,
-          `w.size_end(${s}, ${n})?;`
+          // content that reads to the window's end can't be padded (it would read back longer)
+          `w.size_end${l.fills ? "_filled" : ""}(${s}, ${n})?;`
         );
         return;
       }

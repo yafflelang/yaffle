@@ -1442,7 +1442,8 @@ export class WriteEmitter {
         const win = c.fresh("$win");
         c.line(`const ${win} = $w.openWindow();`);
         const e = next(ctx);
-        c.line(`$w.sizeWindow(${s}, ${this.len(l.size, ctx)}, ${win});`);
+        // content that reads to the window's end can't be padded (it would read back longer)
+        c.line(`$w.sizeWindow(${s}, ${this.len(l.size, ctx)}, ${win}${l.fills ? ", true" : ""});`);
         return e;
       }
       case "via": {

@@ -431,6 +431,42 @@
       "root": "BlockSized",
       "input": { "x": 1, "y": "020304", "z": 5 },
       "bytes": "04 01 020304 05"
+    },
+    {
+      "name": "window filled by its content",
+      "root": "FilledWindows",
+      "bytes": "01 03 aabbcc",
+      "json": { "c": 1, "hs": [{ "len": 3 }], "ws": [{ "p": { "s": "aabbcc" } }] }
+    },
+    {
+      "name": "window filled by its content on write",
+      "root": "FilledWindows",
+      "input": { "hs": [{ "len": 2 }], "ws": [{ "p": { "s": "aabb" } }] },
+      "bytes": "01 02 aabb"
+    },
+    {
+      "name": "window content that reads to its end is not padded",
+      "root": "FilledWindows",
+      "input": { "hs": [{ "len": 3 }], "ws": [{ "p": { "s": "aa" } }] },
+      "error": { "phase": "serialize", "code": "DERIVE", "path": ["ws", 0, "p"] }
+    },
+    {
+      "name": "window content longer than its size",
+      "root": "FilledWindows",
+      "input": { "hs": [{ "len": 1 }], "ws": [{ "p": { "s": "aabb" } }] },
+      "error": { "phase": "serialize", "code": "DERIVE", "path": ["ws", 0, "p"] }
+    },
+    {
+      "name": "argument window with padding",
+      "root": "PaddedArgWindow",
+      "bytes": "03 01 0000",
+      "json": { "n": 3, "w": { "f": { "a": 1 } } }
+    },
+    {
+      "name": "argument window padded on write",
+      "root": "PaddedArgWindow",
+      "input": { "n": 3, "w": { "f": { "a": 1 } } },
+      "bytes": "03 01 0000"
     }
   ]
 }

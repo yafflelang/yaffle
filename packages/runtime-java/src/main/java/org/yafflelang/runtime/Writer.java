@@ -362,8 +362,21 @@ public final class Writer {
    * content is DERIVE, shorter is padded.
    */
   public void sizeWindow(int start, long n, SizeWindow win) {
+    sizeWindow(start, n, win, false);
+  }
+
+  /**
+   * Closes a window whose content reads to its end ({@code fills}): padding would read back as
+   * content, so shorter content is DERIVE too.
+   */
+  public void sizeWindow(int start, long n, SizeWindow win, boolean fills) {
     win.size = n;
     window = win.outer;
+    int used = b.size - start;
+    if (fills && used < n) {
+      throw new YaffleException(
+          ErrorCode.DERIVE, "content of " + used + " bytes reads to the end of its window: shorter than size " + n);
+    }
     sizeWindow(start, n);
   }
 

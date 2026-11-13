@@ -835,9 +835,10 @@ export class Writer {
 
   /**
    * Closes a `size(n)` window opened at `start` (and `win`, if it was opened with
-   * `openWindow`): content longer than n is DERIVE, shorter is padded.
+   * `openWindow`): content longer than n is DERIVE, shorter is padded, unless it `fills` the
+   * window (reads to its end: padding would read back as content), then it is DERIVE too.
    */
-  sizeWindow(start: number, n: number, win?: SizeWindow): void {
+  sizeWindow(start: number, n: number, win?: SizeWindow, fills = false): void {
     if (win) {
       win.size = n;
       this.window = win.outer;
@@ -845,6 +846,11 @@ export class Writer {
     if (!Number.isSafeInteger(n) || n < 0) fail("RANGE", `invalid size ${n}`);
     const used = this.b.size - start;
     if (used > n) fail("DERIVE", `content of ${used} bytes does not fit size ${n}`);
+    if (fills && used < n)
+      fail(
+        "DERIVE",
+        `content of ${used} bytes reads to the end of its window: shorter than size ${n}`
+      );
     this.b.fill(n - used, 0);
   }
 

@@ -1349,7 +1349,9 @@ export class WriteEmitter extends Emitter<WCtx> {
         // `$end` inside is the window's end
         const win = c.fresh("win");
         c.line(`${win} := w.OpenWindow()`);
-        return around(s => `w.SizeWindow(${s}, ${this.len(l.size, ctx)}, ${win})`);
+        // content that reads to the window's end can't be padded (it would read back longer)
+        const fn = l.fills ? "SizeWindowFilled" : "SizeWindow";
+        return around(s => `w.${fn}(${s}, ${this.len(l.size, ctx)}, ${win})`);
       }
       case "via":
         this.emitVia(l, layers, idx, ctx, slot, extent, inner);

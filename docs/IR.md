@@ -265,7 +265,8 @@ These mirror reading:
 
 - **size:** written as the derived value (the frontend has derived the size field from
   `encodedSize`). A size that doesn't match the actual inner length is a `DERIVE` error, unless
-  the inner content is shorter and the remainder is padding.
+  the inner content is shorter and the remainder is padding. A `fills` window (content that reads
+  to its end) is never padded: shorter content is a `DERIVE` error too, as it would read back longer.
 - **via:** encode the inner bytes with the codec. With an inner `size` layer, pass `outputSize`.
 - **padUntil:** content larger than the size is an error.
 - Fill bytes come from `fill`.

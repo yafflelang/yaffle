@@ -296,19 +296,21 @@ public sealed class Writer
     }
 
     /// <summary>Closes a size(n) window opened at <paramref name="start"/> with <see cref="OpenSizeWindow"/>.</summary>
-    public void SizeWindow(int start, long n, OpenWindow win)
+    public void SizeWindow(int start, long n, OpenWindow win, bool fills = false)
     {
         win.Size = n;
         window = win.Outer;
-        SizeWindow(start, n);
+        SizeWindow(start, n, fills);
     }
 
     /// <summary>Closes a size(n) window opened at <paramref name="start"/>: longer content is DERIVE, shorter is padded.</summary>
-    public void SizeWindow(int start, long n)
+    /// <remarks><paramref name="fills"/>: the content reads to the window's end, so shorter content is DERIVE too.</remarks>
+    public void SizeWindow(int start, long n, bool fills = false)
     {
         if (n < 0) throw new YaffleException(ErrorCode.RANGE, $"invalid size {n}");
         long used = B.Size - start;
         if (used > n) throw new YaffleException(ErrorCode.DERIVE, $"content of {used} bytes does not fit size {n}");
+        if (fills && used < n) throw new YaffleException(ErrorCode.DERIVE, $"content of {used} bytes reads to the end of its window: shorter than size {n}");
         B.Fill(n - used, Runtime.Fill.Zero);
     }
 

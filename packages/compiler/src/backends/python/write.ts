@@ -1247,7 +1247,8 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         const win = c.fresh("win");
         c.line(`${win} = _w.open_window()`);
         const e = next(ctx);
-        c.line(`_w.size_window(${s}, ${this.len(l.size, ctx)}, ${win})`);
+        // content that reads to the window's end can't be padded (it would read back longer)
+        c.line(`_w.size_window(${s}, ${this.len(l.size, ctx)}, ${win}${l.fills ? ", True" : ""})`);
         return e;
       }
       case "via": {

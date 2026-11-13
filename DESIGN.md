@@ -202,6 +202,9 @@ struct Node {
 - **`@size` measures whatever it wraps,** so the inner and outer sizes are the decoded and on-disk
   sizes, both derived. The inner size is handed to the codec (Oodle and LZ4 need it). An `@size`
   on the wrong side of a non-streaming codec is a compile error.
+- **Content shorter than its `@size` is padded with zeros**, unless it reads to the end of the
+  window (`u8 data[]`, or a struct ending in such a field): the padding would read back as
+  content, so a size that isn't derived (a struct argument, say) must then match it exactly.
 - **`async codec`** makes every schema containing it async.
 - **`@ranged`:** lazy views decode only what they read. Other codecs decode the whole region once.
 - **Stable re-encoding:** a codec is re-run only if its decoded content changed.

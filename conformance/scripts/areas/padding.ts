@@ -307,6 +307,45 @@ add(
   )
 );
 
+// K4: a window whose size isn't derived must not pad content that reads to its end
+add(
+  parse("window filled by its content", "FilledWindows", "01 03 aabbcc", {
+    c: 1,
+    hs: [{ len: 3 }],
+    ws: [{ p: { s: "aabbcc" } }]
+  }),
+  ser(
+    "window filled by its content on write",
+    "FilledWindows",
+    { hs: [{ len: 2 }], ws: [{ p: { s: "aabb" } }] },
+    "01 02 aabb"
+  ),
+  serr(
+    "window content that reads to its end is not padded",
+    "FilledWindows",
+    { hs: [{ len: 3 }], ws: [{ p: { s: "aa" } }] },
+    "DERIVE",
+    ["ws", 0, "p"]
+  ),
+  serr(
+    "window content longer than its size",
+    "FilledWindows",
+    { hs: [{ len: 1 }], ws: [{ p: { s: "aabb" } }] },
+    "DERIVE",
+    ["ws", 0, "p"]
+  ),
+  parse("argument window with padding", "PaddedArgWindow", "03 01 0000", {
+    n: 3,
+    w: { f: { a: 1 } }
+  }),
+  ser(
+    "argument window padded on write",
+    "PaddedArgWindow",
+    { n: 3, w: { f: { a: 1 } } },
+    "03 01 0000"
+  )
+);
+
 export default area(
   "padding",
   "@padBefore/@padAfter/@align/@padUntil/@alignEnd/@size, fill bytes and functions, @strict, attribute order.",

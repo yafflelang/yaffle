@@ -740,9 +740,10 @@ class Writer:
 
         return end
 
-    def size_window(self, start: int, n: int, win: SizeWindow | None = None) -> None:
+    def size_window(self, start: int, n: int, win: SizeWindow | None = None, fills: bool = False) -> None:
         """Closes a ``size(n)`` window opened at ``start`` (and ``win``, if it was opened with
-        ``open_window``): longer is DERIVE, shorter is padded."""
+        ``open_window``): longer is DERIVE, shorter is padded, unless the content ``fills`` the
+        window (reads to its end), then shorter is DERIVE too."""
         if win is not None:
             win.size = n
             self.window = win.outer
@@ -751,6 +752,8 @@ class Writer:
         used = len(self.b.data) - start
         if used > n:
             fail("DERIVE", f"content of {used} bytes does not fit size {n}")
+        if fills and used < n:
+            fail("DERIVE", f"content of {used} bytes reads to the end of its window: shorter than size {n}")
         self.b.data += bytes(n - used)
 
     # ── fixups ──────────────────────────────────────────────────────────────

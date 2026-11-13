@@ -74,3 +74,14 @@ export struct BlockSized {
   }
   u8 z
 }
+
+// A window whose content reads to its end is never padded: shorter content would read back longer.
+// Here the size is a struct argument, so it isn't derived from the content; it must match it.
+struct Pcm { u8 s[] }
+struct PcmWin(u8 n) { Pcm p @size(n) }
+struct PcmHead { u8 len }
+export struct FilledWindows { u8 c  PcmHead hs[c]  PcmWin(hs[$index].len) ws[c] }
+// Content that ends by itself is padded as usual.
+struct Fixed1 { u8 a }
+struct FixedWin(u8 n) { Fixed1 f @size(n) }
+export struct PaddedArgWindow { u8 n  FixedWin(n) w }

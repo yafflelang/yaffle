@@ -375,7 +375,7 @@ std::function<std::int64_t()> Writer::end_at() const {
   };
 }
 
-void Writer::size_window(std::int64_t start, i128 n, const WindowPtr& win) {
+void Writer::size_window(std::int64_t start, i128 n, const WindowPtr& win, bool fills) {
   if (win) {
     win->size = n < 0 ? 0 : static_cast<std::int64_t>(n);
     window_ = win->outer;
@@ -384,6 +384,8 @@ void Writer::size_window(std::int64_t start, i128 n, const WindowPtr& win) {
   std::int64_t used = b->size() - start;
   if (used > n)
     fail(ErrorCode::Derive, "content of " + std::to_string(used) + " bytes does not fit size " + to_string(n));
+  if (fills && used < n)
+    fail(ErrorCode::Derive, "content of " + std::to_string(used) + " bytes reads to the end of its window: shorter than size " + to_string(n));
   fill(static_cast<std::int64_t>(n) - used, Fill(0));
 }
 

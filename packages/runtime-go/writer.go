@@ -287,7 +287,13 @@ func (w *Writer) PadUntil(start, size int, f Fill) {
 }
 
 // SizeWindow closes a size(n) window opened at start: longer content is DERIVE, shorter is padded.
-func (w *Writer) SizeWindow(start, n int, win *SizeWin) {
+func (w *Writer) SizeWindow(start, n int, win *SizeWin) { w.sizeWindow(start, n, win, false) }
+
+// SizeWindowFilled closes a size(n) window whose content reads to its end: padding would read
+// back as content, so shorter content is DERIVE too.
+func (w *Writer) SizeWindowFilled(start, n int, win *SizeWin) { w.sizeWindow(start, n, win, true) }
+
+func (w *Writer) sizeWindow(start, n int, win *SizeWin, fills bool) {
 	if win != nil {
 		win.size = n
 		w.window = win.outer
@@ -298,6 +304,9 @@ func (w *Writer) SizeWindow(start, n int, win *SizeWin) {
 	used := w.B.Size - start
 	if used > n {
 		Fail(DERIVE, "content of %d bytes does not fit size %d", used, n)
+	}
+	if fills && used < n {
+		Fail(DERIVE, "content of %d bytes reads to the end of its window: shorter than size %d", used, n)
 	}
 	w.B.fill(n-used, Fill{})
 }
