@@ -153,3 +153,13 @@ export struct MiniContainer @alignEnd(0x10) {
     index
   }
 }
+
+// @ref and `at` targets that are the value of a union (views read union values whole): shared, in
+// either order.
+struct RefLeaf { u8 v  u8 n }
+union RefUnion { RefLeaf }
+struct RefHolder { RefLeaf *t : u8 @ref }
+export struct RefIntoUnion @base { RefUnion a  RefHolder p }
+export struct RefIntoLaterUnion @base { RefHolder p  RefUnion a }
+struct AtHolder { u8 pos  RefLeaf t at pos }
+export struct AtIntoUnion @base { RefUnion a  AtHolder q }

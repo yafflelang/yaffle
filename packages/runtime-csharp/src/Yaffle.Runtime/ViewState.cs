@@ -100,8 +100,11 @@ public sealed class Space(ByteStore store)
 {
     public ByteStore Store { get; } = store;
 
+    /// <summary>Views: inline values read inside union values (a pointer to one shares it).</summary>
+    internal Action<object, int, int, string>? OnInline;
+
     public Reader ReaderAt(int pos, int @base, int end, bool strict) =>
-        new(Store, strict) { Pos = pos, Base = @base, End = end, MaxEnd = pos };
+        new(Store, strict) { Pos = pos, Base = @base, End = end, MaxEnd = pos, OnInline = OnInline };
 }
 
 /// <summary>The view bookkeeping of one scanned struct value.</summary>

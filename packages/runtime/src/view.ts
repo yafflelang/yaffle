@@ -215,6 +215,13 @@ export class Space {
       if (!this.root.origins.has(v as object))
         this.root.origins.set(v as object, { pos: addr, size, space: this });
     };
+    // inline values read eagerly: a pointer to the same address and type is that value
+    r.onInline = (v, addr, size, key) => {
+      const k = `${this.id}:${addr}:${key}:${this.version}`;
+      if (this.root.targets.has(k)) return;
+      this.root.targets.set(k, v);
+      this.root.targetSizes.set(k, size);
+    };
     return r;
   }
 }

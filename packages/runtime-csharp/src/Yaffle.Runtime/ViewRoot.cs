@@ -27,8 +27,16 @@ public sealed class ViewRoot
     public ViewRoot(ByteStore store, ViewSpec spec, ISink? sink = null)
     {
         Spec = spec;
-        Space = new Space(store);
+        Space = NewSpace(store);
         Sink = sink;
+    }
+
+    /// <summary>The view's own byte space: inline values read inside union values are targets too.</summary>
+    private Space NewSpace(ByteStore store)
+    {
+        var space = new Space(store);
+        space.OnInline = (v, addr, size, key) => Targets.TryAdd((space, addr, key), (v, size));
+        return space;
     }
 
     /// <summary>The root value (scanned on first access, and again after a commit).</summary>
@@ -88,7 +96,7 @@ public sealed class ViewRoot
 
     internal void Rebind(ByteStore store)
     {
-        Space = new Space(store);
+        Space = NewSpace(store);
         Nodes.Clear();
         objects.Clear();
         Targets.Clear();

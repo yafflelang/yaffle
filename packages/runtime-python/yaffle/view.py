@@ -137,6 +137,13 @@ class Space:
         r.base = base
         r.end = end
         r.max_end = pos
+
+        # inline values read eagerly (in union values): a pointer to the same address and type is
+        # that value
+        def on_inline(v: Any, addr: int, size: int, key: Any) -> None:
+            self.root.targets.setdefault((self.id, addr, key, self.version), v)
+
+        r.on_inline = on_inline
         return r
 
 

@@ -48,13 +48,22 @@ func (n *Node) matKey(typ reflect.Type, count int) matKey {
 	return k
 }
 
-// MatGet returns the value already built for the node's struct.
+// MatGet returns the value already built for the node's struct, or the inline value a scan read
+// at its address (inside a union value: a pointer to it shares it, as in a parse).
 func MatGet[T any](m *Mat, n *Node) (*T, bool) {
-	v, ok := m.seen[n.matKey(nil, -1)]
-	if !ok {
-		return nil, false
+	k := n.matKey(nil, -1)
+	if v, ok := m.seen[k]; ok {
+		return v.(*T), true
 	}
-	return v.(*T), true
+	if n.scanner == nil || !n.scanner.inSpace {
+		for ik, v := range n.doc.inlines {
+			if p, ok := v.(*T); ok && ik.addr == n.pos {
+				m.seen[k] = p
+				return p, true
+			}
+		}
+	}
+	return nil, false
 }
 
 // MatPut records the value built for the node's struct (before its fields, so cycles end).

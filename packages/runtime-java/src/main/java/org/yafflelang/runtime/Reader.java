@@ -539,11 +539,25 @@ public final class Reader {
     }
   }
 
+  /**
+   * Views: called with every inline struct value pointers can target that is read inside a union
+   * value (views read those whole), once the union matched, so a pointer followed later shares it.
+   */
+  java.util.function.ObjIntConsumer<Object> onInline;
+
+  /** Inline values (value, address) read by the union variant being read. */
+  private List<Object[]> unionInlines;
+
   /** An inline struct of a type pointers can target: one object per (address, type). */
   public <T> T inline(String key, Supplier<?> make, Supplier<T> read) {
+    int start = pos;
     into = ident.computeIfAbsent(new Key(pos, key), k -> make.get());
     try {
-      return read.get();
+      T v = read.get();
+      if (onInline != null && unionInlines != null && v != null) {
+        unionInlines.add(new Object[] {v, start});
+      }
+      return v;
     } finally {
       into = null;
     }
@@ -578,7 +592,7 @@ public final class Reader {
     List<YaffleException> errors = new ArrayList<>();
     for (int k = 0; k < alts.length; k++) {
       try {
-        return alts[k].get();
+        return variant(alts[k]);
       } catch (YaffleException e) {
         errors.add(e.prefix(names[k]));
         pos = start;
@@ -592,6 +606,22 @@ public final class Reader {
     }
     sb.append(')');
     throw new YaffleException(ErrorCode.UNION, sb.toString(), at(start), errors);
+  }
+
+  /** Reads a union variant: the inline values it read are kept only if it matches. */
+  private <T> T variant(Supplier<? extends T> read) {
+    if (onInline == null) return read.get();
+    List<Object[]> outer = unionInlines;
+    List<Object[]> mine = new ArrayList<>();
+    unionInlines = mine;
+    try {
+      T v = read.get();
+      if (outer != null) outer.addAll(mine);
+      else for (Object[] x : mine) onInline.accept(x[0], (Integer) x[1]);
+      return v;
+    } finally {
+      unionInlines = outer;
+    }
   }
 
   // ── extern types ────────────────────────────────────────────────────────────

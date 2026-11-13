@@ -25,6 +25,14 @@ public final class ViewRead {
     Object hit = memo.get(n);
     if (hit != null) return hit;
     Object plain = n.value();
+    // a target that is an inline value read inside a union value: shared, as in a parse
+    if (plain != null) {
+      Object inline = n.space.root.inlines.get(n.space.inlineKey(n.pos, plain.getClass()));
+      if (inline != null) {
+        memo.put(n, inline);
+        return inline;
+      }
+    }
     // A copy of the scanned value keeps what isn't a field (presence flags of conditional nullable
     // fields); every field is then set from the view.
     Object obj = plain != null ? n.info.copy.apply(plain) : n.info.make.get();

@@ -78,6 +78,9 @@ class Reader {
   std::int64_t last_target_end = 0;
   /// Records where targets were (views materializing a document), or null.
   Origins* origins = nullptr;
+  /// Views: called with every inline struct value pointers can target (a union value's, read
+  /// eagerly), so a pointer to the same address and type shares it.
+  std::function<void(std::shared_ptr<void>, std::int64_t addr, const std::string& key)> on_inline;
 
   void note_slot(const void* owner, const char* field, std::int64_t addr, std::int64_t size) {
     if (origins) origins->slots[std::make_pair(owner, std::string(field))] = Origins::Range{addr, size};
@@ -278,6 +281,7 @@ class Reader {
   /// An inline struct of a type pointers can target: one object per (address, type).
   template <class T, class F>
   std::shared_ptr<T> inline_obj(const std::string& key, F&& read) {
+    const std::int64_t start = pos;
     std::string k = ident_key(pos, key);
     auto it = ident_.find(k);
     std::shared_ptr<T> obj;
@@ -298,6 +302,7 @@ class Reader {
     IdentEntry& e = ident_[k];
     e.end = pos;
     e.in_progress = false;
+    if (on_inline) on_inline(obj, start, key);
     return obj;
   }
 

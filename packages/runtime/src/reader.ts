@@ -600,20 +600,72 @@ export class Reader {
     return saved;
   }
 
+  /**
+   * Views: called with every inline struct value pointers can target that is read inside a union
+   * value (views read those whole), once the union matched, so a pointer followed lazily gets
+   * that value.
+   */
+  onInline: ((value: unknown, addr: number, size: number, key: string) => void) | undefined;
+  /** Inline values read inside the union being read: [value, addr, size, key]. */
+  private unionInlines: [unknown, number, number, string][] | undefined;
+
+  /** Records an inline value read inside a union (for `onInline`). */
+  private inlineRead(v: unknown, start: number, key: string): void {
+    if (this.onInline && this.unionInlines)
+      this.unionInlines.push([v, start, this.pos - start, key]);
+  }
+
+  /** Runs one union variant: inline values it read are kept only if it matches. */
+  private variant<T>(read: () => T): T {
+    if (!this.onInline) return read();
+    const outer = this.unionInlines;
+    const mine: [unknown, number, number, string][] = [];
+    this.unionInlines = mine;
+    try {
+      const v = read();
+      if (outer) outer.push(...mine);
+      else for (const x of mine) this.onInline(...x);
+      return v;
+    } finally {
+      this.unionInlines = outer;
+    }
+  }
+
+  private async variantAsync<T>(read: () => Promise<T>): Promise<T> {
+    if (!this.onInline) return read();
+    const outer = this.unionInlines;
+    const mine: [unknown, number, number, string][] = [];
+    this.unionInlines = mine;
+    try {
+      const v = await read();
+      if (outer) outer.push(...mine);
+      else for (const x of mine) this.onInline(...x);
+      return v;
+    } finally {
+      this.unionInlines = outer;
+    }
+  }
+
   /** An inline struct of a type pointers can target: one object per (address, type). */
   inline<T>(key: string, read: () => T): T {
+    const start = this.pos;
     this.into = this.inlineObject(key);
     try {
-      return read();
+      const v = read();
+      this.inlineRead(v, start, key);
+      return v;
     } finally {
       this.into = undefined;
     }
   }
 
   async inlineAsync<T>(key: string, read: () => Promise<T>): Promise<T> {
+    const start = this.pos;
     this.into = this.inlineObject(key);
     try {
-      return await read();
+      const v = await read();
+      this.inlineRead(v, start, key);
+      return v;
     } finally {
       this.into = undefined;
     }
@@ -664,7 +716,7 @@ export class Reader {
     const errors: YaffleError[] = [];
     for (const [name, read] of variants) {
       try {
-        return { type: name, value: read() };
+        return { type: name, value: this.variant(read) };
       } catch (e) {
         this.variantFailed(e, name, errors, start, saveEnd);
       }
@@ -678,7 +730,7 @@ export class Reader {
     const errors: YaffleError[] = [];
     for (const [name, read] of variants) {
       try {
-        return { type: name, value: await read() };
+        return { type: name, value: await this.variantAsync(read) };
       } catch (e) {
         this.variantFailed(e, name, errors, start, saveEnd);
       }

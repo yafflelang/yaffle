@@ -571,13 +571,24 @@ public sealed class Reader
         into = obj;
     }
 
+    /// <summary>
+    /// Views: called with every inline struct value pointers can target that is read inside a union
+    /// value (views read those whole), once the union matched: (value, address, size, key).
+    /// </summary>
+    internal Action<object, int, int, string>? OnInline;
+    /// <summary>Inline values read by the union variant being read.</summary>
+    private List<(object, int, int, string)>? unionInlines;
+
     /// <summary>An inline struct of a type pointers can target: one object per (address, type).</summary>
     public T Inline<T>(string key, Func<T> read) where T : class, new()
     {
+        int start = Pos;
         Into<T>(key);
         try
         {
-            return read();
+            var v = read();
+            if (OnInline is not null) unionInlines?.Add((v, start, Pos - start, key));
+            return v;
         }
         finally
         {
@@ -587,15 +598,36 @@ public sealed class Reader
 
     public async ValueTask<T> InlineAsync<T>(string key, Func<ValueTask<T>> read) where T : class, new()
     {
+        int start = Pos;
         Into<T>(key);
         try
         {
-            return await read().ConfigureAwait(false);
+            var v = await read().ConfigureAwait(false);
+            if (OnInline is not null) unionInlines?.Add((v, start, Pos - start, key));
+            return v;
         }
         finally
         {
             into = null;
         }
+    }
+
+    /// <summary>Starts a union variant: the inline values it reads are collected (views).</summary>
+    private List<(object, int, int, string)>? BeginVariant()
+    {
+        var outer = unionInlines;
+        if (OnInline is not null) unionInlines = new();
+        return outer;
+    }
+
+    /// <summary>Ends a union variant: a matched one keeps its inline values.</summary>
+    private void EndVariant(List<(object, int, int, string)>? outer, bool matched)
+    {
+        var mine = unionInlines;
+        unionInlines = outer;
+        if (!matched || mine is null || OnInline is null) return;
+        if (outer is not null) outer.AddRange(mine);
+        else foreach (var (v, a, n, k) in mine) OnInline(v, a, n, k);
     }
 
     /// <summary>Runs <paramref name="read"/> at absolute <paramref name="address"/> and restores <see cref="Pos"/>.</summary>
@@ -671,13 +703,21 @@ public sealed class Reader
         var attempts = new Attempts(this);
         foreach (var (name, read) in variants)
         {
+            var outer = BeginVariant();
+            bool matched = false;
             try
             {
-                return new UnionValue(name, read());
+                var v = read();
+                matched = true;
+                return new UnionValue(name, v);
             }
             catch (YaffleException e)
             {
                 attempts.Failed(name, e);
+            }
+            finally
+            {
+                EndVariant(outer, matched);
             }
         }
         throw attempts.NoMatch();
@@ -688,13 +728,21 @@ public sealed class Reader
         var attempts = new Attempts(this);
         foreach (var (name, read) in variants)
         {
+            var outer = BeginVariant();
+            bool matched = false;
             try
             {
-                return new UnionValue(name, await read().ConfigureAwait(false));
+                var v = await read().ConfigureAwait(false);
+                matched = true;
+                return new UnionValue(name, v);
             }
             catch (YaffleException e)
             {
                 attempts.Failed(name, e);
+            }
+            finally
+            {
+                EndVariant(outer, matched);
             }
         }
         throw attempts.NoMatch();

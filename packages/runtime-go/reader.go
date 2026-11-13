@@ -63,6 +63,17 @@ type Reader struct {
 	size int
 	// space: the reader is not over the document's own bytes (views can't patch in place).
 	space bool
+	// onInline: views get every inline struct value pointers can target that is read inside a
+	// union value (views read those whole), once the union matched, so a pointer followed later
+	// gets that value. unionInlines collects them while a variant is read.
+	onInline     func(v any, addr int, key string)
+	unionInlines *[]inlineRead
+}
+
+type inlineRead struct {
+	v    any
+	addr int
+	key  string
 }
 
 // NewReader reads data from offset 0 (base 0, end len(data)).
@@ -583,7 +594,11 @@ func Inline[T any](r *Reader, key string, read func() *T) *T {
 	}
 	r.into = obj
 	defer func() { r.into = nil }()
-	return read()
+	v := read()
+	if r.onInline != nil && r.unionInlines != nil {
+		*r.unionInlines = append(*r.unionInlines, inlineRead{v, k.addr, key})
+	}
+	return v
 }
 
 // Into returns the object a struct reader fills: the pre-registered one (identity, cycles) or a
@@ -618,7 +633,25 @@ func (r *Reader) Union(names []string, try func(i int)) int {
 	}
 	var errs []*Error
 	for i, name := range names {
-		e := Try(r.PS, func() { try(i) })
+		var e *Error
+		if r.onInline == nil {
+			e = Try(r.PS, func() { try(i) })
+		} else {
+			// inline values read by the variant are kept only if it matches
+			outer, mine := r.unionInlines, []inlineRead{}
+			r.unionInlines = &mine
+			e = Try(r.PS, func() { try(i) })
+			r.unionInlines = outer
+			if e == nil {
+				if outer != nil {
+					*outer = append(*outer, mine...)
+				} else {
+					for _, x := range mine {
+						r.onInline(x.v, x.addr, x.key)
+					}
+				}
+			}
+		}
 		if e == nil {
 			return i
 		}

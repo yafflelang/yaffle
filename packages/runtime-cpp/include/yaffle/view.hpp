@@ -126,6 +126,9 @@ class Doc {
   bool structural = false;
   /// The materialized root value (after a structural edit).
   std::shared_ptr<void> value;
+  /// Inline struct values scans read eagerly (inside union values), by "space:pos:key": a
+  /// pointer to one materializes as that value, as in a parse.
+  std::unordered_map<std::string, std::shared_ptr<void>> inlines;
   Origins origins;
   /// Size of the root's own bytes in the original (sticky layout).
   std::int64_t root_inline = 0;
@@ -468,6 +471,8 @@ Bytes encode_standalone(const std::function<void(Writer&)>& write);
 /// while it is being built gets a non-owning reference.
 class MatCtx {
  public:
+  explicit MatCtx(Doc* doc = nullptr) : doc_(doc) {}
+
   template <class T, class F>
   std::shared_ptr<T> shared(const Kid& k, F&& build) {
     std::string key = std::to_string(k.loc.space) + ":" + std::to_string(k.loc.pos) + ":" + k.key;
@@ -475,6 +480,14 @@ class MatCtx {
     if (it != objs_.end()) {
       auto p = std::static_pointer_cast<T>(it->second.obj);
       return it->second.in_progress ? non_owning(p) : p;
+    }
+    // an inline value a scan read (inside a union value): shared
+    if (doc_) {
+      auto in = doc_->inlines.find(key);
+      if (in != doc_->inlines.end()) {
+        objs_[key] = Entry{in->second, false};
+        return std::static_pointer_cast<T>(in->second);
+      }
     }
     auto obj = std::make_shared<T>();
     objs_[key] = Entry{obj, true};
@@ -494,6 +507,7 @@ class MatCtx {
     bool in_progress = false;
   };
   std::unordered_map<std::string, Entry> objs_;
+  Doc* doc_;
 };
 
 /// Materializes the struct behind view `cv` into `dst` (a value, a shared object, an optional).

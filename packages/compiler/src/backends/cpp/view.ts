@@ -262,7 +262,7 @@ export class ViewEmitter {
       }
     );
     code.block(`${this.types.structRef(s.id)} ${view}::materialize() const`, () => {
-      code.line(`yaffle::MatCtx m;`);
+      code.line(`yaffle::MatCtx m(doc_.get());`);
       if (this.model.isShared(s.id))
         code.line(`return m.shared<${name}>(kid(), [&](${name}& o) { materialize_into(o, m); });`);
       else {

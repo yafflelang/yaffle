@@ -431,6 +431,33 @@
         "recPtrs": [{ "$ref": "/records/0" }, { "$ref": "/records/1" }]
       },
       "error": { "phase": "serialize", "code": "REF", "path": ["records", 0, "motions", 0, "name"] }
+    },
+    {
+      "name": "@ref to a union value",
+      "root": "RefIntoUnion",
+      "bytes": "07 00 00",
+      "json": {
+        "a": { "type": "RefLeaf", "value": { "v": 7, "n": 0 } },
+        "p": { "t": { "$ref": "/a/value" } }
+      }
+    },
+    {
+      "name": "@ref to a later union value",
+      "root": "RefIntoLaterUnion",
+      "bytes": "01 07 00",
+      "json": {
+        "p": { "t": { "v": 7, "n": 0 } },
+        "a": { "type": "RefLeaf", "value": { "$ref": "/p/t" } }
+      }
+    },
+    {
+      "name": "at target that is a union value",
+      "root": "AtIntoUnion",
+      "bytes": "07 00 00",
+      "json": {
+        "a": { "type": "RefLeaf", "value": { "v": 7, "n": 0 } },
+        "q": { "pos": 0, "t": { "$ref": "/a/value" } }
+      }
     }
   ]
 }

@@ -66,6 +66,8 @@ class Reader:
         "ident_end",
         "in_progress",
         "outer",
+        "on_inline",
+        "union_inlines",
         "frozen",
     )
 
@@ -95,6 +97,11 @@ class Reader:
         self.in_progress: set[Any] = set()
         #: Offset reported for errors inside a decoded region (the encoded window outside).
         self.outer = outer
+        #: Views: called with every inline struct value pointers can target that is read inside a
+        #: union value (views read those whole), once the union matched, so a pointer followed
+        #: later gets it. ``union_inlines`` collects them while a variant is read.
+        self.on_inline: Callable[[Any, int, int, Any], None] | None = None
+        self.union_inlines: list[tuple[Any, int, int, Any]] | None = None
 
     def _derived(self, data: Any, at: int) -> Reader:
         """A reader over a fresh byte space read for this one (a stream, a codec's output)."""
@@ -526,16 +533,24 @@ class Reader:
         self.into = obj
 
     def inline(self, key: Any, read: Callable[[], T], cls: Any) -> T:
+        start = self.pos
         self._inline_object(key, cls)
         try:
-            return read()
+            v = read()
+            if self.on_inline is not None and self.union_inlines is not None:
+                self.union_inlines.append((v, start, self.pos - start, key))
+            return v
         finally:
             self.into = None
 
     async def inline_async(self, key: Any, read: Callable[[], Awaitable[T]], cls: Any) -> T:
+        start = self.pos
         self._inline_object(key, cls)
         try:
-            return await read()
+            v = await read()
+            if self.on_inline is not None and self.union_inlines is not None:
+                self.union_inlines.append((v, start, self.pos - start, key))
+            return v
         finally:
             self.into = None
 
@@ -570,7 +585,7 @@ class Reader:
         errors: list[YaffleError] = []
         for name, read in variants:
             try:
-                return Variant(name, read())
+                return Variant(name, self._variant(read))
             except YaffleError as e:
                 errors.append(e.prefix(name))
                 self.pos, self.end = start, save_end
@@ -585,11 +600,37 @@ class Reader:
         errors: list[YaffleError] = []
         for name, read in variants:
             try:
-                return Variant(name, await read())
+                outer, self.union_inlines = self.union_inlines, []
+                try:
+                    v = await read()
+                    self._keep_inlines(outer)
+                finally:
+                    self.union_inlines = outer
+                return Variant(name, v)
             except YaffleError as e:
                 errors.append(e.prefix(name))
                 self.pos, self.end = start, save_end
         self._union_fail(errors, start)
+
+    def _variant(self, read: Callable[[], Any]) -> Any:
+        """Reads a union variant: the inline values it read are kept only if it matches."""
+        if self.on_inline is None:
+            return read()
+        outer, self.union_inlines = self.union_inlines, []
+        try:
+            v = read()
+            self._keep_inlines(outer)
+            return v
+        finally:
+            self.union_inlines = outer
+
+    def _keep_inlines(self, outer: list[tuple[Any, int, int, Any]] | None) -> None:
+        mine = self.union_inlines or []
+        if outer is not None:
+            outer.extend(mine)
+        elif self.on_inline is not None:
+            for x in mine:
+                self.on_inline(*x)
 
     def _union_fail(self, errors: list[YaffleError], start: int) -> NoReturn:
         detail = f"no variant matched ({'; '.join(e.describe() for e in errors)})"

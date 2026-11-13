@@ -79,6 +79,9 @@ type Doc struct {
 	root    *Node
 	nodes   map[nodeKey]*Node
 	targets map[targetKey]any
+	// inlines: inline struct values read eagerly by scans (inside union values), by address
+	// and identity key: pointers to them share them.
+	inlines map[targetKey]any
 }
 
 // Node is a view of one struct value of a document.
@@ -161,6 +164,20 @@ func (s *Node) scanStruct(shallow bool) (*scanState, any, error) {
 	}
 	r.sc = newScanState(shallow)
 	r.sc.path = s.path
+	if !s.inSpace {
+		r.onInline = func(v any, addr int, key string) {
+			k := targetKey{addr, key}
+			if _, ok := d.targets[k]; !ok {
+				d.targets[k] = v
+			}
+			if d.inlines == nil {
+				d.inlines = map[targetKey]any{}
+			}
+			if _, ok := d.inlines[k]; !ok {
+				d.inlines[k] = v
+			}
+		}
+	}
 	var obj any
 	err := Catch(r.PS, func() { obj = s.scan(r) })
 	if e, ok := AsError(err); ok && !e.abs {
@@ -491,6 +508,7 @@ func (d *Doc) patch(at int, data []byte, rec *ObjRec) {
 	for k := range d.targets {
 		delete(d.targets, k)
 	}
+	d.inlines = nil
 }
 
 // Bytes returns the document's current bytes (in-place patches applied; structural edits are
@@ -518,6 +536,7 @@ func (n *Node) Commit(o CommitOptions) ([]byte, error) {
 	d.version++
 	d.nodes = map[nodeKey]*Node{}
 	d.targets = map[targetKey]any{}
+	d.inlines = nil
 	*d.root = *d.newRoot()
 	d.root.scanner = d.root
 	return out, nil

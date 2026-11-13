@@ -102,6 +102,11 @@ final class ViewSpace {
     version++;
   }
 
+  /** Key of an inline value read at {@code addr} in this space's current bytes. */
+  String inlineKey(int addr, Class<?> cls) {
+    return id + ":" + version + ":" + addr + ":" + cls.getName();
+  }
+
   /** A reader over the current bytes. */
   Reader reader(int pos, int base, int end, boolean strict) {
     Reader r = new Reader(cur, strict, outer, store);
@@ -109,6 +114,7 @@ final class ViewSpace {
     r.base = base;
     r.end = end;
     r.maxEnd = pos;
+    r.onInline = (v, addr) -> root.inlines.put(inlineKey(addr, v.getClass()), v);
     return r;
   }
 }

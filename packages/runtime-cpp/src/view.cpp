@@ -42,6 +42,9 @@ Reader Doc::reader(const Loc& l) {
   if (l.end < r.raw_end()) r.set_end(l.end);
   r.index = l.index;
   r.max_end = l.pos;
+  r.on_inline = [this, space = l.space](std::shared_ptr<void> v, std::int64_t addr, const std::string& key) {
+    inlines.emplace(std::to_string(space) + ":" + std::to_string(addr) + ":" + key, std::move(v));
+  };
   return r;
 }
 
@@ -67,6 +70,7 @@ void Doc::patch(std::int64_t at, BytesView data) {
   inplace.push_back(Patch{at, static_cast<std::int64_t>(data.size()), Bytes(data.begin(), data.end())});
   version++;
   scans_.clear();
+  inlines.clear();
   // Decoded regions and streams may cover the patched bytes: rebuild them on next use.
   reset_spaces();
 }
@@ -111,6 +115,7 @@ Bytes Doc::commit(Grow grow) {
   value.reset();
   origins = Origins{};
   scans_.clear();
+  inlines.clear();
   root.loc.end = static_cast<std::int64_t>(out.size());
   version++;
   epoch++;

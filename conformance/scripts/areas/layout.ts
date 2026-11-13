@@ -422,6 +422,22 @@ add(
   )
 );
 
+// K2: targets inside a union value stay shared in views
+add(
+  parse("@ref to a union value", "RefIntoUnion", "07 00 00", {
+    a: { type: "RefLeaf", value: { v: 7, n: 0 } },
+    p: { t: { $ref: "/a/value" } }
+  }),
+  parse("@ref to a later union value", "RefIntoLaterUnion", "01 07 00", {
+    p: { t: { v: 7, n: 0 } },
+    a: { type: "RefLeaf", value: { $ref: "/p/t" } }
+  }),
+  parse("at target that is a union value", "AtIntoUnion", "07 00 00", {
+    a: { type: "RefLeaf", value: { v: 7, n: 0 } },
+    q: { pos: 0, t: { $ref: "/a/value" } }
+  })
+);
+
 export default area(
   "layout",
   "layout items, this, leftovers, pulling out, item alignment, constraints, @ref pools and a miniature container format.",

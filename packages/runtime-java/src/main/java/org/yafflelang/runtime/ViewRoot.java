@@ -33,6 +33,11 @@ public final class ViewRoot {
   final Map<String, ViewSpace> regions = new HashMap<>();
   /** List views of targets, by address and type (shared targets are one list). */
   final Map<String, Object> lists = new HashMap<>();
+  /**
+   * Inline struct values read eagerly by scans (inside union values), by space, version, address
+   * and class: a pointer to one shares it.
+   */
+  final Map<String, Object> inlines = new HashMap<>();
   /** A structural edit happened: commits re-encode. */
   boolean structural;
   ViewNode rootNode;
@@ -131,6 +136,7 @@ public final class ViewRoot {
     nodes.clear();
     regions.clear();
     lists.clear();
+    inlines.clear();
     structural = false;
     rootNode = makeRoot();
     rootView.node = rootNode;
