@@ -117,3 +117,41 @@ export struct LastSize {
   u8  last = recs[n - 1].size
   Rec recs[n]
 }
+
+// Computed fields placed with `at` whose formula needs content or sizes written later: they are
+// reserved where they go and filled in after layout.
+struct Pair { u8 a  u8 b }
+export struct PlacedCrc {
+  u8   pos
+  Pair p
+  u32  crc at pos = crc32(p)
+}
+export struct PlacedCopy {
+  u8   pos
+  u8   copy[2] at pos = bytesof(p)
+  Pair p
+  u8   n
+  u8   rest[n]
+}
+struct Counted { u8 n  u8 d[n] }
+export struct PlacedSize {
+  u8      pos
+  u8      bofs
+  u8      size at pos = sizeof(b)
+  Counted b at bofs
+}
+export struct FixedPlacedSize {
+  u8      bofs
+  u8      size at 2 = sizeof(b)
+  Counted b at bofs
+}
+// ICC's tag table: the size is stored after the target's offset, placed by position
+struct SizedTag(u8 at) {
+  u8      bofs
+  u8      size at at + 1 = sizeof(b)
+  Counted b at bofs
+}
+export struct SizedTags {
+  u8 n
+  SizedTag(1 + $index * 2) tags[n] at 1 + $index * 2
+}

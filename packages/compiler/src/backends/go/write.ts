@@ -613,7 +613,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       );
     }
     if (f.placement) {
-      this.emitPlaced(f, v, ctx, L, ext);
+      this.emitPlaced(f, v, ctx, L, ext, deferred ? { value, cls, checks } : undefined);
       return;
     }
     if (ext) c.line(`${ext} = w.Extent()`);
@@ -630,7 +630,9 @@ export class WriteEmitter extends Emitter<WCtx> {
     v: string,
     ctx: WCtx,
     L: string | undefined,
-    ext: string | undefined
+    ext: string | undefined,
+    /** A value computed after layout (`u8 h[16] = md5(bytesof(t)) at pos`): reserved, filled then. */
+    deferred?: { value: string; cls: DeriveClass; checks: readonly IrCheck[] }
   ): void {
     const c = this.code;
     const placement = f.placement!;
@@ -646,11 +648,16 @@ export class WriteEmitter extends Emitter<WCtx> {
     const body = this.entryClosure(() => {
       // the extent starts in the placeable's block (its own size layers measure it while written)
       if (ext) this.code.line(`w.AnchorExtent(${ext})`);
-      return this.write(f.type, v, { ...ctx, extent: ext });
+      const wctx = { ...ctx, extent: ext };
+      return deferred
+        ? this.writeDeferred(f.type, deferred.value, wctx, deferred.cls, deferred.checks)
+        : this.write(f.type, v, wctx);
     });
-    // The same object placed twice (shared identity on read) is one target.
+    // The same object placed twice (shared identity on read) is one target. (A value computed
+    // after layout isn't known yet: no sharing by value.)
+    const id = deferred ? "nil" : this.identity(f.type, v);
     c.line(
-      `${P} := w.PlaceShared(${goStr(f.name)}, ${this.identity(f.type, v)}, ${goStr(this.model.typeKey(f.type))}, ${body}, yaffle.PlaceOpts{${opts.join(", ")}}, v)`
+      `${P} := w.PlaceShared(${goStr(f.name)}, ${id}, ${goStr(this.model.typeKey(f.type))}, ${body}, yaffle.PlaceOpts{${opts.join(", ")}}, v)`
     );
     if (ext) c.line(`w.BindExtent(${ext}, ${P}, ${placement.emptyIsNull === true})`);
     if (L) c.line(`${L}.Set(${goStr(f.name)}, ${P})`);

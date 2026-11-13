@@ -683,7 +683,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         );
     }
     if (f.placement) {
-      this.emitPlaced(f, v, ctx, L, ext);
+      this.emitPlaced(f, v, ctx, L, ext, deferred ? { value, cls, checks } : undefined);
       return;
     }
     if (ext) c.line(`${ext} = __w.Extent();`);
@@ -700,7 +700,9 @@ export class WriteEmitter extends Emitter<WCtx> {
     v: string,
     ctx: WCtx,
     L: string | undefined,
-    ext: string | undefined
+    ext: string | undefined,
+    /** A value computed after layout (`u8 h[16] = md5(bytesof(t)) at pos`): reserved, filled then. */
+    deferred?: { value: string; cls: DeriveClass; checks: readonly IrCheck[] }
   ): void {
     const c = this.code;
     const placement = f.placement!;
@@ -717,13 +719,18 @@ export class WriteEmitter extends Emitter<WCtx> {
     const body = this.entryLambda(async, () => {
       // the extent starts in the placeable's block (its own size layers measure it while written)
       if (ext) this.code.line(`__w.AnchorExtent(${ext});`);
-      return this.write(f.type, v, { ...ctx, async, extent: ext });
+      const wctx = { ...ctx, async, extent: ext };
+      return deferred
+        ? this.writeDeferred(f.type, deferred.value, wctx, deferred.cls, deferred.checks)
+        : this.write(f.type, v, wctx);
     });
     const optText = opts.length ? `new Rt.PlaceOptions { ${opts.join(", ")} }` : "null";
     const place = async ? "await __w.PlaceAsync" : "__w.Place";
-    // The same object placed twice (shared identity on read) is one target.
+    // The same object placed twice (shared identity on read) is one target. (A value computed
+    // after layout isn't known yet: no sharing by value.)
     const key = str(this.model.typeKey(f.type));
-    c.line(`var ${P} = ${place}(${str(f.name)}, ${v}, ${body}, ${optText}, __v, ${key});`);
+    const pv = deferred ? "null" : v;
+    c.line(`var ${P} = ${place}(${str(f.name)}, ${pv}, ${body}, ${optText}, __v, ${key});`);
     if (ext) c.line(`__w.BindExtent(${ext}, ${P}${placement.emptyIsNull ? ", true" : ""});`);
     if (L) c.line(`${L}.Set(${str(f.name)}, ${P});`);
     if (!placement.fixed) {

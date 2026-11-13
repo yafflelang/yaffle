@@ -624,11 +624,15 @@ export class WriteEmitter extends Emitter<WCtx> {
       const body = this.lambdaBody(() => {
         // the extent starts in the placeable's block (its own size layers measure it while written)
         if (ext) this.code.line(`w.anchor_extent(${ext});`);
-        return this.write(f.type, v, { ...ctx, extent: ext, raw: isOneWay(f.type) });
+        // A value computed after layout (`u8 h[16] = md5(bytesof(t)) at pos`) is reserved in the
+        // target and filled in then.
+        return deferred
+          ? this.writeDeferred(f.type, value, { ...ctx, extent: ext }, cls, checks)
+          : this.write(f.type, v, { ...ctx, extent: ext, raw: isOneWay(f.type) });
       });
       // The same object placed twice (shared identity on read) is one target.
       const st = stripLayers(f.type);
-      const shared = st.kind === "struct" && this.model.isShared(st.struct);
+      const shared = !deferred && st.kind === "struct" && this.model.isShared(st.struct);
       const share = shared ? `, ${v}.get(), ${str(this.model.typeKey(f.type))}` : "";
       c.line(
         `yaffle::Placeable* ${P} = w.place(${str(f.name)}, [&]() -> yaffle::LEntry ${body}, ${po}, self${share});`

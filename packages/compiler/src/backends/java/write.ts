@@ -680,7 +680,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       this.emitWriteChecks(checks, v, vt, ctx, f.input !== "absent" ? "CHECK" : "DERIVE");
     }
     if (f.placement) {
-      this.emitPlaced(f, v, ctx, L, ext);
+      this.emitPlaced(f, v, ctx, L, ext, deferred ? { value, cls, checks } : undefined);
       return;
     }
     if (ext) c.line(`$w.start(${ext});`);
@@ -697,7 +697,9 @@ export class WriteEmitter extends Emitter<WCtx> {
     v: string,
     ctx: WCtx,
     L: string | undefined,
-    ext: string | undefined
+    ext: string | undefined,
+    /** A value computed after layout (`u8 h[16] = md5(bytesof(t)) at pos`): reserved, filled then. */
+    deferred?: { value: string; cls: DeriveClass; checks: readonly IrCheck[] }
   ): void {
     const c = this.code;
     const placement = f.placement!;
@@ -712,12 +714,17 @@ export class WriteEmitter extends Emitter<WCtx> {
     const body = this.entryClosure(() => {
       // the extent starts in the placeable's block (its own size layers measure it while written)
       if (ext) this.code.line(`$w.start(${ext});`);
-      return this.write(f.type, v, { ...ctx, extent: ext });
+      const wctx = { ...ctx, extent: ext };
+      return deferred
+        ? this.writeDeferred(f.type, deferred.value, wctx, deferred.cls, deferred.checks)
+        : this.write(f.type, v, wctx);
     });
-    // The same object placed twice (shared identity on read) is one target.
+    // The same object placed twice (shared identity on read) is one target. (A value computed
+    // after layout isn't known yet: no sharing by value.)
     const key = str(this.model.typeKey(f.type));
+    const pv = deferred ? "null" : v;
     c.line(
-      `final ${Pl} ${P} = $w.place(${str(f.name)}, ${v}, () -> ${body}, ${opts}, $v, ${key});`
+      `final ${Pl} ${P} = $w.place(${str(f.name)}, ${pv}, () -> ${body}, ${opts}, $v, ${key});`
     );
     if (ext) c.line(`$w.bindExtent(${ext}, ${P}, ${placement.emptyIsNull === true});`);
     if (L) c.line(`${L}.set(${str(f.name)}, ${P});`);

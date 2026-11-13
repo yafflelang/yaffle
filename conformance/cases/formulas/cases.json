@@ -314,6 +314,72 @@
       "root": "LastSize",
       "input": { "recs": [{ "size": 9, "data": "aabbcc" }] },
       "bytes": "01 03 03aabbcc"
+    },
+    {
+      "name": "a placed crc32",
+      "root": "PlacedCrc",
+      "bytes": "0305068f43cdd5",
+      "json": { "pos": 3, "p": { "a": 5, "b": 6 }, "crc": 3586999183 }
+    },
+    {
+      "name": "a placed crc32 computed after layout",
+      "root": "PlacedCrc",
+      "input": { "pos": 3, "p": { "a": 5, "b": 6 } },
+      "bytes": "0305068f43cdd5"
+    },
+    {
+      "name": "placed bytes of a later field",
+      "root": "PlacedCopy",
+      "bytes": "05 0506 01 aa 0506",
+      "json": { "pos": 5, "copy": "0506", "p": { "a": 5, "b": 6 }, "n": 1, "rest": "aa" }
+    },
+    {
+      "name": "placed bytes of a later field computed after layout",
+      "root": "PlacedCopy",
+      "input": { "pos": 5, "p": { "a": 7, "b": 8 }, "rest": "bb" },
+      "bytes": "05 0708 01 bb 0708"
+    },
+    {
+      "name": "a placed sizeof",
+      "root": "PlacedSize",
+      "bytes": "02 03 03 02aabb",
+      "json": { "pos": 2, "bofs": 3, "size": 3, "b": { "n": 2, "d": "aabb" } }
+    },
+    {
+      "name": "a placed sizeof computed after layout",
+      "root": "PlacedSize",
+      "input": { "b": { "d": "aabbcc" } },
+      "bytes": "02 03 04 03aabbcc"
+    },
+    {
+      "name": "a sizeof at a fixed offset",
+      "root": "FixedPlacedSize",
+      "bytes": "03 00 03 02aabb",
+      "json": { "bofs": 3, "size": 3, "b": { "n": 2, "d": "aabb" } }
+    },
+    {
+      "name": "a sizeof at a fixed offset computed after layout",
+      "root": "FixedPlacedSize",
+      "input": { "b": { "d": "aabbcc" } },
+      "bytes": "03 00 04 03aabbcc"
+    },
+    {
+      "name": "placed sizes in array elements",
+      "root": "SizedTags",
+      "bytes": "02 05 02 07 03 01aa 02bbcc",
+      "json": {
+        "n": 2,
+        "tags": [
+          { "bofs": 5, "size": 2, "b": { "n": 1, "d": "aa" } },
+          { "bofs": 7, "size": 3, "b": { "n": 2, "d": "bbcc" } }
+        ]
+      }
+    },
+    {
+      "name": "placed sizes in array elements computed after layout",
+      "root": "SizedTags",
+      "input": { "tags": [{ "b": { "d": "aa" } }, { "b": { "d": "bbccdd" } }] },
+      "bytes": "02 05 02 07 04 01aa 03bbccdd"
     }
   ]
 }

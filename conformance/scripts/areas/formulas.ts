@@ -224,6 +224,79 @@ add(
   )
 );
 
+// placed computed fields (H3)
+const placedCrc = w()
+  .u8(3)
+  .u8(5)
+  .u8(6)
+  .u32(crc32([5, 6]));
+add(
+  parse("a placed crc32", "PlacedCrc", placedCrc, {
+    pos: 3,
+    p: { a: 5, b: 6 },
+    crc: crc32([5, 6])
+  }),
+  ser(
+    "a placed crc32 computed after layout",
+    "PlacedCrc",
+    { pos: 3, p: { a: 5, b: 6 } },
+    placedCrc
+  ),
+  parse("placed bytes of a later field", "PlacedCopy", "05 0506 01 aa 0506", {
+    pos: 5,
+    copy: "0506",
+    p: { a: 5, b: 6 },
+    n: 1,
+    rest: "aa"
+  }),
+  ser(
+    "placed bytes of a later field computed after layout",
+    "PlacedCopy",
+    { pos: 5, p: { a: 7, b: 8 }, rest: "bb" },
+    "05 0708 01 bb 0708"
+  )
+);
+
+// placed computed fields measuring a later target (I1)
+add(
+  parse("a placed sizeof", "PlacedSize", "02 03 03 02aabb", {
+    pos: 2,
+    bofs: 3,
+    size: 3,
+    b: { n: 2, d: "aabb" }
+  }),
+  ser(
+    "a placed sizeof computed after layout",
+    "PlacedSize",
+    { b: { d: "aabbcc" } },
+    "02 03 04 03aabbcc"
+  ),
+  parse("a sizeof at a fixed offset", "FixedPlacedSize", "03 00 03 02aabb", {
+    bofs: 3,
+    size: 3,
+    b: { n: 2, d: "aabb" }
+  }),
+  ser(
+    "a sizeof at a fixed offset computed after layout",
+    "FixedPlacedSize",
+    { b: { d: "aabbcc" } },
+    "03 00 04 03aabbcc"
+  ),
+  parse("placed sizes in array elements", "SizedTags", "02 05 02 07 03 01aa 02bbcc", {
+    n: 2,
+    tags: [
+      { bofs: 5, size: 2, b: { n: 1, d: "aa" } },
+      { bofs: 7, size: 3, b: { n: 2, d: "bbcc" } }
+    ]
+  }),
+  ser(
+    "placed sizes in array elements computed after layout",
+    "SizedTags",
+    { tags: [{ b: { d: "aa" } }, { b: { d: "bbccdd" } }] },
+    "02 05 02 07 04 01aa 03bbccdd"
+  )
+);
+
 export default area(
   "formulas",
   "Computed fields: sizeof, offsetof, crc32, adler32, encode, min/max, extern fn, later fields, chosen formulas for non-derivable fields.",

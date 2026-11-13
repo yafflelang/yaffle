@@ -1537,6 +1537,15 @@ export class WriteGen {
     } else if (t.kind === "bool") {
       width = 1;
       enc = `Ok(vec![${asBool(e)} as u8])`;
+    } else if (
+      t.kind === "bytes" &&
+      t.length.kind === "count" &&
+      t.length.expr.kind === "literal" &&
+      t.length.expr.value.kind === "int"
+    ) {
+      // a fixed-size byte array (`u8 h[16] = md5(bytesof(t))`)
+      width = Number(t.length.expr.value.value);
+      enc = `{ let __b: Vec<u8> = (${e.code}).to_vec(); if __b.len() != ${width} { Err(yr::YaffleError::derive(format!("{} bytes given, the length expression says ${width}", __b.len()))) } else { Ok(__b) } }`;
     } else
       throw new BackendError(
         `${this.sm.name}.${info.name}: a layout-dependent value of type ${t.kind} is not supported`

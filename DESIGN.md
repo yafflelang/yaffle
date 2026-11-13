@@ -245,7 +245,8 @@ struct Node {
 
 - `=` gives the **raw value written**, always computed. Without `it` the field leaves the input;
   with `it` it normalizes the input on write, and the field stays an input (§4.2). Formulas are
-  not checked on read, except constants.
+  not checked on read, except constants. A formula that measures sizes, positions or content is
+  computed after layout, also for a field placed with `at` (`u32 size at pos = sizeof(b)`).
 - A formula that never agrees with the read side is an error, and one that agrees only for some
   values is a warning. A formula equal to what the field would be derived as is redundant. A
   consistent formula can still be lossy: a file with `n = 5` above has one byte of `flags` and is
