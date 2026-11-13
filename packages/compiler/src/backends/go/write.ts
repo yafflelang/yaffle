@@ -644,6 +644,25 @@ export class WriteEmitter extends Emitter<WCtx> {
         `Modulus: ${placement.constraint.modulus}`,
         `Remainder: ${placement.constraint.remainder}`
       );
+    let optsCode = `yaffle.PlaceOpts{${opts.join(", ")}}`;
+    if (!placement.fixed && (placement.givenBy || placement.min)) {
+      const po = c.fresh("po");
+      c.line(`${po} := ${optsCode}`);
+      if (placement.min) c.line(`${po}.Min, ${po}.HasMin = ${this.num(placement.min, ctx)}, true`);
+      if (placement.givenBy) {
+        // optional offset fields: exactly at the offset when the input gives them
+        const given = placement.givenBy
+          .map(
+            n =>
+              `v.${this.model.goFieldOf(ctx.s, this.model.field(ctx.s, n, ctx.scope ?? [])!).go} != nil`
+          )
+          .join(" && ");
+        c.block(`if ${given}`, () =>
+          c.line(`${po}.Fixed, ${po}.HasFixed = ${this.num(placement.offset, ctx)}, true`)
+        );
+      }
+      optsCode = po;
+    }
     if (ext) c.line(`${ext} = w.Extent()`);
     const body = this.entryClosure(() => {
       // the extent starts in the placeable's block (its own size layers measure it while written)
@@ -657,7 +676,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     // after layout isn't known yet: no sharing by value.)
     const id = deferred ? "nil" : this.identity(f.type, v);
     c.line(
-      `${P} := w.PlaceShared(${goStr(f.name)}, ${id}, ${goStr(this.model.typeKey(f.type))}, ${body}, yaffle.PlaceOpts{${opts.join(", ")}}, v)`
+      `${P} := w.PlaceShared(${goStr(f.name)}, ${id}, ${goStr(this.model.typeKey(f.type))}, ${body}, ${optsCode}, v)`
     );
     if (ext) c.line(`w.BindExtent(${ext}, ${P}, ${placement.emptyIsNull === true})`);
     if (L) c.line(`${L}.Set(${goStr(f.name)}, ${P})`);

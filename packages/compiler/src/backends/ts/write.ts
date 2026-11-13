@@ -759,6 +759,12 @@ export class WriteEmitter {
       const P = c.fresh("$P");
       const opts: string[] = [];
       if (f.placement.fixed) opts.push(`fixed: ${this.num(f.placement.offset, ctx)}`);
+      else if (f.placement.givenBy) {
+        // optional offset fields: exactly at the offset when the input gives them
+        const given = f.placement.givenBy.map(n => `${prop("$v", n)} !== undefined`).join(" && ");
+        opts.push(`fixed: ${given} ? ${this.num(f.placement.offset, ctx)} : undefined`);
+      }
+      if (f.placement.min) opts.push(`min: ${this.num(f.placement.min, ctx)}`);
       if (f.placement.constraint) {
         opts.push(
           `constraint: { modulus: ${f.placement.constraint.modulus}, remainder: ${f.placement.constraint.remainder} }`

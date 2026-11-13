@@ -494,6 +494,17 @@ export interface IrPlacement {
    */
   fixed: boolean;
   /**
+   * With `fixed: false`: optional offset fields (`at base + start`, `start` derived but
+   * `input: "optional"`). When the input gives every one of them, the target is written exactly at
+   * the offset, like a fixed placement; otherwise it is laid out and they are derived.
+   */
+  givenBy?: string[];
+  /**
+   * With `fixed: false`: the smallest offset the layout may pick, evaluated before layout
+   * (`at base + start` with `start` unsigned: `base`). Uses no sizes or positions.
+   */
+  min?: IrExpr;
+  /**
    * `@nullable(empty)` on an `at` array: an empty array writes its offset as 0, and an offset of 0
    * reads as an empty array.
    */

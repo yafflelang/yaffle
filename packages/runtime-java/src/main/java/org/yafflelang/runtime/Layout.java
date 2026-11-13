@@ -129,7 +129,7 @@ public final class Layout {
     }
 
     long satisfy(Placeable p, long align, long from) {
-      long pos = alignUp(from, align);
+      long pos = alignUp(p.min != null && p.min > from ? p.min : from, align);
       if (p.modulus > 1) {
         long m = p.modulus;
         long r = Math.floorMod(p.remainder, m);

@@ -101,7 +101,7 @@ class Engine {
   }
 
   std::int64_t satisfy(const Placeable* p, std::int64_t align, std::int64_t from) {
-    std::int64_t pos = align_up(from, align);
+    std::int64_t pos = align_up(p->min && *p->min > from ? *p->min : from, align);
     if (p->constraint && p->constraint->modulus > 1) {
       std::int64_t m = p->constraint->modulus;
       std::int64_t r = mod(p->constraint->remainder, m);

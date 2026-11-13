@@ -711,6 +711,18 @@ export class WriteEmitter extends Emitter<WCtx> {
       const { modulus, remainder } = placement.constraint;
       opts = `${Pl}.PlaceOptions.constraint(${longLit(BigInt(modulus))}, ${longLit(BigInt(remainder))})`;
     }
+    if (!placement.fixed && (placement.givenBy || placement.min)) {
+      // optional offset fields: exactly at the offset when the input gives them; a lowest offset
+      const k = placement.constraint;
+      const given = (placement.givenBy ?? [])
+        .map(n => `$v.${this.model.fieldInfo(ctx.s, n).java} != null`)
+        .join(" && ");
+      const fixed = placement.givenBy
+        ? `${given} ? Long.valueOf(${this.num(placement.offset, ctx)}) : null`
+        : "null";
+      const min = placement.min ? `Long.valueOf(${this.num(placement.min, ctx)})` : "null";
+      opts = `new ${Pl}.PlaceOptions(${k ? longLit(BigInt(k.modulus)) : "0L"}, ${k ? longLit(BigInt(k.remainder)) : "0L"}, ${fixed}, ${min})`;
+    }
     const body = this.entryClosure(() => {
       // the extent starts in the placeable's block (its own size layers measure it while written)
       if (ext) this.code.line(`$w.start(${ext});`);

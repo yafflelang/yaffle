@@ -9,6 +9,8 @@ public final class Placeable implements LEntry {
   long remainder;
   /** Fixed placement offset, or null. */
   Long fixed;
+  /** Smallest base-relative position the layout may pick, or null. */
+  Long min;
   /** Commit mode: original position and size (from a view), or -1. */
   int orig = -1;
   int origSize = -1;
@@ -24,6 +26,7 @@ public final class Placeable implements LEntry {
     this.modulus = opts.modulus();
     this.remainder = opts.remainder();
     this.fixed = opts.fixed();
+    this.min = opts.min();
     if (fixed != null) {
       if (fixed < 0 || fixed > Integer.MAX_VALUE) {
         throw new YaffleException(ErrorCode.RANGE, "invalid fixed offset " + fixed + " for " + name);
@@ -54,8 +57,13 @@ public final class Placeable implements LEntry {
    * @param modulus {@code at} constraint modulus (0: none)
    * @param remainder {@code at} constraint remainder
    * @param fixed fixed base-relative offset, or null
+   * @param min smallest base-relative offset when laid out ({@code at base + start}), or null
    */
-  public record PlaceOptions(long modulus, long remainder, Long fixed) {
+  public record PlaceOptions(long modulus, long remainder, Long fixed, Long min) {
+    public PlaceOptions(long modulus, long remainder, Long fixed) {
+      this(modulus, remainder, fixed, null);
+    }
+
     public static PlaceOptions fixedAt(long offset) {
       return new PlaceOptions(0, 0, offset);
     }

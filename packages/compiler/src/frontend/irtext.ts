@@ -135,7 +135,7 @@ function membersText(ms: IrMember[], indent: string, out: string[]): void {
         const parts = [`${indent}${m.name}: ${typeText(m.type)}`];
         if (m.placement) {
           parts.push(
-            `at ${ex(m.placement.offset)}${m.placement.fixed ? " fixed" : ""}${m.placement.emptyIsNull ? " emptyIsNull" : ""}${m.placement.constraint ? ` (≡ ${m.placement.constraint.remainder} mod ${m.placement.constraint.modulus})` : ""}`
+            `at ${ex(m.placement.offset)}${m.placement.fixed ? " fixed" : ""}${m.placement.givenBy ? ` givenBy(${m.placement.givenBy.join(", ")})` : ""}${m.placement.min ? ` min(${ex(m.placement.min)})` : ""}${m.placement.emptyIsNull ? " emptyIsNull" : ""}${m.placement.constraint ? ` (≡ ${m.placement.constraint.remainder} mod ${m.placement.constraint.modulus})` : ""}`
           );
         }
         if (m.from)

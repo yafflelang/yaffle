@@ -140,6 +140,8 @@ pub struct PlaceOpts {
     pub constraint: Option<(u64, u64)>,
     /// `at` whose offset is not derivable: exactly this offset.
     pub fixed: Option<u64>,
+    /// Laid out no lower than this offset (`at base + start`, `start` unsigned).
+    pub min: Option<u64>,
 }
 
 /// A scope key: a field name or an array index.
@@ -1299,7 +1301,7 @@ impl<'a> Writer<'a> {
         lay.placed.insert(p);
         let place = &self.places[p];
         let (unit, opts, path) = (place.unit, place.opts.clone(), place.path.clone());
-        let mut pos = lay.cursor;
+        let mut pos = lay.cursor.max(opts.min.unwrap_or(0));
         loop {
             for a in align.iter().chain(&opts.align) {
                 let s = pos;

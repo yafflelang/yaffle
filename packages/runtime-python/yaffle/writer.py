@@ -54,7 +54,7 @@ class LArray:
 class Placeable:
     """A pointer or ``at`` target: its block plus the structure of its content."""
 
-    __slots__ = ("block", "content", "constraint", "fixed", "orig", "orig_size", "name", "extent")
+    __slots__ = ("block", "content", "constraint", "fixed", "min", "orig", "orig_size", "name", "extent")
 
     def __init__(
         self,
@@ -68,6 +68,8 @@ class Placeable:
         self.content: Any = None
         self.constraint = constraint
         self.fixed = fixed
+        #: Laid out no lower than this base-relative offset (``at base + start``).
+        self.min: int | None = None
         #: View commits: the original position and size, for sticky layout.
         self.orig: int | None = None
         self.orig_size: int | None = None
@@ -917,6 +919,7 @@ class Writer:
         fixed: int | None = None,
         owner: Any = None,
         key: Any = None,
+        min_offset: int | None = None,
     ) -> Placeable:
         """Places an ``at`` field's value. With a type ``key``, an object value already placed
         under that key (by an ``at`` field or a pointer) is the same target, written once, unless
@@ -924,6 +927,7 @@ class Writer:
         p, new = self._shared_place(value, key, name, constraint, fixed)
         if not new:
             return p
+        p.min = min_offset
         saved = self._begin_fill(p, value, owner)
         try:
             p.content = write()
@@ -940,10 +944,12 @@ class Writer:
         fixed: int | None = None,
         owner: Any = None,
         key: Any = None,
+        min_offset: int | None = None,
     ) -> Placeable:
         p, new = self._shared_place(value, key, name, constraint, fixed)
         if not new:
             return p
+        p.min = min_offset
         saved = self._begin_fill(p, value, owner)
         try:
             p.content = await write()

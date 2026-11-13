@@ -106,6 +106,8 @@ struct PlaceOptions {
   std::optional<Constraint> constraint;
   /// Fixed placement: exactly this base-relative offset.
   std::optional<std::int64_t> fixed;
+  /// Laid out no lower than this base-relative offset (`at base + start`, `start` unsigned).
+  std::optional<std::int64_t> min;
 };
 
 class Block {
@@ -130,6 +132,7 @@ class Placeable {
   LEntry content;
   std::optional<Constraint> constraint;
   std::optional<std::int64_t> fixed;
+  std::optional<std::int64_t> min;
   /// Commit mode (views): original position and size.
   std::optional<std::int64_t> orig;
   std::optional<std::int64_t> orig_size;

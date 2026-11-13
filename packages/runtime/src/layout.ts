@@ -139,7 +139,7 @@ class Engine {
   }
 
   satisfy(p: Placeable, align: number, from: number): number {
-    let pos = alignUp(from, align);
+    let pos = alignUp(Math.max(from, p.min ?? 0), align);
     for (let guard = 0; !meetsConstraint(p, pos);) {
       pos += align;
       const { modulus: m, remainder } = p.constraint!;

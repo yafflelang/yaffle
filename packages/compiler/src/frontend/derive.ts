@@ -239,6 +239,7 @@ function deriveFromSources(
   byName: Map<string, FieldResult[]>
 ): void {
   for (const src of sources) {
+    if (src.kind === "at" && deriveBasedOffset(result, src, byName)) continue;
     const lin = linear(src.expr);
     if (!lin || !lin.x || lin.a === 0n) continue;
     // A name declared in several exclusive branches: each declaration the source can see
@@ -278,6 +279,98 @@ function deriveFromSources(
       if (src.string) src.string.exact = true;
     }
   }
+}
+
+/**
+ * `u8 data[len] at base + start` (`base` made of parameters: an argument, an outer field or a
+ * bound value): `start` is derived as `offsetof(data) - base` when the input leaves it out, and
+ * used as given otherwise (the target then goes exactly there, keeping the gaps of existing
+ * files). Laid out, the target goes no lower than `base` when `start` is unsigned.
+ */
+function deriveBasedOffset(
+  result: StructResult,
+  src: Source,
+  byName: Map<string, FieldResult[]>
+): boolean {
+  const split = splitParams(src.expr);
+  if (!split) return false;
+  const lin = linear(split.fieldPart);
+  // (a coefficient would need a constraint relative to the base)
+  if (!lin?.x || lin.a !== 1n || containsIt(src.measure)) return false;
+  const placement = (result.fields.get(src.field)?.ir as IrField | undefined)?.placement;
+  if (!placement) return false;
+  const base: IrExpr =
+    lin.b === 0n
+      ? split.paramPart
+      : { kind: "binary", op: "+", left: split.paramPart, right: intLit(lin.b), type: BIGINT };
+  let derived = false;
+  for (const x of visibleFrom(byName.get(lin.x.name), src.field)) {
+    if (!derivable(x) || x.ir.derive) continue;
+    if (!isPrefix(src.field.frames, x.sym.frames)) continue;
+    const measure: IrExpr = {
+      kind: "binary",
+      op: "-",
+      left: src.measure,
+      right: split.paramPart,
+      type: BIGINT
+    };
+    x.ir.derive = invertLinear(lin, measure);
+    x.ir.deriveKind = "auto";
+    x.ir.input = "optional";
+    x.deriveDisplay = printIrExpr(x.ir.derive);
+    x.deriveSource = src.describe;
+    placement.givenBy = [...new Set([...(placement.givenBy ?? []), x.sym.name])];
+    if (x.value.kind === "int" && !x.value.signed) placement.min = base;
+    derived = true;
+  }
+  return derived;
+}
+
+/**
+ * An offset `a·x + b + params` split into the part with the field and the part with only
+ * parameters (and constants); undefined when there are no parameter terms.
+ */
+function splitParams(e: IrExpr): { fieldPart: IrExpr; paramPart: IrExpr } | undefined {
+  const terms: { e: IrExpr; sign: 1 | -1 }[] = [];
+  const flat = (x: IrExpr, sign: 1 | -1): void => {
+    while (x.kind === "convert" && isIntType(x.type) && isIntType(x.operand.type)) x = x.operand;
+    if (x.kind === "binary" && (x.op === "+" || x.op === "-")) {
+      flat(x.left, sign);
+      flat(x.right, x.op === "+" ? sign : sign === 1 ? -1 : 1);
+    } else terms.push({ e: x, sign });
+  };
+  flat(e, 1);
+  const onlyParams = (x: IrExpr): boolean => {
+    let params = false;
+    let other = false;
+    walkExpr(x, y => {
+      if (y.kind === "param") params = true;
+      else if (
+        y.kind === "field" ||
+        y.kind === "builtinValue" ||
+        y.kind === "it" ||
+        y.kind === "call" ||
+        y.kind === "member" ||
+        y.kind === "index"
+      )
+        other = true;
+    });
+    return params && !other;
+  };
+  const isParam = terms.map(t => onlyParams(t.e));
+  if (!isParam.some(Boolean) || isParam.every(Boolean)) return undefined;
+  const big = (x: IrExpr): IrExpr =>
+    x.type.kind === "bigint" ? x : { kind: "convert", operand: x, type: BIGINT };
+  const sum = (ts: typeof terms): IrExpr =>
+    ts
+      .map((t): IrExpr =>
+        t.sign === 1 ? big(t.e) : { kind: "unary", op: "-", operand: big(t.e), type: BIGINT }
+      )
+      .reduce((a, b): IrExpr => ({ kind: "binary", op: "+", left: a, right: b, type: BIGINT }));
+  return {
+    fieldPart: sum(terms.filter((_, i) => !isParam[i])),
+    paramPart: sum(terms.filter((_, i) => isParam[i]))
+  };
 }
 
 /**
@@ -344,6 +437,11 @@ function markFixedPlacements(fields: FieldResult[], byName: Map<string, FieldRes
   for (const f of fields) {
     const ir = f.ir as IrField;
     if (ir.kind !== "field" || !ir.placement) continue;
+    // optional offsets (`at base + start`): fixed only when given, which the writer decides
+    if (ir.placement.givenBy) {
+      ir.placement.fixed = false;
+      continue;
+    }
     const refs = fieldRefs(ir.placement.offset);
     let usesOther = false;
     walkExpr(ir.placement.offset, e => {

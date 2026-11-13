@@ -203,7 +203,7 @@ public static class LayoutEngine
 
         private static long Satisfy(Placeable p, long align, long from)
         {
-            long pos = Layouts.AlignUp(from, align);
+            long pos = Layouts.AlignUp(p.Min is long min && min > from ? min : from, align);
             if (p.Constraint is var (m, rem) && m > 1)
             {
                 long r = Layouts.Mod(rem, m);

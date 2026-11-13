@@ -594,6 +594,9 @@ class Validator {
     this.checkType(m.type, c);
     if (m.placement) {
       this.checkExpr(m.placement.offset, c);
+      if (m.placement.min) this.checkExpr(m.placement.min, c);
+      if ((m.placement.givenBy || m.placement.min) && m.placement.fixed)
+        this.err(fw, "a fixed placement has no givenBy or min");
       const k = m.placement.constraint;
       if (k && (!INT.test(k.modulus) || !INT.test(k.remainder)))
         this.err(fw, "placement constraint values must be decimal strings");

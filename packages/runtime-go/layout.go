@@ -245,6 +245,9 @@ func (e *engine) placeFixed(p *Placeable) {
 
 func (e *engine) findPos(p *Placeable, cs []congr, from int) int {
 	size := p.Block.Size
+	if p.Opts.HasMin && from < p.Opts.Min {
+		from = p.Opts.Min
+	}
 	pos := satisfyAll(from, cs, p.Name)
 	for guard := 0; guard < 100000; guard++ {
 		var hit *lrange

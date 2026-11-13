@@ -711,6 +711,14 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     const P = c.fresh("P");
     const opts: string[] = [];
     if (placement.fixed) opts.push(`fixed=${this.num(placement.offset, ctx)}`);
+    else if (placement.givenBy) {
+      // optional offset fields: exactly at the offset when the input gives them
+      const given = placement.givenBy
+        .map(n => `getattr(_v, ${pyStr(this.attr(ctx.s, n))}, None) is not None`)
+        .join(" and ");
+      opts.push(`fixed=(${this.num(placement.offset, ctx)}) if ${given} else None`);
+    }
+    if (placement.min) opts.push(`min_offset=${this.num(placement.min, ctx)}`);
     if (placement.constraint) {
       const { modulus, remainder } = placement.constraint;
       opts.push(`constraint=(${modulus}, ${remainder})`);

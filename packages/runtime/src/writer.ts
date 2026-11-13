@@ -60,6 +60,8 @@ export interface PlaceOptions {
   constraint?: { modulus: number; remainder: number };
   /** Fixed placement: exactly this base-relative offset. */
   fixed?: number;
+  /** Laid out no lower than this base-relative offset (`at base + start`, `start` unsigned). */
+  min?: number;
 }
 
 /** A pointer or `at` target: its block plus the structure of its content. */
@@ -69,6 +71,8 @@ export class Placeable {
   content: LEntry | undefined;
   constraint: { modulus: number; remainder: number } | undefined;
   fixed: number | undefined;
+  /** Smallest base-relative position the layout may pick. */
+  min: number | undefined;
   /** Commit mode: original position and size (from a view). */
   orig: number | undefined;
   origSize: number | undefined;
@@ -81,6 +85,7 @@ export class Placeable {
     this.name = name;
     this.constraint = opts.constraint;
     this.fixed = opts.fixed;
+    this.min = opts.min;
     // A fixed placement's position is known before its content is written: inner alignment is
     // computed from it instead of constraining the block's start.
     if (opts.fixed !== undefined) block.fixedAt = opts.fixed;

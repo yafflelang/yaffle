@@ -89,6 +89,9 @@ public sealed class PlaceOptions
 
     /// <summary>Fixed placement: exactly this base-relative offset.</summary>
     public long? Fixed { get; init; }
+
+    /// <summary>Laid out no lower than this base-relative offset (<c>at base + start</c>).</summary>
+    public long? Min { get; init; }
 }
 
 /// <summary>A pointer or <c>at</c> target: its block plus the structure of its content.</summary>
@@ -98,6 +101,7 @@ public sealed class Placeable : LEntry
     public LEntry? Content;
     public (long Modulus, long Remainder)? Constraint;
     public long? Fixed;
+    public long? Min;
     /// <summary>Commit mode: original position and size (from a view).</summary>
     public long? Orig;
     public long? OrigSize;
@@ -111,6 +115,7 @@ public sealed class Placeable : LEntry
         Name = name;
         Constraint = opts?.Constraint;
         Fixed = opts?.Fixed;
+        Min = opts?.Min;
         // A fixed placement's position is known before its content is written: inner alignment is
         // computed from it instead of constraining the block's start.
         if (opts?.Fixed is long f) block.FixedAt = f;

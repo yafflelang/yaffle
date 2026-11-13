@@ -1179,6 +1179,16 @@ export class WriteGen {
     if (pl.constraint)
       opts.push(`constraint: Some((${pl.constraint.modulus}u64, ${pl.constraint.remainder}u64))`);
     if (pl.fixed) opts.push(`fixed: Some(yr::int::to::<u64>(${asInt(compile(ctx, pl.offset))})?)`);
+    else if (pl.givenBy) {
+      // optional offset fields: exactly at the offset when the input gives them
+      const given = pl.givenBy
+        .map(n => `${fieldAccess(fieldAt(this.sm, n, env.scope ?? [])!, "v").code}.is_some()`)
+        .join(" && ");
+      opts.push(
+        `fixed: if ${given} { Some(yr::int::to::<u64>(${asInt(compile(ctx, pl.offset))})?) } else { None }`
+      );
+    }
+    if (pl.min) opts.push(`min: Some(yr::int::to::<u64>(${asInt(compile(ctx, pl.min))})?)`);
     const pid = tmp("pid");
     const slots = this.fieldSlots(f.name, type, rest.length);
     const body = this.capture(() =>

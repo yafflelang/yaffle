@@ -565,6 +565,49 @@
       "root": "SelfPointer",
       "bytes": "00 00",
       "json": { "n": { "o": 0, "me": { "$ref": "/n" } } }
+    },
+    {
+      "name": "offset with a parameter addend",
+      "root": "ParamOffset",
+      "bytes": "01 02 02 03aa",
+      "json": { "b": 1, "n": { "start": 2, "len": 2, "data": "03aa" } }
+    },
+    {
+      "name": "offset with a parameter addend derived on write",
+      "root": "ParamOffset",
+      "input": { "b": 1, "n": { "data": "ccdd" } },
+      "bytes": "01 02 02 ccdd"
+    },
+    {
+      "name": "offset with a parameter addend given: placed there",
+      "root": "ParamOffset",
+      "input": { "b": 1, "n": { "start": 4, "data": "ccdd" } },
+      "bytes": "01 04 02 0000 ccdd"
+    },
+    {
+      "name": "offset with an outer-field addend",
+      "root": "OuterOffset",
+      "bytes": "08 02 00 01 01 02 0000 aa bbcc",
+      "json": {
+        "base": 8,
+        "n": 2,
+        "es": [
+          { "start": 0, "len": 1, "data": "aa" },
+          { "start": 1, "len": 2, "data": "bbcc" }
+        ]
+      }
+    },
+    {
+      "name": "offset with an outer-field addend laid out from the base",
+      "root": "OuterOffset",
+      "input": { "base": 8, "es": [{ "data": "aa" }, { "data": "bbcc" }] },
+      "bytes": "08 02 00 01 01 02 0000 aa bbcc"
+    },
+    {
+      "name": "offset with an outer-field addend below the inline data",
+      "root": "OuterOffset",
+      "input": { "base": 0, "es": [{ "data": "aa" }] },
+      "bytes": "00 01 04 01 aa"
     }
   ]
 }

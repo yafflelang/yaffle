@@ -72,6 +72,9 @@ type PlaceOpts struct {
 	// Fixed: exactly this base-relative offset (HasFixed).
 	Fixed    int
 	HasFixed bool
+	// Min: laid out no lower than this base-relative offset (HasMin): `at base + start`.
+	Min    int
+	HasMin bool
 }
 
 // Placeable is a pointer or `at` target: its block plus the structure of its content.

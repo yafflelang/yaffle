@@ -33,7 +33,7 @@ const LEntry* LStruct::get(std::string_view name) const {
 }
 
 Placeable::Placeable(Block* b, std::string n, const PlaceOptions& o)
-    : block(b), constraint(o.constraint), fixed(o.fixed), name(std::move(n)) {
+    : block(b), constraint(o.constraint), fixed(o.fixed), min(o.min), name(std::move(n)) {
   // A fixed placement's position is known before its content is written: inner alignment is
   // computed from it instead of constraining the block's start.
   if (o.fixed) b->fixed_at = *o.fixed;

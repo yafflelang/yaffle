@@ -425,6 +425,46 @@ add(
   })
 );
 
+// offsets with a parameter addend (B2)
+add(
+  parse("offset with a parameter addend", "ParamOffset", "01 02 02 03aa", {
+    b: 1,
+    n: { start: 2, len: 2, data: "03aa" }
+  }),
+  ser(
+    "offset with a parameter addend derived on write",
+    "ParamOffset",
+    { b: 1, n: { data: "ccdd" } },
+    "01 02 02 ccdd"
+  ),
+  ser(
+    "offset with a parameter addend given: placed there",
+    "ParamOffset",
+    { b: 1, n: { start: 4, data: "ccdd" } },
+    "01 04 02 0000 ccdd"
+  ),
+  parse("offset with an outer-field addend", "OuterOffset", "08 02 00 01 01 02 0000 aa bbcc", {
+    base: 8,
+    n: 2,
+    es: [
+      { start: 0, len: 1, data: "aa" },
+      { start: 1, len: 2, data: "bbcc" }
+    ]
+  }),
+  ser(
+    "offset with an outer-field addend laid out from the base",
+    "OuterOffset",
+    { base: 8, es: [{ data: "aa" }, { data: "bbcc" }] },
+    "08 02 00 01 01 02 0000 aa bbcc"
+  ),
+  ser(
+    "offset with an outer-field addend below the inline data",
+    "OuterOffset",
+    { base: 0, es: [{ data: "aa" }] },
+    "00 01 04 01 aa"
+  )
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

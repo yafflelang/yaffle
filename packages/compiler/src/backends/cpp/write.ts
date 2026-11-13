@@ -615,6 +615,20 @@ export class WriteEmitter extends Emitter<WCtx> {
       c.line(`yaffle::PlaceOptions ${po};`);
       if (f.placement.fixed)
         c.line(`${po}.fixed = ${this.x.asOffset(this.expr(f.placement.offset, ctx))};`);
+      else if (f.placement.givenBy) {
+        // optional offset fields: exactly at the offset when the input gives them
+        const given = f.placement.givenBy
+          .map(n => {
+            const ref = this.model.field(ctx.s, n, ctx.scope ?? [])!;
+            return `self->${this.model.member(this.model.slotOf(ctx.s, ref))}`;
+          })
+          .join(" && ");
+        c.line(
+          `if (${given}) ${po}.fixed = ${this.x.asOffset(this.expr(f.placement.offset, ctx))};`
+        );
+      }
+      if (f.placement.min)
+        c.line(`${po}.min = ${this.x.asOffset(this.expr(f.placement.min, ctx))};`);
       if (f.placement.constraint)
         c.line(
           `${po}.constraint = yaffle::Constraint{${f.placement.constraint.modulus}, ${f.placement.constraint.remainder}};`

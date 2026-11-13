@@ -130,6 +130,8 @@ class Engine:
         fail("OVERLAP", f"no room for {p.name}")
 
     def satisfy(self, p: Placeable, align: int, start: int, congr: Sequence[tuple[int, int]] = ()) -> int:
+        if p.min is not None and p.min > start:
+            start = p.min
         m, r = max(1, align), 0
         c = p.constraint
         for m2, r2 in ([(c[0], c[1])] if c is not None and c[0] > 1 else []) + list(congr):

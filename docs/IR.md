@@ -307,6 +307,11 @@ self-contained: its placeables are laid out inside its own region.
 A placement is `fixed: false` exactly when its offset expression only uses fields that the writer
 computes (derived or computed fields); constants, parameters and input fields make it `fixed`.
 `constraint` comes from derived linear offsets (`at sector * 0x800` → modulus 2048, remainder 0).
+An offset with parameter terms (`at base + start`: arguments, outer fields, bound values) makes
+`start` `input: "optional"`, derived as `offsetof(target) - base`, and the placement `fixed: false`
+with `givenBy: ["start"]`: when the input gives every `givenBy` field the writer places the target
+exactly at the offset, otherwise the layout does, at no less than `min` (`base`, for an unsigned
+`start`).
 
 ### 4.2 Base region
 
