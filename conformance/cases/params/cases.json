@@ -380,6 +380,18 @@
       "root": "ArgPerBranch",
       "input": { "kind": 3, "n": 7, "p": { "other": "cccc" } },
       "bytes": "03 07 cccc"
+    },
+    {
+      "name": "argument used as a size",
+      "root": "ArgSize",
+      "bytes": "02 aabb",
+      "json": { "n": 2, "b": { "d": "aabb" } }
+    },
+    {
+      "name": "argument derived from a size",
+      "root": "ArgSize",
+      "input": { "b": { "d": "aabbcc" } },
+      "bytes": "03 aabbcc"
     }
   ]
 }

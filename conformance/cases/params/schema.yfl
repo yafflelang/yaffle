@@ -123,3 +123,7 @@ struct Branchy(u8 kind, u8 n) {
   }
 }
 export struct ArgPerBranch { u8 kind  u8 n  Branchy(kind, n) p }
+
+// An argument used as an `@size` inside the struct is derived from the content's length.
+struct SizedArg(u8 n) { u8 d[] @size(n) }
+export struct ArgSize { u8 n  SizedArg(n) b }

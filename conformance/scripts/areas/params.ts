@@ -247,6 +247,12 @@ add(
   )
 );
 
+// K1: an argument used as an `@size` inside the struct is derived from the content
+add(
+  parse("argument used as a size", "ArgSize", "02 aabb", { n: 2, b: { d: "aabb" } }),
+  ser("argument derived from a size", "ArgSize", { b: { d: "aabbcc" } }, "03 aabbcc")
+);
+
 export default area(
   "params",
   "Positional/named/struct parameters, root parameters, lexical nesting, $bound values and shadowing, $offset/$end/$index.",
