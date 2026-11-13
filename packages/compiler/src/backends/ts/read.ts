@@ -440,6 +440,9 @@ export class ReadEmitter {
           `${tgt} = ${orEmpty(`$rt.lazyTarget(${ctx.r}, ${addr}, ${key}, ($r2) => ${v}, [${str(f.name)}])`)};`
         );
         c.line(`$R[${str(f.name)}] = [${addr}, ${addr}];`);
+        // a hidden target (`u8 raw[n] at ofs @hidden` read `from`): kept, so a commit leaves it
+        // where it was
+        if (!f.output) c.line(`$rt.setHidden($v, ${str(f.name)}, ${tgt});`);
       } else {
         const v = this.inClosure(f.type, fctx);
         const m = targetMethod(f.type);

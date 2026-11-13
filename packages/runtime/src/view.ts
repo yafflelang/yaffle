@@ -412,7 +412,8 @@ export class StructNode {
   /** Where the field's original target was (before any edit), for sticky layout. */
   originalTarget(name: string): { pos: number; size: number } | undefined {
     this.ensureScanned();
-    const v = this.values![name];
+    // (a @hidden target read `from` is kept apart from the visible values)
+    const v = this.values![name] ?? hiddenValue(this.values!, name);
     if (v === undefined || v === null) return undefined;
     // A pointer or `at` target knows where it was, whatever its value (scalars too).
     if (isLazy(v) && v.target && v.target.space === this.space) {

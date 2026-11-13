@@ -208,3 +208,16 @@ describe("views: rewrites keep targets inside union values", () => {
     expect(toHex(v.$commit({ rewrite: true }))).toBe("0103eeaabb");
   });
 });
+
+describe("views: rewrites keep @hidden targets", () => {
+  it("a @hidden `at` target read `from` stays where it was", async () => {
+    const m = await buildSource(
+      "hiddenTarget",
+      `struct In { u8 v[] }
+       struct E { u8 ofs  u8 size  u8 raw[size] at ofs @hidden  In data from raw }
+       export struct R { u8 n  E es[n] }`
+    );
+    const v = m.R.view(hex("0103 02aabb".replace(/ /g, "")));
+    expect(toHex(v.$commit({ rewrite: true }))).toBe("010302aabb");
+  });
+});
