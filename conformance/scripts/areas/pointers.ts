@@ -465,6 +465,32 @@ add(
   )
 );
 
+// a failed @base union variant (H1)
+add(
+  parseOnly(
+    "a failed @base union variant restores the base",
+    "Chunks",
+    "02 0b0002 070401 01020304",
+    {
+      n: 2,
+      es: [
+        { ofs: 11, size: 0, k: 2, d: { body: { type: "RawBody", value: { data: "" } } } },
+        {
+          ofs: 7,
+          size: 4,
+          k: 1,
+          d: {
+            cells: [
+              { x: 1, y: 2 },
+              { x: 3, y: 4 }
+            ]
+          }
+        }
+      ]
+    }
+  )
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

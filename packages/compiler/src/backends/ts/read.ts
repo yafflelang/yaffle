@@ -186,7 +186,14 @@ export class ReadEmitter {
               out.append(tail);
             }
           ],
-          ["catch ($e)", () => out.line(`$rt.rethrowAt($e, $f${idx});`)]
+          [
+            "catch ($e)",
+            () => {
+              // a failed union variant: the reader goes on with the enclosing base
+              if (s.base) out.line(`$r.base = $base;`).line(`$r.maxEnd = $max;`);
+              out.line(`$rt.rethrowAt($e, $f${idx});`);
+            }
+          ]
         ]);
         if (s.base) {
           if (scan && !ends.length) out.line(`$r.inlineEnd = $r.pos;`);

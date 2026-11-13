@@ -150,7 +150,14 @@ export class ReadEmitter extends Emitter<RCtx> {
             out.append(tail);
           }
         ],
-        [`catch (${this.use("YaffleException")} $e)`, () => out.line(`throw $fr.rethrow($e);`)]
+        [
+          `catch (${this.use("YaffleException")} $e)`,
+          () => {
+            // a failed union variant: the reader goes on with the enclosing base
+            if (s.base) out.line(`$r.base = $base;`).line(`$r.maxEnd = $max;`);
+            out.line(`throw $fr.rethrow($e);`);
+          }
+        ]
       ]);
       if (s.base) {
         out.line(`final int $inline = $r.inlineEnd;`);

@@ -118,3 +118,12 @@ export struct OuterOffset {
   struct Entry { u8 start  u8 len  u8 data[len] at base + start }
   Entry es[n]
 }
+
+// A @base union variant that fails restores the enclosing base: later offsets count from it.
+struct Cell { u8 x  u8 y }
+struct Palette @base { u8 w where it >= 1  Cell *cols[w] : u8 }
+struct RawBody { u8 data[] }
+union Body { Palette RawBody }
+struct Chunk(u8 k) { switch (k) { case 1: Cell cells[]  default: Body body } }
+struct ChunkEntry { u8 ofs  u8 size  u8 k  Chunk(k) d @size(size) at ofs }
+export struct Chunks { u8 n  ChunkEntry es[n] }
