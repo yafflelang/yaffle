@@ -380,6 +380,30 @@
       "root": "SizedTags",
       "input": { "tags": [{ "b": { "d": "aa" } }, { "b": { "d": "bbccdd" } }] },
       "bytes": "02 05 02 07 04 01aa 03bbccdd"
+    },
+    {
+      "name": "argument from the bytes of a field",
+      "root": "ArgFromBytes",
+      "bytes": "0200 aabb",
+      "json": { "hdr": "0200", "b": { "d": "aabb" } }
+    },
+    {
+      "name": "argument from the bytes of a field on write",
+      "root": "ArgFromBytes",
+      "input": { "hdr": "0100", "b": { "d": "aa" } },
+      "bytes": "0100 aa"
+    },
+    {
+      "name": "argument from the bytes of a field disagrees with the array",
+      "root": "ArgFromBytes",
+      "input": { "hdr": "0100", "b": { "d": "aabb" } },
+      "error": { "phase": "serialize", "code": "DERIVE", "path": ["b", "d"] }
+    },
+    {
+      "name": "argument from the bytes of a struct on write",
+      "root": "ArgFromStructBytes",
+      "input": { "p": { "a": 1, "b": 2 }, "b": { "d": "aabbcc" } },
+      "bytes": "0102 aabbcc"
     }
   ]
 }

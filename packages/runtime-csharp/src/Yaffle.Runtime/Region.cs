@@ -245,6 +245,18 @@ public sealed class Block
         if (curLen > 0) yield return (curAt, new ReadOnlyMemory<byte>(cur, 0, curLen), null);
     }
 
+    /// <summary>Bytes [start, end) of the block (fixups not applied).</summary>
+    public byte[] Slice(int start, int end)
+    {
+        var out_ = new byte[end - start];
+        foreach (var p in AllParts())
+        {
+            int a = Math.Max(start, p.At), z = Math.Min(end, p.At + p.Data.Length);
+            if (a < z) p.Data.Span[(a - p.At)..(z - p.At)].CopyTo(out_.AsSpan(a - start));
+        }
+        return out_;
+    }
+
     /// <summary>The block's bytes (fixups not applied).</summary>
     public byte[] ToBytes()
     {
@@ -259,6 +271,8 @@ public sealed class Fixup
 {
     public required Block Block;
     public required int At;
+    /// <summary>Bytes reserved at <see cref="At"/> that <see cref="Run"/> fills in (0 for a deferred check).</summary>
+    public int Width;
     /// <summary>0 = sizes, positions, pointers; 1 = @ref pointers; 2 = content-dependent values (checksums), innermost first.</summary>
     public required int Phase;
     public required int Depth;
@@ -336,6 +350,10 @@ public class Extent
     public byte[] Bytes()
     {
         var b = Placeable is not null ? Placeable.Block : Block;
+        // An inline field already written: its bytes are final unless a value in them is still to
+        // be filled in (`B(f(bytesof(hdr))) b`: an argument reading an earlier field).
+        if (b.Region.Output is null && Placeable is null && End >= 0 && !b.Region.Pending(b, Start, End))
+            return b.Slice(Start, End);
         var out_ = b.Region.Output ?? throw new YaffleException(ErrorCode.DERIVE, "bytes of a field used before its region was assembled");
         long pos = Pos;
         return out_.AsSpan((int)pos, (int)Size).ToArray();
@@ -437,6 +455,17 @@ public sealed class Region
         var b = new Block(this);
         Blocks.Add(b);
         return b;
+    }
+
+    /// <summary>True if a value in [start, end) of <paramref name="block"/> is still to be filled in after layout.</summary>
+    internal bool Pending(Block block, int start, int end)
+    {
+        bool Hits(Block b, int at, int width) => b == block && at < end && at + width > start;
+        foreach (var f in Fixups)
+            if (Hits(f.Block, f.At, f.Width)) return true;
+        foreach (var u in RefUses)
+            if (Hits(u.Mark.Block, u.Mark.At, Prims.Size(u.Kind))) return true;
+        return false;
     }
 
     /// <summary>Lays out, assembles and runs the fixups. Returns the region's bytes.</summary>

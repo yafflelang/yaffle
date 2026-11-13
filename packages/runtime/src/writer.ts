@@ -232,6 +232,17 @@ export class Block {
     if (this.curLen) out.set(this.cur.subarray(0, this.curLen), at + this.curAt);
   }
 
+  /** Bytes `[start, end)` of the block (fixups not applied). */
+  slice(start: number, end: number): Uint8Array {
+    const out = new Uint8Array(end - start);
+    for (const p of this.allParts()) {
+      const a = Math.max(start, p.at);
+      const z = Math.min(end, p.at + p.data.length);
+      if (a < z) out.set(p.data.subarray(a - p.at, z - p.at), a - start);
+    }
+    return out;
+  }
+
   /** The block's bytes (fixups not applied). */
   toBytes(): Uint8Array {
     if (this.parts.length === 0) return this.cur.subarray(0, this.curLen);
@@ -252,6 +263,8 @@ export class Block {
 export interface Fixup {
   block: Block;
   at: number;
+  /** Bytes reserved at `at` that `run` fills in (0 for a deferred check). */
+  width: number;
   phase: 0 | 1 | 2;
   depth: number;
   /** Path of the field that registered it (for errors). */
@@ -317,7 +330,13 @@ export class Extent {
   bytes(): Uint8Array {
     const b = this.placeable ? this.placeable.block : this.block;
     const out = b.region.output;
-    if (!out) return fail("DERIVE", "bytes of a field used before its region was assembled");
+    if (!out) {
+      // An inline field already written: its bytes are final unless a value in them is still
+      // to be filled in (`B(f(bytesof(hdr))) b`: an argument reading an earlier field).
+      if (!this.placeable && this.end >= 0 && !b.region.pending(b, this.start, this.end))
+        return b.slice(this.start, this.end);
+      return fail("DERIVE", "bytes of a field used before its region was assembled");
+    }
     const pos = this.pos;
     return out.subarray(pos, pos + this.size);
   }
@@ -413,6 +432,16 @@ export class Region {
     const b = new Block(this);
     this.blocks.push(b);
     return b;
+  }
+
+  /** True if a value in `[start, end)` of `block` is still to be filled in after layout. */
+  pending(block: Block, start: number, end: number): boolean {
+    const hits = (b: Block, at: number, width: number) =>
+      b === block && at < end && at + width > start;
+    return (
+      this.fixups.some(f => hits(f.block, f.at, f.width)) ||
+      this.refUses.some(u => hits(u.mark.block, u.mark.at, PRIMS[u.kind].size))
+    );
   }
 
   /** Lays out, assembles and runs the fixups. Returns the region's bytes. */
@@ -826,7 +855,15 @@ export class Writer {
     const block = this.b;
     const at = block.size;
     block.fill(n, 0);
-    this.region.fixups.push({ block, at, phase, depth: this.depth, path: this.path(), run });
+    this.region.fixups.push({
+      block,
+      at,
+      width: n,
+      phase,
+      depth: this.depth,
+      path: this.path(),
+      run
+    });
   }
 
   /** Reserves a primitive whose value is computed after layout. */
@@ -859,6 +896,7 @@ export class Writer {
     this.rootRegion.fixups.push({
       block: this.rootRegion.root,
       at: 0,
+      width: 0,
       phase: 2,
       depth: this.depth,
       path: this.path(),
@@ -871,6 +909,7 @@ export class Writer {
     this.region.fixups.push({
       block: this.b,
       at: 0,
+      width: 0,
       phase,
       depth: this.depth,
       path: this.path(),

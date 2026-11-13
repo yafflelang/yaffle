@@ -93,6 +93,17 @@ public final class Block {
     size += n;
   }
 
+  /** Bytes {@code [start, end)} of the block (fixups not applied). */
+  byte[] slice(int start, int end) {
+    byte[] out = new byte[end - start];
+    for (Part p : allParts()) {
+      int a = Math.max(start, p.at());
+      int z = Math.min(end, p.at() + p.len());
+      if (a < z) System.arraycopy(p.data(), a - p.at(), out, a - start, z - a);
+    }
+    return out;
+  }
+
   /** All parts in order (the current buffer included). */
   List<Part> allParts() {
     if (curLen == 0) return parts;

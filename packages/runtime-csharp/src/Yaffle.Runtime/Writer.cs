@@ -314,8 +314,8 @@ public sealed class Writer
 
     // ── fixups ───────────────────────────────────────────────────────────────
 
-    private void AddFixup(Block block, int at, int phase, Action<byte[], int> run) =>
-        Region.Fixups.Add(new Fixup { Block = block, At = at, Phase = phase, Depth = frames.Count, Path = Path(), Run = run });
+    private void AddFixup(Block block, int at, int phase, Action<byte[], int> run, int width = 0) =>
+        Region.Fixups.Add(new Fixup { Block = block, At = at, Width = width, Phase = phase, Depth = frames.Count, Path = Path(), Run = run });
 
     /// <summary>Reserves <paramref name="n"/> zero bytes here and writes them after layout.</summary>
     private void Reserve(long n, int phase, Action<byte[], int> run)
@@ -323,7 +323,7 @@ public sealed class Writer
         var block = B;
         int at = block.Size;
         block.Fill(n, Runtime.Fill.Zero);
-        AddFixup(block, at, phase, run);
+        AddFixup(block, at, phase, run, (int)n);
     }
 
     /// <summary>Reserves an integer primitive whose value is computed after layout.</summary>

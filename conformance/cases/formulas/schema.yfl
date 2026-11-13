@@ -155,3 +155,9 @@ export struct SizedTags {
   u8 n
   SizedTag(1 + $index * 2) tags[n] at 1 + $index * 2
 }
+
+// A struct argument computed from the bytes of an earlier field: known once that field is
+// written, before layout (no value in it is filled in later).
+struct ArgSized(u8 n) { u8 d[n] }
+export struct ArgFromBytes { u8 hdr[2]  ArgSized(sum8(bytesof(hdr))) b }
+export struct ArgFromStructBytes { Pair p  ArgSized(sum8(bytesof(p))) b }

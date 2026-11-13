@@ -185,6 +185,8 @@ class Extent {
   std::optional<Bytes> plain;
   /// `this` of a base struct: the whole region.
   Region* whole = nullptr;
+  /// A copy of the bytes taken before the region was assembled (`bytes()`).
+  mutable std::optional<Bytes> early;
 
   void set_stage(int k, std::int64_t size);
   std::int64_t size() const;
@@ -206,6 +208,8 @@ struct Fixup {
   int depth;
   std::vector<PathSeg> path;
   std::function<void(Bytes& out, std::int64_t abs)> run;
+  /// Bytes reserved at `at` that `run` fills in (0 for a deferred check).
+  std::int64_t width = 0;
 };
 
 struct RefSite {
@@ -290,6 +294,8 @@ class Region {
   std::vector<std::unique_ptr<Region>> kept;
 
   Block* new_block();
+  /// True if a value in `[start, end)` of `block` is still to be filled in after layout.
+  bool pending(const Block* block, std::int64_t start, std::int64_t end) const;
   /// Takes the structure the root's writer reported (and, with `take_layout`, its layout when the
   /// region has none).
   void adopt_root(const LEntry& l, bool take_layout);

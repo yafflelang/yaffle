@@ -131,7 +131,7 @@ class Fixup:
     pointers), then `@ref` pointers are resolved, then phase 2 (content: checksums), innermost
     structs first."""
 
-    __slots__ = ("block", "at", "phase", "depth", "path", "run")
+    __slots__ = ("block", "at", "phase", "depth", "path", "run", "width")
 
     def __init__(
         self,
@@ -141,9 +141,12 @@ class Fixup:
         depth: int,
         path: list[PathSegment],
         run: Callable[[bytearray, int], None],
+        width: int = 0,
     ) -> None:
         self.block = block
         self.at = at
+        #: Bytes reserved at ``at`` that ``run`` fills in (0 for a deferred check).
+        self.width = width
         self.phase = phase
         self.depth = depth
         self.path = path
@@ -225,6 +228,10 @@ class Extent:
         b = self.placeable.block if self.placeable is not None else self.block
         out = b.region.output
         if out is None:
+            # An inline field already written: its bytes are final unless a value in them is still
+            # to be filled in (`B(f(bytesof(hdr))) b`: an argument reading an earlier field).
+            if self.placeable is None and self.end >= 0 and not b.region.pending(b, self.start, self.end):
+                return bytes(b.data[self.start : self.end])
             fail("DERIVE", "bytes of a field used before its region was assembled")
         pos = self.pos
         return bytes(out[pos : pos + self.size])
@@ -355,6 +362,16 @@ class Region:
         b = Block(self)
         self.blocks.append(b)
         return b
+
+    def pending(self, block: Block, start: int, end: int) -> bool:
+        """True if a value in ``[start, end)`` of ``block`` is still to be filled in after layout."""
+
+        def hits(b: Block, at: int, width: int) -> bool:
+            return b is block and at < end and at + width > start
+
+        return any(hits(f.block, f.at, f.width) for f in self.fixups) or any(
+            hits(u.mark.block, u.mark.at, PRIMS[u.kind].size) for u in self.ref_uses
+        )
 
     def _size(self) -> int:
         """The laid-out region's size, end alignment included."""
@@ -743,7 +760,7 @@ class Writer:
         block = self.b
         at = len(block.data)
         block.data += bytes(size)
-        self.region.fixups.append(Fixup(block, at, phase, self.depth, self.path(), run))
+        self.region.fixups.append(Fixup(block, at, phase, self.depth, self.path(), run, size))
 
     def defer_prim(self, kind: builtins.str, le: builtins.bool, compute: Callable[[], Any], phase: int = 0) -> None:
         """A primitive whose value is computed after layout."""

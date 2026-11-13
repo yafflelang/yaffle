@@ -401,7 +401,7 @@ public final class Writer {
   private void defer(int n, int phase, Fixup.Run run) {
     int at = b.size;
     b.fill(n, Fill.ZERO);
-    region.fixups.add(new Fixup(b, at, phase, depth, path(), run));
+    region.fixups.add(new Fixup(b, at, n, phase, depth, path(), run));
   }
 
   /** Reserves a primitive whose value is computed after layout. */
@@ -429,7 +429,7 @@ public final class Writer {
 
   /** A check evaluated after layout (e.g. read-side placement offsets must match). */
   public void deferCheck(Runnable run, int phase) {
-    region.fixups.add(new Fixup(b, 0, phase, depth, path(), (out, abs) -> run.run()));
+    region.fixups.add(new Fixup(b, 0, 0, phase, depth, path(), (out, abs) -> run.run()));
   }
 
   /**
@@ -438,7 +438,7 @@ public final class Writer {
    */
   public void deferCheckLate(Runnable run) {
     rootRegion.fixups.add(
-        new Fixup(rootRegion.root, 0, 2, depth, path(), (out, abs) -> run.run()));
+        new Fixup(rootRegion.root, 0, 0, 2, depth, path(), (out, abs) -> run.run()));
   }
 
   // ── targets ─────────────────────────────────────────────────────────────────

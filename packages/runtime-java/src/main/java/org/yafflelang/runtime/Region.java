@@ -90,6 +90,16 @@ public final class Region {
     return b;
   }
 
+  /** True if a value in {@code [start, end)} of {@code block} is to be filled in after layout. */
+  boolean pending(Block block, int start, int end) {
+    for (Fixup f : fixups)
+      if (f.block() == block && f.at() < end && f.at() + f.width() > start) return true;
+    for (RefUse u : refUses)
+      if (u.markBlock() == block && u.markAt() < end && u.markAt() + u.kind().size > start)
+        return true;
+    return false;
+  }
+
   /**
    * The known part of block {@code b}'s start in its byte space ({@code @align(from: file)}).
    * Blocks whose position a later layout decides get {@code to} added to their alignment

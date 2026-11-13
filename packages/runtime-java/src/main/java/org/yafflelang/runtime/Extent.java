@@ -72,6 +72,14 @@ public final class Extent {
     Region region = regionOf != null ? regionOf : (placeable != null ? placeable.block : block).region;
     byte[] out = region.output;
     if (out == null) {
+      // An inline field already written: its bytes are final unless a value in them is still to
+      // be filled in (`B(f(bytesof(hdr))) b`: an argument reading an earlier field).
+      if (regionOf == null
+          && placeable == null
+          && end >= 0
+          && !block.region.pending(block, start, end)) {
+        return block.slice(start, end);
+      }
       throw new YaffleException(
           ErrorCode.DERIVE, "bytes of a field used before its region was assembled");
     }

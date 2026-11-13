@@ -297,6 +297,33 @@ add(
   )
 );
 
+// struct arguments reading the bytes of an earlier field (K3)
+add(
+  parse("argument from the bytes of a field", "ArgFromBytes", "0200 aabb", {
+    hdr: "0200",
+    b: { d: "aabb" }
+  }),
+  ser(
+    "argument from the bytes of a field on write",
+    "ArgFromBytes",
+    { hdr: "0100", b: { d: "aa" } },
+    "0100 aa"
+  ),
+  serr(
+    "argument from the bytes of a field disagrees with the array",
+    "ArgFromBytes",
+    { hdr: "0100", b: { d: "aabb" } },
+    "DERIVE",
+    ["b", "d"]
+  ),
+  ser(
+    "argument from the bytes of a struct on write",
+    "ArgFromStructBytes",
+    { p: { a: 1, b: 2 }, b: { d: "aabbcc" } },
+    "0102 aabbcc"
+  )
+);
+
 export default area(
   "formulas",
   "Computed fields: sizeof, offsetof, crc32, adler32, encode, min/max, extern fn, later fields, chosen formulas for non-derivable fields.",

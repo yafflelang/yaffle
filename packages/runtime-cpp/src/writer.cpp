@@ -71,7 +71,15 @@ std::int64_t Extent::stage(int k) const {
 BytesView Extent::bytes() const {
   const Block* b = placeable ? placeable->block : block;
   const Region* r = whole ? whole : b->region;
-  if (!r->output) fail(ErrorCode::Derive, "bytes of a field used before its region was assembled");
+  if (!r->output) {
+    // An inline field already written: its bytes are final unless a value in them is still to be
+    // filled in (`B(f(bytesof(hdr))) b`: an argument reading an earlier field).
+    if (!whole && !placeable && end >= 0 && !r->pending(b, start, end)) {
+      early = Bytes(b->data.begin() + start, b->data.begin() + end);
+      return BytesView(*early);
+    }
+    fail(ErrorCode::Derive, "bytes of a field used before its region was assembled");
+  }
   std::int64_t p = whole ? 0 : pos();
   std::int64_t n = size();
   if (p < 0 || p + n > static_cast<std::int64_t>(r->output->size()))
@@ -97,6 +105,17 @@ Region::Region() {
 Block* Region::new_block() {
   blocks.push_back(std::make_unique<Block>(this));
   return blocks.back().get();
+}
+
+bool Region::pending(const Block* block, std::int64_t start, std::int64_t end) const {
+  auto hits = [&](const Block* b, std::int64_t at, std::int64_t width) {
+    return b == block && at < end && at + width > start;
+  };
+  for (const Fixup& f : fixups)
+    if (hits(f.block, f.at, f.width)) return true;
+  for (const RefUse& u : ref_uses)
+    if (hits(u.mark.block, u.mark.at, prim_info(u.kind).size)) return true;
+  return false;
 }
 
 const Bytes& Region::finish() {
@@ -372,7 +391,7 @@ void Writer::reserve(std::int64_t n, int phase, std::function<void(Bytes& out, s
   Block* block = b;
   std::int64_t at = block->size();
   fill(n, Fill(0));
-  region->fixups.push_back(Fixup{block, at, phase, depth, path(), std::move(run)});
+  region->fixups.push_back(Fixup{block, at, phase, depth, path(), std::move(run), n});
 }
 
 void Writer::defer_prim(Prim k, bool le, std::function<i128()> compute, int phase) {

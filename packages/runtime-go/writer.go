@@ -309,7 +309,7 @@ func (w *Writer) addFixup(at, n, phase int, run func(out []byte, abs int)) {
 	if n > 0 {
 		block.fill(n, Fill{})
 	}
-	w.Region.fixups = append(w.Region.fixups, &fixup{block: block, at: at, phase: phase, depth: w.depth, path: w.PS.Snapshot(), run: run})
+	w.Region.fixups = append(w.Region.fixups, &fixup{block: block, at: at, width: n, phase: phase, depth: w.depth, path: w.PS.Snapshot(), run: run})
 }
 
 // DeferPrim reserves a primitive whose value is computed after layout (see putPrim).

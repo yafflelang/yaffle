@@ -195,6 +195,38 @@ func (b *Block) fill(n int, f Fill) {
 	}
 }
 
+// slice copies bytes [start, end) of the block (fixups not applied).
+func (b *Block) slice(start, end int) []byte {
+	out := make([]byte, end-start)
+	put := func(at int, data []byte) {
+		a, z := max(start, at), min(end, at+len(data))
+		if a < z {
+			copy(out[a-start:], data[a-at:z-at])
+		}
+	}
+	for _, p := range b.parts {
+		put(p.at, p.data)
+	}
+	put(b.curAt, b.cur)
+	return out
+}
+
+// pending reports whether a value in [start, end) of block is still to be filled in after layout.
+func (r *Region) pending(block *Block, start, end int) bool {
+	hits := func(b *Block, at, width int) bool { return b == block && at < end && at+width > start }
+	for _, f := range r.fixups {
+		if hits(f.block, f.at, f.width) {
+			return true
+		}
+	}
+	for _, u := range r.refUses {
+		if hits(u.mark.Block, u.mark.At, u.kind.Size()) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Block) copyTo(out []byte, at int) {
 	for _, p := range b.parts {
 		copy(out[at+p.at:], p.data)
@@ -212,6 +244,7 @@ func (b *Block) copyTo(out []byte, at int) {
 type fixup struct {
 	block *Block
 	at    int
+	width int // bytes reserved at `at` that run fills in (0 for a deferred check)
 	phase int
 	depth int
 	path  []any
@@ -337,6 +370,11 @@ func (e *Extent) Bytes() []byte {
 	}
 	out := b.region.Output
 	if out == nil {
+		// An inline field already written: its bytes are final unless a value in them is still
+		// to be filled in (`B(f(bytesof(hdr))) b`: an argument reading an earlier field).
+		if e.placeable == nil && e.end >= 0 && !b.region.pending(b, e.start, e.end) {
+			return b.slice(e.start, e.end)
+		}
 		Fail(DERIVE, "bytes of a field used before its region was assembled")
 	}
 	pos := e.Pos()
