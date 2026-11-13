@@ -257,7 +257,14 @@ std::vector<E> split_stream(const std::vector<E>& els, BytesView data, bool has_
       pos += n;
       continue;
     }
-    std::int64_t cap = fit->offset(k + 1) - fit->offset(k);
+    // no next offset (`at list[$index]` past the end of list: a Range error): the piece takes the rest
+    std::int64_t cap = std::numeric_limits<std::int64_t>::max();
+    try {
+      std::int64_t next = fit->offset(k + 1);
+      cap = next - fit->offset(k);
+    } catch (const Error& e) {
+      if (e.code != ErrorCode::Range) throw;
+    }
     std::size_t left = data.size() - pos;
     auto fits = [&](std::size_t n) {
       E probe = with_piece(base, Bytes(data.begin() + static_cast<std::ptrdiff_t>(pos),

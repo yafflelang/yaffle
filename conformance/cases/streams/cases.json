@@ -241,6 +241,26 @@
       "root": "EveryThree",
       "input": { "content": "" },
       "bytes": "00"
+    },
+    {
+      "name": "pieces at listed offsets",
+      "root": "ListFrag",
+      "bytes": "02 0103 00 07 01020304050607 03 08090a",
+      "json": {
+        "count": 2,
+        "sectors": "0103",
+        "pieces": [
+          { "n": 7, "data": "01020304050607" },
+          { "n": 3, "data": "08090a" }
+        ],
+        "content": "0102030405060708090a"
+      }
+    },
+    {
+      "name": "pieces at listed offsets split by fit, the last one taking the rest",
+      "root": "ListFrag",
+      "input": { "sectors": "0103", "content": "0102030405060708090a" },
+      "bytes": "02 0103 00 07 01020304050607 03 08090a"
     }
   ]
 }

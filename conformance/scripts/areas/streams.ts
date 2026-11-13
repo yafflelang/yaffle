@@ -239,6 +239,25 @@ add(
   ser("split every 3 bytes, no content", "EveryThree", { content: "" }, "00")
 );
 
+// fit over offsets from a list (I2): the last piece takes the rest
+add(
+  parse("pieces at listed offsets", "ListFrag", "02 0103 00 07 01020304050607 03 08090a", {
+    count: 2,
+    sectors: "0103",
+    pieces: [
+      { n: 7, data: "01020304050607" },
+      { n: 3, data: "08090a" }
+    ],
+    content: "0102030405060708090a"
+  }),
+  ser(
+    "pieces at listed offsets split by fit, the last one taking the rest",
+    "ListFrag",
+    { sectors: "0103", content: "0102030405060708090a" },
+    "02 0103 00 07 01020304050607 03 08090a"
+  )
+);
+
 export default area(
   "streams",
   "`from` fields, joined pieces, split by input sizes, @split(fit) or @split(every: n), a miniature fragmented stream.",

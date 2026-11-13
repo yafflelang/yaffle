@@ -14,6 +14,18 @@ import java.util.function.ToIntFunction;
 public final class Streams {
   private Streams() {}
 
+  /** Piece k's room: up to element k+1's offset, unbounded when there is none (RANGE). */
+  private static int capacity(Fit<?> fit, int k) {
+    int next;
+    try {
+      next = fit.offset().applyAsInt(k + 1);
+    } catch (YaffleException e) {
+      if (e.code() != ErrorCode.RANGE) throw e;
+      return Integer.MAX_VALUE;
+    }
+    return next - fit.offset().applyAsInt(k);
+  }
+
   /** Access to the pieces of a joined stream ({@code T x from arr[*].piece}) in generated code. */
   public interface Pieces<E> {
     /** The element's piece bytes (hidden or not), or null. */
@@ -128,7 +140,8 @@ public final class Streams {
         pos += n;
         continue;
       }
-      int cap = fit.offset().applyAsInt(k + 1) - fit.offset().applyAsInt(k);
+      // no next offset (`at list[$index]` past the end of list: RANGE): the piece takes the rest
+      final int cap = capacity(fit, k);
       int at = pos;
       IntPredicate fits =
           n -> {

@@ -509,7 +509,8 @@ struct Overlay {
   (`sum(map(parts, p => p.raw.length))`) see the rebuilt bytes, also when they come first.
 - **Splitting on write:** the pieces' size fields, when given in the input, win (byte-exact);
   otherwise the `@split` policy decides. `sizes` (the default) requires them. `fit` means the
-  largest piece whose encoded form fits its block, and overlap checks enforce the fit.
+  largest piece whose encoded form fits its block (up to the next element's offset; a piece with
+  none, as past the end of an offset list, takes the rest), and overlap checks enforce the fit.
   `every: n` cuts pieces of n decoded bytes (the last one shorter), for formats whose blocks hold
   a fixed amount of data (SquashFS metadata: `@split(every: 8192)`); n is a constant.
 - **Slice writes:** the sliced field is assembled from every `from` slice of it, zero-filled

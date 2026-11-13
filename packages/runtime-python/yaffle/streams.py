@@ -5,6 +5,7 @@ slice carriers)."""
 from __future__ import annotations
 
 import copy
+import sys
 from typing import Any, Callable, Sequence
 
 from .errors import YaffleError, describe, fail
@@ -137,7 +138,13 @@ def split_stream(
             k += 1
             continue
         offset_of, size_of = fit
-        cap = offset_of(k + 1) - offset_of(k)
+        # no next offset (``at list[$index]`` past the end of list: RANGE): the piece takes the rest
+        try:
+            cap = offset_of(k + 1) - offset_of(k)
+        except YaffleError as e:
+            if e.code != "RANGE":
+                raise
+            cap = sys.maxsize
         left = len(data) - pos
 
         def fits(n: int, base: Any = base, pos: int = pos) -> bool:

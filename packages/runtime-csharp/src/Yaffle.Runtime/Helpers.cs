@@ -139,7 +139,15 @@ public static class StreamSplit
                 return b;
             }
             int left = data.Length - pos;
-            long cap = every > 0 ? every : fitOffset!(k + 1) - fitOffset(k);
+            // no next offset (`at list[$index]` past the end of list: RANGE): the piece takes the rest
+            static long Capacity(Func<long, long> offset, int k)
+            {
+                long next;
+                try { next = offset(k + 1); }
+                catch (YaffleException e) when (e.Code == ErrorCode.RANGE) { return long.MaxValue; }
+                return next - offset(k);
+            }
+            long cap = every > 0 ? every : Capacity(fitOffset!, k);
             bool Fits(int n)
             {
                 try

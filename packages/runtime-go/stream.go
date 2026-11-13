@@ -3,6 +3,7 @@ package yaffle
 import (
 	"bytes"
 	"container/list"
+	"math"
 )
 
 // Streams (`T x from …`): on read, the bytes a `from` field is read from; on write, the
@@ -230,7 +231,19 @@ func SplitStream[E any](els []E, data []byte, spec SplitSpec[E]) []E {
 			pos += n
 			continue
 		}
-		capacity := spec.Offset(k+1) - spec.Offset(k)
+		// no next offset (`at list[$index]` past the end of list: RANGE): the piece takes the rest
+		next := 0
+		last := false
+		if e := Try(nil, func() { next = spec.Offset(k + 1) }); e != nil {
+			if e.Code != RANGE {
+				panic(e)
+			}
+			last = true
+		}
+		capacity := next - spec.Offset(k)
+		if last {
+			capacity = math.MaxInt
+		}
 		fits := func(n int) bool {
 			ok := false
 			e := Try(nil, func() {

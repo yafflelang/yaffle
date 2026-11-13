@@ -82,3 +82,13 @@ export struct FromInEndianBlock {
     Word w from raw
   }
 }
+
+// Pieces at offsets from a list (CFB-style sectors): the last piece has no next offset to bound
+// it, so @split(fit) gives it the rest.
+struct Sector { u8 n  u8 data[n] }
+export struct ListFrag {
+  u8     count
+  u8     sectors[count]
+  Sector pieces[count] at sectors[$index] * 4
+  u8     content[] from pieces[*].data @split(fit)
+}

@@ -258,6 +258,19 @@ function splitInto(
 }
 
 /**
+ * `fit`: element k+1's offset, which bounds piece k. Infinity when there is none (`at
+ * list[$index]` past the end of `list`: a RANGE error), so the last piece takes the rest.
+ */
+function nextOffset(offset: (k: number) => number, k: number): number {
+  try {
+    return offset(k + 1);
+  } catch (e) {
+    if (e instanceof YaffleError && e.code === "RANGE") return Infinity;
+    throw e;
+  }
+}
+
+/**
  * Write side of `T x from arr[*].field`: the encoded stream is split into the elements' `field`.
  * Piece sizes given in the input (`sizeField` of every element) win; otherwise the `fit` policy
  * picks, for element k, the longest piece whose encoded element fits before element k+1's offset
@@ -297,7 +310,7 @@ export function splitStream(
       pos += n;
       continue;
     }
-    const cap = fit.offset(k + 1) - fit.offset(k);
+    const cap = nextOffset(fit.offset, k) - fit.offset(k);
     // A piece too large for one of the element's fields (a RANGE error) does not fit either.
     const fits = (n: number): boolean => {
       try {
