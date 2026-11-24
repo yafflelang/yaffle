@@ -91,9 +91,27 @@ export class ScanEmitter {
     const x = stripLayers(t);
     if (x.kind !== "struct" && !(x.kind === "array" && lazyType(x.element))) return;
     rd.code.block(guard, () => {
-      if (x.kind === "struct") this.pushKid(x, this.loc(addr, "-1", ctx), ctx);
+      if (x.kind === "struct")
+        this.pushKid(x, this.loc(addr, "-1", ctx, this.windowEnd(t, addr, ctx)), ctx);
       else this.peekKids(x, addr, ctx);
     });
+  }
+
+  /**
+   * The end of a target's own `@size` windows (`T d at o @size(n)`: `o + n`), for its child view;
+   * undefined without one.
+   */
+  private windowEnd(t: IrType, addr: string, ctx: RCtx): string | undefined {
+    if (t.kind !== "layered") return undefined;
+    let end: string | undefined;
+    // outermost (last) to innermost; other layers leave the struct at the address
+    for (const l of [...t.layers].reverse()) {
+      if (l.kind === "size") {
+        const e = `${addr} + ${this.r.len(l.size, ctx)}`;
+        end = end === undefined ? e : `std::min<std::int64_t>(${end}, ${e})`;
+      } else if (l.kind !== "endian" && l.kind !== "strict") return undefined;
+    }
+    return end;
   }
 
   /** Scans an array of targets at `addr` into a throwaway value, recording its kids. */
@@ -105,9 +123,9 @@ export class ScanEmitter {
   }
 
   /** `yaffle::Loc` of a struct at `addr` in the space being scanned. */
-  private loc(addr: string, index: string, ctx: RCtx): string {
+  private loc(addr: string, index: string, ctx: RCtx, end?: string): string {
     const r = ctx.r;
-    return `yaffle::Loc{sc.space, ${addr}, ${r}.base, ${r}.raw_end(), ${index}, ${r}.strict}`;
+    return `yaffle::Loc{sc.space, ${addr}, ${r}.base, ${end ?? `${r}.raw_end()`}, ${index}, ${r}.strict}`;
   }
 
   /**

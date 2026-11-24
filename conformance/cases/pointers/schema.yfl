@@ -127,3 +127,8 @@ union Body { Palette RawBody }
 struct Chunk(u8 k) { switch (k) { case 1: Cell cells[]  default: Body body } }
 struct ChunkEntry { u8 ofs  u8 size  u8 k  Chunk(k) d at ofs @size(size) }
 export struct Chunks { u8 n  ChunkEntry es[n] }
+
+// `at` targets of one struct at one address, read with different arguments, are different values.
+struct ArgTwo(u8 k) { switch (k) { case 1: u8 a  default: u8 b[2] } }
+struct ArgTwoEntry { u8 ofs  u8 k  ArgTwo(k) t at ofs }
+export struct ArgTwoAtOnce { u8 n  ArgTwoEntry es[n] }

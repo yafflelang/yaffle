@@ -491,6 +491,39 @@ add(
   )
 );
 
+// the same struct at the same address with other arguments is another value
+add(
+  parse("same address, other arguments", "Chunks", "02 070002 070401 01020304", {
+    n: 2,
+    es: [
+      { ofs: 7, size: 0, k: 2, d: { body: { type: "RawBody", value: { data: "" } } } },
+      {
+        ofs: 7,
+        size: 4,
+        k: 1,
+        d: {
+          cells: [
+            { x: 1, y: 2 },
+            { x: 3, y: 4 }
+          ]
+        }
+      }
+    ]
+  }),
+  // its own @size window bounds the target (views too): Palette needs a byte, RawBody matches
+  parseOnly("an `at` target inside its own empty @size window", "Chunks", "01 040002 01020304", {
+    n: 1,
+    es: [{ ofs: 4, size: 0, k: 2, d: { body: { type: "RawBody", value: { data: "" } } } }]
+  }),
+  parseOnly("overlapping targets with other arguments", "ArgTwoAtOnce", "02 0501 0502 aabb", {
+    n: 2,
+    es: [
+      { ofs: 5, k: 1, t: { a: 0xaa } },
+      { ofs: 5, k: 2, t: { b: "aabb" } }
+    ]
+  })
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",
