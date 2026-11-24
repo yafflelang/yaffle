@@ -132,3 +132,11 @@ export struct Chunks { u8 n  ChunkEntry es[n] }
 struct ArgTwo(u8 k) { switch (k) { case 1: u8 a  default: u8 b[2] } }
 struct ArgTwoEntry { u8 ofs  u8 k  ArgTwo(k) t at ofs }
 export struct ArgTwoAtOnce { u8 n  ArgTwoEntry es[n] }
+
+// Element-wise offsets (`at offsets[$index]`) are an optional input: given, each element goes
+// exactly there; left out, the elements are laid out in order and the offsets derived.
+struct OfsItem { u8 len  u8 d[len] }
+export struct ElemOffsets { u8 n  u8 offsets[n]  OfsItem items[n] at offsets[$index] }
+export struct ElemOffsets32 { u8 n  u32 offsets[n]  u8 pad  OfsItem items[n] at offsets[$index] }
+// read by another formula: the offsets stay a required input
+export struct ElemOffsetsRead { u8 n  u8 offsets[n]  OfsItem items[n] at offsets[$index]  u8 first = n > 0 ? offsets[0] : 0 }

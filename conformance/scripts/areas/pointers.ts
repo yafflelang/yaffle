@@ -524,6 +524,58 @@ add(
   })
 );
 
+// J3: element-wise offsets are optional (given: exact, gaps and order kept; left out: derived)
+const ofsItems = [
+  { len: 1, d: "aa" },
+  { len: 1, d: "bb" }
+];
+add(
+  parse("element offsets given: gaps kept", "ElemOffsets", "02 0306 01aa 00 01bb", {
+    n: 2,
+    offsets: "0306",
+    items: ofsItems
+  }),
+  parse("element offsets given: order kept", "ElemOffsets", "02 0503 01bb 01aa", {
+    n: 2,
+    offsets: "0503",
+    items: ofsItems
+  }),
+  serr(
+    "element offsets given: overlapping elements",
+    "ElemOffsets",
+    { offsets: "0305", items: [{ d: "aacc" }, { d: "bb" }] },
+    "OVERLAP"
+  ),
+  ser(
+    "element offsets left out: derived",
+    "ElemOffsets",
+    { items: [{ d: "aacc" }, { d: "bb" }] },
+    "02 0306 02aacc 01bb"
+  ),
+  ser("element offsets left out: no elements", "ElemOffsets", { items: [] }, "00"),
+  ser(
+    "element offsets left out: u32 offsets",
+    "ElemOffsets32",
+    { pad: 0, items: [{ d: "aacc" }, { d: "bb" }] },
+    "02 0a000000 0d000000 00 02aacc 01bb"
+  ),
+  parse("element offsets: u32 offsets", "ElemOffsets32", "02 0a000000 0d000000 00 02aacc 01bb", {
+    n: 2,
+    offsets: [10, 13],
+    pad: 0,
+    items: [
+      { len: 2, d: "aacc" },
+      { len: 1, d: "bb" }
+    ]
+  }),
+  serr(
+    "element offsets read by a formula stay an input",
+    "ElemOffsetsRead",
+    { items: [{ d: "aa" }] },
+    "INPUT"
+  )
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

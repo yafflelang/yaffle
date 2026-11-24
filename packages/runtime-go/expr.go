@@ -425,3 +425,33 @@ func FormatInt(v int64) string { return strconv.FormatInt(v, 10) }
 
 // FormatUint renders an unsigned integer.
 func FormatUint(v uint64) string { return strconv.FormatUint(v, 10) }
+
+// Offsets returns the base-relative positions of placeables (after layout): `offsets(items)`
+// for an array placed element-wise.
+func Offsets(ps []*Placeable) []int64 {
+	out := make([]int64, len(ps))
+	for i, p := range ps {
+		out[i] = int64(p.pos())
+	}
+	return out
+}
+
+// Memo returns f's value, computed on the first call only.
+func Memo[T any](f func() T) func() T {
+	var v T
+	done := false
+	return func() T {
+		if !done {
+			v, done = f(), true
+		}
+		return v
+	}
+}
+
+// OrSlice is s, or f() when s is nil (an optional input slice the input leaves out).
+func OrSlice[S ~[]E, E any](s S, f func() S) S {
+	if s != nil {
+		return s
+	}
+	return f()
+}

@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BinaryOperator;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Integer semantics used by generated expressions (docs/IR.md §6): exact arithmetic, truncating
@@ -261,6 +262,33 @@ public final class Ints {
   }
 
   /** The length of each element of an array of arrays (null counts as empty). */
+  /** {@code offsets(items)}: the base-relative positions of element placeables (after layout). */
+  public static List<Long> offsets(List<Placeable> ps) {
+    List<Long> out = new ArrayList<>(ps.size());
+    for (Placeable p : ps) out.add(p.pos());
+    return out;
+  }
+
+  /** Element {@code k} of an array value (a list or a primitive array). */
+  public static Object elementAt(Object arr, int k) {
+    return items(arr).get(k);
+  }
+
+  /** A supplier computing {@code f} once (a derived array written element by element). */
+  public static <T> Supplier<T> memo(Supplier<T> f) {
+    final Object[] cell = new Object[1];
+    final boolean[] done = new boolean[1];
+    return () -> {
+      if (!done[0]) {
+        cell[0] = f.get();
+        done[0] = true;
+      }
+      @SuppressWarnings("unchecked")
+      T v = (T) cell[0];
+      return v;
+    };
+  }
+
   public static List<Long> lengths(Object arr) {
     List<?> a = items(arr);
     List<Long> out = new ArrayList<>(a.size());

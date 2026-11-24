@@ -22,7 +22,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { boundStructLayers } from "../../ir/walk.ts";
+import { boundStructLayers, visitStruct } from "../../ir/walk.ts";
 import { Code, group, ident, prop, str, ungroup } from "./code.ts";
 import { ExprCompiler, formatInt, type CExpr, type ExprCtx } from "./expr.ts";
 import {
@@ -83,6 +83,8 @@ type DeriveClass = "value" | "size" | "position" | "content";
 interface StructState {
   /** Fields (or "this") whose extent the struct's expressions use. */
   extents: Set<string>;
+  /** Arrays placed element-wise whose element placeables `offsets()` reads. */
+  offsetLists: Set<string>;
   /** Array nesting depth reached (path index variables `$i0`, `$i1`, …). */
   maxDepth: number;
   /** Derived fields being inlined (cycle detection). */
@@ -109,7 +111,13 @@ function inBranch<C extends { scope?: readonly Frame[] | undefined }>(
 }
 
 function freshState(): StructState {
-  return { extents: new Set(), maxDepth: 0, inlining: [], overrides: new Map() };
+  return {
+    extents: new Set(),
+    offsetLists: new Set(),
+    maxDepth: 0,
+    inlining: [],
+    overrides: new Map()
+  };
 }
 
 function rootCtx(s: IrStruct, async: boolean, slot: string, fieldName: string): WCtx {
@@ -189,6 +197,7 @@ export class WriteEmitter {
     const name = this.model.structName(s.id);
     this.st = freshState();
     collectExtents(s, this.st.extents);
+    collectOffsetLists(s, this.st.offsetLists);
     const hasL = this.model.membersHavePlaceables(s.members);
     const body = new Code();
     this.code = body;
@@ -227,6 +236,8 @@ export class WriteEmitter {
               out.line(`const $x_this_ = ${s.base ? "$w.regionExtent()" : "$w.extent()"};`);
             } else out.line(`let $x_${ident(f)}!: $rt.Extent;`);
           }
+          for (const f of this.st.offsetLists)
+            out.line(`const ${offsetsVar(f)}: $rt.Placeable[] = [];`);
           out.line(`let $f = "";`);
           for (let i = 0; i < this.st.maxDepth; i++) out.line(`let $i${i} = -1;`);
           const idx = Array.from({ length: this.st.maxDepth }, (_, i) => `, $i${i}`).join("");
@@ -412,7 +423,7 @@ export class WriteEmitter {
       if (x.kind === "call" && x.callee.kind === "builtin") {
         const n = x.callee.name;
         if (n === "sizeof" || n === "encodedSize") bump("size");
-        else if (n === "offsetof") bump("position");
+        else if (n === "offsetof" || n === "offsets") bump("position");
         // `written(p.d)`: known once that value is written (it may come later)
         else if (n === "bytesof" || n === "encode" || n === "written") bump("content");
       } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end"))
@@ -468,6 +479,7 @@ export class WriteEmitter {
       encodedSize: (f, k) => `${this.extentVar(f)}.stage(${k})`,
       bytesof: f => `${this.extentVar(f)}.bytes()`,
       encode: f => `${this.extentVar(f)}.plainBytes()`,
+      offsets: f => `${offsetsVar(f)}.map(p => p.pos)`,
       externFn: id => this.mod.extern(id),
       hoist: (code, hint) => this.mod.hoist(code, hint),
       fieldType: name => this.model.field(s, name, ctx.scope)?.field?.type
@@ -909,8 +921,31 @@ export class WriteEmitter {
             lctx.slot,
             lctx.extent
           );
+        case "array": {
+          // `u32 offsets[n] = offsets(items)`: n known now, the elements after layout
+          const el = stripLayers(tt.element);
+          if (tt.length.kind !== "count" || el.kind !== "prim") break;
+          const n = c.fresh("$n");
+          const v = c.fresh("$dv");
+          c.line(`const ${n} = ${this.len(tt.length.expr, lctx)};`);
+          c.line(`let ${v}: unknown[] | undefined;`);
+          const get = `(${v} ??= (${compute(raw)})() as unknown[])`;
+          const i = c.fresh("$k");
+          c.line(
+            `for (let ${i} = 0; ${i} < ${n}; ${i}++) $w.deferPrim(${str(el.prim)}, ${this.leOf(el.endian, lctx)}, () => ${get}[${i}], ${phase});`
+          );
+          return null;
+        }
         case "bytes":
         case "string": {
+          if (
+            tt.kind === "bytes" &&
+            tt.length.kind === "count" &&
+            this.model.staticSize(tt) === undefined
+          ) {
+            c.line(`$w.deferBytes(${this.len(tt.length.expr, lctx)}, ${compute(raw)}, ${phase});`);
+            return null;
+          }
           const n = this.model.staticSize(tt);
           if (n !== undefined) {
             const conv =
@@ -1223,18 +1258,25 @@ export class WriteEmitter {
         );
       }
       if (t.elementPlacement) {
-        const off = this.num(t.elementPlacement, ectx);
+        let fixed = this.num(t.elementPlacement, ectx);
+        // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
+        if (t.elementGivenBy) {
+          const given = t.elementGivenBy.map(n => `${prop("$v", n)} !== undefined`).join(" && ");
+          fixed = `${given} ? ${fixed} : undefined`;
+        }
         const body = this.inClosure(() => this.write(t.element, el, ectx));
         const P = c.fresh("$P");
         if (ctx.async)
           c.line(
-            `const ${P} = await $w.placeAsync(${str(`${ctx.fieldName}[]`)}, ${el}, async () => ${body}, { fixed: ${off} });`
+            `const ${P} = await $w.placeAsync(${str(`${ctx.fieldName}[]`)}, ${el}, async () => ${body}, { fixed: ${fixed} });`
           );
         else
           c.line(
-            `const ${P} = $w.place(${str(`${ctx.fieldName}[]`)}, ${el}, () => ${body}, { fixed: ${off} });`
+            `const ${P} = $w.place(${str(`${ctx.fieldName}[]`)}, ${el}, () => ${body}, { fixed: ${fixed} });`
           );
         if (la) c.line(`${la}.push(${P});`);
+        if (ctx.fieldName && this.st.offsetLists.has(ctx.fieldName))
+          c.line(`${offsetsVar(ctx.fieldName)}.push(${P});`);
       } else {
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}.push(${e ?? "undefined"});`);
@@ -1724,6 +1766,22 @@ export class WriteEmitter {
     );
     this.st.overrides.set(st.array, local);
   }
+}
+
+/** `offsets(items)`: the list of `items`' element placeables. */
+function offsetsVar(field: string): string {
+  return `$o_${ident(field)}`;
+}
+
+/** Arrays whose element offsets a formula of the struct reads (`offsets(items)`). */
+function collectOffsetLists(s: IrStruct, out: Set<string>): void {
+  visitStruct(s, {
+    expr: e => {
+      if (e.kind !== "call" || e.callee.kind !== "builtin" || e.callee.name !== "offsets") return;
+      const a = e.args[0];
+      if (a?.kind === "field") out.add(a.name);
+    }
+  });
 }
 
 /** Fields that need extents (sizeof/offsetof/… anywhere in the struct). */

@@ -50,6 +50,8 @@ export interface ExprCtx {
   lambdaVals?: Record<string, CExpr>;
   /** Write modes: the slot variable for a field at a layer level ("all" = on disk). */
   slot?(field: string, level: number | "all"): string;
+  /** `offsets(items)`: the shared list of `items`' element placeables (write side). */
+  offsets?(field: string): string;
   /** Write mode: the field whose struct arguments are being computed (it starts here). */
   selfField?: string;
   /** Read mode: offset/size locals of an earlier field. */
@@ -734,6 +736,17 @@ function extraBuiltin(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr
     // `x == null`: only nullable values can be null.
     const x = compile(ctx, e.args[0]!);
     return { code: x.t.k === "opt" ? `${x.code}.is_none()` : "false", t: { k: "bool" } };
+  }
+  if (n === "offsets") {
+    // the element positions of an array placed element-wise: known after layout
+    const f = fieldArg(e.args[0], n);
+    if (!ctx.offsets || (ctx.mode !== "late" && ctx.mode !== "eager"))
+      throw new BackendError("offsets() is only known on write");
+    const list = `&${ctx.offsets(f)}.borrow()`;
+    return {
+      code: ctx.mode === "late" ? `(&__r.offsets(${list})?)` : `(&w.offsets_now(${list})?)`,
+      t: { k: "ref", shape: { k: "array", elem: I128 } }
+    };
   }
   const a = e.args[0] ? compile(ctx, e.args[0]) : undefined;
   if (n === "sum" && a) {

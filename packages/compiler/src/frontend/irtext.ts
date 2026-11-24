@@ -110,7 +110,7 @@ function typeText(t: IrType): string {
     case "bytes":
       return `bytes${len(t.length)}`;
     case "array":
-      return `${typeText(t.element)}${len(t.length)}${t.elementPlacement ? ` at(${ex(t.elementPlacement)})` : ""}`;
+      return `${typeText(t.element)}${len(t.length)}${t.elementPlacement ? ` at(${ex(t.elementPlacement)})` : ""}${t.elementGivenBy ? ` givenBy(${t.elementGivenBy.join(", ")})` : ""}`;
     case "struct":
       return `${t.struct}(${t.args.map(ex).join(", ")})`;
     case "enum":

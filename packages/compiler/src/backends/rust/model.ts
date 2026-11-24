@@ -834,6 +834,7 @@ export class Model {
           n === "sizeof" ||
           n === "encodedSize" ||
           n === "offsetof" ||
+          n === "offsets" ||
           n === "bytesof" ||
           n === "encode" ||
           // `written(p.d)`: known once that value is written (it may come later)

@@ -22,7 +22,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { blocksAround, boundStructLayers } from "../../ir/walk.ts";
+import { blocksAround, boundStructLayers, visitStruct } from "../../ir/walk.ts";
 import {
   elementUsesIndex,
   exprUses,
@@ -75,6 +75,8 @@ interface StructState {
   inlining: string[];
   /** Values that replace a field's input (stream sources, patch encoders). */
   overrides: Map<string, string>;
+  /** Arrays placed element-wise whose element placeables `offsets()` reads. */
+  offsetLists: Set<string>;
 }
 
 /** The derive a reference to a declaration evaluates (fields that are not required inputs). */
@@ -91,7 +93,7 @@ export class WriteEmitter extends Emitter<WCtx> {
   readonly layouts = new Map<string, string>();
 
   private reset(extents = new Set<string>()): void {
-    this.st = { extents, inlining: [], overrides: new Map() };
+    this.st = { extents, inlining: [], overrides: new Map(), offsetLists: new Set() };
   }
 
   /**
@@ -133,6 +135,7 @@ export class WriteEmitter extends Emitter<WCtx> {
 
   emitStruct(out: Code, s: IrStruct): void {
     this.reset(extentFields(s, true));
+    this.st.offsetLists = offsetLists(s);
     const hasL = this.model.membersHavePlaceables(s.members);
     const body = out.child();
     this.code = body;
@@ -164,6 +167,11 @@ export class WriteEmitter extends Emitter<WCtx> {
             if (l.kind === "alignEnd") out.line(this.regionAlignEnd(l, ctx));
         }
         if (hasL) out.line(`auto L = std::make_shared<yaffle::LStruct>(${this.layoutRef(s)});`);
+        // shared: fixups capture it before the elements are placed
+        for (const f of this.st.offsetLists)
+          out.line(
+            `const auto ${offsetsVar(f)} = std::make_shared<std::vector<yaffle::Placeable*>>();`
+          );
         for (const f of this.st.extents) {
           if (f === "this")
             out.line(
@@ -314,7 +322,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       if (x.kind === "call" && x.callee.kind === "builtin") {
         const n = x.callee.name;
         if (n === "sizeof" || n === "encodedSize") bump("size");
-        else if (n === "offsetof") bump("position");
+        else if (n === "offsetof" || n === "offsets") bump("position");
         // `written(p.d)`: known once that value is written (it may come later)
         else if (n === "bytesof" || n === "encode" || n === "written") bump("content");
       } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end"))
@@ -360,6 +368,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       },
       sizeof: f => `${this.extentVar(f)}->size()`,
       offsetof: f => `${this.extentVar(f)}->pos()`,
+      offsets: f => `yaffle::offsets(*${offsetsVar(f)})`,
       encodedSize: (f, k) => `${this.extentVar(f)}->stage(${k})`,
       bytesof: f => `yaffle::to_bytes(${this.extentVar(f)}->bytes())`,
       encode: f => `yaffle::to_bytes(${this.extentVar(f)}->plain_bytes())`
@@ -757,8 +766,34 @@ export class WriteEmitter extends Emitter<WCtx> {
             lctx.slot,
             lctx.extent
           );
+        case "array": {
+          // `u32 offsets[n] = offsets(items)`: n known now, the elements after layout
+          const el = stripLayers(tt.element);
+          if (tt.length.kind !== "count" || el.kind !== "prim" || el.prim[0] === "f") break;
+          const get = c.fresh("dv");
+          const k = c.fresh("k");
+          c.line(`const auto ${get} = yaffle::memo(${compute(raw, this.types.type(tt), v => v)});`);
+          c.block(
+            `for (std::int64_t ${k} = 0; ${k} < ${this.len(tt.length.expr, lctx)}; ${k}++)`,
+            () =>
+              c.line(
+                `w.defer_prim(yaffle::Prim::${el.prim}, ${this.leOf(el.endian, lctx)}, [=]() -> yaffle::i128 { return static_cast<yaffle::i128>(${get}()[static_cast<std::size_t>(${k})]); }, ${phase});`
+              )
+          );
+          return null;
+        }
         case "bytes":
         case "string": {
+          if (
+            tt.kind === "bytes" &&
+            tt.length.kind === "count" &&
+            this.model.staticSize(tt) === undefined
+          ) {
+            c.line(
+              `w.defer_bytes(${this.len(tt.length.expr, lctx)}, ${compute(raw, "yaffle::Bytes", v => `yaffle::Bytes(${v})`)}, ${phase});`
+            );
+            return null;
+          }
           const n = this.model.staticSize(tt);
           if (n !== undefined) {
             const conv =
@@ -1150,16 +1185,24 @@ export class WriteEmitter extends Emitter<WCtx> {
         );
       }
       if (t.elementPlacement) {
-        const off = this.x.asOffset(this.expr(t.elementPlacement, ectx));
         const body = this.lambdaBody(() => this.write(t.element, el, ectx));
         const P = c.fresh("P");
         const po = c.fresh("po");
         c.line(`yaffle::PlaceOptions ${po};`);
-        c.line(`${po}.fixed = ${off};`);
+        // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
+        const given = (t.elementGivenBy ?? []).map(
+          n =>
+            `self->${this.model.member(this.model.slotOf(ctx.s, this.model.field(ctx.s, n, ctx.scope ?? [])!))}`
+        );
+        c.block(given.length ? `if (${given.join(" && ")})` : "", () =>
+          c.line(`${po}.fixed = ${this.x.asOffset(this.expr(t.elementPlacement!, ectx))};`)
+        );
         c.line(
           `yaffle::Placeable* ${P} = w.place(${str(`${ctx.fieldName}[]`)}, [&]() -> yaffle::LEntry ${body}, ${po});`
         );
         if (la) c.line(`${la}->push(yaffle::lentry(${P}));`);
+        if (ctx.fieldName && this.st.offsetLists.has(ctx.fieldName))
+          c.line(`${offsetsVar(ctx.fieldName)}->push_back(${P});`);
       } else {
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}->push(${e ? `yaffle::lentry(${e})` : "yaffle::LEntry()"});`);
@@ -1767,4 +1810,22 @@ function layoutItemLiteral(it: IrLayoutItem, num?: (e: IrExpr, what: LayoutArg) 
   if (it.group)
     return `yaffle::layout_group({${path}}, {${it.group.items.map(g => layoutItemLiteral(g, num)).join(", ")}}, ${ls})`;
   return `yaffle::layout_item({${path}}, ${ls})`;
+}
+
+/** `offsets(items)`: the (shared) list of `items`' element placeables. */
+function offsetsVar(field: string): string {
+  return `ol_${field.replace(/[^A-Za-z0-9_]/g, "_")}`;
+}
+
+/** Arrays whose element offsets a formula of the struct reads (`offsets(items)`). */
+function offsetLists(s: IrStruct): Set<string> {
+  const out = new Set<string>();
+  visitStruct(s, {
+    expr: e => {
+      if (e.kind !== "call" || e.callee.kind !== "builtin" || e.callee.name !== "offsets") return;
+      const a = e.args[0];
+      if (a?.kind === "field") out.add(a.name);
+    }
+  });
+  return out;
 }

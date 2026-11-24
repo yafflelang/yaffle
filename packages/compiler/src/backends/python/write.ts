@@ -21,7 +21,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { blocksAround, boundStructLayers } from "../../ir/walk.ts";
+import { blocksAround, boundStructLayers, visitStruct } from "../../ir/walk.ts";
 import {
   alignEnds,
   decodedSize,
@@ -84,6 +84,8 @@ interface WriteState extends EmitState {
   overrides: Map<string, string>;
   /** Virtual field → the local holding its validated input. */
   virtuals: Map<string, string>;
+  /** Arrays placed element-wise whose element placeables `offsets()` reads. */
+  offsetLists: Set<string>;
 }
 
 function freshState(): WriteState {
@@ -94,7 +96,8 @@ function freshState(): WriteState {
     inlining: [],
     overrides: new Map(),
     nonlocals: [],
-    virtuals: new Map()
+    virtuals: new Map(),
+    offsetLists: new Set()
   };
 }
 
@@ -139,7 +142,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
 
   emitStruct(out: Code, s: IrStruct, async: boolean): void {
     const cls = this.names.structClass(s.id);
-    this.st = { ...freshState(), ...writeSideExtents(s) };
+    this.st = { ...freshState(), ...writeSideExtents(s), offsetLists: offsetLists(s) };
     const hasL = this.model.membersHavePlaceables(s.members);
     const body = out.child();
     this.code = body;
@@ -167,6 +170,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
               out.line(`_x_this = ${s.base ? "_w.region_extent()" : "_w.extent()"}`);
             else out.line(`${this.extentVar(f)}: _t.Any = None`);
           }
+          for (const f of this.st.offsetLists) out.line(`${offsetsVar(f)}: list[_t.Any] = []`);
           out.line(`_p: list[_t.Any] = ${pathSlots(this.st.maxDepth)}`);
           // The frame lets fixups that run after layout report this struct's path.
           out.line(`_w.enter(_p)`);
@@ -362,7 +366,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       if (x.kind === "call" && x.callee.kind === "builtin") {
         const n = x.callee.name;
         if (n === "sizeof" || n === "encodedSize") bump("size");
-        else if (n === "offsetof") bump("position");
+        else if (n === "offsetof" || n === "offsets") bump("position");
         // `written(p.d)`: known once that value is written (it may come later)
         else if (n === "bytesof" || n === "encode" || n === "written") bump("content");
       } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end"))
@@ -403,6 +407,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       },
       sizeof: f => `${this.extentVar(f)}.size`,
       offsetof: f => `${this.extentVar(f)}.pos`,
+      offsets: f => `_rt.offsets(${offsetsVar(f)})`,
       encodedSize: (f, k) => `${this.extentVar(f)}.stage(${k})`,
       bytesof: f => `${this.extentVar(f)}.bytes()`,
       encode: f => `${this.extentVar(f)}.plain_bytes()`
@@ -441,7 +446,9 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       // Not a temporary's name (`_g_N`): it is bound inside the expression itself, so closures
       // must not bind it as a default argument.
       const g = `_g_${++this.code.counter.n}`;
-      return { ...d, code: `(${g} if (${g} := ${inputExpr}) is not None else ${d.code})` };
+      // a derived array (`offsets(items)` computes ints) as the field holds it
+      const dc = type.kind === "bytes" && d.kind === "other" ? this.x.to(d, type) : d.code;
+      return { ...d, code: `(${g} if (${g} := ${inputExpr}) is not None else ${dc})` };
     }
     return d;
   }
@@ -821,8 +828,32 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
           return this.emitLayers(tt.layers, tt.layers.length - 1, lctx, inner =>
             leaf(tt.inner, raw, inner)
           );
+        case "array": {
+          // `u32 offsets[n] = offsets(items)`: n known now, the elements after layout
+          const el = unlayer(tt.element);
+          if (tt.length.kind !== "count" || el.kind !== "prim" || el.prim[0] === "f") break;
+          const get = c.fresh("dv");
+          const k = c.fresh("k");
+          c.line(`${get} = _rt.memo(${compute(raw)})`);
+          c.line(`for ${k} in range(${this.len(tt.length.expr, lctx)}):`);
+          c.indent(() => {
+            const one = this.closure(false, () => `${get}()[${k}]`);
+            c.line(
+              `_w.defer_prim(${pyStr(el.prim)}, ${this.leOf(el.endian, lctx)}, ${one}, ${phase})`
+            );
+          });
+          return null;
+        }
         case "bytes":
         case "string": {
+          if (
+            tt.kind === "bytes" &&
+            tt.length.kind === "count" &&
+            this.model.staticSize(tt) === undefined
+          ) {
+            c.line(`_w.defer_bytes(${this.len(tt.length.expr, lctx)}, ${compute(raw)}, ${phase})`);
+            return null;
+          }
           const n = this.model.staticSize(tt);
           if (n === undefined) break;
           const conv =
@@ -1048,12 +1079,21 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         );
       }
       if (t.elementPlacement) {
-        const off = this.num(t.elementPlacement, ectx);
+        let off = this.num(t.elementPlacement, ectx);
+        // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
+        if (t.elementGivenBy) {
+          const given = t.elementGivenBy
+            .map(n => `getattr(_v, ${pyStr(this.attr(ctx.s, n))}, None) is not None`)
+            .join(" and ");
+          off = `(${stripParens(off)} if ${given} else None)`;
+        }
         const fn = this.closure(ctx.async, () => this.write(t.element, el, ectx));
         const P = c.fresh("P");
         const place = ctx.async ? "await _w.place_async" : "_w.place";
         c.line(`${P} = ${place}(${pyStr(`${ctx.fieldName}[]`)}, ${el}, ${fn}, fixed=${off})`);
         if (la) c.line(`${la}.push(${P})`);
+        if (ctx.fieldName && this.st.offsetLists.has(ctx.fieldName))
+          c.line(`${offsetsVar(ctx.fieldName)}.append(${P})`);
       } else {
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}.push(${e ?? "None"})`);
@@ -1549,4 +1589,22 @@ function layoutLiteral(items: readonly IrLayoutItem[], arg: LayoutArg = constLay
     return `(${path}, ${pyTuple(layers)}${group})`;
   });
   return pyTuple(parts);
+}
+
+/** `offsets(items)`: the list of `items`' element placeables. */
+function offsetsVar(field: string): string {
+  return `_ol_${field.replace(/[^A-Za-z0-9_]/g, "_")}`;
+}
+
+/** Arrays whose element offsets a formula of the struct reads (`offsets(items)`). */
+function offsetLists(s: IrStruct): Set<string> {
+  const out = new Set<string>();
+  visitStruct(s, {
+    expr: e => {
+      if (e.kind !== "call" || e.callee.kind !== "builtin" || e.callee.name !== "offsets") return;
+      const a = e.args[0];
+      if (a?.kind === "field") out.add(a.name);
+    }
+  });
+  return out;
 }

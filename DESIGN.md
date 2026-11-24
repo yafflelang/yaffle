@@ -429,6 +429,9 @@ struct Asset @base {                      // offsets inside count from the start
 - **An offset relative to a parameter** (`at base + start`, `base` an argument, an outer field or a
   bound value) is optional in the input: given, the target goes exactly there (existing files
   keep their gaps); left out, `start` is derived and the target is laid out, no lower than `base`.
+- **Element-wise offsets** (`u32 offsets[n]  Entry items[n] at offsets[$index]`) are optional
+  in the input too, when nothing else reads them: given, each element goes exactly at its offset;
+  left out, the elements are laid out in order and `offsets` is derived from where they went.
 - **An empty `at` array** is placed at the current position, whatever its offset expression.
 - **`x == null` / `x != null`** test `@nullable` pointers.
 - **Following a pointer** is lazy in views, and an await point with async sources.

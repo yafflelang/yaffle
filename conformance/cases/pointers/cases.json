@@ -693,6 +693,76 @@
           { "ofs": 5, "k": 2, "t": { "b": "aabb" } }
         ]
       }
+    },
+    {
+      "name": "element offsets given: gaps kept",
+      "root": "ElemOffsets",
+      "bytes": "02 0306 01aa 00 01bb",
+      "json": {
+        "n": 2,
+        "offsets": "0306",
+        "items": [
+          { "len": 1, "d": "aa" },
+          { "len": 1, "d": "bb" }
+        ]
+      }
+    },
+    {
+      "name": "element offsets given: order kept",
+      "root": "ElemOffsets",
+      "bytes": "02 0503 01bb 01aa",
+      "json": {
+        "n": 2,
+        "offsets": "0503",
+        "items": [
+          { "len": 1, "d": "aa" },
+          { "len": 1, "d": "bb" }
+        ]
+      }
+    },
+    {
+      "name": "element offsets given: overlapping elements",
+      "root": "ElemOffsets",
+      "input": { "offsets": "0305", "items": [{ "d": "aacc" }, { "d": "bb" }] },
+      "error": { "phase": "serialize", "code": "OVERLAP" }
+    },
+    {
+      "name": "element offsets left out: derived",
+      "root": "ElemOffsets",
+      "input": { "items": [{ "d": "aacc" }, { "d": "bb" }] },
+      "bytes": "02 0306 02aacc 01bb"
+    },
+    {
+      "name": "element offsets left out: no elements",
+      "root": "ElemOffsets",
+      "input": { "items": [] },
+      "bytes": "00"
+    },
+    {
+      "name": "element offsets left out: u32 offsets",
+      "root": "ElemOffsets32",
+      "input": { "pad": 0, "items": [{ "d": "aacc" }, { "d": "bb" }] },
+      "bytes": "02 0a000000 0d000000 00 02aacc 01bb"
+    },
+    {
+      "name": "element offsets: u32 offsets",
+      "root": "ElemOffsets32",
+      "bytes": "02 0a000000 0d000000 00 02aacc 01bb",
+      "json": {
+        "n": 2,
+        "offsets": [10, 13],
+        "pad": 0,
+        "items": [
+          { "len": 2, "d": "aacc" },
+          { "len": 1, "d": "bb" }
+        ]
+      }
+    },
+    {
+      "name": "element offsets read by a formula stay an input",
+      "root": "ElemOffsetsRead",
+      "input": { "items": [{ "d": "aa" }] },
+      "error": { "phase": "serialize", "code": "INPUT" }
     }
   ]
 }

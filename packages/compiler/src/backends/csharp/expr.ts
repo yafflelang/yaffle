@@ -85,6 +85,8 @@ export interface ExprCtx {
   builtin(name: "offset" | "end" | "index"): string;
   sizeof(field: string): string;
   offsetof(field: string): string;
+  /** `offsets(items)`: the element offsets of an array placed element-wise (write side). */
+  offsets?(field: string): string;
   encodedSize(field: string, layer: number): string;
   bytesof(field: string): string;
   encode(field: string): string;
@@ -673,6 +675,10 @@ export class ExprCompiler {
       }
       case "lengths":
         return { code: `Rt.Values.Lengths(${arg().code})`, kind: "other", cs: "List<long>" };
+      case "offsets": {
+        if (!ctx.offsets) throw new Error("offsets() is only known on write");
+        return { code: ctx.offsets(fieldArg()), kind: "other", cs: "List<long>" };
+      }
       case "sizeof":
         return length(ctx.sizeof(fieldArg()));
       case "offsetof":

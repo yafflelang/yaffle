@@ -562,4 +562,24 @@ std::int64_t lcm(std::int64_t a, std::int64_t b);
 /// a later layout decides get `to` added to their alignment and count as 0.
 std::int64_t file_start(Block* b, std::int64_t to);
 
+/// `offsets(items)`: the base-relative positions of an array's element placeables (after layout).
+inline std::vector<std::int64_t> offsets(const std::vector<Placeable*>& ps) {
+  std::vector<std::int64_t> out;
+  out.reserve(ps.size());
+  for (const Placeable* p : ps) out.push_back(p->position());
+  return out;
+}
+
+/// A callable that computes `f()` once (copies share the value): a derived array written element
+/// by element after layout.
+template <class F>
+auto memo(F f) {
+  using T = decltype(f());
+  auto cell = std::make_shared<std::optional<T>>();
+  return [cell, f]() -> const T& {
+    if (!*cell) cell->emplace(f());
+    return **cell;
+  };
+}
+
 }  // namespace yaffle

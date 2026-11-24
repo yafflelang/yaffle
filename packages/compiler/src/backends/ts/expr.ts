@@ -67,6 +67,8 @@ export interface ExprCtx {
   encodedSize(field: string, layer: number): string;
   bytesof(field: string): string;
   encode(field: string): string;
+  /** `offsets(items)`: the element offsets of an array placed element-wise (write side). */
+  offsets?(field: string): string;
   /** Local name of an imported extern implementation. */
   externFn(id: string): string;
   /** Hoists a module-level constant and returns its name. */
@@ -663,6 +665,10 @@ export class ExprCompiler {
         return aggregate(this.reprOf(e.type) === "big" ? "sumBig" : "sum");
       case "lengths":
         return aggregate("lengths");
+      case "offsets": {
+        if (!ctx.offsets) throw new Error("offsets() is only known on write");
+        return { code: ctx.offsets(fieldArg()), repr: "other" };
+      }
       case "sizeof":
         return { code: ctx.sizeof(fieldArg()), repr: "num", range: [0n, LEN_MAX] };
       case "offsetof":

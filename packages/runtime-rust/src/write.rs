@@ -794,6 +794,10 @@ impl<'a> Writer<'a> {
             .map(|p| p as i128)
             .ok_or_else(|| YaffleError::derive("$offset depends on the layout and is not known while encoding"))
     }
+    /// `offsets(items)` during encoding: never known (the elements are laid out later).
+    pub fn offsets_now(&self, _ps: &[PlaceId]) -> Result<Vec<i128>> {
+        Err(YaffleError::derive("offsets depend on the layout and are not known while encoding"))
+    }
     /// `offsetof` during encoding: only known for fields in a base's own inline bytes.
     pub fn offset_of_now(&self, slot: SlotId) -> Result<i128> {
         let unknown = || YaffleError::derive("offsetof depends on the layout and is not known while encoding");
@@ -1630,6 +1634,10 @@ impl<'r, 'a> Resolver<'r, 'a> {
             Span::Data(_) => None,
             Span::Null => Some((0, 0)),
         })
+    }
+    /// `offsets(items)`: the positions (from the base) of an array's element placeables.
+    pub fn offsets(&self, ps: &[PlaceId]) -> Result<Vec<i128>> {
+        ps.iter().map(|p| self.place_pos(*p).map(|x| x as i128)).collect()
     }
     /// `offsetof`: position from the base.
     pub fn offset(&self, slot: SlotId) -> Result<i128> {

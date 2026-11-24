@@ -17,7 +17,8 @@ from .errors import YaffleError, describe, fail
 
 __all__ = [
     "as_bytes", "at", "canonical", "concat_of", "equal", "equals", "filter_of", "index_of",
-    "indices_where", "lengths", "map_of", "max_of", "min_of", "sorted_by", "sum_of", "unique_of",
+    "indices_where", "lengths", "map_of", "max_of", "memo", "min_of", "offsets", "sorted_by",
+    "sum_of", "unique_of",
 ]  # fmt: skip
 
 Canon = Callable[[Any], Any] | None
@@ -68,6 +69,23 @@ def max_of(arr: Any) -> Any:
 def lengths(arr: Any) -> list[int]:
     """The length of each element of an array of arrays (None counts as empty)."""
     return [0 if x is None else len(_indexable(x)) for x in _indexable(arr)]
+
+
+def offsets(placeables: Sequence[Any]) -> list[int]:
+    """``offsets(items)``: the base-relative positions of element placeables (after layout)."""
+    return [p.block.pos for p in placeables]
+
+
+def memo(f: Callable[[], Any]) -> Callable[[], Any]:
+    """A function computing ``f()`` once (a derived array written element by element)."""
+    cell: list[Any] = []
+
+    def get() -> Any:
+        if not cell:
+            cell.append(f())
+        return cell[0]
+
+    return get
 
 
 def at(arr: Any, i: int) -> Any:

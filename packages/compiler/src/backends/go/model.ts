@@ -252,7 +252,7 @@ export class Model {
         type: wrap ? `*${valueType}` : valueType,
         valueType,
         ptr: wrap,
-        nilAbsent: wrap || (f.conditional && nilable),
+        nilAbsent: wrap || ((f.conditional || optionalInput) && nilable),
         conditional: f.conditional,
         hidden,
         ref: f,

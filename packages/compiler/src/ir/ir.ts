@@ -334,6 +334,14 @@ export interface IrArrayType {
    * offset is below the region end.
    */
   elementPlacement?: IrExpr;
+  /**
+   * With `elementPlacement` (`T items[n] at offsets[$index]`): the fields holding the offsets,
+   * optional in the input and derived as `offsets(items)`. When the input gives every one,
+   * element i goes exactly at its offset (existing files keep their gaps); otherwise the elements
+   * are laid out, in order, and the fields derived from where they went. Absent: every element
+   * goes exactly at its offset.
+   */
+  elementGivenBy?: string[];
 }
 
 export type IrLength =
@@ -709,6 +717,12 @@ export type IrBuiltinFn =
    * `u16[lens[$index]] *lists[9] : u64`.
    */
   | "lengths"
+  /**
+   * offsets(field): the offset (from the base) of each element of an array placed element-wise
+   * (`T items[n] at offsets[$index]`), as an array. Write context only: known after layout.
+   * Derives the offsets: `offsets = offsets(items)` (see `elementGivenBy`).
+   */
+  | "offsets"
   // Derived arrays: the second argument is a `lambda` expression.
   /** map(array, x => expr): the array of expr for each element. */
   | "map"

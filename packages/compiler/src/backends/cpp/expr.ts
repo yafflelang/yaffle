@@ -71,6 +71,8 @@ export interface ExprCtx {
   builtin(name: "offset" | "end" | "index"): string;
   sizeof(field: string): string;
   offsetof(field: string): string;
+  /** `offsets(items)`: the element offsets of an array placed element-wise (write side). */
+  offsets?(field: string): string;
   encodedSize(field: string, layer: number): string;
   bytesof(field: string): string;
   encode(field: string): string;
@@ -624,6 +626,10 @@ export class ExprCompiler {
       case "lengths": {
         const a = this.compile(e.args[0]!, ctx);
         return { code: `yaffle::lengths(${a.code})`, repr: "other", vt: e.type };
+      }
+      case "offsets": {
+        if (!ctx.offsets) throw new Error("offsets() is only known on write");
+        return { code: ctx.offsets(fieldArg()), repr: "other", vt: e.type };
       }
       case "sizeof":
         return i64(ctx.sizeof(fieldArg()), len);

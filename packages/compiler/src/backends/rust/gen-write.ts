@@ -10,9 +10,10 @@ import type {
   IrStreamExpr,
   IrMember,
   IrSwitch,
+  IrStruct,
   IrType
 } from "../../ir/index.ts";
-import { blocksAround } from "../../ir/walk.ts";
+import { blocksAround, visitStruct } from "../../ir/walk.ts";
 import { indent } from "./emit.ts";
 import {
   asBool,
@@ -213,6 +214,20 @@ export class WriteGen {
           if (f.input === "optional") {
             const acc = fieldAccess(f, "v");
             const loaded = load("(*__x)", f.shape);
+            // an integer array derived as i128s (`offsets(items)`): both sides as i128s
+            if (
+              (f.shape.k === "bytes" || f.shape.k === "array") &&
+              e.t.k === "ref" &&
+              e.t.shape.k === "array" &&
+              e.t.shape.elem.k === "int"
+            )
+              return {
+                kind: "expr",
+                e: {
+                  code: `(&match ${acc.code} { Some(__x) => (*__x).iter().map(|__y| *__y as i128).collect::<Vec<i128>>(), None => (${e.code}).clone() })`,
+                  t: e.t
+                }
+              };
             if (loaded.t.k !== e.t.k)
               throw new BackendError(`${sm.name}.${name}: optional input of this type`);
             return {
@@ -253,6 +268,7 @@ export class WriteGen {
         return paramRef(p);
       },
       slot: (field, level) => this.slotVar(field, level),
+      offsets: field => offsetsVar(field),
       offset: () => (mode === "late" ? `__r.offset_at(__at)` : `w.offset_now()?`),
       end: () =>
         mode === "late"
@@ -295,6 +311,11 @@ export class WriteGen {
     this.out = body;
     if (s.base) this.emit("w.begin_base();");
     for (const sv of new Set(this.slotVars.values())) this.emit(`let ${sv} = w.slot();`);
+    // shared with the fixups that read the element positions (`offsets(items)`)
+    for (const f of offsetLists(s))
+      this.emit(
+        `let ${offsetsVar(f)}: std::rc::Rc<std::cell::RefCell<Vec<yr::PlaceId>>> = Default::default();`
+      );
     const env = topEnv(endianVar(sm));
     if (s.layout && (s.base || this.m.structBearing(s.id))) {
       this.emit(`w.set_layout(vec![${s.layout.map(it => this.layoutItem(it, env)).join(", ")}]);`);
@@ -1525,9 +1546,28 @@ export class WriteGen {
     const info = env.late!.field;
     const e = this.lateValue(info, env);
     const reads = info.derive ? this.lateReads(info.derive, framesOf(this.sm, info)) : [];
-    let width: number;
+    let width: number | string;
     let enc: string;
-    if (t.kind === "prim") {
+    const count =
+      (t.kind === "bytes" || t.kind === "array") && t.length.kind === "count"
+        ? `(${asInt(compile(this.ctx(env, "eager"), t.length.expr))} as usize)`
+        : undefined;
+    const el = t.kind === "array" ? effectiveLayers(this.m, t.element).inner : undefined;
+    if (
+      count &&
+      t.kind === "bytes" &&
+      !(t.length.kind === "count" && t.length.expr.kind === "literal")
+    ) {
+      // `u8 offsets[n] = offsets(items)`: n known now, the bytes after layout
+      width = count;
+      enc = `{ let __n: usize = ${count}; let __b: Vec<u8> = (${e.code}).iter().map(|__x| u8::try_from(*__x as i128).map_err(|_| yr::YaffleError::range(format!("{} does not fit in u8", __x)))).collect::<yr::Result<Vec<u8>>>()?; if __b.len() != __n { Err(yr::YaffleError::derive(format!("{} bytes derived, the length expression says {}", __b.len(), __n))) } else { Ok(__b) } }`;
+    } else if (count && el && el.kind === "prim" && !primInfo(el.prim).float) {
+      // `u32 offsets[n] = offsets(items)`: n known now, the elements after layout
+      const pi = primInfo(el.prim);
+      width = `(${count} * ${pi.bytes})`;
+      const en = endianCode(el.endian, env.endian);
+      enc = `{ let __n: usize = ${count}; let __v = ${e.code}; if __v.len() != __n { return Err(yr::YaffleError::derive(format!("{} elements derived, the length expression says {}", __v.len(), __n))); } let mut __o: Vec<u8> = Vec::with_capacity(__n * ${pi.bytes}); for __x in __v.iter() { __o.extend(yr::write::enc_int(*__x as i128, ${pi.bytes}, ${en}, ${pi.signed})?); } Ok(__o) }`;
+    } else if (t.kind === "prim") {
       const pi = primInfo(t.prim);
       width = pi.bytes;
       const en = endianCode(t.endian, env.endian);
@@ -1561,8 +1601,11 @@ export class WriteGen {
       throw new BackendError(
         `${this.sm.name}.${info.name}: a layout-dependent value of type ${t.kind} is not supported`
       );
+    const lists = [...offsetLists(this.sm.ir)].map(
+      f => `let ${offsetsVar(f)} = ${offsetsVar(f)}.clone();`
+    );
     this.emit(
-      `{ ${LATE_CAPTURES} w.fixup(${width}, vec![${reads.join(", ")}], Box::new(move |__r: &yr::Resolver| -> yr::Result<Vec<u8>> { ${enc} }))?; }`
+      `{ ${LATE_CAPTURES} ${lists.join(" ")} w.fixup(${width}, vec![${reads.join(", ")}], Box::new(move |__r: &yr::Resolver| -> yr::Result<Vec<u8>> { ${enc} }))?; }`
     );
   }
 
@@ -1606,6 +1649,13 @@ export class WriteGen {
     if (t.elementPlacement) {
       const off = asInt(compile(ctx, t.elementPlacement));
       if (t.length.kind === "count") this.lengthCheck(t.length.expr, `${p}.len()`, env);
+      const given = (t.elementGivenBy ?? []).map(n => {
+        const gf = fieldAt(this.sm, n, env.scope ?? []);
+        if (!gf) throw new BackendError(`${this.sm.name} has no field ${n}`);
+        return `${fieldAccess(gf, "v").code}.is_some()`;
+      });
+      const list =
+        env.field && offsetLists(this.sm.ir).has(env.field) ? offsetsVar(env.field) : undefined;
       const body = this.capture(() =>
         this.writeType(t.element, { place: `(*${e})`, input: val.input }, eenv)
       );
@@ -1613,12 +1663,16 @@ export class WriteGen {
         `let ${si} = w.index;`,
         `for (${i}, ${e}) in ${p}.iter().enumerate() {`,
         `    w.index = Some(${i});`,
-        `    let __off = yr::int::to::<u64>(${off})?;`,
+        // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
+        given.length
+          ? `    let __off = if ${given.join(" && ")} { Some(yr::int::to::<u64>(${off})?) } else { None };`
+          : `    let __off = Some(yr::int::to::<u64>(${off})?);`,
         `    w.push_index(${i});`,
-        `    w.place(None, yr::Key::Index(${i}), yr::PlaceOpts { fixed: Some(__off), ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
+        `    let __pid = w.place(None, yr::Key::Index(${i}), yr::PlaceOpts { fixed: __off, ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
         ...indent(body, 2),
         "        Ok(())",
         "    })?;",
+        list ? `    ${list}.borrow_mut().push(__pid);` : "    let _ = __pid;",
         "    w.pop_path();",
         "}",
         `w.index = ${si};`
@@ -1828,4 +1882,22 @@ function rootKey(st: IrStreamExpr): string {
     : st.kind === "each"
       ? `e:${st.array}.${st.field}`
       : "";
+}
+
+/** `offsets(items)`: the shared list of `items`' element placeables. */
+function offsetsVar(field: string): string {
+  return `__ol_${field.replace(/[^A-Za-z0-9_]/g, "_")}`;
+}
+
+/** Arrays whose element offsets a formula of the struct reads (`offsets(items)`). */
+function offsetLists(s: IrStruct): Set<string> {
+  const out = new Set<string>();
+  visitStruct(s, {
+    expr: e => {
+      if (e.kind !== "call" || e.callee.kind !== "builtin" || e.callee.name !== "offsets") return;
+      const a = e.args[0];
+      if (a?.kind === "field") out.add(a.name);
+    }
+  });
+  return out;
 }

@@ -271,6 +271,16 @@ public static class Values
         return m;
     }
 
+    /// <summary><c>offsets(items)</c>: the base-relative positions of an array's element placeables (after layout).</summary>
+    public static List<long> Offsets(List<Placeable> ps) => ps.ConvertAll(p => p.Pos);
+
+    /// <summary>A function that computes <paramref name="f"/> once (a derived array written element by element after layout).</summary>
+    public static Func<T> Memo<T>(Func<T> f)
+    {
+        var l = new Lazy<T>(f);
+        return () => l.Value;
+    }
+
     /// <summary>The element count of each element of an array of arrays (null counts as empty).</summary>
     public static List<long> Lengths<T>(IReadOnlyList<T> xs)
     {

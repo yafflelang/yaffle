@@ -35,7 +35,13 @@ import {
   usesIndex,
   writeSideExtents
 } from "./irutil.ts";
-import { blocksAround, boundStructLayers, containsIt, walkExpr } from "../../ir/walk.ts";
+import {
+  blocksAround,
+  boundStructLayers,
+  containsIt,
+  visitStruct,
+  walkExpr
+} from "../../ir/walk.ts";
 import {
   BackendError,
   isNilable,
@@ -74,6 +80,8 @@ interface StructState {
   extents: Set<string>;
   /** Extents some expression reads. */
   extentRead: Set<string>;
+  /** Arrays placed element-wise whose element placeables `offsets()` reads. */
+  offsetLists: Set<string>;
   /** Derived fields being inlined (cycle detection). */
   inlining: string[];
   /** Fields whose value is given (stream sources: the stream's encoding). */
@@ -81,7 +89,13 @@ interface StructState {
 }
 
 function emptyState(): StructState {
-  return { extents: new Set(), extentRead: new Set(), inlining: [], overrides: new Map() };
+  return {
+    extents: new Set(),
+    extentRead: new Set(),
+    offsetLists: new Set(),
+    inlining: [],
+    overrides: new Map()
+  };
 }
 
 function writeCtx(s: IrStruct, index: string, slot: string, fieldName = ""): WCtx {
@@ -167,7 +181,7 @@ export class WriteEmitter extends Emitter<WCtx> {
 
   emitStruct(out: Code, s: IrStruct): void {
     const name = this.model.structName(s.id);
-    this.st = { ...emptyState(), extents: writeSideExtents(s) };
+    this.st = { ...emptyState(), extents: writeSideExtents(s), offsetLists: offsetLists(s) };
     const hasL = this.model.membersHavePlaceables(s.members);
     const body = new Code();
     this.code = body;
@@ -194,6 +208,10 @@ export class WriteEmitter extends Emitter<WCtx> {
             if (f === "this") fn.line(`${xv} := ${s.base ? "w.RegionExtent()" : "w.Extent()"}`);
             else fn.line(`var ${xv} *yaffle.Extent`);
             if (!this.st.extentRead.has(f)) fn.line(`_ = ${xv}`);
+          }
+          for (const f of this.st.offsetLists) {
+            fn.line(`var ${offsetsVar(f)} []*yaffle.Placeable`);
+            fn.line(`_ = ${offsetsVar(f)}`);
           }
           fn.append(body);
           if (this.st.extents.has("this") && !s.base)
@@ -281,7 +299,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       if (x.kind === "call" && x.callee.kind === "builtin") {
         const n = x.callee.name;
         if (n === "sizeof" || n === "encodedSize") bump("size");
-        else if (n === "offsetof") bump("position");
+        else if (n === "offsetof" || n === "offsets") bump("position");
         // `written(p.d)`: known once that value is written (it may come later)
         else if (n === "bytesof" || n === "encode" || n === "written") bump("content");
       } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end"))
@@ -325,7 +343,8 @@ export class WriteEmitter extends Emitter<WCtx> {
       offsetof: f => `${this.extentVar(f)}.Pos()`,
       encodedSize: (f, k) => `${this.extentVar(f)}.StageSize(${k})`,
       bytesof: f => `${this.extentVar(f)}.Bytes()`,
-      encode: f => `${this.extentVar(f)}.PlainBytes()`
+      encode: f => `${this.extentVar(f)}.PlainBytes()`,
+      offsets: f => `yaffle.Offsets(${offsetsVar(f)})`
     };
   }
 
@@ -365,11 +384,12 @@ export class WriteEmitter extends Emitter<WCtx> {
     this.st.inlining.push(name);
     const d = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
     this.st.inlining.pop();
-    if (input === "optional" && g.ptr) {
+    if (input === "optional" && g.nilAbsent) {
       const vt = valueTypeOf(this.model, f.field ? f.field.type : f.bit!.type);
       const dv = this.x.to(d, vt, this.exprCtx(ctx), name);
+      // a pointer, or a slice (nil when the input leaves it out)
       return this.x.typed(
-        `yaffle.Or(v.${g.go}, func() ${g.valueType} { return ${dv} })`,
+        `yaffle.${g.ptr ? "Or" : "OrSlice"}(v.${g.go}, func() ${g.valueType} { return ${dv} })`,
         vt,
         false
       );
@@ -529,12 +549,13 @@ export class WriteEmitter extends Emitter<WCtx> {
         cls = this.fieldClass(ctx.s, this.model.refOf(ctx.s, f));
     } else if (f.derive) {
       cls = this.fieldClass(ctx.s, this.model.refOf(ctx.s, f));
-      if (f.input === "optional" && cls !== "value" && g.ptr) {
+      if (f.input === "optional" && cls !== "value" && g.nilAbsent) {
         // A given value is written as is; otherwise the derive runs after layout.
         c.chain([
           [
             `if v.${g.go} != nil`,
-            () => this.emitFieldValue(f, `(*v.${g.go})`, fctx, L, ext, "value")
+            () =>
+              this.emitFieldValue(f, g.ptr ? `(*v.${g.go})` : `v.${g.go}`, fctx, L, ext, "value")
           ],
           [
             "else",
@@ -771,8 +792,33 @@ export class WriteEmitter extends Emitter<WCtx> {
             lctx.extent,
             inner => leaf(tt.inner, raw, inner)
           );
+        case "array": {
+          // `u32 offsets[n] = offsets(items)`: n known now, the elements after layout
+          const el = stripLayers(tt.element);
+          if (tt.length.kind !== "count" || el.kind !== "prim") break;
+          const get = c.fresh("dv");
+          const k = c.fresh("k");
+          c.line(`${get} := yaffle.Memo(${compute(raw, this.model.goType(tt))})`);
+          c.block(`for ${k} := 0; ${k} < ${this.len(tt.length.expr, lctx)}; ${k}++`, () => {
+            c.line(`${k} := ${k}`);
+            c.line(
+              `w.DeferPrim(${primConst(el.prim)}, ${this.leOf(el.endian, lctx)}, ${phase}, func() any { return ${get}()[${k}] })`
+            );
+          });
+          return null;
+        }
         case "bytes":
         case "string": {
+          if (
+            tt.kind === "bytes" &&
+            tt.length.kind === "count" &&
+            this.model.staticSize(tt) === undefined
+          ) {
+            c.line(
+              `w.DeferBytes(${this.len(tt.length.expr, lctx)}, ${phase}, ${compute(raw, "[]byte")})`
+            );
+            return null;
+          }
           const n = this.model.staticSize(tt);
           if (n === undefined) break;
           const conv =
@@ -1127,13 +1173,25 @@ export class WriteEmitter extends Emitter<WCtx> {
         );
       }
       if (t.elementPlacement) {
-        const off = this.num(t.elementPlacement, ectx);
+        const opts = c.fresh("po");
+        c.line(`var ${opts} yaffle.PlaceOpts`);
+        // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
+        const given = (t.elementGivenBy ?? []).map(
+          n => `v.${this.model.goField(ctx.s, n).go} != nil`
+        );
+        c.block(given.length ? `if ${given.join(" && ")}` : "", () =>
+          c.line(
+            `${opts} = yaffle.PlaceOpts{Fixed: ${this.num(t.elementPlacement!, ectx)}, HasFixed: true}`
+          )
+        );
         const body = this.entryClosure(() => this.write(t.element, el, ectx));
         const P = c.fresh("pl");
         c.line(
-          `${P} := w.Place(${goStr(`${ctx.fieldName}[]`)}, ${this.identity(t.element, el)}, ${body}, yaffle.PlaceOpts{Fixed: ${off}, HasFixed: true}, nil)`
+          `${P} := w.Place(${goStr(`${ctx.fieldName}[]`)}, ${this.identity(t.element, el)}, ${body}, ${opts}, nil)`
         );
         if (la) c.line(`${la}.Push(${P})`);
+        if (ctx.fieldName && this.st.offsetLists.has(ctx.fieldName))
+          c.line(`${offsetsVar(ctx.fieldName)} = append(${offsetsVar(ctx.fieldName)}, ${P})`);
       } else {
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}.Push(${e ?? "nil"})`);
@@ -1742,4 +1800,22 @@ function usesEnd(e: IrExpr): boolean {
     if (x.kind === "builtinValue" && x.name === "end") found = true;
   });
   return found;
+}
+
+/** `offsets(items)`: the list of `items`' element placeables. */
+function offsetsVar(field: string): string {
+  return `ol_${field.replace(/[^A-Za-z0-9_]/g, "_")}`;
+}
+
+/** Arrays whose element offsets a formula of the struct reads (`offsets(items)`). */
+function offsetLists(s: IrStruct): Set<string> {
+  const out = new Set<string>();
+  visitStruct(s, {
+    expr: e => {
+      if (e.kind !== "call" || e.callee.kind !== "builtin" || e.callee.name !== "offsets") return;
+      const a = e.args[0];
+      if (a?.kind === "field") out.add(a.name);
+    }
+  });
+  return out;
 }

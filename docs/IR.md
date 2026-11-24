@@ -314,6 +314,13 @@ with `givenBy: ["start"]`: when the input gives every `givenBy` field the writer
 exactly at the offset, otherwise the layout does, at no less than `min` (`base`, for an unsigned
 `start`).
 
+An array placed element-wise (`elementPlacement`) has one placeable per element. Its elements are
+fixed at their offsets, unless the array has `elementGivenBy`: `T items[n] at offsets[$index]`,
+where `offsets` is an integer array of the same count that nothing else reads, gets
+`elementGivenBy: ["offsets"]` and `offsets` is `input: "optional"` with `derive: offsets(items)`.
+When the input gives `offsets`, each element goes exactly at its offset; otherwise the elements are
+laid out (in order, like other placeables) and `offsets` is written after layout.
+
 ### 4.2 Base region
 
 `[base inline bytes][placeables per the base struct's layout]`. A base's `this` is always first,
@@ -436,6 +443,9 @@ Built-ins beyond the obvious:
 - **`lengths(arr)`** is the element count of each element of an array of arrays (pointer targets
   are transparent), as an array: the derivation of `u16[lens[$index]] *lists[9] : u64`, where
   `$index` inside the element type is the index in `lists`.
+- **`offsets(arr)`** (write side only, after layout) is the offset from the base of each element
+  of an array placed element-wise, as an array: the derivation of `u32 offsets[n]` used as
+  `T items[n] at offsets[$index]` (see `elementGivenBy`, §4.1).
 - **`isNull(x)`** takes one argument of a `nullable` type. `len(x)` of a null value is 0 (a null
   pointer's array counts as empty, as in `lengths`).
 - **Derived arrays.** `map`, `filter`, `indicesWhere` and `sortedBy` take an array and a

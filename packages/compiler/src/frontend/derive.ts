@@ -27,7 +27,7 @@ import type {
   IrType,
   IrValueType
 } from "../ir/index.ts";
-import { containsIt, fieldRefs, mapExpr, walkExpr } from "../ir/walk.ts";
+import { containsIt, fieldRefs, mapExpr, visitStruct, walkExpr } from "../ir/walk.ts";
 import { evalIr, invertLinear, irEqual, linear } from "./invert.ts";
 import type { FieldResult, StructResult } from "./model.ts";
 import { printIrExpr } from "./printer.ts";
@@ -57,6 +57,16 @@ interface Elementwise {
   measure: IrExpr;
 }
 
+/** `T items[n] at offsets[$index]`: `offsets` is derived as `offsets(items)` (optional input). */
+interface ElementOffsets {
+  field: FieldSym;
+  /** The placed array's type (gets `elementGivenBy`). */
+  array: Extract<IrType, { kind: "array" }>;
+  /** The array field holding the per-element offsets. */
+  target: string;
+  measure: IrExpr;
+}
+
 /** Measures a formula is sampled at (counts, sizes, offsets). */
 const SAMPLES = [
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 100, 255, 256, 1000, 4096
@@ -81,8 +91,12 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
     byName.set(f.sym.name, l);
   }
   const elementwise: Elementwise[] = [];
-  const sources = collectSources(el, fields, elementwise);
+  const offsets: ElementOffsets[] = [];
+  const sources = collectSources(el, fields, elementwise, offsets);
   sources.push(...blockSizeSources(result, fields));
+  // before the other sources: a count shared with the offsets comes from the placed array
+  const derivedOffsets = deriveElementOffsets(result, offsets, byName);
+  sources.sort((a, b) => Number(lenOfAny(a, derivedOffsets)) - Number(lenOfAny(b, derivedOffsets)));
   deriveFromSources(result, sources, byName);
   deriveFromBranches(result, sources, fields);
   deriveElementwise(elementwise, byName);
@@ -409,6 +423,54 @@ function visibleFrom(cands: FieldResult[] | undefined, at: FieldSym): FieldResul
   return (cands ?? []).filter(c => !exclusive(c.sym.frames, at.frames));
 }
 
+/**
+ * `u32 offsets[n]  T items[n] at offsets[$index]`: `offsets` is derived as `offsets(items)` when
+ * the input leaves it out, and used as given otherwise (each element then goes exactly at its
+ * offset, keeping the gaps of existing files). Only for an unconditional integer array of the
+ * same count that nothing else reads. Returns the derived fields.
+ */
+function deriveElementOffsets(
+  result: StructResult,
+  list: ElementOffsets[],
+  byName: Map<string, FieldResult[]>
+): Set<FieldResult> {
+  const out = new Set<FieldResult>();
+  for (const eo of list) {
+    const cands = byName.get(eo.target) ?? [];
+    if (cands.length !== 1 || eo.field.frames.length || eo.array.length.kind !== "count") continue;
+    const x = cands[0]!;
+    if (x.sym.frames.length || x.ir.derive || !isIrField(x.ir)) continue;
+    if (x.ir.placement || x.ir.from || x.ir.virtual || x.ir.hidden) continue;
+    const t = x.ir.type;
+    if (t.kind !== "bytes" && (t.kind !== "array" || !isIntType(valueTypeOf(t.element)))) continue;
+    if (t.kind === "array" && coreType(t.element).kind !== "prim") continue;
+    if (t.length.kind !== "count" || !irEqual(t.length.expr, eo.array.length.expr)) continue;
+    // read only by the placement (a size or a condition on it would wait for layout)
+    let uses = 0;
+    visitStruct(result.ir, {
+      expr: e => {
+        if (e.kind === "field" && e.name === eo.target) uses++;
+      }
+    });
+    if (uses !== 1) continue;
+    x.ir.derive = eo.measure;
+    x.ir.deriveKind = "auto";
+    x.ir.input = "optional";
+    x.deriveDisplay = printIrExpr(eo.measure);
+    x.deriveSource = `element offsets of ${eo.field.name}`;
+    eo.array.elementGivenBy = [x.sym.name];
+    out.add(x);
+  }
+  return out;
+}
+
+/** A length source of one of `fields` (another source of the same count is preferred). */
+function lenOfAny(src: Source, fields: Set<FieldResult>): boolean {
+  if (src.kind !== "len") return false;
+  for (const f of fields) if (f.sym === src.field) return true;
+  return false;
+}
+
 /** `at sector * 0x800`: the placement constraint of a derived linear offset. */
 function constrain(result: StructResult, src: Source, lin: { a: bigint; b: bigint }): void {
   const placement = (result.fields.get(src.field)?.ir as IrField | undefined)?.placement;
@@ -670,7 +732,8 @@ function blockSizeSources(result: StructResult, fields: FieldResult[]): Source[]
 function collectSources(
   el: Elaborator,
   fields: FieldResult[],
-  elementwise: Elementwise[]
+  elementwise: Elementwise[],
+  offsets: ElementOffsets[]
 ): Source[] {
   const out: Source[] = [];
   for (const f of fields) {
@@ -678,6 +741,17 @@ function collectSources(
     const ir = f.ir;
     const fe: IrExpr = { kind: "field", name: f.sym.name, type: f.value };
     sizeSources(f, ir, fe, out);
+    const own = coreType(ir.type);
+    if (own.kind === "array" && own.elementPlacement && own.length.kind === "count") {
+      const target = elementwiseTarget(own.elementPlacement);
+      if (target)
+        offsets.push({
+          field: f.sym,
+          array: own,
+          target,
+          measure: call("offsets", [fe], { kind: "array", element: BIGINT })
+        });
+    }
     // lengths, also of a pointer's target array (`T[n] *p : u64`)
     let core = coreType(ir.type);
     if (core.kind === "pointer") core = coreType(core.target);
