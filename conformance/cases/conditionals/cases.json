@@ -349,6 +349,18 @@
       "root": "LengthPerBranch",
       "input": { "k": 3, "size": 9, "c": "cccc" },
       "bytes": "03 09 cccc"
+    },
+    {
+      "name": "`$offset` in a fixed target: false",
+      "root": "OffsetInFixedTarget",
+      "bytes": "04 02 aabb",
+      "json": { "h": { "end": 4, "o": 2 }, "m": { "x": 170, "s": { "a": 187 } } }
+    },
+    {
+      "name": "`$offset` in a fixed target: true",
+      "root": "OffsetInFixedTarget",
+      "bytes": "05 02 aabb cc",
+      "json": { "h": { "end": 5, "o": 2 }, "m": { "x": 170, "s": { "a": 187, "next": 204 } } }
     }
   ]
 }

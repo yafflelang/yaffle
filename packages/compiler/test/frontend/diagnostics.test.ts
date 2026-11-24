@@ -642,6 +642,17 @@ describe("diagnostics: quick fixes and details", () => {
       "layout-cycle"
     );
   });
+  it("layout-cycle for an argument that is its own window's derived size", () => {
+    // `length` is derived from the window the argument sizes
+    expectDiag(
+      "struct R(u32 length) { u8 data[length - 4] }\nstruct S { u32 length  R(length) ⟦rest⟧ @size(length - 4) }",
+      "layout-cycle"
+    );
+    expectNoDiag(
+      "struct R(u8 k) { u8 data[] }\nstruct S { u32 length  u8 k  R(k) rest @size(length - 4) }",
+      "layout-cycle"
+    );
+  });
   it("unknown-layout-path into a @base struct", () => {
     const d = expectDiag(
       "struct P { u8 v }\nstruct In @base { u8 o  P p at o }\nstruct R { In i  P *q : u8  layout { i.⟦p⟧  q } }",

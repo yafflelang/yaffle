@@ -230,6 +230,20 @@ add(
   ser("counted array behind a codec on write", "CountedCodec", { hs: [{ v: 3 }] }, "01 59")
 );
 
+// L1: a computed bytesof() of an earlier field, written behind a codec
+add(
+  parse("computed bytesof() behind a codec", "CrcBehindCodec", "0102 c71799e3", {
+    s: { a: 1, b: 2 },
+    c: 3066839698
+  }),
+  ser(
+    "computed bytesof() behind a codec on write",
+    "CrcBehindCodec",
+    { s: { a: 1, b: 2 } },
+    "0102 c71799e3"
+  )
+);
+
 export default area(
   "codecs",
   "@via codecs with arguments, layered @size, @streaming, async, chains, @ranged positions, failures, codec reuse.",

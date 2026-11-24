@@ -115,6 +115,8 @@ struct Unit<'a> {
     scope: ScopeId,
     /// After layout: start (relative to the base) and prefix sums of pad sizes.
     start: Option<u64>,
+    /// A fixed placement's start, known before layout (`$offset` inside it while encoding).
+    fixed: Option<u64>,
     pad_prefix: Vec<u64>,
     size: u64,
 }
@@ -439,6 +441,7 @@ impl<'a> Writer<'a> {
             pads: Vec::new(),
             scope,
             start: None,
+            fixed: None,
             pad_prefix: Vec::new(),
             size: 0,
         });
@@ -741,11 +744,10 @@ impl<'a> Writer<'a> {
     /// starts at 0, so its padding can be sized before layout.
     fn mark_now(&self, m: Mark) -> Option<u64> {
         let base = self.bases.last()?;
-        if m.unit != base.this_unit {
-            return None;
-        }
-        let prefix = self.pad_prefix(m.unit, 0, base.origin, m.pads).ok()?;
-        Some(m.off as u64 + prefix.get(m.pads).copied()?)
+        // the base's own bytes start at 0; a fixed placement's where its offset says
+        let start = if m.unit == base.this_unit { 0 } else { self.units[m.unit].fixed? };
+        let prefix = self.pad_prefix(m.unit, start, base.origin, m.pads).ok()?;
+        Some(start + m.off as u64 + prefix.get(m.pads).copied()?)
     }
     /// `sizeof` during encoding: known when no variable padding is involved.
     pub fn size_now(&self, slot: SlotId) -> Result<i128> {
@@ -903,6 +905,7 @@ impl<'a> Writer<'a> {
     fn new_place(&mut self, key: Key, opts: PlaceOpts, external: bool) -> Result<PlaceId> {
         let scope = self.new_scope();
         let unit = self.new_unit(scope);
+        self.units[unit].fixed = opts.fixed;
         let pid = self.places.len();
         self.places.push(Place { unit, opts, path: self.path.clone(), external, anchor: None });
         let parent = self.scope_now();

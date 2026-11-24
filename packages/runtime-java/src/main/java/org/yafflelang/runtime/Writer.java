@@ -103,7 +103,9 @@ public final class Writer {
 
   /** {@code $offset} on write: the base-relative position (exact in a region's own block). */
   public long position() {
-    return (b.pos >= 0 ? b.pos : 0) + (long) b.size;
+    // exact in a fixed placement too: its start is known before layout
+    long start = b.pos >= 0 ? b.pos : (b.fixedAt != null ? b.fixedAt : 0);
+    return start + (long) b.size;
   }
 
   /** A position inside the current block. */

@@ -217,6 +217,9 @@ consumed by a stream and slice carriers are `input: "absent"` without a `derive`
   another struct's value as `written(p.d)`: the bytes the writer wrote for it. The frontend wraps
   such member accesses; a `derive` using `written` is computed once everything is written (like
   one using `bytesof`), and a backend records each carrier it writes by the value's identity.
+- `$offset` in a condition or length (evaluated while writing) is the position from the base. It is
+  exact in the base's own inline bytes and inside a `fixed` placement (whose start is its offset,
+  known before layout); a `derive` using it is computed after layout.
 - `$end` is the end of the enclosing `@size` window or region once it is written, so expressions
   using it are evaluated after layout. A block condition using `$end` takes the branch whose input
   fields are given (the then-branch when any of its input fields is present), and must agree once

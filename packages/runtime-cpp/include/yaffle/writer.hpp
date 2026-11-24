@@ -339,7 +339,8 @@ class Writer {
   /// Offset of the next byte within the current block.
   std::int64_t offset() const { return b->size(); }
   /// `$offset` on write: the base-relative position (exact in a region's own block).
-  std::int64_t position() const { return (b->pos >= 0 ? b->pos : 0) + b->size(); }
+  /// `$offset`: exact in a region's own block and in a fixed placement (known before layout).
+  std::int64_t position() const { return (b->pos >= 0 ? b->pos : b->fixed_at.value_or(0)) + b->size(); }
   Mark mark() const { return Mark{b, b->size()}; }
 
   ExtentPtr extent() { return std::make_shared<Extent>(b, b->size()); }

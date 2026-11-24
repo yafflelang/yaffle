@@ -228,6 +228,18 @@
       "root": "CountedCodec",
       "input": { "hs": [{ "v": 3 }] },
       "bytes": "01 59"
+    },
+    {
+      "name": "computed bytesof() behind a codec",
+      "root": "CrcBehindCodec",
+      "bytes": "0102 c71799e3",
+      "json": { "s": { "a": 1, "b": 2 }, "c": 3066839698 }
+    },
+    {
+      "name": "computed bytesof() behind a codec on write",
+      "root": "CrcBehindCodec",
+      "input": { "s": { "a": 1, "b": 2 } },
+      "bytes": "0102 c71799e3"
     }
   ]
 }

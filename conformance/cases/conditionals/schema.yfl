@@ -112,3 +112,9 @@ export struct LengthPerBranch {
     default: u8  c[2]
   }
 }
+
+// `$offset` on write inside a fixed placement (its start is known before layout).
+struct OfsCond(u8 end) { u8 a  if ($offset < end) { u8 next } }
+struct OfsMid(u8 end) { u8 x  OfsCond(end) s }
+struct OfsHdr { u8 end  u8 o }
+export struct OffsetInFixedTarget { OfsHdr h  OfsMid(h.end) m at h.o }

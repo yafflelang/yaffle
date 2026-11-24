@@ -533,9 +533,11 @@ class Writer:
 
     @property
     def position(self) -> int:
-        """``$offset`` on write: the base-relative position (exact in a region's own block)."""
+        """``$offset`` on write: the base-relative position (exact in a region's own block and in a
+        fixed placement, whose start is known before layout)."""
         b = self.b
-        return (b.pos if b.pos >= 0 else 0) + len(b.data)
+        start = b.pos if b.pos >= 0 else (b.fixed_at if b.fixed_at is not None else 0)
+        return start + len(b.data)
 
     def mark(self) -> Mark:
         return Mark(self.b, len(self.b.data))

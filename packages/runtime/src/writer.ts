@@ -645,9 +645,13 @@ export class Writer {
     return this.b.size;
   }
 
-  /** `$offset` on write: the base-relative position (exact in a region's own block). */
+  /**
+   * `$offset` on write: the base-relative position (exact in a region's own block and in a fixed
+   * placement, whose start is known before layout).
+   */
   get position(): number {
-    return (this.b.pos >= 0 ? this.b.pos : 0) + this.b.size;
+    const b = this.b;
+    return (b.pos >= 0 ? b.pos : (b.fixedAt ?? 0)) + b.size;
   }
 
   mark(): Mark {

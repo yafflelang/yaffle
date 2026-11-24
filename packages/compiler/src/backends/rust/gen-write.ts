@@ -1034,7 +1034,14 @@ export class WriteGen {
       this.m.isLateExpr(this.sm, f.derive, env.scope) &&
       !this.sources.has(f.name) &&
       !this.overrides.has(f.name);
-    const late = normalizing || this.m.isLateDecl(this.sm, info);
+    // A value behind a codec is encoded with its field: computed now from what is already
+    // written (`u32 c = crc32(bytesof(s)) @via(x)`; DERIVE when it isn't yet), not after layout.
+    const behindCodec =
+      !normalizing &&
+      effectiveLayers(this.m, f.type).layers.some(l => l.kind === "via") &&
+      !!f.derive &&
+      f.input !== "required";
+    const late = !behindCodec && (normalizing || this.m.isLateDecl(this.sm, info));
     let type: IrType = f.type;
     let val: Val;
     if (late) {

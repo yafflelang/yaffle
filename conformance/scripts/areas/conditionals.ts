@@ -148,6 +148,18 @@ add(
   )
 );
 
+// L3: `$offset` on write inside a fixed placement counts from the placement's offset
+add(
+  parse("`$offset` in a fixed target: false", "OffsetInFixedTarget", "04 02 aabb", {
+    h: { end: 4, o: 2 },
+    m: { x: 0xaa, s: { a: 0xbb } }
+  }),
+  parse("`$offset` in a fixed target: true", "OffsetInFixedTarget", "05 02 aabb cc", {
+    h: { end: 5, o: 2 },
+    m: { x: 0xaa, s: { a: 0xbb, next: 0xcc } }
+  })
+);
+
 export default area(
   "conditionals",
   "if/else, if without else, nested ifs, switch (strings, integers, multi-value cases, default), unions.",

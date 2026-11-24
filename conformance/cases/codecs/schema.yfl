@@ -61,3 +61,7 @@ export struct UsesHidden { Hidden h  u8 after }
 // A counted array behind a codec, with the count also giving the size on disk.
 struct Hv { u8 v }
 export struct CountedCodec { u8 n  Hv hs[n] @via(xor(0x5a)) @size(n * 1) }
+
+// A computed field over the bytes of an earlier field, itself behind a codec.
+struct CrcPair { u8 a  u8 b }
+export struct CrcBehindCodec { CrcPair s  u32 c = crc32(bytesof(s)) @via(xor(0x55)) @size(4) }
