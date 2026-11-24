@@ -227,6 +227,33 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// The end a target at `addr` is read against: a target at or past the `@size` windows being
+    /// read (where the writer lays them out) is bounded by the byte space, one inside them by the
+    /// window.
+    pub fn target_end(&self, addr: usize) -> usize {
+        let space = self.src.len();
+        if self.end < space && addr >= self.end {
+            space
+        } else {
+            self.end
+        }
+    }
+
+    /// Moves to `base + offset` (a placement) with the end a target there is read against
+    /// ([`Reader::target_end`]); returns the position and end [`Reader::leave`] restores.
+    pub fn enter_rel(&mut self, offset: i128) -> Result<(usize, usize)> {
+        let saved_end = self.end;
+        let pos = self.seek_rel(offset)?;
+        self.end = self.target_end(self.pos);
+        Ok((pos, saved_end))
+    }
+
+    /// Back from a placement entered with [`Reader::enter_rel`].
+    pub fn leave(&mut self, (pos, end): (usize, usize)) {
+        self.pos = pos;
+        self.end = end;
+    }
+
     /// Moves to `base + offset` (a placement), returning the old position.
     pub fn seek_rel(&mut self, offset: i128) -> Result<usize> {
         let abs = self.base as i128 + offset;
@@ -590,14 +617,17 @@ impl<'a> Reader<'a> {
         stub: Option<Stub<T>>,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<Rc<T>> {
-        if addr < 0 || addr > self.end as i128 {
+        if addr < 0 || addr > self.target_end(addr.min(usize::MAX as i128) as usize) as i128 {
             return Err(YaffleError::eof(self.pos, format!("pointer target 0x{addr:x} is outside the region")));
         }
         let addr = addr as usize;
         follow_in(self.shared, self.region, addr, key, parts, stub, || {
+            let end = self.target_end(addr);
+            let saved_end = std::mem::replace(&mut self.end, end);
             let saved = std::mem::replace(&mut self.pos, addr);
             let r = f(self);
             self.pos = saved;
+            self.end = saved_end;
             r
         })
     }

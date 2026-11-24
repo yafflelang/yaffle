@@ -142,6 +142,8 @@ export class ViewGen {
       "r.end = yr::view::end_of(__sp.limit, __len);",
       "r.index = self.loc.index;",
       `r.pos = ${start};`,
+      // a target past the @size windows being read: up to the byte space's end
+      ...(start === "__sp.start" ? [] : ["r.end = r.target_end(r.pos);"]),
       "let __sp_endian = __sp.endian;",
       "let __this_o: i128 = self.loc.start as i128 - self.loc.base as i128;",
       // Codec regions read on demand are recorded in the node's cache (byte-exact rebuilds).

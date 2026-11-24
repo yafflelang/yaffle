@@ -558,8 +558,9 @@ func (r *Reader) identMaps() {
 // follow runs read at the target's address (no array index), records where the target ends, and
 // restores Pos and Index.
 func follow[T any](r *Reader, k identKey, read func() T) T {
-	savePos, saveIndex := r.Pos, r.Index
-	defer func() { r.Pos, r.Index = savePos, saveIndex }()
+	savePos, saveIndex, saveEnd := r.Pos, r.Index, r.End
+	defer func() { r.Pos, r.Index, r.End = savePos, saveIndex, saveEnd }()
+	r.End = r.TargetEnd(k.addr)
 	if k.addr > r.size {
 		// only an empty target may sit past the end: an EOF inside is the target's own error
 		defer func() {
@@ -612,11 +613,21 @@ func Into[T any](r *Reader) *T {
 	return new(T)
 }
 
+// TargetEnd is the end a target at addr is read against: a target at or past the @size windows
+// being read (where the writer lays them out) is bounded by the byte space, one inside them by
+// the window.
+func (r *Reader) TargetEnd(addr int) int {
+	if r.End < r.size && addr >= r.End {
+		return r.size
+	}
+	return r.End
+}
+
 // PeekAt runs read at absolute addr and restores Pos (no identity tracking).
 func PeekAt[T any](r *Reader, addr int, read func() T) T {
-	savePos := r.Pos
-	r.Pos = addr
-	defer func() { r.Pos = savePos }()
+	savePos, saveEnd := r.Pos, r.End
+	r.Pos, r.End = addr, r.TargetEnd(addr)
+	defer func() { r.Pos, r.End = savePos, saveEnd }()
 	v := read()
 	r.MaxEnd = max(r.MaxEnd, r.Pos)
 	return v

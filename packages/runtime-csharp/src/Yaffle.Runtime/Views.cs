@@ -158,6 +158,8 @@ public static class Views
             return t0;
         }
         var r = space.ReaderAt(addr, @base, end, node.Strict);
+        // past the @size windows being read, the byte space's end
+        r.End = r.TargetEnd(addr);
         T v;
         try
         {

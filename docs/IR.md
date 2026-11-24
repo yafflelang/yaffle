@@ -84,7 +84,10 @@ only when their value types agree).
 
 - **Inline field:** read its type at `pos` and advance `pos` by the bytes consumed.
 - **`placement`:** evaluate `offset` and read the type at `base + offset` without moving `pos`. The
-  region's `end` stays the same. With `emptyIsNull` (an array target), a stored offset of 0 reads
+  region's `end` stays the same, except for a target at or past the end of the `@size` windows
+  being read (where the writer lays targets out, after the base's inline bytes): it is read up to
+  the end of the byte space (the source, a codec's decoded output or a stream). The same holds for
+  pointer targets and element-wise placements. With `emptyIsNull` (an array target), a stored offset of 0 reads
   as an empty array.
 - **`from`:** build the stream (§2.8) and read the type from it as a fresh region
   (base = 0, end = stream length). `pos` doesn't move.

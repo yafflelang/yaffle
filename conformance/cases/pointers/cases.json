@@ -763,6 +763,58 @@
       "root": "ElemOffsetsRead",
       "input": { "items": [{ "d": "aa" }] },
       "error": { "phase": "serialize", "code": "INPUT" }
+    },
+    {
+      "name": "an `at` target past its @size window",
+      "root": "WindowAt",
+      "roundtrip": false,
+      "bytes": "02 0300 77",
+      "json": { "n": 2, "i": { "p": 3, "v": 119 } }
+    },
+    {
+      "name": "an `at` target laid out past its @size window",
+      "root": "WindowAt",
+      "input": { "i": { "v": 119 } },
+      "bytes": "01 02 77"
+    },
+    {
+      "name": "an `at` target laid out past its @size window, read back",
+      "root": "WindowAt",
+      "bytes": "01 02 77",
+      "json": { "n": 1, "i": { "p": 2, "v": 119 } }
+    },
+    {
+      "name": "a pointer target past its @size window",
+      "root": "WindowPtr",
+      "bytes": "02 0003 77",
+      "json": { "n": 2, "i": { "x": 0, "v": 119 } }
+    },
+    {
+      "name": "a struct target past its @size window",
+      "root": "WindowStruct",
+      "bytes": "01 02 7788",
+      "json": { "n": 1, "i": { "p": 2, "v": { "a": 119, "b": 136 } } }
+    },
+    {
+      "name": "element targets past their @size window",
+      "root": "WindowElems",
+      "roundtrip": false,
+      "bytes": "02 0104 00 7788",
+      "json": { "n": 2, "i": { "c": 1, "o": "04", "vs": [{ "a": 119, "b": 136 }] } }
+    },
+    {
+      "name": "a rest target past its @size window reads to the end",
+      "root": "WindowRest",
+      "roundtrip": false,
+      "bytes": "02 0300 7788",
+      "json": { "n": 2, "i": { "p": 3, "tail": "7788" } }
+    },
+    {
+      "name": "a rest target inside its @size window stops at its end",
+      "root": "WindowRest",
+      "roundtrip": false,
+      "bytes": "03 02aa 77",
+      "json": { "n": 3, "i": { "p": 2, "tail": "aa77" } }
     }
   ]
 }

@@ -184,7 +184,7 @@ func (s *scanState) leavePseudo(r *Reader) {
 func (s *scanState) target(r *Reader, addr int, key string, follow, inner func() any) {
 	if sp := s.span(); sp != nil {
 		sp.Targets = append(sp.Targets, addr)
-		sp.recs = append(sp.recs, &targetRec{r: r, addr: addr, key: key, base: r.Base, end: r.End, strict: r.Strict, follow: follow, inner: inner, space: r.space})
+		sp.recs = append(sp.recs, &targetRec{r: r, addr: addr, key: key, base: r.Base, end: r.TargetEnd(addr), strict: r.Strict, follow: follow, inner: inner, space: r.space})
 	}
 }
 

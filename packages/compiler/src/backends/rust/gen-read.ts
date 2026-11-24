@@ -619,11 +619,11 @@ export class ReadGen {
       ...(ms ? [`o_${ms} = ${rv}.offset();`] : []),
       `let ${into}: ${ty} = (|| -> yr::Result<${ty}> { Ok(${boxed(info.shape, stubbed(this.readType(f.type, fenv)))}) })().map_err(|e| ${rv}.past_end(${at}, e)).rf(${name}, ${at})?;`,
       ...(ms ? [`s_${ms} = (${rv}.pos - ${at}) as i128;`] : []),
-      `${rv}.pos = ${saved};`
+      `${rv}.leave(${saved});`
     ];
     if (!f.placement!.emptyIsNull) {
       this.emit(
-        `let ${saved} = ${rv}.seek_rel(${off}).rf(${name}, ${rv}.pos)?;`,
+        `let ${saved} = ${rv}.enter_rel(${off}).rf(${name}, ${rv}.pos)?;`,
         ...read(o, target)
       );
       return;
@@ -636,7 +636,7 @@ export class ReadGen {
       ...(ms ? [`    o_${ms} = 0;`, `    s_${ms} = 0;`] : []),
       "    Default::default()",
       "} else {",
-      `    let ${saved} = ${rv}.seek_rel(${pv}).rf(${name}, ${rv}.pos)?;`,
+      `    let ${saved} = ${rv}.enter_rel(${pv}).rf(${name}, ${rv}.pos)?;`,
       ...indent([...read(tmp("o"), "__x"), "__x"]),
       "};"
     );
@@ -985,7 +985,7 @@ export class ReadGen {
           ? `for ${i} in 0..${this.lengthOf(t.length.expr, env)} {`
           : `for ${i} in 0usize.. {`;
       const stop = t.length.kind === "rest" ? `if ${off} >= ${rv}.end_rel() { break; }` : "";
-      return `{ ${pre} ${head} ${rv}.index = Some(${i}); let ${off} = ${offCode}; ${stop} let ${sp} = ${rv}.seek_rel(${off}).ri(${i})?; let __x = ${elem}; ${rv}.pos = ${sp}; ${a}.push(__x); } ${post} }`;
+      return `{ ${pre} ${head} ${rv}.index = Some(${i}); let ${off} = ${offCode}; ${stop} let ${sp} = ${rv}.enter_rel(${off}).ri(${i})?; let __x = ${elem}; ${rv}.leave(${sp}); ${a}.push(__x); } ${post} }`;
     }
     switch (t.length.kind) {
       case "count": {
@@ -1057,7 +1057,7 @@ export class ReadGen {
       if (this.wantScan) {
         // Views of targets: scanned where they are (identity comes when they are materialized).
         const sv = tmp("sv");
-        follow = `{ let __ad: i128 = ${addr}; if __ad < 0 || __ad > ${rv}.end as i128 { return Err(yr::YaffleError::eof(${rv}.pos, format!("pointer target 0x{:x} is outside the region", __ad))); } let ${sv} = ${rv}.pos; ${rv}.pos = __ad as usize; let __x = ${this.readType(t.target, env)}; ${rv}.pos = ${sv}; Rc::new(__x) }`;
+        follow = `{ let __ad: i128 = ${addr}; if __ad < 0 || __ad > ${rv}.target_end(__ad.min(usize::MAX as i128) as usize) as i128 { return Err(yr::YaffleError::eof(${rv}.pos, format!("pointer target 0x{:x} is outside the region", __ad))); } let ${sv} = (${rv}.pos, ${rv}.end); ${rv}.end = ${rv}.target_end(__ad as usize); ${rv}.pos = __ad as usize; let __x = ${this.readType(t.target, env)}; ${rv}.leave(${sv}); Rc::new(__x) }`;
       } else {
         const stub =
           targetShape.k === "struct" && this.m.identStructs.has(targetShape.id)

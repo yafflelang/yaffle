@@ -381,7 +381,14 @@ public sealed class Reader
     // ── targets ───────────────────────────────────────────────────────────────
 
     /// <summary>A target read in progress: where to resume afterwards.</summary>
-    private readonly record struct Jump((int, string) Key, int Pos, long Index);
+    private readonly record struct Jump((int, string) Key, int Pos, long Index, int End);
+
+    /// <summary>
+    /// The end a target at <paramref name="addr"/> is read against: a target at or past the
+    /// <c>@size</c> windows being read (where the writer lays them out) is bounded by the byte
+    /// space, one inside them by the window.
+    /// </summary>
+    public int TargetEnd(int addr) => End < Size && addr >= End ? Size : End;
 
     private int CheckAddr(long addr)
     {
@@ -418,7 +425,8 @@ public sealed class Reader
 
     private Jump JumpTo(int addr, string key)
     {
-        var j = new Jump((addr, key), Pos, Index);
+        var j = new Jump((addr, key), Pos, Index, End);
+        End = TargetEnd(addr);
         Pos = addr;
         Index = -1;
         return j;
@@ -451,6 +459,7 @@ public sealed class Reader
     {
         Pos = j.Pos;
         Index = j.Index;
+        End = j.End;
     }
 
     /// <summary>
@@ -633,8 +642,9 @@ public sealed class Reader
     /// <summary>Runs <paramref name="read"/> at absolute <paramref name="address"/> and restores <see cref="Pos"/>.</summary>
     public T PeekAt<T>(long address, Func<T> read)
     {
-        int savePos = Pos;
+        int savePos = Pos, saveEnd = End;
         int addr = CheckAddr(address);
+        End = TargetEnd(addr);
         Pos = addr;
         try
         {
@@ -649,13 +659,15 @@ public sealed class Reader
         finally
         {
             Pos = savePos;
+            End = saveEnd;
         }
     }
 
     public async ValueTask<T> PeekAtAsync<T>(long address, Func<ValueTask<T>> read)
     {
-        int savePos = Pos;
+        int savePos = Pos, saveEnd = End;
         int addr = CheckAddr(address);
+        End = TargetEnd(addr);
         Pos = addr;
         try
         {
@@ -670,6 +682,7 @@ public sealed class Reader
         finally
         {
             Pos = savePos;
+            End = saveEnd;
         }
     }
 

@@ -91,8 +91,9 @@ export class ScanEmitter {
     const x = stripLayers(t);
     if (x.kind !== "struct" && !(x.kind === "array" && lazyType(x.element))) return;
     rd.code.block(guard, () => {
-      if (x.kind === "struct")
-        this.pushKid(x, this.loc(addr, "-1", ctx, this.windowEnd(t, addr, ctx)), ctx);
+      // its own @size window, else past the windows being read, the byte space
+      const end = this.windowEnd(t, addr, ctx) ?? `${ctx.r}.target_end(${addr})`;
+      if (x.kind === "struct") this.pushKid(x, this.loc(addr, "-1", ctx, end), ctx);
       else this.peekKids(x, addr, ctx);
     });
   }
@@ -364,7 +365,8 @@ export class ScanEmitter {
   pointerTarget(t: Extract<IrType, { kind: "pointer" }>, addr: string, ctx: RCtx): boolean {
     const tx = stripLayers(t.target);
     if (ctx.depth === 0) this.r.code.line(`ns.fields[${ctx.fieldIndex}].target = ${addr};`);
-    if (tx.kind === "struct") this.pushKid(tx, this.loc(addr, "-1", ctx), ctx);
+    if (tx.kind === "struct")
+      this.pushKid(tx, this.loc(addr, "-1", ctx, `${ctx.r}.target_end(${addr})`), ctx);
     if (ctx.scanMode !== "kids") return true;
     if (tx.kind === "array" && lazyType(tx.element)) this.peekKids(tx, addr, ctx);
     return false;
@@ -389,7 +391,12 @@ export class ScanEmitter {
     this.r.code.chain([
       [
         `if (${ctx.r}.bases == 0)`,
-        () => this.pushKid(stripLayers(t.element) as StructType, this.loc(addr, i, ctx), ctx)
+        () =>
+          this.pushKid(
+            stripLayers(t.element) as StructType,
+            this.loc(addr, i, ctx, `${ctx.r}.target_end(${addr})`),
+            ctx
+          )
       ],
       ["else", read]
     ]);

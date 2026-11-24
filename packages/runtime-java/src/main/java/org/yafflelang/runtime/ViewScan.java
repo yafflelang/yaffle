@@ -158,6 +158,8 @@ public final class ViewScan {
           Object cached = root.lists.get(cacheKey);
           if (cached != null) return cached;
           Reader r2 = space.reader((int) addr, base, end, strict);
+          // past the @size windows being read, the byte space's end
+          r2.end = r2.targetEnd((int) addr);
           Object v;
           try {
             v = Lazy.force(read.read(r2, new ViewScan(root, space, owner, p)));

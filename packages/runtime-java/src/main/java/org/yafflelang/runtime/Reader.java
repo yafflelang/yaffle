@@ -465,6 +465,15 @@ public final class Reader {
     return new Key((int) Math.max(Math.min(addr, Integer.MAX_VALUE), Integer.MIN_VALUE), key);
   }
 
+  /**
+   * The end a target at {@code a} is read against: a target at or past the {@code @size} windows
+   * being read (where the writer lays them out) is bounded by the byte space, one inside them by
+   * the window.
+   */
+  public int targetEnd(int a) {
+    return end < buf.length && a >= end ? buf.length : end;
+  }
+
   /** A target already read: its value (and where it ended). */
   @SuppressWarnings("unchecked")
   private <T> T known(Key k) {
@@ -493,7 +502,9 @@ public final class Reader {
     }
     int savePos = pos;
     int saveIndex = index;
+    int saveEnd = end;
     inProgress.add(k);
+    end = targetEnd(a);
     pos = a;
     index = -1;
     try {
@@ -507,6 +518,7 @@ public final class Reader {
       inProgress.remove(k);
       pos = savePos;
       index = saveIndex;
+      end = saveEnd;
     }
   }
 
@@ -522,6 +534,8 @@ public final class Reader {
     identEnd.put(k, a);
     int savePos = pos;
     int saveIndex = index;
+    int saveEnd = end;
+    end = targetEnd(a);
     pos = a;
     index = -1;
     into = ident.get(k);
@@ -536,6 +550,7 @@ public final class Reader {
       into = null;
       pos = savePos;
       index = saveIndex;
+      end = saveEnd;
     }
   }
 
@@ -566,7 +581,9 @@ public final class Reader {
   /** Runs {@code read} at absolute {@code addr} and restores {@code pos} (no identity tracking). */
   public <T> T peekAt(long addr, Supplier<T> read) {
     int savePos = pos;
+    int saveEnd = end;
     int a = checkAddr(addr);
+    end = targetEnd(a);
     pos = a;
     try {
       T v = read.get();
@@ -576,6 +593,7 @@ public final class Reader {
       throw targetFailed(a, savePos, e);
     } finally {
       pos = savePos;
+      end = saveEnd;
     }
   }
 

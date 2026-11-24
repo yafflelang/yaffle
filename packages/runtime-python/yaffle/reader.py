@@ -415,15 +415,22 @@ class Reader:
         if not isinstance(addr, int) or addr < 0:
             self.fail("EOF", f"target address 0x{addr:x} is outside the data")
 
-    def _target_failed(self, addr: int, saved: tuple[int, int], e: BaseException) -> None:
+    def _target_failed(self, addr: int, saved: tuple[int, int, int], e: BaseException) -> None:
         """Past the end of the data, an EOF inside a target is the target's own error."""
         if isinstance(e, YaffleError) and e.code == "EOF" and addr > self.size:
             self.pos = saved[0]
             self.fail("EOF", f"target address 0x{addr:x} is outside the data")
 
-    def _move(self, addr: int) -> tuple[int, int]:
-        """Moves to a target's address; returns the position and index to restore."""
-        saved = (self.pos, self.index)
+    def target_end(self, addr: int) -> int:
+        """The end a target at ``addr`` is read against: a target at or past the ``@size`` windows
+        being read (where the writer lays them out) is bounded by the byte space, one inside them
+        by the window."""
+        return self.size if self.end < self.size and addr >= self.end else self.end
+
+    def _move(self, addr: int) -> tuple[int, int, int]:
+        """Moves to a target's address; returns the position, index and end to restore."""
+        saved = (self.pos, self.index, self.end)
+        self.end = self.target_end(addr)
         self.pos = addr
         self.index = -1
         return saved
@@ -435,7 +442,7 @@ class Reader:
         if self.pos > self.max_end:
             self.max_end = self.pos
 
-    def _begin(self, addr: int, key: Any) -> tuple[Any, tuple[int, int]]:
+    def _begin(self, addr: int, key: Any) -> tuple[Any, tuple[int, int, int]]:
         k = (addr, key)
         self._check_addr(addr)
         if k in self.in_progress:
@@ -443,9 +450,9 @@ class Reader:
         self.in_progress.add(k)
         return k, self._move(addr)
 
-    def _end(self, k: Any, saved: tuple[int, int]) -> None:
+    def _end(self, k: Any, saved: tuple[int, int, int]) -> None:
         self.in_progress.discard(k)
-        self.pos, self.index = saved
+        self.pos, self.index, self.end = saved
 
     def target(self, addr: int, key: Any, read: Callable[[], T]) -> T:
         """Reads a pointer or ``at`` target at ``addr``."""
@@ -478,7 +485,7 @@ class Reader:
         finally:
             self._end(k, saved)
 
-    def _begin_struct(self, addr: int, key: Any, cls: Any) -> tuple[Any, tuple[int, int]]:
+    def _begin_struct(self, addr: int, key: Any, cls: Any) -> tuple[Any, tuple[int, int, int]]:
         self._check_addr(addr)
         k = (addr, key)
         obj = self.ident[k] = cls.__new__(cls)
@@ -503,7 +510,7 @@ class Reader:
             raise
         finally:
             self.into = None
-            self.pos, self.index = saved
+            self.pos, self.index, self.end = saved
 
     async def target_struct_async(
         self, addr: int, key: Any, read: Callable[[], Awaitable[T]], cls: Any
@@ -522,7 +529,7 @@ class Reader:
             raise
         finally:
             self.into = None
-            self.pos, self.index = saved
+            self.pos, self.index, self.end = saved
 
     def _inline_object(self, key: Any, cls: Any) -> None:
         """The object of an inline struct of a type pointers can target: one per (address, type)."""
@@ -556,24 +563,26 @@ class Reader:
 
     def peek_at(self, addr: int, read: Callable[[], T]) -> T:
         """Runs ``read`` at ``addr`` and restores ``pos`` (no identity tracking)."""
-        save = self.pos
+        save, save_end = self.pos, self.end
+        self.end = self.target_end(addr)
         self.pos = addr
         try:
             v = read()
             self.max_end = max(self.max_end, self.pos)
             return v
         finally:
-            self.pos = save
+            self.pos, self.end = save, save_end
 
     async def peek_at_async(self, addr: int, read: Callable[[], Awaitable[T]]) -> T:
-        save = self.pos
+        save, save_end = self.pos, self.end
+        self.end = self.target_end(addr)
         self.pos = addr
         try:
             v = await read()
             self.max_end = max(self.max_end, self.pos)
             return v
         finally:
-            self.pos = save
+            self.pos, self.end = save, save_end
 
     # ── unions ──────────────────────────────────────────────────────────────
 

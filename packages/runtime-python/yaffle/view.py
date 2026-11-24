@@ -727,7 +727,8 @@ def lazy_bytes(r: Reader, n: int) -> Any:
 def lazy_target(r: Reader, addr: int, key: Any, read: Callable[[Reader], Any], seg: Sequence[PathSegment] = ()) -> Any:
     """A pointer or ``at`` target, read on access (identity per address and type key)."""
     c = _current()
-    base, end, strict = r.base, r.end, r.strict
+    # past the @size windows being read, the byte space's end
+    base, end, strict = r.base, r.target_end(addr) if isinstance(addr, int) else r.end, r.strict
     path = [*c.path, *clean_path(seg)]
 
     def get() -> Any:

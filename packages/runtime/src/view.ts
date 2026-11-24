@@ -18,7 +18,7 @@ import {
   rethrowWithPath,
   type PathSegment
 } from "./errors.ts";
-import { Reader } from "./reader.ts";
+import { Reader, targetEnd } from "./reader.ts";
 import {
   ArrayStore,
   NeedAsync,
@@ -547,6 +547,8 @@ export class ArrayNode {
         encode: ((v: unknown) => Uint8Array) | undefined;
         base: number;
         end: number;
+        /** `at`-placed elements past `end` (a window) are read up to this end. */
+        spaceEnd?: number;
         strict: boolean;
       }
     | undefined;
@@ -593,7 +595,9 @@ export class ArrayNode {
       this.cacheVersion = this.space.version;
     }
     if (this.cache.has(i)) return this.cache.get(i);
-    const r = this.space.reader(this.elementPos(i), l.base, l.end, l.strict);
+    const at = this.elementPos(i);
+    const end = l.spaceEnd === undefined ? l.end : targetEnd(at, l.end, l.spaceEnd);
+    const r = this.space.reader(at, l.base, end, l.strict);
     r.index = i;
     let v: unknown;
     try {
@@ -970,6 +974,7 @@ export function placedArray<T = unknown>(
     encode: undefined,
     base,
     end: r.rawEnd,
+    spaceEnd: r.byteSpaceEnd,
     strict: r.strict
   };
   return arrayView<T>(c, path, lazy, undefined);
@@ -1028,7 +1033,8 @@ export function lazyTarget<T>(
 ): T {
   const c = current();
   const { base, strict } = r;
-  const end = r.rawEnd;
+  // past the @size windows being read, the byte space's end
+  const end = r.targetEndAt(addr);
   const path = pathIn(c, seg);
   const lazy: Lazy<unknown> = new Lazy(() => {
     const k = `${c.space.id}:${addr}:${key}:${c.space.version}`;

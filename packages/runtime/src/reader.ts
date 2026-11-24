@@ -32,6 +32,8 @@ export class Reader {
   base = 0;
   /** End of the current region; `UNKNOWN_END` until resolved over a lazy-size store. */
   private _end: number;
+  /** End of the byte space, which `@size` windows narrow `_end` within (targets past a window). */
+  private readonly spaceEnd: number;
   index = -1;
   strict: boolean;
   /** Bytes values are copied instead of aliasing the store (decoded regions). */
@@ -53,6 +55,7 @@ export class Reader {
   constructor(src: Uint8Array | ByteStore, opts: ReaderOptions = {}) {
     this.store = src instanceof Uint8Array ? new ArrayStore(src) : src;
     this._end = this.store.lazySize ? UNKNOWN_END : this.store.size;
+    this.spaceEnd = this._end;
     this.strict = opts.strict ?? false;
     this.outer = opts.outer;
     const whole = this.store.whole;
@@ -458,23 +461,37 @@ export class Reader {
   }
 
   /** Moves to a target at `addr`; returns what `leaveTarget` restores. */
-  private enterTarget(addr: number): [pos: number, index: number] {
+  private enterTarget(addr: number): [pos: number, index: number, end: number] {
     // An address past the end is an EOF error once the target reads a byte there; an empty
     // target (`u8 data[0] at 0x10`) may sit anywhere.
     if (!Number.isSafeInteger(addr) || addr < 0) {
       this.fail("EOF", `target address 0x${addr.toString(16)} is outside the data`);
     }
-    const saved: [number, number] = [this.pos, this.index];
+    const saved: [number, number, number] = [this.pos, this.index, this._end];
     this.pos = addr;
     this.index = -1;
+    this._end = this.targetEndAt(addr);
     return saved;
+  }
+
+  /**
+   * The end a target at `addr` is read against: a target past the `@size` windows being read
+   * (where the writer lays them out) is bounded by the byte space, one inside them by the window.
+   */
+  targetEndAt(addr: number): number {
+    return targetEnd(addr, this._end, this.spaceEnd);
+  }
+
+  /** End of the byte space (the region end without `@size` windows). */
+  get byteSpaceEnd(): number {
+    return this.spaceEnd;
   }
 
   /**
    * Rethrows an error of reading a target; at an address past the end of the data, an EOF inside
    * is the target's own error (only an empty target may sit there).
    */
-  private targetFailed(addr: number, saved: [number, number], e: unknown): never {
+  private targetFailed(addr: number, saved: [number, number, number], e: unknown): never {
     if (e instanceof YaffleError && e.code === "EOF" && !storeCovers(this.store, addr)) {
       this.pos = saved[0];
       this.fail("EOF", `target address 0x${addr.toString(16)} is outside the data`);
@@ -482,9 +499,10 @@ export class Reader {
     throw e;
   }
 
-  private leaveTarget([pos, index]: [number, number]): void {
+  private leaveTarget([pos, index, end]: [number, number, number]): void {
     this.pos = pos;
     this.index = index;
+    this._end = end;
   }
 
   /**
@@ -546,7 +564,7 @@ export class Reader {
     }
   }
 
-  private enterValueTarget(k: string, addr: number): [number, number] {
+  private enterValueTarget(k: string, addr: number): [number, number, number] {
     if (this.inProgress.has(k)) this.fail("CHECK", `pointer cycle at 0x${addr.toString(16)}`);
     const saved = this.enterTarget(addr);
     this.inProgress.add(k);
@@ -591,7 +609,7 @@ export class Reader {
     }
   }
 
-  private enterStructTarget(k: string, addr: number): [number, number] {
+  private enterStructTarget(k: string, addr: number): [number, number, number] {
     const saved = this.enterTarget(addr);
     const obj = {};
     this.ident.set(k, obj);
@@ -684,25 +702,31 @@ export class Reader {
   /** Runs `read` at absolute `addr` and restores `pos` (no identity tracking). */
   peekAt<T>(addr: number, read: () => T): T {
     const savePos = this.pos;
+    const saveEnd = this._end;
     this.pos = addr;
+    this._end = this.targetEndAt(addr);
     try {
       const v = read();
       this.reached();
       return v;
     } finally {
       this.pos = savePos;
+      this._end = saveEnd;
     }
   }
 
   async peekAtAsync<T>(addr: number, read: () => Promise<T>): Promise<T> {
     const savePos = this.pos;
+    const saveEnd = this._end;
     this.pos = addr;
+    this._end = this.targetEndAt(addr);
     try {
       const v = await read();
       this.reached();
       return v;
     } finally {
       this.pos = savePos;
+      this._end = saveEnd;
     }
   }
 
@@ -801,4 +825,14 @@ export interface ExternTypeHost<T = unknown> {
   size(bytes: Uint8Array, ...args: unknown[]): number | undefined;
   read(bytes: Uint8Array, ...args: unknown[]): T;
   write(value: T, ...args: unknown[]): Uint8Array;
+}
+
+/**
+ * The end a target at `addr` is read against, where `end` is the current (window) end: a target
+ * at or past the `@size` windows being read (where the writer lays them out) is bounded by the
+ * byte space (`spaceEnd`), one inside them by the window.
+ */
+export function targetEnd(addr: number, end: number, spaceEnd: number): number {
+  if (end === UNKNOWN_END || end === spaceEnd) return end;
+  return addr >= end ? spaceEnd : end;
 }

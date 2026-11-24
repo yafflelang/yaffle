@@ -101,6 +101,14 @@ class Reader {
   }
   /// The end as stored (kUnknownEnd while unknown): for saving and restoring.
   std::int64_t raw_end() const { return end_; }
+  /// The end a target at `addr` is read against: a target at or past the `@size` windows being
+  /// read (where the writer lays them out) is bounded by the byte space, one inside them by the
+  /// window.
+  std::int64_t target_end(std::int64_t addr) const {
+    if (end_ == kUnknownEnd || addr < end_) return end_;
+    const std::int64_t space = store_ ? (store_->lazy_size() ? kUnknownEnd : store_->size()) : wend_;
+    return space == kUnknownEnd || space > end_ ? space : end_;
+  }
   void set_end(std::int64_t e) { end_ = e; }
   /// `pos < end` without resolving an unknown end.
   bool more() { return has(1); }
@@ -241,6 +249,7 @@ class Reader {
     ident_[k] = IdentEntry{obj, addr, true};
     {
       const std::int64_t from = pos;
+      Restore<std::int64_t> re(end_, target_end(addr));
       Restore<std::int64_t> rp(pos, addr);
       Restore<std::int64_t> ri(index, -1);
       try {
@@ -264,6 +273,7 @@ class Reader {
   auto target_value(std::int64_t addr, F&& read) -> decltype(read()) {
     check_addr(addr);
     const std::int64_t from = pos;
+    Restore<std::int64_t> re(end_, target_end(addr));
     Restore<std::int64_t> rp(pos, addr);
     Restore<std::int64_t> ri(index, -1);
     auto v = [&] {
@@ -309,6 +319,7 @@ class Reader {
   /// Runs `read` at absolute `addr` and restores `pos` (no identity tracking).
   template <class F>
   void peek_at(std::int64_t addr, F&& read) {
+    Restore<std::int64_t> re(end_, target_end(addr));
     Restore<std::int64_t> rp(pos, addr);
     read();
     if (pos > max_end) max_end = pos;

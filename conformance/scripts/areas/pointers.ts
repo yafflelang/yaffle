@@ -576,6 +576,39 @@ add(
   )
 );
 
+// H5: targets past the @size window they are read in leave it (up to the byte space's end)
+add(
+  parseOnly("an `at` target past its @size window", "WindowAt", "02 0300 77", {
+    n: 2,
+    i: { p: 3, v: 0x77 }
+  }),
+  ser("an `at` target laid out past its @size window", "WindowAt", { i: { v: 0x77 } }, "01 02 77"),
+  parse("an `at` target laid out past its @size window, read back", "WindowAt", "01 02 77", {
+    n: 1,
+    i: { p: 2, v: 0x77 }
+  }),
+  parse("a pointer target past its @size window", "WindowPtr", "02 0003 77", {
+    n: 2,
+    i: { x: 0, v: 0x77 }
+  }),
+  parse("a struct target past its @size window", "WindowStruct", "01 02 7788", {
+    n: 1,
+    i: { p: 2, v: { a: 0x77, b: 0x88 } }
+  }),
+  parseOnly("element targets past their @size window", "WindowElems", "02 0104 00 7788", {
+    n: 2,
+    i: { c: 1, o: "04", vs: [{ a: 0x77, b: 0x88 }] }
+  }),
+  parseOnly("a rest target past its @size window reads to the end", "WindowRest", "02 0300 7788", {
+    n: 2,
+    i: { p: 3, tail: "7788" }
+  }),
+  parseOnly("a rest target inside its @size window stops at its end", "WindowRest", "03 02aa 77", {
+    n: 3,
+    i: { p: 2, tail: "aa77" }
+  })
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

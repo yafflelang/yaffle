@@ -140,3 +140,17 @@ export struct ElemOffsets { u8 n  u8 offsets[n]  OfsItem items[n] at offsets[$in
 export struct ElemOffsets32 { u8 n  u32 offsets[n]  u8 pad  OfsItem items[n] at offsets[$index] }
 // read by another formula: the offsets stay a required input
 export struct ElemOffsetsRead { u8 n  u8 offsets[n]  OfsItem items[n] at offsets[$index]  u8 first = n > 0 ? offsets[0] : 0 }
+
+// Targets past the @size window they are read in are read up to the end of the byte space (the
+// writer lays them out after the base's inline bytes); targets inside the window keep its end.
+struct WinAt { u8 p  u8 v at p }
+export struct WindowAt { u8 n  WinAt i @size(n) }
+struct WinPtr { u8 x  u8 *v : u8 }
+export struct WindowPtr { u8 n  WinPtr i @size(n) }
+struct WinPair { u8 a  u8 b }
+struct WinStruct { u8 p  WinPair v at p }
+export struct WindowStruct { u8 n  WinStruct i @size(n) }
+struct WinElems { u8 c  u8 o[c]  WinPair vs[c] at o[$index] }
+export struct WindowElems { u8 n  WinElems i @size(n) }
+struct WinRest { u8 p  u8 tail[] at p }
+export struct WindowRest { u8 n  WinRest i @size(n) }

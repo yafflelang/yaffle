@@ -433,6 +433,9 @@ struct Asset @base {                      // offsets inside count from the start
   in the input too, when nothing else reads them: given, each element goes exactly at its offset;
   left out, the elements are laid out in order and `offsets` is derived from where they went.
 - **An empty `at` array** is placed at the current position, whatever its offset expression.
+- **Targets and `@size` windows.** A target past the `@size` window of the struct holding it
+  (where the writer lays it out, after the base's inline bytes) is read up to the end of the file;
+  a target inside the window is bounded by it.
 - **`x == null` / `x != null`** test `@nullable` pointers.
 - **Following a pointer** is lazy in views, and an await point with async sources.
 
