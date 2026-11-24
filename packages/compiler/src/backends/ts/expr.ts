@@ -655,7 +655,7 @@ export class ExprCompiler {
       if (e.type.kind === "float") c.float = true;
       return c;
     };
-    // one array argument (a byte array too): the aggregate form
+    // over one array, or one byte string (`u8` arrays)
     const oneArray =
       e.args.length === 1 && (e.args[0]!.type.kind === "array" || e.args[0]!.type.kind === "bytes");
     switch (name as string) {

@@ -836,7 +836,7 @@ export class ExprCompiler {
         throw new BackendError(`${name}() needs a field argument`);
       return a.name;
     };
-    // one array argument (a byte array too): the aggregate form
+    // over one array, or one byte string (`u8` arrays)
     const oneArray =
       e.args.length === 1 && (e.args[0]!.type.kind === "array" || e.args[0]!.type.kind === "bytes");
     switch (name as string) {
