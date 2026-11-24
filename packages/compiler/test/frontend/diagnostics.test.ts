@@ -630,6 +630,19 @@ describe("diagnostics: quick fixes and details", () => {
       "layout-cycle"
     );
   });
+  it("layout-cycle for a target sized by derived positions", () => {
+    // J2: the layout places `a`, then `d`, once their sizes are known
+    const d = expectDiag(
+      "struct D { u8 v }\nstruct S { u8 aStart  u8 bStart  u8 ⟦a⟧[] @size(bStart - aStart) at aStart  D d at bStart }",
+      "layout-cycle"
+    );
+    expect(d.message).toMatch(/position of 'd'/);
+    // input offsets are only checked
+    expectNoDiag(
+      "struct D { u8 v }\nstruct H { u8 aStart  u8 bStart }\nstruct S { H h  u8 a[] @size(h.bStart - h.aStart) at h.aStart  D d at h.bStart }",
+      "layout-cycle"
+    );
+  });
   it("layout-cycle for an argument computed from the field's own size", () => {
     expectDiag(
       "struct B(u8 n) { u8 d[n] }\nstruct S { u8 size = sizeof(s)  B(size) ⟦s⟧ }",

@@ -613,8 +613,10 @@ function reportLayoutCycles(
       );
     }
   }
+  // (also of a target: `u8 a[] @size(bStart - aStart) at aStart`, both derived, is laid out
+  // only once its size is known)
   for (const f of fields) {
-    if (!isIrField(f.ir) || f.ir.placement || f.ir.from) continue;
+    if (!isIrField(f.ir) || f.ir.from) continue;
     for (const e of sizeExprs(f.ir.type)) {
       const later = laterOffset(e, f, new Set());
       if (!later) continue;
@@ -622,7 +624,9 @@ function reportLayoutCycles(
         ctx,
         f.sym.nameSpan,
         "layout-cycle",
-        `The size of '${f.sym.name}' is computed from the position of '${later}', which its own size moves. Make one of them an input.`
+        later === f.sym.name
+          ? `The size of '${f.sym.name}' is computed from its own position, which the layout decides once its size is known. Make the offset an input.`
+          : `The size of '${f.sym.name}' is computed from the position of '${later}', which its own size moves. Make one of them an input.`
       );
       break;
     }
