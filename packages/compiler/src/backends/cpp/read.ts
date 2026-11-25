@@ -27,7 +27,7 @@ import {
   valueTypeOf
 } from "./analysis.ts";
 import { Code, intLit, str } from "./code.ts";
-import { Emitter, sizeInside, type EmitCtx } from "./emitter.ts";
+import { codecKey, Emitter, sizeInside, type EmitCtx } from "./emitter.ts";
 import type { ExprCompiler, ExprCtx } from "./expr.ts";
 import type { Model } from "./model.ts";
 import type { Names } from "./names.ts";
@@ -1089,7 +1089,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       c.line(`${r}.pos = ${s} + static_cast<std::int64_t>(${d}.consumed);`);
       if (ctx.meta)
         c.line(
-          `${ctx.meta}.remember(yaffle::slot_key(${str(slot)}, fr), ${input}.first(${d}.consumed), *${dec});`
+          `${ctx.meta}.remember(${codecKey(`yaffle::slot_key(${str(slot)}, fr)`, cc, args)}, ${input}.first(${d}.consumed), *${dec});`
         );
     });
   }

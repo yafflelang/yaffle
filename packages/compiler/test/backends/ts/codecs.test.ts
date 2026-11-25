@@ -1,6 +1,6 @@
 /** Codecs (sync, async, streaming, ranged), codec reuse, externs and streams. */
 import { describe, expect, it } from "vitest";
-import { build, buildSource, dv, errorOf, hex, load, toHex } from "./harness.ts";
+import { build, buildSource, dv, errorOf, externsFile, hex, load, toHex } from "./harness.ts";
 import * as ir from "./ir.ts";
 import { bodyStruct, withExterns } from "./fixtures/externs.ts";
 
@@ -284,5 +284,35 @@ describe("streams in conditional branches", () => {
     expect(toHex(m.U.serialize({ flag: 0, p: { a: 1, b: 2 } }))).toBe("00020102");
     expect(toHex(m.C.serialize({ k: 2, b: hex("0708") }))).toBe("070802");
     expect(toHex(m.C.serialize({ k: 1, a: 0x0807 }))).toBe("070801");
+  });
+});
+
+describe("codec reuse and codec arguments", () => {
+  it("re-encodes when an argument changed, reuses when it didn't", async () => {
+    // a codec whose encoding is not the only one (a 1-byte prefix the decoder skips), so reuse shows
+    const ext = `export const xk = {
+      decode: (input: Uint8Array, ctx: { args: unknown[] }) => input.slice(1).map(b => b ^ Number(ctx.args[0])),
+      encode: (input: Uint8Array, ctx: { args: unknown[] }) => Uint8Array.from([0, ...input.map(b => b ^ Number(ctx.args[0]))])
+    };`;
+    const m = await buildSource(
+      "codec-args-reuse",
+      `extern codec xk(u8 key)
+       export struct K { u8 key  u8 n  u8 body[] @via(xk(key)) @size(n) }
+       export struct T { u8 key  u8 n  char text[] @via(xk(key)) @size(n) }`,
+      externsFile(ext, "xk")
+    );
+    const bytes = hex("0f03" + "ff0e0d"); // prefix ff: not what the encoder writes
+    const v = m.K.parse(bytes);
+    expect(toHex(v.body)).toBe("0102");
+    expect(toHex(m.K.serialize(v))).toBe(toHex(bytes));
+    v.key = 0x80;
+    const out: Uint8Array = m.K.serialize(v);
+    expect(toHex(out)).toBe("800300" + "8182");
+    expect(toHex(m.K.parse(out).body)).toBe("0102");
+    // a string, remembered by the struct holding it
+    const t = m.T.parse(hex("0f03" + "ff6e6d"));
+    expect(t.text).toBe("ab");
+    t.key = 0x01;
+    expect(toHex(m.T.serialize(t))).toBe("010300" + "6063");
   });
 });

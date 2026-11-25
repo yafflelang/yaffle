@@ -1464,7 +1464,9 @@ export class WriteEmitter extends Emitter<WCtx> {
     }
     const slotKey = `${slot}#${idx}`;
     const meta = ctx.reuse ? `${ctx.reuse}.yfl` : "v.yfl";
-    const slotCode = ctx.reuse ? goStr(slotKey) : this.slotCode(slotKey, ctx);
+    // reuse keys name the codec's arguments: content encoded with other ones isn't reused
+    const base = ctx.reuse ? goStr(slotKey) : this.slotCode(slotKey, ctx);
+    const slotCode = args.length ? `yaffle.CodecSlot(${base}, ${args.join(", ")})` : base;
     const enc = c.fresh("enc");
     c.line(`${enc} := ${meta}.ReuseCodec(${slotCode}, ${plain})`);
     c.block(`if ${enc} == nil`, () =>

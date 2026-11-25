@@ -1508,8 +1508,13 @@ export class WriteEmitter {
         if (extent) c.line(`${extent}.plain ??= ${plain};`);
         const outSize = decodedSizeLayer(layers, idx) ? `, outputSize: ${plain}.length` : "";
         const ctxObj = `{ args: [${args.join(", ")}]${outSize} }`;
-        const owner = ctx.owner ? `, ${ctx.owner}, ${slotKey(`${slot}#${idx}`, ctx.depth)}` : "";
-        const reuse = `$rt.reuseCodec(${ctx.reuse ?? "undefined"}, ${str(`${slot}#${idx}`)}, ${plain}${owner})`;
+        // reuse keys name the codec's arguments: content encoded with other ones isn't reused
+        const key = (k: string): string =>
+          args.length ? `$rt.codecSlot(${k}, [${args.join(", ")}])` : k;
+        const owner = ctx.owner
+          ? `, ${ctx.owner}, ${key(slotKey(`${slot}#${idx}`, ctx.depth))}`
+          : "";
+        const reuse = `$rt.reuseCodec(${ctx.reuse ?? "undefined"}, ${key(str(`${slot}#${idx}`))}, ${plain}${owner})`;
         const enc = `$rt.encode${codec.async ? "Async" : ""}(${this.mod.extern(l.codec)}, ${str(codec.name)}, ${plain}, ${ctxObj})`;
         if (codec.async && !ctx.async)
           throw new Error(`async codec ${codec.name} in a sync writer`);

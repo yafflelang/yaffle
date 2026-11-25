@@ -1102,10 +1102,13 @@ export class ReadEmitter {
         const sizeLayer = decodedSizeLayer(layers, idx);
         const outSize = sizeLayer && this.len(sizeLayer.size, ctx);
         const ctxObj = `{ args: [${args.join(", ")}]${outSize !== undefined ? `, outputSize: ${outSize}` : ""} }`;
+        // reuse keys name the codec's arguments: content encoded with other ones isn't reused
+        const key = (k: string): string =>
+          args.length ? `$rt.codecSlot(${k}, [${args.join(", ")}])` : k;
         if (ctx.scan) {
           // Views decode codec regions on access.
           const body = this.closureOf(() => next({ ...ctx, r: "$r2" }));
-          const opts = `{ streaming: ${codec.streaming}, ranged: ${codec.ranged}, async: ${codec.async}, slot: ${str(`${slot}#${idx}`)} }`;
+          const opts = `{ streaming: ${codec.streaming}, ranged: ${codec.ranged}, async: ${codec.async}, slot: ${key(str(`${slot}#${idx}`))} }`;
           return `$rt.lazyRegion(${r}, ${this.mod.extern(l.codec)}, ${str(codec.name)}, ${ctxObj}, ${opts}, ($r2) => ${body})`;
         }
         const s = c.fresh("$s");
@@ -1123,9 +1126,11 @@ export class ReadEmitter {
         const t = c.fresh("$t");
         c.line(`const ${t} = ${v};`);
         c.line(`${r}.pos = ${s} + ${d}.consumed;`);
-        const owner = ctx.owner ? `, ${ctx.owner}, ${slotKey(`${slot}#${idx}`, ctx.depth)}` : "";
+        const owner = ctx.owner
+          ? `, ${ctx.owner}, ${key(slotKey(`${slot}#${idx}`, ctx.depth))}`
+          : "";
         c.line(
-          `$rt.rememberCodec(${t}, ${str(`${slot}#${idx}`)}, ${input}.subarray(0, ${d}.consumed), ${d}.output${owner});`
+          `$rt.rememberCodec(${t}, ${key(str(`${slot}#${idx}`))}, ${input}.subarray(0, ${d}.consumed), ${d}.output${owner});`
         );
         return t;
       }

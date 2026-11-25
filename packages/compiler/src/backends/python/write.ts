@@ -1308,13 +1308,16 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         if (codec.async && !ctx.async)
           throw new Error(`async codec ${codec.name} in a sync writer`);
         const enc = c.fresh("enc");
+        // reuse keys name the codec's arguments: content encoded with other ones isn't reused
+        const key = (k: string): string =>
+          args.length ? `_rt.codec_slot(${k}, [${args.join(", ")}])` : k;
         // by the struct holding the field (slot and array indices), then by the value
         const owner =
           ctx.owner === "None"
             ? ""
-            : `, ${ctx.owner ?? "_v"}, ${slotKey(`${ctx.slot}#${idx}`, ctx.depth)}`;
+            : `, ${ctx.owner ?? "_v"}, ${key(slotKey(`${ctx.slot}#${idx}`, ctx.depth))}`;
         c.line(
-          `${enc} = _rt.reuse_codec(${stripParens(ctx.reuse ?? "None")}, ${pyStr(`${ctx.slot}#${idx}`)}, ${plain}${owner})`
+          `${enc} = _rt.reuse_codec(${stripParens(ctx.reuse ?? "None")}, ${key(pyStr(`${ctx.slot}#${idx}`))}, ${plain}${owner})`
         );
         const encode = codec.async ? "await _rt.encode_async" : "_rt.encode";
         c.block(`if ${enc} is None`, () =>

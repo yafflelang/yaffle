@@ -321,6 +321,19 @@ class Codecs(unittest.TestCase):
         gc.collect()
         self.assertIsNone(rt.reuse_codec(data, "t", data))
 
+    def test_codec_slot_names_arguments(self) -> None:
+        self.assertEqual(rt.codec_slot("s#0", [15, b"\x01\xab", True]), "s#0(15,x01ab,true)")
+        self.assertNotEqual(rt.codec_slot("s#0", [15]), rt.codec_slot("s#0", [16]))
+
+        @dataclass
+        class V:
+            a: int
+
+        owner = V(1)
+        rt.remember_codec(None, "x", b"E", b"\x01", owner, rt.codec_slot("x", [1]))
+        self.assertEqual(rt.reuse_codec(None, "x", b"\x01", owner, rt.codec_slot("x", [1])), b"E")
+        self.assertIsNone(rt.reuse_codec(None, "x", b"\x01", owner, rt.codec_slot("x", [2])))
+
     def test_codec_errors(self) -> None:
         class Bad:
             def decode(self, data: bytes, ctx: rt.CodecContext) -> bytes:

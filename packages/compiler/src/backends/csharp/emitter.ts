@@ -38,6 +38,14 @@ export function slotKey(slot: string, indices: readonly string[]): string {
   return indices.length ? `Rt.Codecs.Slot(${str(slot)}, ${indices.join(", ")})` : str(slot);
 }
 
+/**
+ * A codec-reuse key naming the codec's arguments: content encoded with other arguments (a
+ * changed key) isn't reused.
+ */
+export function codecKey(key: string, args: readonly string[]): string {
+  return args.length ? `Rt.Codecs.ArgsSlot(${key}, new object?[] { ${args.join(", ")} })` : key;
+}
+
 /** The context inside branch `branch` of a conditional block or switch. */
 export function inBranch<C extends EmitCtx>(ctx: C, member: IrMember, branch: number): C {
   return { ...ctx, scope: inFrame(ctx.scope, member, branch) };

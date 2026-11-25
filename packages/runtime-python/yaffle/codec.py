@@ -14,7 +14,16 @@ from typing import Any
 
 from .errors import YaffleError, fail
 
-__all__ = ["CodecContext", "decode", "decode_async", "encode", "encode_async", "remember_codec", "reuse_codec"]
+__all__ = [
+    "CodecContext",
+    "codec_slot",
+    "decode",
+    "decode_async",
+    "encode",
+    "encode_async",
+    "remember_codec",
+    "reuse_codec",
+]
 
 
 @dataclass
@@ -138,6 +147,26 @@ def _entry(value: Any) -> dict[str, tuple[Any, Any]] | None:
         return None
     held = entry[0]
     return entry[1] if (held() if isinstance(held, weakref.ref) else held) is value else None
+
+
+def codec_slot(slot: str, args: list[Any]) -> str:
+    """A reuse slot with the codec's arguments: content encoded with other arguments (a changed key)
+    isn't reused."""
+    return f"{slot}({','.join(_arg_key(a) for a in args)})"
+
+
+def _arg_key(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(int(v))
+    if isinstance(v, float):
+        return repr(v)
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return "x" + bytes(v).hex()
+    if isinstance(v, (list, tuple)):
+        return "[" + ",".join(_arg_key(x) for x in v) + "]"
+    return repr(v)
 
 
 def _slots_of(value: Any, owner: Any) -> dict[str, tuple[Any, Any]] | None:

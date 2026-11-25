@@ -43,7 +43,7 @@ import {
   type LayoutArg
 } from "./analysis.ts";
 import { Code, intLit, localName, str } from "./code.ts";
-import { Emitter, inBranch, sizeInside, type EmitCtx } from "./emitter.ts";
+import { codecKey, Emitter, inBranch, sizeInside, type EmitCtx } from "./emitter.ts";
 import type { CExpr, ExprCtx } from "./expr.ts";
 import type { FieldRef, Frame } from "./model.ts";
 import { rootType } from "./read.ts";
@@ -1464,7 +1464,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         this.codecCtx(cc, args, sizeInside(layers, idx) ? `${plain}.size()` : undefined);
         const reuse = c.fresh("reuse");
         c.line(
-          `const yaffle::Bytes* ${reuse} = ${ctx.meta ? `${ctx.meta}.reuse(yaffle::slot_key(${str(`${slot}#${idx}`)}, fr), ${plain})` : "nullptr"};`
+          `const yaffle::Bytes* ${reuse} = ${ctx.meta ? `${ctx.meta}.reuse(${codecKey(`yaffle::slot_key(${str(`${slot}#${idx}`)}, fr)`, cc, args)}, ${plain})` : "nullptr"};`
         );
         c.line(`if (${reuse}) w.bytes(*${reuse});`);
         c.line(

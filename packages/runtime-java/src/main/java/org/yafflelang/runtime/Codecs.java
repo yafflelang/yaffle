@@ -150,6 +150,45 @@ public final class Codecs {
     }
   }
 
+  /**
+   * A codec-reuse key naming the codec's arguments: content encoded with other arguments (a changed
+   * key) isn't reused.
+   */
+  public static String argsSlot(String slot, Object... args) {
+    StringBuilder b = new StringBuilder(slot).append('(');
+    for (int i = 0; i < args.length; i++) {
+      if (i > 0) b.append(',');
+      appendArg(b, args[i]);
+    }
+    return b.append(')').toString();
+  }
+
+  private static void appendArg(StringBuilder b, Object a) {
+    if (a == null) b.append('-');
+    else if (a instanceof byte[] bytes) {
+      b.append('x');
+      for (byte x : bytes) b.append(String.format("%02x", x & 0xff));
+    } else if (a instanceof String s) b.append('"').append(s).append('"');
+    else if (a instanceof Enum<?> e) b.append(e.name());
+    else if (a instanceof Object[] list) {
+      b.append('[');
+      for (int i = 0; i < list.length; i++) {
+        if (i > 0) b.append(',');
+        appendArg(b, list[i]);
+      }
+      b.append(']');
+    } else if (a instanceof Iterable<?> list) {
+      b.append('[');
+      boolean first = true;
+      for (Object x : list) {
+        if (!first) b.append(',');
+        first = false;
+        appendArg(b, x);
+      }
+      b.append(']');
+    } else b.append(a);
+  }
+
   /** A codec-reuse key of the struct holding a field: the slot and the array indices. */
   public static String slot(String slot, long... indices) {
     StringBuilder b = new StringBuilder(slot);

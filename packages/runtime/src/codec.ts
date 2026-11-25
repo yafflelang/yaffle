@@ -157,6 +157,22 @@ function lookup(key: unknown, slot: string, plain: Uint8Array): Uint8Array | und
 }
 
 /**
+ * A reuse slot with the codec's arguments: content encoded with other arguments (a changed key)
+ * isn't reused.
+ */
+export function codecSlot(slot: string, args: readonly unknown[]): string {
+  return `${slot}(${args.map(argKey).join(",")})`;
+}
+
+function argKey(v: unknown): string {
+  if (typeof v === "bigint" || typeof v === "number" || typeof v === "boolean") return String(v);
+  if (v instanceof Uint8Array)
+    return `x${Array.from(v, b => b.toString(16).padStart(2, "0")).join("")}`;
+  if (Array.isArray(v)) return `[${v.map(argKey).join(",")}]`;
+  return JSON.stringify(v) ?? String(v);
+}
+
+/**
  * Remembers that `value` (the content inside a `via` layer) was decoded from `encoded`.
  * `slot` distinguishes nested layers ("field#layer"). `decoded` must not be aliased by values.
  * With `owner` (the struct holding the field), the origin is also remembered by it under

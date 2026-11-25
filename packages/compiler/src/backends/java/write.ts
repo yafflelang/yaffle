@@ -39,7 +39,7 @@ import {
 } from "./analysis.ts";
 import { boundStructLayers, visitStruct } from "../../ir/walk.ts";
 import { Code, ident, longLit, str, stripParens, wrap } from "./code.ts";
-import { Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
+import { codecKey, Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import type { CExpr, ExprCtx } from "./expr.ts";
 import { isPrimitive, refInput, type FieldRef, type Frame } from "./model.ts";
 
@@ -1470,10 +1470,10 @@ export class WriteEmitter extends Emitter<WCtx> {
         const reuse = c.fresh("$reuse");
         // by the struct holding the field (slot and array indices), then by the value
         const owner = ctx.owner
-          ? `, ${ctx.owner}, ${slotKey(`${slot}#${idx}`, ctx.depth, Cs)}`
+          ? `, ${ctx.owner}, ${codecKey(slotKey(`${slot}#${idx}`, ctx.depth, Cs), args, Cs)}`
           : "";
         c.line(
-          `final byte[] ${reuse} = ${Cs}.reuse(${ctx.reuse ?? "null"}, ${str(`${slot}#${idx}`)}, ${plain}${owner});`
+          `final byte[] ${reuse} = ${Cs}.reuse(${ctx.reuse ?? "null"}, ${codecKey(str(`${slot}#${idx}`), args, Cs)}, ${plain}${owner});`
         );
         c.line(
           `$w.raw(${reuse} != null ? ${reuse} : ${Cs}.encode(${this.cls.externObj(l.codec)}, ${str(codec.name)}, ${plain}, ${cc}));`

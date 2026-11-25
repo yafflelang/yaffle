@@ -200,6 +200,48 @@ public static class Codecs
         if (ownerSlot != null) Store(owner, ownerSlot, origin);
     }
 
+    /// <summary>
+    /// A codec-reuse key naming the codec's arguments: content encoded with other arguments (a
+    /// changed key) isn't reused.
+    /// </summary>
+    public static string ArgsSlot(string slot, object?[] args)
+    {
+        var b = new System.Text.StringBuilder(slot).Append('(');
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (i > 0) b.Append(',');
+            AppendArg(b, args[i]);
+        }
+        return b.Append(')').ToString();
+    }
+
+    private static void AppendArg(System.Text.StringBuilder b, object? a)
+    {
+        switch (a)
+        {
+            case null: b.Append('-'); break;
+            case byte[] bytes: b.Append('x').Append(Convert.ToHexString(bytes)); break;
+            case string s: b.Append('"').Append(s).Append('"'); break;
+            case bool v: b.Append(v ? "true" : "false"); break;
+            case double d: b.Append(d.ToString("R", System.Globalization.CultureInfo.InvariantCulture)); break;
+            case float f: b.Append(f.ToString("R", System.Globalization.CultureInfo.InvariantCulture)); break;
+            case Enum e: b.Append(e.ToString("D")); break;
+            case IFormattable n: b.Append(n.ToString(null, System.Globalization.CultureInfo.InvariantCulture)); break;
+            case System.Collections.IEnumerable list:
+                b.Append('[');
+                bool first = true;
+                foreach (var x in list)
+                {
+                    if (!first) b.Append(',');
+                    first = false;
+                    AppendArg(b, x);
+                }
+                b.Append(']');
+                break;
+            default: b.Append(a); break;
+        }
+    }
+
     /// <summary>A codec-reuse key of the struct holding a field: the slot and the array indices.</summary>
     public static string Slot(string slot, params long[] indices)
     {

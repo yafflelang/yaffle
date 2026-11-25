@@ -1,4 +1,5 @@
 // Errors, integer formatting, primitives, checksums, codec helpers, misc helpers.
+#include <cstdio>
 #include <mutex>
 #include <regex>
 
@@ -296,6 +297,42 @@ std::string slot_key(const char* slot, const Frame& f) {
     k += std::to_string(i);
   }
   return k;
+}
+
+std::string codec_slot(std::string key, const std::vector<Arg>& args) {
+  key += '(';
+  for (std::size_t i = 0; i < args.size(); i++) {
+    if (i) key += ',';
+    std::visit(
+        [&](const auto& x) {
+          using T = std::decay_t<decltype(x)>;
+          if constexpr (std::is_same_v<T, std::monostate>) {
+            key += '-';
+          } else if constexpr (std::is_same_v<T, i128>) {
+            key += to_string(x);
+          } else if constexpr (std::is_same_v<T, double>) {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%.17g", x);
+            key += buf;
+          } else if constexpr (std::is_same_v<T, bool>) {
+            key += x ? "true" : "false";
+          } else if constexpr (std::is_same_v<T, std::string>) {
+            key += '"';
+            key += x;
+            key += '"';
+          } else {
+            static const char* digits = "0123456789abcdef";
+            key += 'x';
+            for (std::uint8_t b : x) {
+              key += digits[b >> 4];
+              key += digits[b & 15];
+            }
+          }
+        },
+        args[i].v);
+  }
+  key += ')';
+  return key;
 }
 
 Bytes slice_stream(const Bytes& s, i128 start, std::optional<i128> stop) {

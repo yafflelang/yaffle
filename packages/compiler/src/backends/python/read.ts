@@ -1014,10 +1014,13 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
         const size = decodedSize(layers, idx);
         const ctxObj = `_rt.CodecContext([${args.join(", ")}]${size ? `, ${this.len(size, ctx)}` : ""})`;
         const host = this.mod.extern(l.codec);
+        // reuse keys name the codec's arguments: content encoded with other ones isn't reused
+        const key = (k: string): string =>
+          args.length ? `_rt.codec_slot(${k}, [${args.join(", ")}])` : k;
         if (ctx.scan) {
           // Views decode codec regions on access.
           const lfn = this.closure(false, () => next({ ...ctx, r: "_rv" }), ["_rv"]);
-          return `_rt.lazy_region(${r}, ${host}, ${pyStr(codec.name)}, ${ctxObj}, ${pyBool(codec.streaming)}, ${pyBool(codec.ranged)}, ${pyStr(`${slot}#${idx}`)}, ${lfn}${codec.async ? ", True" : ""})`;
+          return `_rt.lazy_region(${r}, ${host}, ${pyStr(codec.name)}, ${ctxObj}, ${pyBool(codec.streaming)}, ${pyBool(codec.ranged)}, ${key(pyStr(`${slot}#${idx}`))}, ${lfn}${codec.async ? ", True" : ""})`;
         }
         if (codec.async && !ctx.async)
           throw new Error(`async codec ${codec.name} in a sync reader`);
@@ -1037,9 +1040,10 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
         c.line(`${t} = ${v === null ? "None" : stripParens(v)}`);
         c.line(`${r}.pos = ${s} + ${d}[1]`);
         // also remembered by the struct holding the field, by slot and array indices
-        const key = ctx.owner === "None" ? "" : `, ${slotKey(`${slot}#${idx}`, ctx.depth)}`;
+        const ownerKey =
+          ctx.owner === "None" ? "" : `, ${key(slotKey(`${slot}#${idx}`, ctx.depth))}`;
         c.line(
-          `_rt.remember_codec(${t}, ${pyStr(`${slot}#${idx}`)}, ${input}[: ${d}[1]], ${d}[0], ${ctx.owner ?? "_v"}${key})`
+          `_rt.remember_codec(${t}, ${key(pyStr(`${slot}#${idx}`))}, ${input}[: ${d}[1]], ${d}[0], ${ctx.owner ?? "_v"}${ownerKey})`
         );
         return v === null ? null : t;
       }

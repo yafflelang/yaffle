@@ -205,6 +205,14 @@ export abstract class Emitter<C extends EmitCtx> {
   }
 }
 
+/**
+ * A codec-reuse key naming the codec's arguments (`cc` is the CodecCtx holding them): content
+ * encoded with other arguments (a changed key) isn't reused.
+ */
+export function codecKey(key: string, cc: string, args: readonly string[]): string {
+  return args.length ? `yaffle::codec_slot(${key}, ${cc}.args)` : key;
+}
+
 /** The `@size` directly inside layer `idx` (a codec's decoded size), if any. */
 export function sizeInside(layers: readonly IrLayer[], idx: number): IrExpr | undefined {
   for (let k = idx - 1; k >= 0; k--) {

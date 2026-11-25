@@ -382,6 +382,9 @@ func TestCodecs(t *testing.T) {
 	if !bytes.Equal(m.ReuseCodec("s", []byte{1, 2}), []byte{9}) || m.ReuseCodec("s", []byte{1}) != nil {
 		t.Fatal("reuse")
 	}
+	if k := CodecSlot("s#0", uint8(15), []byte{1, 0xab}, "a"); k != `s#0(15,x01ab,"a")` || k == CodecSlot("s#0", uint8(16), []byte{1, 0xab}, "a") {
+		t.Fatal("codec slot", k)
+	}
 	if got := splitBySizes([]byte{1, 2, 3}, []int{1, 2}); len(got) != 2 || got[1][1] != 3 {
 		t.Fatal("split")
 	}

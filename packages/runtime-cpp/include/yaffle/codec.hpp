@@ -146,6 +146,10 @@ class Meta {
 /// A reuse key: the slot plus the array indices of the frame.
 std::string slot_key(const char* slot, const Frame& f);
 
+/// A reuse key naming the codec's arguments: content encoded with other arguments (a changed key)
+/// isn't reused.
+std::string codec_slot(std::string key, const std::vector<Arg>& args);
+
 // ── streams ─────────────────────────────────────────────────────────────────────
 
 /// `raw[a..b]` (end exclusive; -1 = to the end). EOF when outside the stream.

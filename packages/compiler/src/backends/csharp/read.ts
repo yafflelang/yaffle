@@ -27,7 +27,7 @@ import {
 } from "./analysis.ts";
 import { boundStructLayers } from "../../ir/walk.ts";
 import { Code, ident, str } from "./code.ts";
-import { Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
+import { codecKey, Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
 import { IMPL } from "./module.ts";
 import type { Types } from "./types.ts";
@@ -613,10 +613,11 @@ export class ReadEmitter extends Emitter<RCtx> {
     );
     const ranged = codec.ranged && !codec.async;
     const region = `${this.mod.extern(l.codec)}, ${str(codec.name)}, ${cv}, ${codec.async}`;
-    const regionSlot = str(`${ctx.slot}#${k}`);
+    const args = this.args(l.args, codec.params, ctx);
+    const regionSlot = codecKey(str(`${ctx.slot}#${k}`), args);
     // The struct holding the field also remembers the origin (by slot and array indices).
     const owner = ctx.owner
-      ? `, ${ctx.owner}, ${slotKey(`${ctx.slot}#${k}`, (ctx.seg ?? []).slice(1))}`
+      ? `, ${ctx.owner}, ${codecKey(slotKey(`${ctx.slot}#${k}`, (ctx.seg ?? []).slice(1)), args)}`
       : "";
     // Decoded bytes whose length is known without decoding (`u8 data[] @size(exp) @via(c) …`):
     // a stream joining them decodes only the pieces a read reaches.
@@ -1268,12 +1269,15 @@ export class ReadEmitter extends Emitter<RCtx> {
     const codec = this.model.codec(l.codec);
     const cctx = this.codecCtx(layers, idx, ctx);
     const impl = `${this.mod.extern(l.codec)}, ${str(codec.name)}`;
-    const reuseSlot = str(`${slot}#${idx}`);
+    const args = this.args(l.args, codec.params, ctx);
+    const reuseSlot = codecKey(str(`${slot}#${idx}`), args);
     // The struct holding the field also remembers the origin, by slot and array indices.
     const indices = ctx.scan
       ? (ctx.seg ?? []).slice(1)
       : Array.from({ length: ctx.depth }, (_, k) => `__i${k}`);
-    const owner = ctx.owner ? `, ${ctx.owner}, ${slotKey(`${slot}#${idx}`, indices)}` : "";
+    const owner = ctx.owner
+      ? `, ${ctx.owner}, ${codecKey(slotKey(`${slot}#${idx}`, indices), args)}`
+      : "";
     if (ctx.scan && !codec.streaming) {
       // Views: the region is decoded once per view and scanned as its own byte space.
       const rs = c.fresh("rs");

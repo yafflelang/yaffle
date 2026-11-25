@@ -929,10 +929,13 @@ export class ReadEmitter extends Emitter<RCtx> {
     const slotKey = `${slot}#${idx}`;
     const isStruct = innerType !== undefined && stripLayers(innerType).kind === "struct";
     // The decoded bytes are remembered by the struct inside, or by the struct owning the field.
+    // Reuse keys name the codec's arguments: content encoded with other ones isn't reused.
+    const key = (k: string): string =>
+      args.length ? `yaffle.CodecSlot(${k}, ${args.join(", ")})` : k;
     const remember = (value: string | undefined, consumed: string): string =>
       value && isStruct
-        ? `${value}.yfl.RememberCodec(${goStr(slotKey)}, ${input}${consumed}, ${d})`
-        : `v.yfl.RememberCodec(${this.slotCode(slotKey, ctx)}, ${input}${consumed}, ${d})`;
+        ? `${value}.yfl.RememberCodec(${key(goStr(slotKey))}, ${input}${consumed}, ${d})`
+        : `v.yfl.RememberCodec(${key(this.slotCode(slotKey, ctx))}, ${input}${consumed}, ${d})`;
 
     if ((ctx.lazyVia || ctx.lazyPiece) && !codec.streaming && innerType) {
       const t = c.fresh("t");

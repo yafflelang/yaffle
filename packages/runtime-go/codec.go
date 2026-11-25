@@ -3,6 +3,8 @@ package yaffle
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -111,6 +113,38 @@ func (m *Meta) ReuseCodec(slot string, plain []byte) []byte {
 		return nil
 	}
 	return o.encoded
+}
+
+// CodecSlot adds the codec's arguments to a reuse slot key: content encoded with other arguments
+// (a changed key) isn't reused.
+func CodecSlot(slot string, args ...any) string {
+	var b strings.Builder
+	b.WriteString(slot)
+	b.WriteByte('(')
+	for i, a := range args {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		writeArgKey(&b, a)
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+func writeArgKey(b *strings.Builder, a any) {
+	switch x := a.(type) {
+	case []byte:
+		b.WriteByte('x')
+		b.WriteString(hex.EncodeToString(x))
+	case string:
+		b.WriteString(strconv.Quote(x))
+	case float32:
+		b.WriteString(strconv.FormatFloat(float64(x), 'g', -1, 32))
+	case float64:
+		b.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
+	default:
+		fmt.Fprint(b, x)
+	}
 }
 
 // Slot builds a codec-reuse slot key for values inside arrays.

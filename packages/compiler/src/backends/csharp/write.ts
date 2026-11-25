@@ -35,7 +35,7 @@ import {
 } from "./analysis.ts";
 import { boundStructLayers, flatFields, visitStruct } from "../../ir/walk.ts";
 import { Code, ident, str } from "./code.ts";
-import { Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
+import { codecKey, Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
 import type { FieldRef, Frame } from "./model.ts";
 
@@ -1463,8 +1463,11 @@ export class WriteEmitter extends Emitter<WCtx> {
         const outSize = sized?.kind === "size" ? `, ${plain}.Length` : "";
         const cctx = `new Rt.CodecContext(new object[] { ${args.join(", ")} }${outSize})`;
         const indices = Array.from({ length: ctx.depth }, (_, k) => `__i${k}`);
-        const owner = ctx.owner ? `, ${ctx.owner}, ${slotKey(`${slot}#${idx}`, indices)}` : "";
-        const reuse = `Rt.Codecs.Reuse(${ctx.reuse ?? "null"}, ${str(`${slot}#${idx}`)}, ${plain}${owner})`;
+        // reuse keys name the codec's arguments: content encoded with other ones isn't reused
+        const owner = ctx.owner
+          ? `, ${ctx.owner}, ${codecKey(slotKey(`${slot}#${idx}`, indices), args)}`
+          : "";
+        const reuse = `Rt.Codecs.Reuse(${ctx.reuse ?? "null"}, ${codecKey(str(`${slot}#${idx}`), args)}, ${plain}${owner})`;
         if (codec.async && !ctx.async)
           throw new Error(`async codec ${codec.name} in a sync writer`);
         const enc = `Rt.Codecs.Encode${codec.async ? "Async" : ""}(${this.mod.extern(l.codec)}, ${str(codec.name)}, ${plain}, ${cctx})`;
