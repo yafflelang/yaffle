@@ -567,8 +567,9 @@ struct Overlay {
   structurally identical guard or one implying it (`version >= 3` implies `version >= 2`), or when
   every branch declares them. A name may be declared again in another branch, with its own type,
   formula and derivation: inside a branch it means that branch's declaration, and after the
-  branches (same type required) the one that was taken. A use under a structurally identical guard (`if (v >= 1) { u8 n } … if (v >= 1) { u8 d[n] }`) derives
-  the field like a use in its own branch.
+  branches (same type required) the one that was taken. A use under a structurally identical
+  guard (`if (v >= 1) { u8 n } … if (v >= 1) { u8 d[n] }`) derives a length or size like a use in
+  its own branch (an offset used there stays an input).
 - **`=` with `it`** (`u32 flags = it | 0x80`) normalizes the value on write, and the field stays
   an input. Without `it` it's a computed field, or a constant (checked on read).
 - **Integers are exact.** Arithmetic has no overflow; values are range-checked where they reach a

@@ -121,6 +121,8 @@ export struct OffsetInFixedTarget { OfsHdr h  OfsMid(h.end) m at h.o }
 
 // A length in one block derived from its use in another block under the same guard.
 export struct SameGuard { u8 v  if (v >= 1) { u8 n }  u8 pad  if (v >= 1) { u8 d[n] } }
+// (an offset used under the same guard stays an input: its target goes where it says)
+export struct SameGuardOffset { u8 v  if (v >= 1) { u8 o }  if (v >= 1) { u8 d[2] at o } }
 export struct SameGuardElse {
   u8 v
   if (v >= 1) { u8 x } else { u8 n }

@@ -175,6 +175,12 @@ add(
     "01 01 ff aa"
   ),
   ser("blocks under the same guard not taken", "SameGuard", { v: 0, pad: 255 }, "00 ff"),
+  ser(
+    "offset under the same guard stays an input",
+    "SameGuardOffset",
+    { v: 1, o: 3, d: "aabb" },
+    "01 03 00 aabb"
+  ),
   parse("length in the else of the same guard", "SameGuardElse", "00 02 ff aabb", {
     v: 0,
     n: 2,

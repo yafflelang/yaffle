@@ -270,7 +270,7 @@ function deriveFromSources(
     for (const x of visibleFrom(byName.get(lin.x.name), src.field)) {
       // an explicit formula, or already derived by an earlier source (shared count)
       if (!derivable(x) || x.ir.derive) continue;
-      if (!isPrefix(src.field.frames, x.sym.frames)) continue;
+      if (!isPrefix(src.field.frames, x.sym.frames, src.kind !== "at")) continue;
       if (containsIt(src.measure)) {
         if (lin.a !== 1n || lin.b !== 0n) continue;
         // derived only in some branches of the argument's struct: normalizes the input
@@ -500,7 +500,7 @@ function deriveElementwise(elementwise: Elementwise[], byName: Map<string, Field
       // `u8 lens[n]` is a byte string, the other integer element types an array
       if (t.kind !== "bytes" && (t.kind !== "array" || !isIntType(valueTypeOf(t.element))))
         continue;
-      if (!isPrefix(ew.field.frames, x.sym.frames)) continue;
+      if (!isPrefix(ew.field.frames, x.sym.frames, true)) continue;
       setDerived(x, ew.measure, `element lengths of ${ew.field.name}`);
     }
   }
@@ -691,18 +691,21 @@ function elementwiseTarget(e: IrExpr): string | undefined {
   return i.kind === "builtinValue" && i.name === "index" ? e.object.name : undefined;
 }
 
-function isPrefix(a: FieldSym["frames"], b: FieldSym["frames"]): boolean {
+/**
+ * True if the branches `a` are the first of `b`. With `sameGuard`, also the same branch of an
+ * `if` with a structurally identical condition (two blocks under the same guard:
+ * `if (v >= 1) { u8 n }  …  if (v >= 1) { u8 d[n] }`), for lengths and sizes. (An offset used
+ * under the same guard stays fixed: deriving it would move the targets of existing files.)
+ */
+function isPrefix(a: FieldSym["frames"], b: FieldSym["frames"], sameGuard = false): boolean {
   if (a.length > b.length) return false;
-  return a.every((f, i) => sameFrame(f, b[i]!));
+  return a.every((f, i) => sameFrame(f, b[i]!, sameGuard));
 }
 
-/**
- * The same branch, or the same branch of an `if` with a structurally identical condition (two
- * blocks under the same guard: `if (v >= 1) { u8 n }  …  if (v >= 1) { u8 d[n] }`).
- */
-function sameFrame(a: CondFrame, b: CondFrame): boolean {
+function sameFrame(a: CondFrame, b: CondFrame, sameGuard: boolean): boolean {
   if (a.branch !== b.branch) return false;
   if (a.member === b.member) return true;
+  if (!sameGuard) return false;
   const ca = a.member.kind === "IfMember" ? a.member.condition : undefined;
   const cb = b.member.kind === "IfMember" ? b.member.condition : undefined;
   return !!ca && !!cb && exprKey(ca) === exprKey(cb);

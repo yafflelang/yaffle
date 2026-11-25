@@ -381,6 +381,12 @@
       "bytes": "00 ff"
     },
     {
+      "name": "offset under the same guard stays an input",
+      "root": "SameGuardOffset",
+      "input": { "v": 1, "o": 3, "d": "aabb" },
+      "bytes": "01 03 00 aabb"
+    },
+    {
       "name": "length in the else of the same guard",
       "root": "SameGuardElse",
       "bytes": "00 02 ff aabb",
