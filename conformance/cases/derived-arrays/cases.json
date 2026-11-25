@@ -348,6 +348,42 @@
       "root": "MappedArgs",
       "input": { "ps": [{ "d": "" }, { "d": "aabbcc" }] },
       "bytes": "0003 aabbcc"
+    },
+    {
+      "name": "element-wise arguments",
+      "root": "ElemArgs",
+      "bytes": "02 0102 aa bbcc",
+      "json": { "c": 2, "lens": "0102", "xs": [{ "d": "aa" }, { "d": "bbcc" }] }
+    },
+    {
+      "name": "element-wise arguments derived",
+      "root": "ElemArgs",
+      "input": { "xs": [{ "d": "" }, { "d": "aabbcc" }] },
+      "bytes": "02 0003 aabbcc"
+    },
+    {
+      "name": "element-wise size arguments",
+      "root": "ElemSizeArgs",
+      "bytes": "02 0100 0200 aa bbcc",
+      "json": { "c": 2, "lens": [1, 2], "xs": [{ "d": "aa" }, { "d": "bbcc" }] }
+    },
+    {
+      "name": "element-wise size arguments derived",
+      "root": "ElemSizeArgs",
+      "input": { "xs": [{ "d": "aabbcc" }] },
+      "bytes": "01 0300 aabbcc"
+    },
+    {
+      "name": "element-wise arguments through pointers",
+      "root": "ElemArgPtrs",
+      "bytes": "02 0102 05 06 aa bbcc",
+      "json": { "c": 2, "lens": "0102", "xs": [{ "d": "aa" }, { "d": "bbcc" }] }
+    },
+    {
+      "name": "element-wise arguments derived through pointers",
+      "root": "ElemArgPtrs",
+      "input": { "xs": [{ "d": "aabb" }, { "d": "cc" }] },
+      "bytes": "02 0201 05 07 aabb cc"
     }
   ]
 }

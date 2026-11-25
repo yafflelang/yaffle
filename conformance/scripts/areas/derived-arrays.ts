@@ -201,6 +201,43 @@ add(
   )
 );
 
+// C6: element-wise struct arguments derived without a formula
+add(
+  parse("element-wise arguments", "ElemArgs", "02 0102 aa bbcc", {
+    c: 2,
+    lens: "0102",
+    xs: [{ d: "aa" }, { d: "bbcc" }]
+  }),
+  ser(
+    "element-wise arguments derived",
+    "ElemArgs",
+    { xs: [{ d: "" }, { d: "aabbcc" }] },
+    "02 0003 aabbcc"
+  ),
+  parse("element-wise size arguments", "ElemSizeArgs", "02 0100 0200 aa bbcc", {
+    c: 2,
+    lens: [1, 2],
+    xs: [{ d: "aa" }, { d: "bbcc" }]
+  }),
+  ser(
+    "element-wise size arguments derived",
+    "ElemSizeArgs",
+    { xs: [{ d: "aabbcc" }] },
+    "01 0300 aabbcc"
+  ),
+  parse("element-wise arguments through pointers", "ElemArgPtrs", "02 0102 05 06 aa bbcc", {
+    c: 2,
+    lens: "0102",
+    xs: [{ d: "aa" }, { d: "bbcc" }]
+  }),
+  ser(
+    "element-wise arguments derived through pointers",
+    "ElemArgPtrs",
+    { xs: [{ d: "aabb" }, { d: "cc" }] },
+    "02 0201 05 07 aabb cc"
+  )
+);
+
 export default area(
   "derived-arrays",
   "Derived arrays: indicesWhere (a set index), map, filter, unique, concat and sortedBy in formulas (counts derived from them), a check stating the rule, sorted keys by code point, bytes and computed keys, arrays of structs and u16, x == null, and range errors.",

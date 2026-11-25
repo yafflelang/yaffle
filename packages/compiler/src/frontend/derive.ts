@@ -821,6 +821,7 @@ function collectSources(
       });
     }
     argumentSources(el, result, f, ir, fe, out);
+    elementArgumentSources(el, result, f, ir, fe, elementwise);
   }
   return out;
 }
@@ -858,18 +859,9 @@ function argumentSources(
   fe: IrExpr,
   out: Source[]
 ): void {
-  let st = coreType(ir.type);
-  if (st.kind === "pointer" && st.nullValue === undefined) st = coreType(st.target);
-  if (st.kind !== "struct") return;
-  const inst = el.instancesById.get(st.struct);
-  if (!inst) return;
-  // A struct with parameters declared later, or nested in this one, is lowered now (one in
-  // progress, as in a cycle, isn't done).
-  const needed =
-    !inst.typeArgs.length &&
-    (inst.sym.params.some(p => !p.bound) || isNestedIn(inst.sym, result.sym));
-  const callee = el.results.get(st.struct) ?? (needed ? el.structResult(inst.sym) : undefined);
-  if (!callee?.done) return;
+  const c = argumentCallee(el, result, ir.type);
+  if (!c) return;
+  const { inst, callee, st } = c;
   // A nested struct reading a field of this one (`struct In { u8 d[n] }  In i`): the field is
   // the implicit argument (its parameter is named by the owner and the field until assembly).
   const own = `${OUTER_PREFIX}${el.idOf(result.sym)}.`;
@@ -890,40 +882,8 @@ function argumentSources(
     const arg = p.arg;
     const d = callee.paramDerivations.get(p.name);
     if (!arg || !d) continue;
-    let ok = true;
-    // the plain size of a byte array is its length (a value: measurable through a member)
-    const types = new Map(
-      [...callee.fields.values()]
-        .filter(r => isIrField(r.ir))
-        .map(r => [r.sym.name, (r.ir as IrField).type])
-    );
-    const dv = mapExpr(d, e => {
-      if (e.kind !== "call" || e.callee.kind !== "builtin" || e.callee.name !== "encodedSize")
-        return e;
-      const [a, k] = e.args;
-      const t = a?.kind === "field" ? types.get(a.name) : undefined;
-      const inner = t?.kind === "layered" ? t.inner : t;
-      return a && inner?.kind === "bytes" && literalInt(k!) === 0n ? call("len", [a]) : e;
-    });
-    // positions and sizes of the callee's fields can't be measured through a member
-    // (`struct B(u8 o) { u8 d[2] at o }`: `o` stays an input of the caller)
-    walkExpr(dv, e => {
-      if (e.kind === "call" && e.callee.kind === "builtin" && EXTENT_MEASURES.has(e.callee.name))
-        ok = false;
-    });
-    const measure = mapExpr(dv, e => {
-      if (e.kind === "field") return { kind: "member", object: fe, name: e.name, type: e.type };
-      // a parameter (a switch on `type`): this use site's argument for it
-      if (e.kind === "param") {
-        const i = callee.ir.params.findIndex(q => q.name === e.name);
-        const a = i >= 0 ? st.args[i] : fieldOf(e.name);
-        if (a) return a;
-        ok = false;
-      }
-      if (e.kind === "builtinValue") ok = false;
-      return e;
-    });
-    if (!ok) continue;
+    const measure = argumentMeasure(callee, st, d, fe, fieldOf);
+    if (!measure) continue;
     const pname = p.name.startsWith(OUTER_PREFIX)
       ? p.name.slice(p.name.lastIndexOf(".") + 1)
       : p.name;
@@ -936,6 +896,121 @@ function argumentSources(
       describe: `argument ${pname} of ${f.sym.name}`
     });
   }
+}
+
+/**
+ * `u8 lens[n]  Blob(lens[$index]) bs[n]`: `lens` is derived element-wise through Blob's own
+ * derivation of its parameter, as `map(bs, b => …)`.
+ */
+function elementArgumentSources(
+  el: Elaborator,
+  result: StructResult,
+  f: FieldResult,
+  ir: IrField,
+  fe: IrExpr,
+  out: Elementwise[]
+): void {
+  const arr = coreType(ir.type);
+  if (arr.kind !== "array" || f.value.kind !== "array") return;
+  const c = argumentCallee(el, result, arr.element);
+  if (!c) return;
+  const { inst, callee, st } = c;
+  const elType = f.value.element;
+  const param = "el";
+  const x: IrExpr = { kind: "lambdaParam", name: param, type: elType };
+  inst.sym.params.forEach((p, idx) => {
+    const arg = st.args[idx + 1];
+    const target = arg && elementwiseTarget(arg);
+    const d = callee.paramDerivations.get(p.name);
+    if (!target || !d || containsIt(d)) return;
+    const body = argumentMeasure(callee, st, d, x, () => undefined);
+    // the other arguments it reads must be the same for every element
+    let perElement = false;
+    if (body) walkExpr(body, e => (perElement ||= e.kind === "builtinValue"));
+    if (!body || perElement) return;
+    out.push({
+      field: f.sym,
+      target,
+      measure: call("map", [fe, { kind: "lambda", param, body, type: elType }], {
+        kind: "array",
+        element: BIGINT
+      })
+    });
+  });
+}
+
+/** The struct a field of type `t` holds (inline, or through a pointer that can't be null). */
+function argumentCallee(
+  el: Elaborator,
+  result: StructResult,
+  t: IrType
+):
+  | {
+      inst: NonNullable<ReturnType<Elaborator["instancesById"]["get"]>>;
+      callee: StructResult;
+      st: Extract<IrType, { kind: "struct" }>;
+    }
+  | undefined {
+  let st = coreType(t);
+  if (st.kind === "pointer" && st.nullValue === undefined) st = coreType(st.target);
+  if (st.kind !== "struct") return undefined;
+  const inst = el.instancesById.get(st.struct);
+  if (!inst) return undefined;
+  // A struct with parameters declared later, or nested in this one, is lowered now (one in
+  // progress, as in a cycle, isn't done).
+  const needed =
+    !inst.typeArgs.length &&
+    (inst.sym.params.some(p => !p.bound) || isNestedIn(inst.sym, result.sym));
+  const callee = el.results.get(st.struct) ?? (needed ? el.structResult(inst.sym) : undefined);
+  if (!callee?.done) return undefined;
+  return { inst, callee, st };
+}
+
+/**
+ * The callee's derivation `d` of a parameter, measured through `object` (the caller's value of
+ * the struct); undefined when it measures positions or sizes, or reads what the caller can't give.
+ */
+function argumentMeasure(
+  callee: StructResult,
+  st: Extract<IrType, { kind: "struct" }>,
+  d: IrExpr,
+  object: IrExpr,
+  fieldOf: (name: string) => IrExpr | undefined
+): IrExpr | undefined {
+  let ok = true;
+  // the plain size of a byte array is its length (a value: measurable through a member)
+  const types = new Map(
+    [...callee.fields.values()]
+      .filter(r => isIrField(r.ir))
+      .map(r => [r.sym.name, (r.ir as IrField).type])
+  );
+  const dv = mapExpr(d, e => {
+    if (e.kind !== "call" || e.callee.kind !== "builtin" || e.callee.name !== "encodedSize")
+      return e;
+    const [a, k] = e.args;
+    const t = a?.kind === "field" ? types.get(a.name) : undefined;
+    const inner = t?.kind === "layered" ? t.inner : t;
+    return a && inner?.kind === "bytes" && literalInt(k!) === 0n ? call("len", [a]) : e;
+  });
+  // positions and sizes of the callee's fields can't be measured through a member
+  // (`struct B(u8 o) { u8 d[2] at o }`: `o` stays an input of the caller)
+  walkExpr(dv, e => {
+    if (e.kind === "call" && e.callee.kind === "builtin" && EXTENT_MEASURES.has(e.callee.name))
+      ok = false;
+  });
+  const measure = mapExpr(dv, e => {
+    if (e.kind === "field") return { kind: "member", object, name: e.name, type: e.type };
+    // a parameter (a switch on `type`): this use site's argument for it
+    if (e.kind === "param") {
+      const i = callee.ir.params.findIndex(q => q.name === e.name);
+      const a = i >= 0 ? st.args[i] : fieldOf(e.name);
+      if (a) return a;
+      ok = false;
+    }
+    if (e.kind === "builtinValue") ok = false;
+    return e;
+  });
+  return ok ? measure : undefined;
 }
 
 function isNestedIn(s: StructSym, owner: StructSym): boolean {

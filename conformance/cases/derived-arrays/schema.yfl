@@ -100,3 +100,11 @@ export struct MappedArgs {
   u8 lens[2] = map(ps, p => p.d.length)
   Chunk(lens[$index]) ps[2]
 }
+
+// Element-wise struct arguments are derived without a formula, through the struct's own
+// derivation of its parameter (also through pointers).
+struct EwBlob(u8 n) { u8 d[n] }
+export struct ElemArgs { u8 c  u8 lens[c]  EwBlob(lens[$index]) xs[c] }
+struct EwSized(u8 n) { u8 d[] @size(n) }
+export struct ElemSizeArgs { u8 c  u16 lens[c]  EwSized(lens[$index]) xs[c] }
+export struct ElemArgPtrs { u8 c  u8 lens[c]  EwBlob(lens[$index]) *xs[c] : u8 }
