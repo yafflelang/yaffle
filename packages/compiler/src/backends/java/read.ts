@@ -30,7 +30,7 @@ import {
 } from "./analysis.ts";
 import { boundStructLayers } from "../../ir/walk.ts";
 import { Code, ident, longLit, str, stripParens, wrap } from "./code.ts";
-import { Emitter, type EmitCtx } from "./emitter.ts";
+import { Emitter, slotKey, type EmitCtx } from "./emitter.ts";
 import type { ExprCtx } from "./expr.ts";
 import { lazyType, viewFields } from "./views.ts";
 
@@ -99,6 +99,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       index: "$index",
       depth: 0,
       slot: name,
+      owner: scan ? undefined : "$v",
       scan,
       vs: scan ? "$vs" : undefined,
       frame: "$fr"
@@ -1191,7 +1192,11 @@ export class ReadEmitter extends Emitter<RCtx> {
     c.line(`final var ${t} = ${v};`);
     c.line(`${r}.pos = ${s} + ${d}.consumed();`);
     const enc = `${d}.consumed() == ${input}.length ? ${input} : ${this.use("Arrays")}.copyOf(${input}, ${d}.consumed())`;
-    c.line(`${this.use("Codecs")}.remember(${t}, ${key}, ${enc}, ${d}.output());`);
+    // The struct holding the field also remembers the origin, by slot and array indices.
+    const owner = ctx.owner
+      ? `, ${ctx.owner}, ${slotKey(`${slot}#${idx}`, ctx.depth, this.use("Codecs"))}`
+      : "";
+    c.line(`${this.use("Codecs")}.remember(${t}, ${key}, ${enc}, ${d}.output()${owner});`);
     return t;
   }
 

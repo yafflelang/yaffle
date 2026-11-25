@@ -39,7 +39,7 @@ import {
 } from "./analysis.ts";
 import { boundStructLayers, visitStruct } from "../../ir/walk.ts";
 import { Code, ident, longLit, str, stripParens, wrap } from "./code.ts";
-import { Emitter, inBranch, type EmitCtx } from "./emitter.ts";
+import { Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import type { CExpr, ExprCtx } from "./expr.ts";
 import { isPrimitive, refInput, type FieldRef, type Frame } from "./model.ts";
 
@@ -153,7 +153,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     const hasL = this.model.membersHavePlaceables(s);
     const body = new Code();
     this.code = body;
-    const ctx: WCtx = { ...this.rootCtx(s, name), index: "$index" };
+    const ctx: WCtx = { ...this.rootCtx(s, name), index: "$index", owner: "$v" };
     this.emitStreamPrepass(s, ctx);
     this.emitMembers(s.members, ctx, hasL ? "$L" : undefined);
     if (hasL) this.emitDynamicLayout(s, ctx);
@@ -1467,8 +1467,12 @@ export class WriteEmitter extends Emitter<WCtx> {
         const cc = `new ${this.use("CodecCtx")}(new Object[] {${args.join(", ")}}, ${outSize}, 0)`;
         const Cs = this.use("Codecs");
         const reuse = c.fresh("$reuse");
+        // by the struct holding the field (slot and array indices), then by the value
+        const owner = ctx.owner
+          ? `, ${ctx.owner}, ${slotKey(`${slot}#${idx}`, ctx.depth, Cs)}`
+          : "";
         c.line(
-          `final byte[] ${reuse} = ${Cs}.reuse(${ctx.reuse ?? "null"}, ${str(`${slot}#${idx}`)}, ${plain});`
+          `final byte[] ${reuse} = ${Cs}.reuse(${ctx.reuse ?? "null"}, ${str(`${slot}#${idx}`)}, ${plain}${owner});`
         );
         c.line(
           `$w.raw(${reuse} != null ? ${reuse} : ${Cs}.encode(${this.cls.externObj(l.codec)}, ${str(codec.name)}, ${plain}, ${cc}));`
@@ -1540,7 +1544,11 @@ export class WriteEmitter extends Emitter<WCtx> {
       // the `@endian` of the blocks the field sits in
       const fctx = this.blockEndian(f.blocks, ctx);
       const body = this.entryClosure(() =>
-        this.write(fld.type, `$v.${fi.java}`, { ...fctx, fieldName: fld.name })
+        this.write(fld.type, `$v.${fi.java}`, {
+          ...fctx,
+          fieldName: fld.name,
+          slot: `${s.id}.${fld.name}`
+        })
       );
       c.line(`$fr.f = ${str(fld.name)};`);
       // A `from` field in a conditional branch is encoded only when its branch is taken.

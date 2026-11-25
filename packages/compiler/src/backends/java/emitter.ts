@@ -9,7 +9,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { Code, ident, stripParens } from "./code.ts";
+import { Code, ident, str, stripParens } from "./code.ts";
 import type { ClassCtx } from "./ctx.ts";
 import type { CExpr, ExprCompiler, ExprCtx } from "./expr.ts";
 import { inFrame, type Frame, type Model } from "./model.ts";
@@ -31,8 +31,20 @@ export interface EmitCtx {
   lambdas?: Map<string, string> | undefined;
   /** Codec-reuse slot of the value being emitted. */
   slot: string;
+  /** The struct value being read or written, which also keys codec reuse (by slot and indices). */
+  owner?: string | undefined;
   /** The conditional branches being emitted (which declaration a field name means). */
   scope?: readonly Frame[] | undefined;
+}
+
+/**
+ * The codec-reuse key of the struct holding a value: the slot plus the indices of the arrays
+ * between the struct and the value (the frame index slots).
+ */
+export function slotKey(slot: string, depth: number, codecs: string): string {
+  if (!depth) return str(slot);
+  const idx = Array.from({ length: depth }, (_, k) => `$fr.i[${k}]`);
+  return `${codecs}.slot(${str(slot)}, ${idx.join(", ")})`;
 }
 
 /** The context inside branch `branch` of a conditional block or switch. */

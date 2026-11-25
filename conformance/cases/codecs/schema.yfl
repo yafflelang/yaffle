@@ -65,3 +65,23 @@ export struct CountedCodec { u8 n  Hv hs[n] @via(xor(0x5a)) @size(n * 1) }
 // A computed field over the bytes of an earlier field, itself behind a codec.
 struct CrcPair { u8 a  u8 b }
 export struct CrcBehindCodec { CrcPair s  u32 c = crc32(bytesof(s)) @via(xor(0x55)) @size(4) }
+
+// Codec reuse for content without an identity of its own: strings (also as array elements),
+// bytes rebuilt from the fields read `from` them, and `from` fields and slices through a codec.
+export struct ReuseText { u8 n  char s[] @via(rle) @size(n)  u8 after }
+type Rle3 = char[3] @via(rle) @size(4)
+export struct ReuseTexts { Rle3 names[2]  u8 after }
+export struct ReuseCarrier { u8 n  u8 raw[] @via(rle) @size(n)  char s[] from raw  u8 after }
+export struct ReuseHiddenCarrier {
+  u8   n
+  u8   raw[] @via(rle) @size(n) @hidden
+  Body b from raw
+  u8   after
+}
+export struct ReuseFromVia { u8 n  u8 raw[n]  char s[] from raw @via(rle)  u8 after }
+export struct ReuseSlices {
+  u8      raw[6] @hidden
+  char    s[] from raw[0..4] @via(rle)
+  CrcPair p from raw[4..6]
+  u8      after
+}

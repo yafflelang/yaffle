@@ -1036,8 +1036,10 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
         const t = c.fresh("t");
         c.line(`${t} = ${v === null ? "None" : stripParens(v)}`);
         c.line(`${r}.pos = ${s} + ${d}[1]`);
+        // also remembered by the struct holding the field, by slot and array indices
+        const key = ctx.owner === "None" ? "" : `, ${slotKey(`${slot}#${idx}`, ctx.depth)}`;
         c.line(
-          `_rt.remember_codec(${t}, ${pyStr(`${slot}#${idx}`)}, ${input}[: ${d}[1]], ${d}[0], ${ctx.owner ?? "_v"})`
+          `_rt.remember_codec(${t}, ${pyStr(`${slot}#${idx}`)}, ${input}[: ${d}[1]], ${d}[0], ${ctx.owner ?? "_v"}${key})`
         );
         return v === null ? null : t;
       }
@@ -1088,4 +1090,14 @@ function prim(p: string, le: string, r: string): string {
     default:
       return `${r}.${p}(${le})`;
   }
+}
+
+/**
+ * A codec-reuse key of the struct holding a field: the slot plus the indices of the arrays
+ * between the struct and the value (path slots `_p[1]`, `_p[2]`, …).
+ */
+export function slotKey(slot: string, depth: number): string {
+  if (!depth) return pyStr(slot);
+  const idx = Array.from({ length: depth }, (_, i) => `@{_p[${i + 1}]}`).join("");
+  return `f${pyStr(slot.replace(/[{}]/g, ch => ch + ch) + idx)}`;
 }

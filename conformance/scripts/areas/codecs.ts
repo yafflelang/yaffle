@@ -244,6 +244,55 @@ add(
   )
 );
 
+// F3, L4: codec reuse for content without an identity of its own (rle "0161 0261" is a
+// non-canonical "aaa", re-encoded as "0361")
+const aaa = "0161 0261";
+add(
+  parse(
+    "codec reuse for a string",
+    "ReuseText",
+    `04 ${aaa} ff`,
+    { n: 4, s: "aaa", after: 255 },
+    { roundtrip: "value" }
+  ),
+  ser("a string through a codec re-encoded", "ReuseText", { s: "aaa", after: 255 }, "02 0361 ff"),
+  parse(
+    "codec reuse for strings in an array",
+    "ReuseTexts",
+    `${aaa} 02620162 ff`,
+    { names: ["aaa", "bbb"], after: 255 },
+    { roundtrip: "value" }
+  ),
+  parse(
+    "codec reuse for bytes rebuilt from a from field",
+    "ReuseCarrier",
+    `04 ${aaa} ff`,
+    { n: 4, raw: "616161", s: "aaa", after: 255 },
+    { roundtrip: "value" }
+  ),
+  parse(
+    "codec reuse for hidden bytes rebuilt from a from field",
+    "ReuseHiddenCarrier",
+    "04 01070207 ff",
+    { n: 4, b: { a: 7, b: 0x0707 }, after: 255 },
+    { roundtrip: "value" }
+  ),
+  parse(
+    "codec reuse for a from field",
+    "ReuseFromVia",
+    `04 ${aaa} ff`,
+    { n: 4, raw: "01610261", s: "aaa", after: 255 },
+    { roundtrip: "value" }
+  ),
+  parse(
+    "codec reuse for a from slice",
+    "ReuseSlices",
+    `${aaa} 0102 ff`,
+    { s: "aaa", p: { a: 1, b: 2 }, after: 255 },
+    { roundtrip: "value" }
+  )
+);
+
 export default area(
   "codecs",
   "@via codecs with arguments, layered @size, @streaming, async, chains, @ranged positions, failures, codec reuse.",

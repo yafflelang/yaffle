@@ -129,6 +129,16 @@ export function str(s: string): string {
   return JSON.stringify(s);
 }
 
+/**
+ * A codec-reuse key of the struct holding a field: the slot plus the indices of the arrays
+ * between the struct and the value (path index variables `$i0`, `$i1`, …).
+ */
+export function slotKey(slot: string, depth: number): string {
+  if (!depth) return str(slot);
+  const idx = Array.from({ length: depth }, (_, i) => `@\${$i${i}}`).join("");
+  return `\`${slot.replace(/[`\\$]/g, ch => `\\${ch}`)}${idx}\``;
+}
+
 /** True if `code` is one parenthesized group: `(a + b)`, not `(a) + (b)`. */
 function isGroup(code: string): boolean {
   if (!code.startsWith("(") || !code.endsWith(")")) return false;

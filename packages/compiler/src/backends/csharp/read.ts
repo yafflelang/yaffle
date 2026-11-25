@@ -27,7 +27,7 @@ import {
 } from "./analysis.ts";
 import { boundStructLayers } from "../../ir/walk.ts";
 import { Code, ident, str } from "./code.ts";
-import { Emitter, inBranch, type EmitCtx } from "./emitter.ts";
+import { Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
 import { IMPL } from "./module.ts";
 import type { Types } from "./types.ts";
@@ -88,7 +88,7 @@ export class ReadEmitter extends Emitter<RCtx> {
     const async = scan ? false : this.model.bodyAsync(s.id);
     this.begin(out.child());
     const body = this.code;
-    const ctx = this.structCtx(s, { async, index: "__index", scan });
+    const ctx = { ...this.structCtx(s, { async, index: "__index", scan }), owner: "__v" };
     this.emitMembers(s.members, ctx);
     // A base's `@alignEnd` pads its whole region (after its targets), counted from its own start.
     const ends = s.base ? s.layers.filter(l => l.kind === "alignEnd") : [];
@@ -614,6 +614,10 @@ export class ReadEmitter extends Emitter<RCtx> {
     const ranged = codec.ranged && !codec.async;
     const region = `${this.mod.extern(l.codec)}, ${str(codec.name)}, ${cv}, ${codec.async}`;
     const regionSlot = str(`${ctx.slot}#${k}`);
+    // The struct holding the field also remembers the origin (by slot and array indices).
+    const owner = ctx.owner
+      ? `, ${ctx.owner}, ${slotKey(`${ctx.slot}#${k}`, (ctx.seg ?? []).slice(1))}`
+      : "";
     // Decoded bytes whose length is known without decoding (`u8 data[] @size(exp) @via(c) …`):
     // a stream joining them decodes only the pieces a read reaches.
     const len = this.decodedBytesLength(t, k, ctx, `${re} - ${rs}`);
@@ -625,7 +629,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       );
     }
     defer(
-      `Rt.Views.LoadRegion<${this.types.nonNull(v.propCs)}>(__n, ${rs}, ${re}, ${region}, ${regionSlot}, ${inner}, ${ranged})`
+      `Rt.Views.LoadRegion<${this.types.nonNull(v.propCs)}>(__n, ${rs}, ${re}, ${region}, ${regionSlot}, ${inner}, ${ranged}${owner})`
     );
   }
 
@@ -1265,6 +1269,11 @@ export class ReadEmitter extends Emitter<RCtx> {
     const cctx = this.codecCtx(layers, idx, ctx);
     const impl = `${this.mod.extern(l.codec)}, ${str(codec.name)}`;
     const reuseSlot = str(`${slot}#${idx}`);
+    // The struct holding the field also remembers the origin, by slot and array indices.
+    const indices = ctx.scan
+      ? (ctx.seg ?? []).slice(1)
+      : Array.from({ length: ctx.depth }, (_, k) => `__i${k}`);
+    const owner = ctx.owner ? `, ${ctx.owner}, ${slotKey(`${slot}#${idx}`, indices)}` : "";
     if (ctx.scan && !codec.streaming) {
       // Views: the region is decoded once per view and scanned as its own byte space.
       const rs = c.fresh("rs");
@@ -1282,7 +1291,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       );
       const t = c.fresh("t");
       c.line(
-        `var ${t} = Rt.Views.LoadRegion(${ctx.node}, ${rs}, ${re}, ${impl}, ${cctx}, ${codec.async}, ${reuseSlot}, ${inner}, ${codec.ranged && !codec.async});`
+        `var ${t} = Rt.Views.LoadRegion(${ctx.node}, ${rs}, ${re}, ${impl}, ${cctx}, ${codec.async}, ${reuseSlot}, ${inner}, ${codec.ranged && !codec.async}${owner});`
       );
       return t;
     }
@@ -1310,7 +1319,7 @@ export class ReadEmitter extends Emitter<RCtx> {
     c.line(`var ${t} = ${v};`);
     c.line(`${r}.Pos = ${s} + ${d}.Consumed;`);
     c.line(
-      `Rt.Codecs.Remember(${t}, ${reuseSlot}, ${input}.Slice(0, ${d}.Consumed), ${d}.Output);`
+      `Rt.Codecs.Remember(${t}, ${reuseSlot}, ${input}.Slice(0, ${d}.Consumed), ${d}.Output${owner});`
     );
     return t;
   }

@@ -240,6 +240,54 @@
       "root": "CrcBehindCodec",
       "input": { "s": { "a": 1, "b": 2 } },
       "bytes": "0102 c71799e3"
+    },
+    {
+      "name": "codec reuse for a string",
+      "root": "ReuseText",
+      "roundtrip": "value",
+      "bytes": "04 0161 0261 ff",
+      "json": { "n": 4, "s": "aaa", "after": 255 }
+    },
+    {
+      "name": "a string through a codec re-encoded",
+      "root": "ReuseText",
+      "input": { "s": "aaa", "after": 255 },
+      "bytes": "02 0361 ff"
+    },
+    {
+      "name": "codec reuse for strings in an array",
+      "root": "ReuseTexts",
+      "roundtrip": "value",
+      "bytes": "0161 0261 02620162 ff",
+      "json": { "names": ["aaa", "bbb"], "after": 255 }
+    },
+    {
+      "name": "codec reuse for bytes rebuilt from a from field",
+      "root": "ReuseCarrier",
+      "roundtrip": "value",
+      "bytes": "04 0161 0261 ff",
+      "json": { "n": 4, "raw": "616161", "s": "aaa", "after": 255 }
+    },
+    {
+      "name": "codec reuse for hidden bytes rebuilt from a from field",
+      "root": "ReuseHiddenCarrier",
+      "roundtrip": "value",
+      "bytes": "04 01070207 ff",
+      "json": { "n": 4, "b": { "a": 7, "b": 1799 }, "after": 255 }
+    },
+    {
+      "name": "codec reuse for a from field",
+      "root": "ReuseFromVia",
+      "roundtrip": "value",
+      "bytes": "04 0161 0261 ff",
+      "json": { "n": 4, "raw": "01610261", "s": "aaa", "after": 255 }
+    },
+    {
+      "name": "codec reuse for a from slice",
+      "root": "ReuseSlices",
+      "roundtrip": "value",
+      "bytes": "0161 0261 0102 ff",
+      "json": { "s": "aaa", "p": { "a": 1, "b": 2 }, "after": 255 }
     }
   ]
 }

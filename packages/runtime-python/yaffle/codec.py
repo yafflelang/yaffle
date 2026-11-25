@@ -140,14 +140,8 @@ def _entry(value: Any) -> dict[str, tuple[Any, Any]] | None:
     return entry[1] if (held() if isinstance(held, weakref.ref) else held) is value else None
 
 
-def remember_codec(value: Any, slot: str, encoded: Any, decoded: Any, owner: Any = None) -> None:
-    """Remembers that ``value`` (the content inside a ``via`` layer) was decoded from ``encoded``.
-
-    Values that support weak references (structs) are tracked for as long as they live. Others
-    (bytes, lists) are kept until ``owner`` (the struct holding them) is garbage collected.
-    """
-    if value is None or isinstance(value, (bool, int, float)):
-        return
+def _slots_of(value: Any, owner: Any) -> dict[str, tuple[Any, Any]] | None:
+    """The slots remembered for ``value``, created if needed (None if it can't be tracked)."""
     slots = _entry(value)
     if slots is None:
         key = id(value)
@@ -157,17 +151,36 @@ def remember_codec(value: Any, slot: str, encoded: Any, decoded: Any, owner: Any
             _origins[key] = (value, {})
             weakref.finalize(owner, _drop, key)
         else:
-            return
+            return None
         slots = _origins[key][1]
-    slots[slot] = (
+    return slots
+
+
+def remember_codec(
+    value: Any, slot: str, encoded: Any, decoded: Any, owner: Any = None, owner_slot: str | None = None
+) -> None:
+    """Remembers that ``value`` (the content inside a ``via`` layer) was decoded from ``encoded``.
+
+    Values that support weak references (structs) are tracked for as long as they live. Others
+    (bytes, lists) are kept until ``owner`` (the struct holding them) is garbage collected. With
+    ``owner_slot`` (the slot and the array indices), the origin is also remembered by ``owner``:
+    bytes rebuilt on write (a ``from`` carrier) are new objects.
+    """
+    origin = (
         encoded if callable(encoded) else bytes(encoded),
         decoded if callable(decoded) else bytes(decoded),
     )
+    if value is not None and not isinstance(value, (bool, int, float)):
+        slots = _slots_of(value, owner)
+        if slots is not None:
+            slots[slot] = origin
+    if owner_slot is not None and owner is not None and _weakable(owner):
+        owned = _slots_of(owner, None)
+        if owned is not None:
+            owned[owner_slot] = origin
 
 
-def reuse_codec(value: Any, slot: str, plain: Any) -> bytes | None:
-    """The original encoded bytes if ``value`` came from a parse and its plain encoding is unchanged."""
-    slots = _entry(value) if value is not None else None
+def _lookup(slots: dict[str, tuple[Any, Any]] | None, slot: str, plain: Any) -> bytes | None:
     o = slots.get(slot) if slots is not None else None
     if slots is None or o is None:
         return None
@@ -181,3 +194,18 @@ def reuse_codec(value: Any, slot: str, plain: Any) -> bytes | None:
     slots[slot] = (enc, dec)
     out: bytes = enc
     return out
+
+
+def reuse_codec(
+    value: Any, slot: str, plain: Any, owner: Any = None, owner_slot: str | None = None
+) -> bytes | None:
+    """The original encoded bytes if the content came from a parse and its plain encoding is
+    unchanged: looked up by the struct holding it (``owner``, ``owner_slot``), then by ``value``."""
+    if owner_slot is not None and owner is not None:
+        out = _lookup(_entry(owner), owner_slot, plain)
+        if out is not None:
+            return out
+    return _lookup(_entry(value) if value is not None else None, slot, plain)
+
+
+

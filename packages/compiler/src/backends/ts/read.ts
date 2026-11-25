@@ -16,7 +16,7 @@ import type {
   IrValueType
 } from "../../ir/index.ts";
 import { boundStructLayers } from "../../ir/walk.ts";
-import { Code, group, ident, prop, str, ungroup } from "./code.ts";
+import { Code, group, ident, prop, slotKey, str, ungroup } from "./code.ts";
 import { ExprCompiler, constCtx, formatInt, type CExpr, type ExprCtx } from "./expr.ts";
 import {
   Model,
@@ -52,6 +52,8 @@ export interface RCtx {
   lambdas?: Map<string, string> | undefined;
   /** Field slot (for codec-reuse keys). */
   slot: string;
+  /** The struct value being read, which also remembers codec origins (not in views). */
+  owner?: string | undefined;
   /** View scan mode: composite children stay lazy and field ranges are recorded. */
   scan: boolean;
   /** Path segments code for child views created here (scan mode). */
@@ -122,6 +124,7 @@ export class ReadEmitter {
       index: "$index",
       depth: 0,
       slot: name,
+      owner: scan ? undefined : "$v",
       scan,
       seg: "[$f]"
     };
@@ -1120,8 +1123,9 @@ export class ReadEmitter {
         const t = c.fresh("$t");
         c.line(`const ${t} = ${v};`);
         c.line(`${r}.pos = ${s} + ${d}.consumed;`);
+        const owner = ctx.owner ? `, ${ctx.owner}, ${slotKey(`${slot}#${idx}`, ctx.depth)}` : "";
         c.line(
-          `$rt.rememberCodec(${t}, ${str(`${slot}#${idx}`)}, ${input}.subarray(0, ${d}.consumed), ${d}.output);`
+          `$rt.rememberCodec(${t}, ${str(`${slot}#${idx}`)}, ${input}.subarray(0, ${d}.consumed), ${d}.output${owner});`
         );
         return t;
       }

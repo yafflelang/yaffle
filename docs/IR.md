@@ -283,6 +283,12 @@ If a value came from a parse (same process, tracked by object identity) and the 
 of a `via` region is unchanged, the writer reuses the original encoded bytes instead of
 re-encoding. Views get this naturally. The same applies to `from` pieces.
 
+The origin of a region is remembered by the struct holding the field, keyed by the field's slot,
+the layer and the indices of the arrays between the struct and the region (a struct inside the
+region may also remember it itself). So content without an identity of its own is reused too:
+strings, array elements, bytes rebuilt on write from the fields read `from` them (a carrier,
+`@hidden` or not), and the encodings of `from` fields and slices through a codec.
+
 ### 3.7 Streams on write
 
 - **`from field`:** the consumed bytes field is `input: "absent"` and derived from the field read

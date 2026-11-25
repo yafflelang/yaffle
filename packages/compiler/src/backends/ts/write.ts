@@ -23,7 +23,7 @@ import type {
   IrValueType
 } from "../../ir/index.ts";
 import { boundStructLayers, visitStruct } from "../../ir/walk.ts";
-import { Code, group, ident, prop, str, ungroup } from "./code.ts";
+import { Code, group, ident, prop, slotKey, str, ungroup } from "./code.ts";
 import { ExprCompiler, formatInt, type CExpr, type ExprCtx } from "./expr.ts";
 import {
   Model,
@@ -68,6 +68,8 @@ interface WCtx {
   fieldName: string;
   /** The value inside the current layers (codec reuse key). */
   reuse?: string | undefined;
+  /** The struct value being written, which also keys codec reuse (by slot and indices). */
+  owner?: string | undefined;
   /** Code of `$offset` (deferred checks capture the position where the field started). */
   offsetCode?: string | undefined;
   /** Code of `$end` (deferred checks: the end of the finished region). */
@@ -201,7 +203,7 @@ export class WriteEmitter {
     const hasL = this.model.membersHavePlaceables(s.members);
     const body = new Code();
     this.code = body;
-    const ctx = { ...rootCtx(s, async, name, ""), index: "$index" };
+    const ctx = { ...rootCtx(s, async, name, ""), index: "$index", owner: "$v" };
     this.emitStreamPrepass(s, ctx);
     this.emitMembers(s.members, ctx, hasL ? "$L" : undefined);
     const dynLayout = hasL ? this.dynamicLayout(s, ctx) : undefined;
@@ -1503,7 +1505,8 @@ export class WriteEmitter {
         if (extent) c.line(`${extent}.plain ??= ${plain};`);
         const outSize = decodedSizeLayer(layers, idx) ? `, outputSize: ${plain}.length` : "";
         const ctxObj = `{ args: [${args.join(", ")}]${outSize} }`;
-        const reuse = `$rt.reuseCodec(${ctx.reuse ?? "undefined"}, ${str(`${slot}#${idx}`)}, ${plain})`;
+        const owner = ctx.owner ? `, ${ctx.owner}, ${slotKey(`${slot}#${idx}`, ctx.depth)}` : "";
+        const reuse = `$rt.reuseCodec(${ctx.reuse ?? "undefined"}, ${str(`${slot}#${idx}`)}, ${plain}${owner})`;
         const enc = `$rt.encode${codec.async ? "Async" : ""}(${this.mod.extern(l.codec)}, ${str(codec.name)}, ${plain}, ${ctxObj})`;
         if (codec.async && !ctx.async)
           throw new Error(`async codec ${codec.name} in a sync writer`);
@@ -1580,7 +1583,7 @@ export class WriteEmitter {
         // the `@endian` of the blocks the field sits in
         const gctx = this.blockEndian(blocksOf.get(g) ?? [], ctx);
         const body = this.inClosure(() =>
-          this.write(g.type, value, { ...gctx, fieldName: g.name })
+          this.write(g.type, value, { ...gctx, fieldName: g.name, slot: `${s.id}.${g.name}` })
         );
         c.line(`$f = ${str(g.name)};`);
         const cond = taken.get(g);

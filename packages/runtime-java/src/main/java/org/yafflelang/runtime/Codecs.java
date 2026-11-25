@@ -127,11 +127,44 @@ public final class Codecs {
    * values.
    */
   public static void remember(Object value, String slot, byte[] encoded, byte[] decoded) {
+    store(value, slot, new Origin(encoded, decoded));
+  }
+
+  /**
+   * {@link #remember(Object, String, byte[], byte[])}, also remembered by {@code owner} (the struct
+   * holding the field) under {@code ownerSlot} (the slot and the array indices): strings have no
+   * identity, and bytes rebuilt on write (a {@code from} carrier) are new objects.
+   */
+  public static void remember(
+      Object value, String slot, byte[] encoded, byte[] decoded, Object owner, String ownerSlot) {
+    Origin o = new Origin(encoded, decoded);
+    store(value, slot, o);
+    store(owner, ownerSlot, o);
+  }
+
+  private static void store(Object value, String slot, Origin o) {
     if (!trackable(value)) return;
     Map<String, Origin> m = ORIGINS.computeIfAbsent(value, HashMap::new);
     synchronized (m) {
-      m.put(slot, new Origin(encoded, decoded));
+      m.put(slot, o);
     }
+  }
+
+  /** A codec-reuse key of the struct holding a field: the slot and the array indices. */
+  public static String slot(String slot, long... indices) {
+    StringBuilder b = new StringBuilder(slot);
+    for (long i : indices) b.append('@').append(i);
+    return b.toString();
+  }
+
+  /**
+   * The original encoded bytes if the content came from a parse and its plain encoding is
+   * unchanged: looked up by the struct holding it ({@code owner}, {@code ownerSlot}), then by
+   * {@code value}.
+   */
+  public static byte[] reuse(Object value, String slot, byte[] plain, Object owner, String ownerSlot) {
+    byte[] out = reuse(owner, ownerSlot, plain);
+    return out != null ? out : reuse(value, slot, plain);
   }
 
   /** The original encoded bytes if {@code value} came from a parse and its plain encoding is unchanged. */

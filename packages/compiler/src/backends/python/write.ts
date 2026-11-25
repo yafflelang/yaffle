@@ -49,7 +49,7 @@ import {
   type FieldRef,
   type Frame
 } from "./model.ts";
-import { pathSlots } from "./read.ts";
+import { pathSlots, slotKey } from "./read.ts";
 
 export interface WCtx extends EmitCtx {
   /** Extent variable of the field being written (stage sizes are recorded into it). */
@@ -1307,8 +1307,13 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         if (codec.async && !ctx.async)
           throw new Error(`async codec ${codec.name} in a sync writer`);
         const enc = c.fresh("enc");
+        // by the struct holding the field (slot and array indices), then by the value
+        const owner =
+          ctx.owner === "None"
+            ? ""
+            : `, ${ctx.owner ?? "_v"}, ${slotKey(`${ctx.slot}#${idx}`, ctx.depth)}`;
         c.line(
-          `${enc} = _rt.reuse_codec(${stripParens(ctx.reuse ?? "None")}, ${pyStr(`${ctx.slot}#${idx}`)}, ${plain})`
+          `${enc} = _rt.reuse_codec(${stripParens(ctx.reuse ?? "None")}, ${pyStr(`${ctx.slot}#${idx}`)}, ${plain}${owner})`
         );
         const encode = codec.async ? "await _rt.encode_async" : "_rt.encode";
         c.block(`if ${enc} is None`, () =>
@@ -1376,7 +1381,11 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       // the `@endian` of the blocks the field sits in
       const gctx = this.blockEndian(blocksAround(s.members, fld) ?? [], ctx);
       const fn = this.closure(ctx.async, () =>
-        this.write(fld.type, `_v.${this.attr(s, fld.name)}`, { ...gctx, fieldName: fld.name })
+        this.write(fld.type, `_v.${this.attr(s, fld.name)}`, {
+          ...gctx,
+          fieldName: fld.name,
+          slot: `${s.id}.${fld.name}`
+        })
       );
       const enc = c.fresh("stream");
       // A `from` field in a conditional branch is encoded only when its branch is taken.

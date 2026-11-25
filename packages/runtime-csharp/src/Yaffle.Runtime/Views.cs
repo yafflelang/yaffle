@@ -185,7 +185,7 @@ public static class Views
     /// view, then <paramref name="read"/> scans the decoded bytes as a fresh region. Async codecs
     /// raise <see cref="NeedAsync"/> (async views await it and retry).
     /// </summary>
-    public static T LoadRegion<T>(ViewNode node, int start, int end, ICodec codec, string name, CodecContext ctx, bool async, string slot, Func<Reader, ViewNode, T> read, bool ranged = false)
+    public static T LoadRegion<T>(ViewNode node, int start, int end, ICodec codec, string name, CodecContext ctx, bool async, string slot, Func<Reader, ViewNode, T> read, bool ranged = false, object? owner = null, string? ownerSlot = null)
     {
         var root = node.Root;
         var space = node.Space;
@@ -193,8 +193,12 @@ public static class Views
         var inner = new ViewNode(root, region.Space, node.Info, 0, node.Strict, node.Args, node.Path, node);
         var r = region.Space.ReaderAt(0, 0, region.Space.Store.Size, node.Strict);
         var v = read(r, inner);
-        if (region.Decoded is { } decoded) Codecs.Remember(v, slot, space.Store.Get(start, end - start).ToArray(), decoded);
-        else Codecs.RememberLazy(v, slot, () => space.Store.Get(start, end - start).ToArray(), () => region.Space.Store.ToArray(), end - start);
+        if (region.Decoded is { } decoded)
+        {
+            if (ownerSlot != null) Codecs.Remember(v, slot, space.Store.Get(start, end - start).ToArray(), decoded, owner, ownerSlot);
+            else Codecs.Remember(v, slot, space.Store.Get(start, end - start).ToArray(), decoded);
+        }
+        else Codecs.RememberLazy(v, slot, () => space.Store.Get(start, end - start).ToArray(), () => region.Space.Store.ToArray(), end - start, owner, ownerSlot);
         return v;
     }
 

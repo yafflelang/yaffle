@@ -177,14 +177,50 @@ public static class Codecs
         Store(value, slot, new Origin { Encoded = new(encoded), Decoded = new(decoded), DecodedLength = decoded.Length });
 
     /// <summary>
-    /// <see cref="Remember"/> for regions a view decodes lazily (<c>@ranged</c> codecs): the encoded
+    /// <see cref="Remember(object?, string, ReadOnlyMemory{byte}, byte[])"/>, also remembered by
+    /// <paramref name="owner"/> (the struct holding the field) under <paramref name="ownerSlot"/>
+    /// (the slot and the array indices): strings have no identity, and bytes rebuilt on write (a
+    /// <c>from</c> carrier) are new objects.
+    /// </summary>
+    public static void Remember(object? value, string slot, ReadOnlyMemory<byte> encoded, byte[] decoded, object? owner, string ownerSlot)
+    {
+        var origin = new Origin { Encoded = new(encoded), Decoded = new(decoded), DecodedLength = decoded.Length };
+        Store(value, slot, origin);
+        Store(owner, ownerSlot, origin);
+    }
+
+    /// <summary>
+    /// <see cref="Remember(object?, string, ReadOnlyMemory{byte}, byte[])"/> for regions a view decodes lazily (<c>@ranged</c> codecs): the encoded
     /// and decoded bytes are read only if a writer checks for reuse.
     /// </summary>
-    public static void RememberLazy(object? value, string slot, Func<ReadOnlyMemory<byte>> encoded, Func<byte[]> decoded, long decodedLength) =>
-        Store(value, slot, new Origin { Encoded = new(encoded), Decoded = new(decoded), DecodedLength = decodedLength });
+    public static void RememberLazy(object? value, string slot, Func<ReadOnlyMemory<byte>> encoded, Func<byte[]> decoded, long decodedLength, object? owner = null, string? ownerSlot = null)
+    {
+        var origin = new Origin { Encoded = new(encoded), Decoded = new(decoded), DecodedLength = decodedLength };
+        Store(value, slot, origin);
+        if (ownerSlot != null) Store(owner, ownerSlot, origin);
+    }
+
+    /// <summary>A codec-reuse key of the struct holding a field: the slot and the array indices.</summary>
+    public static string Slot(string slot, params long[] indices)
+    {
+        var b = new System.Text.StringBuilder(slot);
+        foreach (var i in indices) b.Append('@').Append(i);
+        return b.ToString();
+    }
 
     /// <summary>The original encoded bytes if <paramref name="value"/> came from a parse and its plain encoding is unchanged.</summary>
     public static ReadOnlyMemory<byte>? Reuse(object? value, string slot, byte[] plain)
+        => Lookup(value, slot, plain);
+
+    /// <summary>
+    /// The original encoded bytes if the content came from a parse and its plain encoding is
+    /// unchanged: looked up by the struct holding it (<paramref name="owner"/>,
+    /// <paramref name="ownerSlot"/>), then by <paramref name="value"/>.
+    /// </summary>
+    public static ReadOnlyMemory<byte>? Reuse(object? value, string slot, byte[] plain, object? owner, string ownerSlot)
+        => Lookup(owner, ownerSlot, plain) ?? Lookup(value, slot, plain);
+
+    private static ReadOnlyMemory<byte>? Lookup(object? value, string slot, byte[] plain)
     {
         if (!Values.HasIdentity(value) || !Origins.TryGetValue(value!, out var m)) return null;
         Origin? o;

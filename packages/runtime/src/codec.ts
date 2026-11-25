@@ -137,37 +137,60 @@ interface Origin {
 
 const origins = new WeakMap<object, Map<string, Origin>>();
 
+function put(key: unknown, slot: string, o: Origin): void {
+  if (typeof key !== "object" || key === null) return;
+  let m = origins.get(key);
+  if (!m) {
+    m = new Map();
+    origins.set(key, m);
+  }
+  m.set(slot, o);
+}
+
+function lookup(key: unknown, slot: string, plain: Uint8Array): Uint8Array | undefined {
+  if (typeof key !== "object" || key === null) return undefined;
+  const o = origins.get(key)?.get(slot);
+  if (!o) return undefined;
+  if (o.decoded.length !== plain.length) return undefined;
+  for (let i = 0; i < plain.length; i++) if (o.decoded[i] !== plain[i]) return undefined;
+  return o.encoded;
+}
+
 /**
  * Remembers that `value` (the content inside a `via` layer) was decoded from `encoded`.
  * `slot` distinguishes nested layers ("field#layer"). `decoded` must not be aliased by values.
+ * With `owner` (the struct holding the field), the origin is also remembered by it under
+ * `ownerSlot` (the slot and the array indices): strings have no identity, and bytes rebuilt on
+ * write (a `from` carrier) are new objects.
  */
 export function rememberCodec(
   value: unknown,
   slot: string,
   encoded: Uint8Array,
-  decoded: Uint8Array
+  decoded: Uint8Array,
+  owner?: unknown,
+  ownerSlot?: string
 ): void {
-  if (typeof value !== "object" || value === null) return;
-  let m = origins.get(value);
-  if (!m) {
-    m = new Map();
-    origins.set(value, m);
-  }
-  m.set(slot, { encoded, decoded });
+  const o = { encoded, decoded };
+  put(value, slot, o);
+  if (owner !== undefined) put(owner, ownerSlot ?? slot, o);
 }
 
-/** The original encoded bytes if `value` came from a parse and its plain encoding is unchanged. */
+/**
+ * The original encoded bytes if the content came from a parse and its plain encoding is
+ * unchanged: looked up by the struct holding the field (`owner`, `ownerSlot`), then by `value`.
+ */
 export function reuseCodec(
   value: unknown,
   slot: string,
-  plain: Uint8Array
+  plain: Uint8Array,
+  owner?: unknown,
+  ownerSlot?: string
 ): Uint8Array | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const o = origins.get(value)?.get(slot);
-  if (!o) return undefined;
-  if (o.decoded.length !== plain.length) return undefined;
-  for (let i = 0; i < plain.length; i++) if (o.decoded[i] !== plain[i]) return undefined;
-  return o.encoded;
+  return (
+    (owner !== undefined ? lookup(owner, ownerSlot ?? slot, plain) : undefined) ??
+    lookup(value, slot, plain)
+  );
 }
 
 // ── streams ───────────────────────────────────────────────────────────────────

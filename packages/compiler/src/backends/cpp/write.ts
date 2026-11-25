@@ -1532,7 +1532,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         // the `@endian` of the blocks the field sits in
         const gctx = this.blockEndian(blocksAround(s.members, g) ?? [], ctx);
         const body = this.lambdaBody(() =>
-          this.write(g.type, value, { ...gctx, fieldName: g.name })
+          this.write(g.type, value, { ...gctx, fieldName: g.name, slot: `${s.id}.${g.name}` })
         );
         const sub = `w.sub_region(nullptr, [&]() -> yaffle::LEntry ${body})`;
         const cond = taken.get(g);

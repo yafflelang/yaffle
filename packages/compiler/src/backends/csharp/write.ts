@@ -35,7 +35,7 @@ import {
 } from "./analysis.ts";
 import { boundStructLayers, flatFields, visitStruct } from "../../ir/walk.ts";
 import { Code, ident, str } from "./code.ts";
-import { Emitter, inBranch, type EmitCtx } from "./emitter.ts";
+import { Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
 import type { FieldRef, Frame } from "./model.ts";
 
@@ -132,7 +132,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     this.begin(out.child(), extentFields(s, true));
     this.st.offsetLists = offsetLists(s);
     const hasL = this.model.membersHavePlaceables(s.members);
-    const ctx = this.structCtx(s, { async, index: "__index" });
+    const ctx = { ...this.structCtx(s, { async, index: "__index" }), owner: "__v" };
     const pre = this.capture(() => this.emitStreamPrepass(s, ctx)).body;
     // Layouts that read fields are built per instance, before the members (errors carry the
     // struct's own path).
@@ -1461,7 +1461,9 @@ export class WriteEmitter extends Emitter<WCtx> {
           .find(ll => ll.kind === "via" || ll.kind === "size");
         const outSize = sized?.kind === "size" ? `, ${plain}.Length` : "";
         const cctx = `new Rt.CodecContext(new object[] { ${args.join(", ")} }${outSize})`;
-        const reuse = `Rt.Codecs.Reuse(${ctx.reuse ?? "null"}, ${str(`${slot}#${idx}`)}, ${plain})`;
+        const indices = Array.from({ length: ctx.depth }, (_, k) => `__i${k}`);
+        const owner = ctx.owner ? `, ${ctx.owner}, ${slotKey(`${slot}#${idx}`, indices)}` : "";
+        const reuse = `Rt.Codecs.Reuse(${ctx.reuse ?? "null"}, ${str(`${slot}#${idx}`)}, ${plain}${owner})`;
         if (codec.async && !ctx.async)
           throw new Error(`async codec ${codec.name} in a sync writer`);
         const enc = `Rt.Codecs.Encode${codec.async ? "Async" : ""}(${this.mod.extern(l.codec)}, ${str(codec.name)}, ${plain}, ${cctx})`;
@@ -1527,7 +1529,13 @@ export class WriteEmitter extends Emitter<WCtx> {
       const gctx = this.blockEndian(blocksOf.get(g) ?? [], ctx);
       const body = this.entryLambda(
         async,
-        () => this.write(g.type, value, { ...gctx, async, fieldName: g.name }),
+        () =>
+          this.write(g.type, value, {
+            ...gctx,
+            async,
+            fieldName: g.name,
+            slot: `${s.id}.${g.name}`
+          }),
         "_"
       );
       c.line(`__f = ${str(g.name)};`);
