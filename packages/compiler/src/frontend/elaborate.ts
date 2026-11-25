@@ -2505,6 +2505,11 @@ function stripArgs(t: IrType): unknown {
   );
 }
 
+/** A key equal for structurally identical expressions (spans and parentheses ignored). */
+export function exprKey(e: A.Expr): string {
+  return JSON.stringify(stripSpans(unparen(e)));
+}
+
 function stripSpans(e: unknown): unknown {
   return JSON.parse(
     JSON.stringify(e, (k, v) =>

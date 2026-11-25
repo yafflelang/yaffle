@@ -118,3 +118,12 @@ struct OfsCond(u8 end) { u8 a  if ($offset < end) { u8 next } }
 struct OfsMid(u8 end) { u8 x  OfsCond(end) s }
 struct OfsHdr { u8 end  u8 o }
 export struct OffsetInFixedTarget { OfsHdr h  OfsMid(h.end) m at h.o }
+
+// A length in one block derived from its use in another block under the same guard.
+export struct SameGuard { u8 v  if (v >= 1) { u8 n }  u8 pad  if (v >= 1) { u8 d[n] } }
+export struct SameGuardElse {
+  u8 v
+  if (v >= 1) { u8 x } else { u8 n }
+  u8 pad
+  if (v >= 1) { u8 y } else { u8 d[n] }
+}

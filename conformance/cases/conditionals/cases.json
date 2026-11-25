@@ -361,6 +361,36 @@
       "root": "OffsetInFixedTarget",
       "bytes": "05 02 aabb cc",
       "json": { "h": { "end": 5, "o": 2 }, "m": { "x": 170, "s": { "a": 187, "next": 204 } } }
+    },
+    {
+      "name": "length in a block under the same guard",
+      "root": "SameGuard",
+      "bytes": "01 02 ff aabb",
+      "json": { "v": 1, "n": 2, "pad": 255, "d": "aabb" }
+    },
+    {
+      "name": "length derived under the same guard",
+      "root": "SameGuard",
+      "input": { "v": 1, "pad": 255, "d": "aa" },
+      "bytes": "01 01 ff aa"
+    },
+    {
+      "name": "blocks under the same guard not taken",
+      "root": "SameGuard",
+      "input": { "v": 0, "pad": 255 },
+      "bytes": "00 ff"
+    },
+    {
+      "name": "length in the else of the same guard",
+      "root": "SameGuardElse",
+      "bytes": "00 02 ff aabb",
+      "json": { "v": 0, "n": 2, "pad": 255, "d": "aabb" }
+    },
+    {
+      "name": "length derived in the else of the same guard",
+      "root": "SameGuardElse",
+      "input": { "v": 0, "pad": 255, "d": "aabbcc" },
+      "bytes": "00 03 ff aabbcc"
     }
   ]
 }

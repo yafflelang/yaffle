@@ -160,6 +160,35 @@ add(
   })
 );
 
+// N3: a length derived across two blocks under the same guard
+add(
+  parse("length in a block under the same guard", "SameGuard", "01 02 ff aabb", {
+    v: 1,
+    n: 2,
+    pad: 255,
+    d: "aabb"
+  }),
+  ser(
+    "length derived under the same guard",
+    "SameGuard",
+    { v: 1, pad: 255, d: "aa" },
+    "01 01 ff aa"
+  ),
+  ser("blocks under the same guard not taken", "SameGuard", { v: 0, pad: 255 }, "00 ff"),
+  parse("length in the else of the same guard", "SameGuardElse", "00 02 ff aabb", {
+    v: 0,
+    n: 2,
+    pad: 255,
+    d: "aabb"
+  }),
+  ser(
+    "length derived in the else of the same guard",
+    "SameGuardElse",
+    { v: 0, pad: 255, d: "aabbcc" },
+    "00 03 ff aabbcc"
+  )
+);
+
 export default area(
   "conditionals",
   "if/else, if without else, nested ifs, switch (strings, integers, multi-value cases, default), unions.",

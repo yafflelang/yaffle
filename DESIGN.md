@@ -566,7 +566,9 @@ struct Overlay {
 - **Conditional fields** can be read only where they're known to exist: in the same branch, under a
   structurally identical guard, or when every branch declares them. A name may be declared again
   in another branch, with its own type, formula and derivation: inside a branch it means that
-  branch's declaration, and after the branches (same type required) the one that was taken.
+  branch's declaration, and after the branches (same type required) the one that was taken. A use
+  under a structurally identical guard (`if (v >= 1) { u8 n } … if (v >= 1) { u8 d[n] }`) derives
+  the field like a use in its own branch.
 - **`=` with `it`** (`u32 flags = it | 0x80`) normalizes the value on write, and the field stays
   an input. Without `it` it's a computed field, or a constant (checked on read).
 - **Integers are exact.** Arithmetic has no overflow; values are range-checked where they reach a

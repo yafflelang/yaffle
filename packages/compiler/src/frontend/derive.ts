@@ -12,7 +12,7 @@
  */
 import { OUTER_PREFIX, type Ctx } from "./ctx.ts";
 import { removalFix, type Related } from "./diagnostics.ts";
-import type { Elaborator } from "./elaborate.ts";
+import { exprKey, type Elaborator } from "./elaborate.ts";
 import { intLit, literalInt } from "./expr.ts";
 import type {
   IrBlock,
@@ -32,7 +32,7 @@ import { evalIr, invertLinear, irEqual, linear } from "./invert.ts";
 import type { FieldResult, StructResult } from "./model.ts";
 import { printIrExpr } from "./printer.ts";
 import { widenLeft } from "./source.ts";
-import { exclusive, type FieldSym, type StructSym } from "./symbols.ts";
+import { exclusive, type CondFrame, type FieldSym, type StructSym } from "./symbols.ts";
 import { BIGINT, BOOL, STRING, coreType, isIntType, isIrField, valueTypeOf } from "./types.ts";
 
 interface Source {
@@ -693,7 +693,19 @@ function elementwiseTarget(e: IrExpr): string | undefined {
 
 function isPrefix(a: FieldSym["frames"], b: FieldSym["frames"]): boolean {
   if (a.length > b.length) return false;
-  return a.every((f, i) => f.member === b[i]!.member && f.branch === b[i]!.branch);
+  return a.every((f, i) => sameFrame(f, b[i]!));
+}
+
+/**
+ * The same branch, or the same branch of an `if` with a structurally identical condition (two
+ * blocks under the same guard: `if (v >= 1) { u8 n }  …  if (v >= 1) { u8 d[n] }`).
+ */
+function sameFrame(a: CondFrame, b: CondFrame): boolean {
+  if (a.branch !== b.branch) return false;
+  if (a.member === b.member) return true;
+  const ca = a.member.kind === "IfMember" ? a.member.condition : undefined;
+  const cb = b.member.kind === "IfMember" ? b.member.condition : undefined;
+  return !!ca && !!cb && exprKey(ca) === exprKey(cb);
 }
 
 /**
