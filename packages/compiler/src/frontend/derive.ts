@@ -10,7 +10,7 @@
  * formulas are sampled against the read side: contradictions are errors, partial agreement and
  * lossy formulas are warnings, formulas equal to what the field would be derived as are hints.
  */
-import type { Ctx } from "./ctx.ts";
+import { OUTER_PREFIX, type Ctx } from "./ctx.ts";
 import { removalFix, type Related } from "./diagnostics.ts";
 import type { Elaborator } from "./elaborate.ts";
 import { intLit, literalInt } from "./expr.ts";
@@ -92,7 +92,7 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
   }
   const elementwise: Elementwise[] = [];
   const offsets: ElementOffsets[] = [];
-  const sources = collectSources(el, fields, elementwise, offsets);
+  const sources = collectSources(el, result, fields, elementwise, offsets);
   sources.push(...blockSizeSources(result, fields));
   // before the other sources: a count shared with the offsets comes from the placed array
   const derivedOffsets = deriveElementOffsets(result, offsets, byName);
@@ -118,9 +118,19 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
     }
   }
   reportLayoutCycles(el, ctx, fields, byName);
-  // for callers passing a field as an argument
-  for (const p of result.sym.params) {
-    if (p.bound) continue;
+  // for callers passing a field as an argument; also for the fields of enclosing structs a
+  // nested struct reads (`struct In { u8 d[n] }`: implicit parameters, named by owner and field)
+  const outer = new Set<string>();
+  for (const src of sources) {
+    const name = linearParam(src.expr)?.name;
+    if (name?.startsWith(OUTER_PREFIX)) outer.add(name);
+  }
+  const params = [
+    ...result.sym.params.filter(p => !p.bound).map(p => p.name),
+    ...[...outer].sort()
+  ];
+  for (const name of params) {
+    const p = { name };
     const uses = sources.filter(src => linearParam(src.expr)?.name === p.name);
     const plain = uses.find(src => !src.field.frames.length);
     if (plain) {
@@ -735,6 +745,7 @@ function blockSizeSources(result: StructResult, fields: FieldResult[]): Source[]
 
 function collectSources(
   el: Elaborator,
+  result: StructResult,
   fields: FieldResult[],
   elementwise: Elementwise[],
   offsets: ElementOffsets[]
@@ -809,7 +820,7 @@ function collectSources(
         describe: `offset of ${f.sym.name}`
       });
     }
-    argumentSources(el, f, ir, fe, out);
+    argumentSources(el, result, f, ir, fe, out);
   }
   return out;
 }
@@ -838,6 +849,7 @@ function sizeSources(f: FieldResult, ir: IrField, fe: IrExpr, out: Source[]): vo
 /** `Blob(len) c`: `len` is derived through Blob's own derivation of its parameter. */
 function argumentSources(
   el: Elaborator,
+  result: StructResult,
   f: FieldResult,
   ir: IrField,
   fe: IrExpr,
@@ -846,12 +858,32 @@ function argumentSources(
   const st = coreType(ir.type);
   if (st.kind !== "struct") return;
   const inst = el.instancesById.get(st.struct);
-  const callee = inst && el.results.get(st.struct);
-  if (!inst || !callee || !callee.done) return;
-  inst.sym.params.forEach((p, idx) => {
-    const arg = st.args[idx + 1];
+  if (!inst) return;
+  // lowered now if declared later (a struct in progress, as in a cycle, isn't done)
+  const callee =
+    el.results.get(st.struct) ??
+    (inst.typeArgs.length ? el.instanceResult(inst.sym, inst.typeArgs) : el.structResult(inst.sym));
+  if (!callee.done) return;
+  // A nested struct reading a field of this one (`struct In { u8 d[n] }  In i`): the field is
+  // the implicit argument (its parameter is named by the owner and the field until assembly).
+  const own = `${OUTER_PREFIX}${el.idOf(result.sym)}.`;
+  const fieldOf = (name: string): IrExpr | undefined => {
+    if (!name.startsWith(own)) return undefined;
+    const member = name.slice(own.length);
+    const decls = [...result.fields.values()].filter(r => r.sym.name === member);
+    if (decls.length !== 1) return undefined;
+    return { kind: "field", name: member, type: decls[0]!.value };
+  };
+  const params: { name: string; arg: IrExpr | undefined }[] = [
+    ...inst.sym.params.map((p, idx) => ({ name: p.name, arg: st.args[idx + 1] })),
+    ...[...callee.paramDerivations.keys()]
+      .filter(n => n.startsWith(OUTER_PREFIX))
+      .map(n => ({ name: n, arg: fieldOf(n) }))
+  ];
+  for (const p of params) {
+    const arg = p.arg;
     const d = callee.paramDerivations.get(p.name);
-    if (!arg || !d) return;
+    if (!arg || !d) continue;
     let ok = true;
     // the plain size of a byte array is its length (a value: measurable through a member)
     const types = new Map(
@@ -878,23 +910,26 @@ function argumentSources(
       // a parameter (a switch on `type`): this use site's argument for it
       if (e.kind === "param") {
         const i = callee.ir.params.findIndex(q => q.name === e.name);
-        const a = i >= 0 ? st.args[i] : undefined;
+        const a = i >= 0 ? st.args[i] : fieldOf(e.name);
         if (a) return a;
         ok = false;
       }
       if (e.kind === "builtinValue") ok = false;
       return e;
     });
-    if (!ok) return;
+    if (!ok) continue;
+    const pname = p.name.startsWith(OUTER_PREFIX)
+      ? p.name.slice(p.name.lastIndexOf(".") + 1)
+      : p.name;
     out.push({
       kind: "arg",
       field: f.sym,
       expr: arg,
       measure,
-      key: `arg:${f.sym.name}:${p.name}`,
-      describe: `argument ${p.name} of ${f.sym.name}`
+      key: `arg:${f.sym.name}:${pname}`,
+      describe: `argument ${pname} of ${f.sym.name}`
     });
-  });
+  }
 }
 
 /** Sizes measured through a run of size layers are the same value. */

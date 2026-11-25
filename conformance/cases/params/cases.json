@@ -392,6 +392,30 @@
       "root": "ArgSize",
       "input": { "b": { "d": "aabbcc" } },
       "bytes": "03 aabbcc"
+    },
+    {
+      "name": "field read by a nested struct",
+      "root": "LexicalArg",
+      "bytes": "02 aabb",
+      "json": { "n": 2, "i": { "d": "aabb" } }
+    },
+    {
+      "name": "field derived through a nested struct",
+      "root": "LexicalArg",
+      "input": { "i": { "d": "aabbcc" } },
+      "bytes": "03 aabbcc"
+    },
+    {
+      "name": "argument of a struct declared later",
+      "root": "ArgForward",
+      "bytes": "02 aabb",
+      "json": { "n": 2, "b": { "d": "aabb" } }
+    },
+    {
+      "name": "argument derived through a struct declared later",
+      "root": "ArgForward",
+      "input": { "b": { "d": "aabbcc" } },
+      "bytes": "03 aabbcc"
     }
   ]
 }

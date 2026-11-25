@@ -253,6 +253,19 @@ add(
   ser("argument derived from a size", "ArgSize", { b: { d: "aabbcc" } }, "03 aabbcc")
 );
 
+// E3: a field read by a nested struct, and an argument of a struct declared later
+add(
+  parse("field read by a nested struct", "LexicalArg", "02 aabb", { n: 2, i: { d: "aabb" } }),
+  ser("field derived through a nested struct", "LexicalArg", { i: { d: "aabbcc" } }, "03 aabbcc"),
+  parse("argument of a struct declared later", "ArgForward", "02 aabb", { n: 2, b: { d: "aabb" } }),
+  ser(
+    "argument derived through a struct declared later",
+    "ArgForward",
+    { b: { d: "aabbcc" } },
+    "03 aabbcc"
+  )
+);
+
 export default area(
   "params",
   "Positional/named/struct parameters, root parameters, lexical nesting, $bound values and shadowing, $offset/$end/$index.",
