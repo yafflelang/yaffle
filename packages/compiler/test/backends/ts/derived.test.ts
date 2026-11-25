@@ -396,3 +396,21 @@ describe("fields assembled from their slices", () => {
     expect(toHex(v.$commit())).toBe("010002000300440005");
   });
 });
+
+describe("64-bit inputs given as numbers", () => {
+  it("an element of a u64 array and a 64-bit transform value", async () => {
+    // `offs[0] - 1` and `it - 0x7e0000` are bigint arithmetic; inputs may hold numbers
+    const m = await buildSource(
+      "big-inputs",
+      `export struct X {
+         u32 h as it - 0x7e0000
+         u8  n
+         u64 offs[n]
+         u8  d[offs[0] - 1]
+       }`
+    );
+    const bytes: Uint8Array = m.X.serialize({ h: 5, offs: [3], d: hex("aabb") });
+    expect(toHex(bytes)).toBe("05007e00010300000000000000aabb");
+    expect(m.X.parse(bytes).h).toBe(5n);
+  });
+});

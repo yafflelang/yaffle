@@ -1097,7 +1097,9 @@ export class WriteEmitter {
       case "transform": {
         if (!t.write) return this.write(t.inner, value, ctx);
         const val = c.fresh("$tv");
-        c.line(`const ${val} = ${value};`);
+        // a 64-bit value of an input may be given as a number
+        const big = this.x.reprOf(t.valueType) === "big";
+        c.line(`const ${val} = ${big ? `$rt.big(${value})` : value};`);
         const raw = c.fresh("$raw");
         const innerVt = valueTypeOf(this.model, t.inner);
         const w = this.expr(t.write, { ...ctx, it: { code: val, type: t.valueType } });

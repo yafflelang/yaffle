@@ -278,7 +278,11 @@ export class ExprCompiler {
           o.code.includes(" as any)") && (r === "num" || r === "big" || r === "bool" || r === "str")
             ? `<${{ num: "number", big: "bigint", bool: "boolean", str: "string" }[r]}>`
             : "";
-        return this.typed(`$rt.at${targ}(${o.code}, ${this.asLen(i, "index")})`, e.type);
+        const at = `$rt.at${targ}(${o.code}, ${this.asLen(i, "index")})`;
+        // a 64-bit element of an input array may be given as a number
+        if (ctx.mode === "write" && this.reprOf(e.type) === "big")
+          return this.typed(`$rt.big(${at})`, e.type);
+        return this.typed(at, e.type);
       }
       case "map": {
         const o = this.compile(e.array, ctx);
