@@ -1199,13 +1199,6 @@ export class WriteEmitter extends Emitter<WCtx> {
           `if (${stripParens(eq)}) ${this.fail("INPUT", `"an element equals the terminator"`)}`
         );
       }
-      if (pred) {
-        // `until <predicate>`: only the last element may satisfy it (and it must).
-        const cond = this.expr(pred, { ...ctx, it: { code: el, type: evt } }).code;
-        c.line(
-          `if ((${cond}) != (${i} == ${a}.size() - 1)) ${this.fail("CHECK", `"until: only the last element may (and must) end the array"`)}`
-        );
-      }
       if (t.elementPlacement) {
         const Pl = this.use("Placeable");
         let opts = `${Pl}.PlaceOptions.fixedAt(${this.num(t.elementPlacement, ectx)})`;
@@ -1227,6 +1220,14 @@ export class WriteEmitter extends Emitter<WCtx> {
       } else {
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}.push(${e ?? "null"});`);
+      }
+      if (pred) {
+        // `until <predicate>`: only the last element may satisfy it (and it must). Checked after
+        // the element, which the predicate sees with `$offset` after it, as on read.
+        const cond = this.expr(pred, { ...ctx, it: { code: el, type: evt } }).code;
+        c.line(
+          `if ((${cond}) != (${i} == ${a}.size() - 1)) ${this.fail("CHECK", `"until: only the last element may (and must) end the array"`)}`
+        );
       }
     });
     if (pred) {

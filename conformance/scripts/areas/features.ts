@@ -1,5 +1,5 @@
 /** Cases for conformance/cases/features. Offsets are worked out in the comments. */
-import { area, leb128, parse, parseOnly, perr, ser, w, xorBytes, type Case } from "../lib.ts";
+import { area, leb128, parse, parseOnly, perr, ser, serr, w, xorBytes, type Case } from "../lib.ts";
 
 const cases: Case[] = [];
 const add = (...c: Case[]) => cases.push(...c);
@@ -23,7 +23,30 @@ add(
   parse("until predicate on the first element", "UntilIt", w().u8(7).u8(0).u8(1), {
     banks: [{ v: 7, next: 0 }],
     after: 1
-  })
+  }),
+  // L2: `$offset` in the predicate is the position after the element
+  parse("until predicate on $offset", "UntilOffset", "05 0101 0202 09", {
+    end: 5,
+    banks: [
+      { v: 1, next: 1 },
+      { v: 2, next: 2 }
+    ],
+    after: 9
+  }),
+  serr(
+    "until predicate on $offset ended early on write",
+    "UntilOffset",
+    {
+      end: 3,
+      banks: [
+        { v: 1, next: 1 },
+        { v: 2, next: 2 }
+      ],
+      after: 9
+    },
+    "CHECK",
+    ["banks", 0]
+  )
 );
 
 // `before ""`: the empty string is left for `tail`.

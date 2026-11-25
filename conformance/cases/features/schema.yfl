@@ -12,6 +12,8 @@ struct Bank {
   u8 next
 }
 export struct UntilIt { Bank banks[until it.next == 0]  u8 after }
+// A predicate on `$offset` sees the position after the element, also on write.
+export struct UntilOffset { u8 end  Bank banks[until $offset >= end && it.v >= 0]  u8 after }
 
 // `before`: stops before an element equal to the terminator, without consuming it.
 export struct Before { str pool[before ""]  str tail }

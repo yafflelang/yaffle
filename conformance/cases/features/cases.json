@@ -21,6 +21,32 @@
       "json": { "banks": [{ "v": 7, "next": 0 }], "after": 1 }
     },
     {
+      "name": "until predicate on $offset",
+      "root": "UntilOffset",
+      "bytes": "05 0101 0202 09",
+      "json": {
+        "end": 5,
+        "banks": [
+          { "v": 1, "next": 1 },
+          { "v": 2, "next": 2 }
+        ],
+        "after": 9
+      }
+    },
+    {
+      "name": "until predicate on $offset ended early on write",
+      "root": "UntilOffset",
+      "input": {
+        "end": 3,
+        "banks": [
+          { "v": 1, "next": 1 },
+          { "v": 2, "next": 2 }
+        ],
+        "after": 9
+      },
+      "error": { "phase": "serialize", "code": "CHECK", "path": ["banks", 0] }
+    },
+    {
       "name": "before does not consume the terminator",
       "root": "Before",
       "bytes": "6100620000",

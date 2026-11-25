@@ -1164,14 +1164,6 @@ export class WriteEmitter extends Emitter<WCtx> {
           c.line(`yaffle.Fail(yaffle.INPUT, "an element equals the terminator")`)
         );
       }
-      if (pred) {
-        const cond = this.expr(pred, { ...ctx, it: elC }).code;
-        c.block(`if ${cond} != (${i} == len(${a})-1)`, () =>
-          c.line(
-            `yaffle.Fail(yaffle.CHECK, "until: only the last element may (and must) end the array")`
-          )
-        );
-      }
       if (t.elementPlacement) {
         const opts = c.fresh("po");
         c.line(`var ${opts} yaffle.PlaceOpts`);
@@ -1195,6 +1187,16 @@ export class WriteEmitter extends Emitter<WCtx> {
       } else {
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}.Push(${e ?? "nil"})`);
+      }
+      if (pred) {
+        // `until <predicate>`: only the last element may satisfy it (and it must). Checked after
+        // the element, which the predicate sees with `$offset` after it, as on read.
+        const cond = this.expr(pred, { ...ctx, it: elC }).code;
+        c.block(`if ${cond} != (${i} == len(${a})-1)`, () =>
+          c.line(
+            `yaffle.Fail(yaffle.CHECK, "until: only the last element may (and must) end the array")`
+          )
+        );
       }
     });
     if (pred)

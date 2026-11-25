@@ -1717,11 +1717,12 @@ export class WriteGen {
       );
     }
     if (t.length.kind === "untilPredicate") {
-      // The last element must satisfy the predicate and no earlier one may.
+      // The last element must satisfy the predicate and no earlier one may. Checked after the
+      // element, which the predicate sees with `$offset` after it, as on read.
       const elemShape = this.m.shapeOfType(t.element, "", false);
       const pctx = this.ctx(env, "eager", { place: `(*${e})`, shape: elemShape });
       const pred = asBool(compile(pctx, t.length.predicate));
-      body.unshift(
+      body.push(
         `if ${pred} != (${i} + 1 == ${p}.len()) { return Err(yr::YaffleError::new(yr::ErrorCode::Check, "only the last element may satisfy the array's end condition")); }`
       );
       this.emit(

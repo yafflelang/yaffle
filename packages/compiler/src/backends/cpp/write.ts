@@ -1178,12 +1178,6 @@ export class WriteEmitter extends Emitter<WCtx> {
           `if (${eq}) yaffle::fail(yaffle::ErrorCode::Input, "an element equals the terminator");`
         );
       }
-      if (pred) {
-        const cond = this.expr(pred, { ...ctx, it: { code: el, type: vt } }).code;
-        c.line(
-          `if (static_cast<bool>(${cond}) != (${i} + 1 == ${a}.size())) yaffle::fail(yaffle::ErrorCode::Check, "until: only the last element may (and must) end the array");`
-        );
-      }
       if (t.elementPlacement) {
         const body = this.lambdaBody(() => this.write(t.element, el, ectx));
         const P = c.fresh("P");
@@ -1206,6 +1200,14 @@ export class WriteEmitter extends Emitter<WCtx> {
       } else {
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}->push(${e ? `yaffle::lentry(${e})` : "yaffle::LEntry()"});`);
+      }
+      if (pred) {
+        // `until <predicate>`: only the last element may satisfy it (and it must). Checked after
+        // the element, which the predicate sees with `$offset` after it, as on read.
+        const cond = this.expr(pred, { ...ctx, it: { code: el, type: vt } }).code;
+        c.line(
+          `if (static_cast<bool>(${cond}) != (${i} + 1 == ${a}.size())) yaffle::fail(yaffle::ErrorCode::Check, "until: only the last element may (and must) end the array");`
+        );
       }
     });
     if (pred)
