@@ -266,6 +266,21 @@ add(
   )
 );
 
+add(
+  parse("bound value read while its struct is lowered", "BoundHolder", "0001 02 aabb cc dd", {
+    h: { k: 0, size: 1 },
+    n: 2,
+    l: { d: "aabb", e: "cc" },
+    f: { v: "dd" }
+  }),
+  ser(
+    "bound value read while its struct is lowered, on write",
+    "BoundHolder",
+    { h: { k: 0, size: 1 }, l: { d: "aabbcc", e: "11" }, f: { v: "22" } },
+    "0001 03 aabbcc 11 22"
+  )
+);
+
 export default area(
   "params",
   "Positional/named/struct parameters, root parameters, lexical nesting, $bound values and shadowing, $offset/$end/$index.",

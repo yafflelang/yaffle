@@ -416,6 +416,27 @@
       "root": "ArgForward",
       "input": { "b": { "d": "aabbcc" } },
       "bytes": "03 aabbcc"
+    },
+    {
+      "name": "bound value read while its struct is lowered",
+      "root": "BoundHolder",
+      "bytes": "0001 02 aabb cc dd",
+      "json": {
+        "h": { "k": 0, "size": 1 },
+        "n": 2,
+        "l": { "d": "aabb", "e": "cc" },
+        "f": { "v": "dd" }
+      }
+    },
+    {
+      "name": "bound value read while its struct is lowered, on write",
+      "root": "BoundHolder",
+      "input": {
+        "h": { "k": 0, "size": 1 },
+        "l": { "d": "aabbcc", "e": "11" },
+        "f": { "v": "22" }
+      },
+      "bytes": "0001 03 aabbcc 11 22"
     }
   ]
 }

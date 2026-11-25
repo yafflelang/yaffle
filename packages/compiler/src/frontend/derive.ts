@@ -32,7 +32,7 @@ import { evalIr, invertLinear, irEqual, linear } from "./invert.ts";
 import type { FieldResult, StructResult } from "./model.ts";
 import { printIrExpr } from "./printer.ts";
 import { widenLeft } from "./source.ts";
-import { exclusive, type FieldSym } from "./symbols.ts";
+import { exclusive, type FieldSym, type StructSym } from "./symbols.ts";
 import { BIGINT, BOOL, STRING, coreType, isIntType, isIrField, valueTypeOf } from "./types.ts";
 
 interface Source {
@@ -863,11 +863,13 @@ function argumentSources(
   if (st.kind !== "struct") return;
   const inst = el.instancesById.get(st.struct);
   if (!inst) return;
-  // lowered now if declared later (a struct in progress, as in a cycle, isn't done)
-  const callee =
-    el.results.get(st.struct) ??
-    (inst.typeArgs.length ? el.instanceResult(inst.sym, inst.typeArgs) : el.structResult(inst.sym));
-  if (!callee.done) return;
+  // A struct with parameters declared later, or nested in this one, is lowered now (one in
+  // progress, as in a cycle, isn't done).
+  const needed =
+    !inst.typeArgs.length &&
+    (inst.sym.params.some(p => !p.bound) || isNestedIn(inst.sym, result.sym));
+  const callee = el.results.get(st.struct) ?? (needed ? el.structResult(inst.sym) : undefined);
+  if (!callee?.done) return;
   // A nested struct reading a field of this one (`struct In { u8 d[n] }  In i`): the field is
   // the implicit argument (its parameter is named by the owner and the field until assembly).
   const own = `${OUTER_PREFIX}${el.idOf(result.sym)}.`;
@@ -934,6 +936,11 @@ function argumentSources(
       describe: `argument ${pname} of ${f.sym.name}`
     });
   }
+}
+
+function isNestedIn(s: StructSym, owner: StructSym): boolean {
+  for (let p = s.parent; p; p = p.parent) if (p === owner) return true;
+  return false;
 }
 
 /** Sizes measured through a run of size layers are the same value. */

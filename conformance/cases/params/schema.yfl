@@ -133,3 +133,10 @@ export struct ArgSize { u8 n  SizedArg(n) b }
 export struct LexicalArg { u8 n  struct In { u8 d[n] }  In i }
 export struct ArgForward { u8 n  LaterArg(n) b }
 struct LaterArg(u8 n) { u8 d[n] }
+
+// A bound value read by a struct lowered while the struct binding it is lowered for that value's
+// type (BoundFirst reads $h first; BoundLater is lowered to derive `n`).
+struct BoundHead { u8 k  u8 size }
+struct BoundFirst { u8 v[$h.size] }
+export struct BoundHolder { BoundHead $h  u8 n  BoundLater(n) l  BoundFirst f }
+struct BoundLater(u8 n) { u8 d[n]  u8 e[$h.size] }

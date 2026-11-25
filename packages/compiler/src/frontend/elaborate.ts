@@ -194,6 +194,8 @@ export class Elaborator {
   private readonly paramTypeCache = new Map<ParamSym, IrValueType>();
   private readonly aliasStack: AliasSym[] = [];
   private readonly boundTypeCache = new Map<string, IrValueType | undefined>();
+  /** `$names` whose type is being computed (lowering a binding struct can read them again). */
+  private readonly boundTypePending = new Set<string>();
   /** Built-in extern types used (uleb128/sleb128). */
   readonly builtinExterns = new Set<string>();
   readonly displayName = (id: string): string => this.displayNames.get(id) ?? id;
@@ -328,28 +330,40 @@ export class Elaborator {
 
   /** The value type of `$name`, unified over every binding site. */
   boundType(name: string): IrValueType | undefined {
+    // Read again while a binding struct is lowered for it: the types known so far, uncached.
+    if (this.boundTypePending.has(name)) return this.boundTypeOf(name, false);
     if (this.boundTypeCache.has(name)) return this.boundTypeCache.get(name);
-    this.boundTypeCache.set(name, undefined);
+    this.boundTypePending.add(name);
+    try {
+      const t = this.boundTypeOf(name, true);
+      this.boundTypeCache.set(name, t);
+      return t;
+    } finally {
+      this.boundTypePending.delete(name);
+    }
+  }
+
+  /** The value type of `$name` over its binding sites (`lower`: lowering their structs first). */
+  private boundTypeOf(name: string, lower: boolean): IrValueType | undefined {
     const sites = this.model.bindingSites.get(name) ?? [];
     let t: IrValueType | undefined;
     for (const s of sites) {
       const st =
         s.kind === "field"
-          ? this.bindingFieldType(s)
+          ? this.bindingFieldType(s, lower)
           : this.paramValueType(this.ctxForOwner(s.owner), s);
       if (!st || isErrorType(st)) continue;
       t = t ? (widenBound(t, st) ?? t) : st;
     }
-    this.boundTypeCache.set(name, t);
     return t;
   }
 
-  private bindingFieldType(f: FieldSym): IrValueType | undefined {
+  private bindingFieldType(f: FieldSym, lower: boolean): IrValueType | undefined {
     if (f.valueType) return f.valueType;
     const r = this.results.get(this.idOf(f.owner));
     const t = r?.fields.get(f)?.value;
     if (t) return t;
-    if (!f.owner.typeParams.length && !this.results.has(this.idOf(f.owner))) {
+    if (lower && !f.owner.typeParams.length && !this.results.has(this.idOf(f.owner))) {
       this.structResult(f.owner);
       return f.valueType ?? this.results.get(this.idOf(f.owner))?.fields.get(f)?.value;
     }
