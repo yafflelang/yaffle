@@ -579,8 +579,9 @@ struct Overlay {
   `redundant-formula`.
 - **What makes a field derived:** the first read-side use that is linear in the field (a length,
   an `@size` layer (also on a block of plain fields: the sum of their sizes), an `at` offset, with placement constraints, or a struct argument: `Blob(len) c`
-  derives `len` from `Blob`'s own derivation, and a field read by a nested struct is derived the
-  same way through the nested struct's value). Later uses are consistency checks.
+  derives `len` from `Blob`'s own derivation, also through a pointer that can't be null, and a
+  field read by a nested struct is derived the same way through the nested struct's value). Later
+  uses are consistency checks.
 
 ## 9. Extensibility
 

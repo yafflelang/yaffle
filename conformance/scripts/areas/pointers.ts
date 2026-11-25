@@ -609,6 +609,28 @@ add(
   })
 );
 
+// B3: a struct argument derived through a pointer that can't be null
+add(
+  parse("argument of a pointer target", "PtrArg", "02 02 aabb", { n: 2, b: { d: "aabb" } }),
+  ser("argument derived through a pointer", "PtrArg", { b: { d: "aabbcc" } }, "03 02 aabbcc"),
+  parse("size argument of a pointer target", "PtrSizeArg", "02 02 aabb", {
+    n: 2,
+    b: { d: "aabb" }
+  }),
+  ser(
+    "size argument derived through a pointer",
+    "PtrSizeArg",
+    { b: { d: "aabbcc" } },
+    "03 02 aabbcc"
+  ),
+  ser(
+    "argument of a nullable pointer target stays an input",
+    "PtrArgNullable",
+    { n: 2, b: { d: "aabb" } },
+    "02 02 aabb"
+  )
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

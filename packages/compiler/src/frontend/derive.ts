@@ -846,7 +846,10 @@ function sizeSources(f: FieldResult, ir: IrField, fe: IrExpr, out: Source[]): vo
   });
 }
 
-/** `Blob(len) c`: `len` is derived through Blob's own derivation of its parameter. */
+/**
+ * `Blob(len) c`: `len` is derived through Blob's own derivation of its parameter, also through a
+ * pointer that can't be null (`Blob(len) *p : u32`: the value is the target).
+ */
 function argumentSources(
   el: Elaborator,
   result: StructResult,
@@ -855,7 +858,8 @@ function argumentSources(
   fe: IrExpr,
   out: Source[]
 ): void {
-  const st = coreType(ir.type);
+  let st = coreType(ir.type);
+  if (st.kind === "pointer" && st.nullValue === undefined) st = coreType(st.target);
   if (st.kind !== "struct") return;
   const inst = el.instancesById.get(st.struct);
   if (!inst) return;
