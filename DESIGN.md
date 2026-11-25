@@ -79,7 +79,8 @@ struct Table {
   against the array. A computed field (§4.1) can supply the formula instead.
 - **Shared counts:** several arrays using the same count must agree on write.
 - **`T x[]` with struct elements** repeats until the region ends. With an `at` over `$index`, each
-  element goes at its own offset (§6.4).
+  element goes at its own offset (§6.4). A byte string (`u8 x[n]`) or a string is one value, so
+  an `at` over `$index` on it is an error.
 - **`until`** takes a terminator value, or a boolean expression over `it` (the element just read).
 
 ### 2.3 Strings

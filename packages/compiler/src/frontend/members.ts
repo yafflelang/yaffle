@@ -944,6 +944,17 @@ class BodyLowerer {
       if (elementWise) {
         const arr = coreType(irField.type);
         if (arr.kind === "array") arr.elementPlacement = off;
+        else if (arr.kind === "bytes" || arr.kind === "string") {
+          // a byte string (or text) is one value: it has no elements to place one by one
+          const what = arr.kind === "bytes" ? "a byte string" : "a string";
+          const name = f.name?.name ?? "the field";
+          el.report(
+            ctx,
+            at.span,
+            "invalid-length",
+            `'${name}' is ${what}, read as one value: an \`at\` over $index can't place its elements one by one. Use struct elements (\`struct V { u8 v }  V ${name}[…] at …\`).`
+          );
+        }
       } else irField.placement = { offset: off, fixed: true };
     }
     if (flags.nullable?.empty && !f.pointer && irField.placement) {

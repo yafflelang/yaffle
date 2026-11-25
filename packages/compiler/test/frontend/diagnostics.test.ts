@@ -613,6 +613,17 @@ describe("diagnostics: quick fixes and details", () => {
   it("value-out-of-range for enum comparisons and arguments", () => {
     expectDiag("struct B(u8 n) { u8 d[n] }\nstruct S { B(⟦999⟧) b }", "value-out-of-range");
   });
+  it("invalid-length for an element-wise `at` on a byte string", () => {
+    // M1: a `u8` array is one value; its `at` over $index was dropped silently
+    const d = expectDiag("struct S { u8 c  u8 o[c]  u8 vs[c] at ⟦o[$index]⟧ }", "invalid-length");
+    expect(d.message).toMatch(/byte string/);
+    expectDiag("struct S { u8 c  u8 o[c]  char vs[c] at ⟦o[$index]⟧ }", "invalid-length");
+    expectNoDiag(
+      "struct V { u8 v }\nstruct S { u8 c  u8 o[c]  V vs[c] at o[$index] }",
+      "invalid-length"
+    );
+    expectNoDiag("struct S { u8 c  u8 o[c]  u16 vs[c] at o[$index] }", "invalid-length");
+  });
   it("layout-cycle for a size computed from a later position", () => {
     const d = expectDiag(
       "struct I { u8 x }\nstruct S { u8 aOfs = offsetof(a)  u8 bOfs = offsetof(b)  I ⟦a⟧ @size(bOfs - aOfs)  u8 b[] }",
