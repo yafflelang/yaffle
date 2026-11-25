@@ -382,3 +382,16 @@ describe("layout items that read fields", () => {
     expect(errorOf(() => z.$commit()).code).toBe("RANGE");
   });
 });
+
+describe("optional offsets", () => {
+  it("an `at base + start` offset that may be left out typechecks and lays the target out", async () => {
+    // the placement's `fixed` is undefined when `start` is left out (exactOptionalPropertyTypes)
+    const m = await buildSource(
+      "optional-at-base",
+      `struct N(u8 base) { u8 start  u8 d[2] at base + start }
+       export struct R { u8 base  N(base) n }`
+    );
+    expect(toHex(m.R.serialize({ base: 2, n: { start: 1, d: hex("aabb") } }))).toBe("020100aabb");
+    expect(toHex(m.R.serialize({ base: 2, n: { d: hex("aabb") } }))).toBe("0200aabb");
+  });
+});

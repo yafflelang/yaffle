@@ -59,9 +59,9 @@ export interface PlaceOptions {
   /** `at` constraint from a derived linear offset: position ≡ remainder (mod modulus). */
   constraint?: { modulus: number; remainder: number };
   /** Fixed placement: exactly this base-relative offset. */
-  fixed?: number;
+  fixed?: number | undefined;
   /** Laid out no lower than this base-relative offset (`at base + start`, `start` unsigned). */
-  min?: number;
+  min?: number | undefined;
 }
 
 /** A pointer or `at` target: its block plus the structure of its content. */
