@@ -552,12 +552,30 @@ export class Elaborator {
       facts.push({ key: exprKey(u), positive, expr: u });
     };
     for (const g of ctx.guards) addFact(g.expr, g.positive);
+    // the integer range the facts give an expression (`v >= 3` true: [3, ∞) for `v`)
+    const range = (key: string): { lo?: bigint; hi?: bigint } => {
+      const r: { lo?: bigint; hi?: bigint } = {};
+      for (const f of facts) {
+        const c = comparison(f.expr, f.positive);
+        if (!c || exprKey(c.x) !== key) continue;
+        if (c.lo !== undefined && (r.lo === undefined || c.lo > r.lo)) r.lo = c.lo;
+        if (c.hi !== undefined && (r.hi === undefined || c.hi < r.hi)) r.hi = c.hi;
+      }
+      return r;
+    };
     const known = (e: A.Expr, positive: boolean): boolean => {
       const u = unparen(e);
       if (u.kind === "Unary" && u.op === "!") return known(u.operand, !positive);
       if (u.kind === "Binary" && u.op === "!=") return known({ ...u, op: "==" }, !positive);
       const key = exprKey(u);
-      return facts.some(f => f.positive === positive && f.key === key);
+      if (facts.some(f => f.positive === positive && f.key === key)) return true;
+      // a comparison with a constant implied by the facts' ranges (`v >= 3` implies `v >= 2`)
+      const c = comparison(u, positive);
+      if (!c) return false;
+      const r = range(exprKey(c.x));
+      if (c.lo !== undefined && (r.lo === undefined || r.lo < c.lo)) return false;
+      if (c.hi !== undefined && (r.hi === undefined || r.hi > c.hi)) return false;
+      return c.lo !== undefined || c.hi !== undefined;
     };
     // `switch (k) { case A: … }`: a guard `k == A` (either side, or `k in (A, …)`) selects the case
     const selects = (m: A.SwitchMember, branch: number): boolean => {
@@ -2506,6 +2524,49 @@ function stripArgs(t: IrType): unknown {
 }
 
 /** A key equal for structurally identical expressions (spans and parentheses ignored). */
+/**
+ * `x op c` (or `c op x`) with an integer constant `c`, as the range it gives `x` when it is
+ * `positive` (true) or false: `v >= 3` true is [3, ∞), false is (-∞, 2]. Undefined otherwise.
+ */
+function comparison(
+  e: A.Expr,
+  positive: boolean
+): { x: A.Expr; lo?: bigint; hi?: bigint } | undefined {
+  const u = unparen(e);
+  if (u.kind !== "Binary") return undefined;
+  const flip: Record<string, string> = { "<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==" };
+  const negate: Record<string, string> = { "<": ">=", ">": "<=", "<=": ">", ">=": "<" };
+  const l = unparen(u.left);
+  const r = unparen(u.right);
+  let op = u.op as string;
+  let x: A.Expr;
+  let c: bigint;
+  if (r.kind === "Int" && l.kind !== "Int") [x, c] = [l, r.value];
+  else if (l.kind === "Int" && r.kind !== "Int") {
+    [x, c] = [r, l.value];
+    if (!(op in flip)) return undefined;
+    op = flip[op]!;
+  } else return undefined;
+  if (!positive) {
+    if (!(op in negate)) return undefined;
+    op = negate[op]!;
+  }
+  switch (op) {
+    case ">=":
+      return { x, lo: c };
+    case ">":
+      return { x, lo: c + 1n };
+    case "<=":
+      return { x, hi: c };
+    case "<":
+      return { x, hi: c - 1n };
+    case "==":
+      return { x, lo: c, hi: c };
+    default:
+      return undefined;
+  }
+}
+
 export function exprKey(e: A.Expr): string {
   return JSON.stringify(stripSpans(unparen(e)));
 }

@@ -189,6 +189,22 @@ add(
   )
 );
 
+// B12: a guard that implies the branch's condition
+add(
+  parse("field under an implied guard", "ImpliedGuard", "03 05 05 00", {
+    version: 3,
+    x: 5,
+    y: 5,
+    z: 0
+  }),
+  parse("field under an implied guard, not taken", "ImpliedGuard", "02 07 00", {
+    version: 2,
+    x: 7,
+    z: 0
+  }),
+  ser("field under an implied guard on write", "ImpliedGuard", { version: 7, x: 9 }, "07 09 09 09")
+);
+
 export default area(
   "conditionals",
   "if/else, if without else, nested ifs, switch (strings, integers, multi-value cases, default), unions.",

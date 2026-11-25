@@ -391,6 +391,24 @@
       "root": "SameGuardElse",
       "input": { "v": 0, "pad": 255, "d": "aabbcc" },
       "bytes": "00 03 ff aabbcc"
+    },
+    {
+      "name": "field under an implied guard",
+      "root": "ImpliedGuard",
+      "bytes": "03 05 05 00",
+      "json": { "version": 3, "x": 5, "y": 5, "z": 0 }
+    },
+    {
+      "name": "field under an implied guard, not taken",
+      "root": "ImpliedGuard",
+      "bytes": "02 07 00",
+      "json": { "version": 2, "x": 7, "z": 0 }
+    },
+    {
+      "name": "field under an implied guard on write",
+      "root": "ImpliedGuard",
+      "input": { "version": 7, "x": 9 },
+      "bytes": "07 09 09 09"
     }
   ]
 }

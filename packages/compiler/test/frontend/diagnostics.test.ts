@@ -563,6 +563,29 @@ describe("diagnostics: quick fixes and details", () => {
     const d = expectDiag("struct S { u8 a\n  u16 a }", "duplicate-field");
     expect(d.related?.[0]?.location.range.start).toEqual({ line: 0, character: 14 });
   });
+  it("possibly-absent is fine under a guard implying the branch's condition", () => {
+    // B12: `version >= 3` implies `version >= 2`
+    expectNoDiag(
+      "struct S { u8 version  if (version >= 2) { u8 x }  if (version >= 3) { u8 y = x } }",
+      "possibly-absent"
+    );
+    expectNoDiag(
+      "struct S { u8 v  if (v > 1) { u8 x }  if (4 <= v) { u8 y = x } }",
+      "possibly-absent"
+    );
+    expectNoDiag(
+      "struct S { u8 v  if (v < 2) { u8 a } else { u8 x }  u8 y = v == 7 ? x : 0 }",
+      "possibly-absent"
+    );
+    expectDiag(
+      "struct S { u8 version  if (version >= 3) { u8 x }  if (version >= 2) { u8 y = ⟦x⟧ } }",
+      "possibly-absent"
+    );
+    expectDiag(
+      "struct S { u8 v  if (v >= 2) { u8 x }  if (v != 3) { u8 y = ⟦x⟧ } }",
+      "possibly-absent"
+    );
+  });
   it("possibly-absent is fine with the same guard", () => {
     expectNoDiag(
       "struct S { u8 v  if (v > 1) { u32 n }  if (v > 1) { u8 d[n] } }",

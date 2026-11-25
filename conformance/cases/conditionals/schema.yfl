@@ -127,3 +127,12 @@ export struct SameGuardElse {
   u8 pad
   if (v >= 1) { u8 y } else { u8 d[n] }
 }
+
+// A field known to exist under a guard that implies its branch's condition (`version >= 3` implies
+// `version >= 2`).
+export struct ImpliedGuard {
+  u8 version
+  if (version >= 2) { u8 x }
+  if (version >= 3) { u8 y = x }
+  u8 z = version == 7 ? x : 0
+}
