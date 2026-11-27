@@ -13,7 +13,7 @@ from .strings import encode_string
 __all__ = [
     "array_value", "bits_of", "bool_bit", "check_float_round_trip", "check_length",
     "check_placement", "check_round_trip", "encode_fixed_string", "enum_read", "enum_value",
-    "is_empty", "need", "sign_extend", "size_of", "union_value",
+    "is_empty", "need", "required", "sign_extend", "size_of", "union_value",
 ]  # fmt: skip
 
 # ── enums and bitfields ────────────────────────────────────────────────────────
@@ -82,6 +82,14 @@ def need(v: Any, fields: Sequence[Any]) -> None:
         attr, name = (f, f) if isinstance(f, str) else f
         if not hasattr(v, attr):
             raise YaffleError("INPUT", f"missing required field {name}", -1, [name])
+
+
+def required(v: Any, name: str) -> Any:
+    """An optional input where nothing derives it (no branch measures it): the value, or an INPUT
+    error naming the field when the input leaves it out."""
+    if v is None:
+        fail("INPUT", f"missing required field {name}")
+    return v
 
 
 def union_value(v: Any) -> Any:

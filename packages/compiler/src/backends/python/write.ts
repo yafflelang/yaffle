@@ -399,6 +399,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
   protected sideCtx(ctx: WCtx): SideCtx {
     return {
       field: (name, type) => this.fieldRef(name, type, ctx),
+      given: name => `(getattr(_v, ${pyStr(this.attr(ctx.s, name))}, None) is not None)`,
       builtin: name => {
         if (name === "offset") return ctx.offsetCode ?? "_w.position";
         if (name === "end")
@@ -440,7 +441,12 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     if (this.st.inlining.includes(name))
       throw new Error(`derive cycle through ${name} in ${ctx.s.name}`);
     this.st.inlining.push(name);
-    const d = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
+    // `it` in an optional input's derive: where nothing measures it, the input is required
+    const it =
+      input === "optional"
+        ? { code: `_rt.required(${inputExpr}, ${pyStr(name)})`, type }
+        : undefined;
+    const d = this.x.compile(derive, this.exprCtx({ ...ctx, it }));
     this.st.inlining.pop();
     if (input === "optional") {
       // Not a temporary's name (`_g_N`): it is bound inside the expression itself, so closures
@@ -573,7 +579,12 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
           this.emitFieldValue(f, `_v.${attr}`, fctx, L, ext, "value")
         );
         c.block("else", () => {
-          const d = this.expr(f.derive!, fctx);
+          // `it` where nothing measures the field: the input is required there
+          const it = {
+            code: `_rt.required(getattr(_v, ${pyStr(attr)}, None), ${pyStr(f.name)})`,
+            type: vt
+          };
+          const d = this.expr(f.derive!, { ...fctx, it });
           this.emitFieldValue(f, this.x.to(d, vt), fctx, L, ext, cls);
         });
         return;

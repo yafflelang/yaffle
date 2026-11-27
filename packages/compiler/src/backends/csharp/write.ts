@@ -373,6 +373,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     return {
       ...this.commonExprCtx(ctx),
       field: (name, type) => this.fieldRef(name, type, ctx),
+      given: name => `(${this.given(ctx.s, name)})`,
       builtin: name => {
         if (name === "offset") return ctx.offsetCode ?? "__w.Position";
         if (name === "end")
@@ -419,6 +420,24 @@ export class WriteEmitter extends Emitter<WCtx> {
     return info.valueType ? `__v.${info.member}.HasValue` : `__v.${info.member} is not null`;
   }
 
+  /**
+   * `it` in an optional input's derive: where nothing measures the field, the input is required
+   * (an INPUT error when it is left out).
+   */
+  private missingIt(
+    input: string,
+    name: string,
+    type: IrValueType,
+    ctx: WCtx
+  ): { code: string; type: IrValueType } | undefined {
+    if (input !== "optional") return undefined;
+    const i = this.inputCode(name, type, ctx);
+    return {
+      code: `(${this.given(ctx.s, name)} ? ${i.code} : Rt.Check.Missing<${i.cs}>(${str(name)}))`,
+      type
+    };
+  }
+
   /** A field reference in the write context: input value, or the inlined derive. */
   private fieldRef(name: string, type: IrValueType, ctx: WCtx): CExpr {
     const override = this.st.overrides.get(name);
@@ -438,7 +457,10 @@ export class WriteEmitter extends Emitter<WCtx> {
     if (this.st.inlining.includes(name))
       throw new Error(`derive cycle through ${name} in ${ctx.s.name}`);
     this.st.inlining.push(name);
-    const raw = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
+    const raw = this.x.compile(
+      derive,
+      this.exprCtx({ ...ctx, it: this.missingIt(decl.input, name, type, ctx) })
+    );
     this.st.inlining.pop();
     // a derived array as the field holds it (`u8 lens[2] = map(…)`: its element type)
     const conv =
@@ -603,7 +625,10 @@ export class WriteEmitter extends Emitter<WCtx> {
           this.emitFieldValue(f, this.inputCode(f.name, vt, fctx).code, fctx, L, ext, "value")
         );
         c.block("else", () => {
-          const d = this.expr(f.derive!, fctx);
+          const d = this.expr(f.derive!, {
+            ...fctx,
+            it: this.missingIt(f.input, f.name, vt, fctx)
+          });
           this.emitFieldValue(f, this.x.to(d, vt, f.name), fctx, L, ext, cls);
         });
         return;

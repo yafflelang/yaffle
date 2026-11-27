@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { IrBits, IrExpr, IrType } from "../../src/ir/index.ts";
+import type { IrBits, IrExpr, IrField, IrType } from "../../src/ir/index.ts";
 import { printIrExpr } from "../../src/frontend/printer.ts";
 import { check, codes, expectDiag, expectNoDiag, field, fmt, ok, struct } from "../helpers.ts";
 
@@ -243,9 +243,37 @@ describe("placements and derivations", () => {
     expect(printIrExpr(field(struct(p, "S"), "len").derive!)).toBe("b.data.length / 2");
   });
 
-  it("doesn't derive from conditional arrays", () => {
+  it("a length used in one branch is an optional input (decision 3)", () => {
     const p = ok("export struct S { u8 n  u8 v  if (v > 0) { u8 d[n] } }");
-    expect(field(struct(p, "S"), "n").input).toBe("required");
+    const n = field(struct(p, "S"), "n");
+    expect(n.input).toBe("optional");
+    // where no branch measures it, the input is required (`it`)
+    expect(printIrExpr(n.derive!)).toBe("v > 0 ? d.length : it");
+  });
+
+  it("a size that is its block's condition (decision 3, N6)", () => {
+    const p = ok("export struct S { u8 n  if (n != 0) { u8 d[] @size(n) } }");
+    const n = field(struct(p, "S"), "n");
+    expect(n.input).toBe("optional");
+    expect(printIrExpr(n.derive!)).toBe("given(d) ? d.length != 0 ? d.length : it : 0");
+    // no single value makes `n == 3` false: required where the block is absent
+    const q = ok("export struct S { u8 n  if (n < 3) { u8 d[n] } }");
+    expect(printIrExpr(field(struct(q, "S"), "n").derive!)).toBe(
+      "given(d) ? d.length < 3 ? d.length : it : it"
+    );
+  });
+
+  it("a length behind an `as` is an optional input (decision 3, B5)", () => {
+    const p = ok("export struct S { u16 len as it - 0xb000  u8 d[len] }");
+    expect(field(struct(p, "S"), "len")).toMatchObject({ input: "optional", deriveKind: "auto" });
+  });
+
+  it("an offset used only in a branch is an optional input (decision 3, G2)", () => {
+    const p = ok("export struct S { u8 k  u8 o  if (k == 1) { u8 data[2] at o } }");
+    const s = struct(p, "S");
+    expect(field(s, "o").input).toBe("optional");
+    const data = (s.members[2] as { members: IrField[] }).members[0]!;
+    expect(data.placement).toMatchObject({ fixed: false, givenBy: ["o"] });
   });
 
   it("derives a bitfield used as a length", () => {

@@ -44,6 +44,8 @@ export interface ExprCtx {
   mode: "read" | "eager" | "late" | "json";
   field(name: string): FieldRef;
   param(name: string): FieldRef;
+  /** Write modes: code testing whether the input gives a field (`given(field)`). */
+  given?(name: string): string;
   it?: { place: string; shape: Shape } | { e: CExpr };
   lambda?: Record<string, string>;
   /** Parameters of `x => body` lambdas: the element being visited. */
@@ -731,6 +733,11 @@ function extraBuiltin(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr
       code: `${by}.written(yr::ident(${obj.code}), ${JSON.stringify(m.name)}, ${input})?`,
       t: { k: "bytes" }
     };
+  }
+  if (n === "given") {
+    const f = fieldArg(e.args[0], n);
+    if (!ctx.given) throw new BackendError("given() is only known on write");
+    return { code: ctx.given(f), t: { k: "bool" } };
   }
   if (n === "isNull") {
     // `x == null`: only nullable values can be null.

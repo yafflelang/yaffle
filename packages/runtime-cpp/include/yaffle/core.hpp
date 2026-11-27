@@ -98,6 +98,13 @@ class Error : public std::exception {
 std::string format_path(const std::vector<PathSeg>& path);
 /// An INPUT error for a missing required field, with the field as its path.
 [[noreturn]] void missing(const char* field);
+/// An optional input where nothing derives it (no branch measures it): its value, or an INPUT
+/// error naming the field when the input leaves it out.
+template <class O>
+auto required(const O& v, const char* field) -> decltype(*v) {
+  if (!v) fail(ErrorCode::Input, std::string("missing required field ") + field);
+  return *v;
+}
 
 // ── integers ───────────────────────────────────────────────────────────────────
 

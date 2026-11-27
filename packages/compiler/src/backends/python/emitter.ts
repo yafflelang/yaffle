@@ -39,7 +39,15 @@ export interface EmitState {
 /** The parts of an expression context that differ between the reader and the writer. */
 export type SideCtx = Pick<
   ExprCtx,
-  "field" | "builtin" | "sizeof" | "offsetof" | "offsets" | "encodedSize" | "bytesof" | "encode"
+  | "field"
+  | "given"
+  | "builtin"
+  | "sizeof"
+  | "offsetof"
+  | "offsets"
+  | "encodedSize"
+  | "bytesof"
+  | "encode"
 >;
 
 export abstract class Emitter<C extends EmitCtx, S extends EmitState> {

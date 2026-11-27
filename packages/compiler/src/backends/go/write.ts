@@ -333,6 +333,12 @@ export class WriteEmitter extends Emitter<WCtx> {
       ...this.commonExprCtx(ctx),
       mode: "write",
       field: (name, type) => this.fieldRef(name, type, ctx),
+      given: name => {
+        const f = this.model.field(ctx.s, name, ctx.scope ?? []);
+        const g = f && this.model.goFieldOf(ctx.s, f);
+        if (!g?.nilAbsent) throw new BackendError(`given(${name}): not an optional input`);
+        return `(v.${g.go} != nil)`;
+      },
       builtin: name => {
         if (name === "offset") return ctx.offsetCode ?? "w.Position()";
         if (name === "end")
@@ -382,7 +388,12 @@ export class WriteEmitter extends Emitter<WCtx> {
     if (this.st.inlining.includes(name))
       throw new BackendError(`derive cycle through ${name} in ${ctx.s.name}`);
     this.st.inlining.push(name);
-    const d = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
+    // `it` in an optional input's derive: where nothing measures it, the input is required
+    const it =
+      input === "optional" && g.ptr
+        ? this.x.typed(`yaffle.Required(v.${g.go}, ${goStr(name)})`, type, false)
+        : undefined;
+    const d = this.x.compile(derive, this.exprCtx({ ...ctx, it }));
     this.st.inlining.pop();
     if (input === "optional" && g.nilAbsent) {
       const vt = valueTypeOf(this.model, f.field ? f.field.type : f.bit!.type);
@@ -559,7 +570,20 @@ export class WriteEmitter extends Emitter<WCtx> {
           ],
           [
             "else",
-            () => this.emitFieldValue(f, toVt(this.expr(f.derive!, fctx)), fctx, L, ext, cls)
+            () => {
+              // `it` where nothing measures the field: the input is required there
+              const it = g.ptr
+                ? this.x.typed(`yaffle.Required(v.${g.go}, ${goStr(f.name)})`, vt, false)
+                : undefined;
+              this.emitFieldValue(
+                f,
+                toVt(this.expr(f.derive!, { ...fctx, it })),
+                fctx,
+                L,
+                ext,
+                cls
+              );
+            }
           ]
         ]);
         return;

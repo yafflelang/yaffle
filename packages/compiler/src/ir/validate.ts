@@ -69,6 +69,7 @@ const BUILTIN_ARITY: Record<string, [number, number]> = {
   unique: [1, 1],
   concat: [1, 99],
   isNull: [1, 1],
+  given: [1, 1],
   written: [1, 1]
 };
 

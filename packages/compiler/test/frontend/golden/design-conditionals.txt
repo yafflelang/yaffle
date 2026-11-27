@@ -3,7 +3,7 @@ root C = C
 root U = U
 struct C [C] (endian endian: endian = le)  {usesEndian}
   version: u32
-  size: u32  = !(tag == "ARCV" || tag == "CHNK") ? body.length : it [formula]
+  size: u32  = !(tag == "ARCV" || tag == "CHNK") ? body.length : it [auto]  input optional
   tag: string<utf8>[4]
   if (version >= 3) {
     extra: u32

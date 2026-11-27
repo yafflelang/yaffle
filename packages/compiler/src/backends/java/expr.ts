@@ -119,6 +119,8 @@ export interface ExprCtx {
   field(name: string, type: IrValueType): CExpr;
   param(name: string, type: IrValueType): CExpr;
   it(type: IrValueType): CExpr;
+  /** Write side: code testing whether the input gives a field (`given(field)`). */
+  given?(name: string): string;
   lambda(name: string): string;
   /** `$offset`, `$end`, `$index` (long code). */
   builtin(name: "offset" | "end" | "index"): string;
@@ -949,6 +951,11 @@ export class ExprCompiler {
         const o = this.compile(m.object, ctx);
         const input = this.compile(m, ctx);
         return { code: `$w.written(${o.code}, ${str(m.name)}, ${input.code})`, repr: "bytes" };
+      }
+      case "given": {
+        const a = e.args[0];
+        if (a?.kind !== "field" || !ctx.given) throw new Error("given() needs a field, on write");
+        return { code: ctx.given(a.name), repr: "bool" };
       }
       case "isNull": {
         // Nullable values are references.

@@ -384,6 +384,15 @@ func IndexOf[T comparable](s []T, v T) int64 {
 }
 
 // Or returns *p, or the default computed by f when p is nil (optional inputs).
+// Required is an optional input where nothing derives it (no branch measures it): *p, or an INPUT
+// error naming the field when the input leaves it out.
+func Required[T any](p *T, name string) T {
+	if p == nil {
+		Fail(INPUT, "missing required field %s", name)
+	}
+	return *p
+}
+
 func Or[T any](p *T, f func() T) T {
 	if p != nil {
 		return *p

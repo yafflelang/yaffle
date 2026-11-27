@@ -190,6 +190,15 @@ consumed by a stream and slice carriers are `input: "absent"` without a `derive`
 `deriveKind: "constant"` and `input: "absent"`; an **optional** field has its default as
 `derive` and `input: "optional"`.
 
+An `input: "optional"` field with a `derive` is used as given when the input has it; otherwise the
+writer evaluates `derive`. Inside such a derive, `it` stands for the field's input value, which is
+then required: evaluating it when the input leaves the field out is an `INPUT` error naming the
+field ("missing required field"). The frontend uses this for fields measured only in some branches
+(DESIGN §4): `length = k == 1 ? encodedSize(d, 0) : it`. The write-only builtin `given(field)` tests
+whether the input gives a field: a size that is also its block's condition derives as
+`given(d) ? (len(d) != 0 ? len(d) : it) : 0`. A transform field's `derive` is its value (the
+writer stores it through `write`), like its input value.
+
 - A `derive` that uses `it` normalizes the input (`u32 flags = it | 0x80`): `it` is the field's
   input value, the field stays `input: "required"`, and the writer stores the value of `derive`. A
   `derive` without `it` comes with `input: "absent"` or `"optional"`.

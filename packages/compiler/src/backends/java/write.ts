@@ -408,6 +408,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     return {
       ...this.commonExprCtx(ctx),
       field: (name, type) => this.fieldRef(name, type, ctx),
+      given: name => `($v.${this.model.fieldInfo(ctx.s, name).java} != null)`,
       builtin: name => {
         if (name === "offset") return ctx.offsetCode ?? "$w.position()";
         if (name === "end") return ctx.endCode ?? `${this.use("Rt")}.endUnavailable()`;
@@ -437,6 +438,43 @@ export class WriteEmitter extends Emitter<WCtx> {
     return this.x.fieldValue(`$v.${fi.java}`, fi.boxed, fi.type, type);
   }
 
+  /** An offset where the input gives its `givenBy` fields: computed from their input values. */
+  private givenOffset(offset: IrExpr, givenBy: readonly string[], ctx: WCtx): string {
+    const saved = new Map(this.st.overrides);
+    for (const n of givenBy) {
+      const f = this.model.field(ctx.s, n, ctx.scope ?? []);
+      const t = f?.field ? this.model.valueTypeOf(f.field.type) : undefined;
+      if (t) this.st.overrides.set(n, this.inputExpr(ctx.s, n, t).code);
+    }
+    try {
+      return this.num(offset, ctx);
+    } finally {
+      this.st.overrides = saved;
+    }
+  }
+
+  /**
+   * `it` in an optional input's derive: where nothing measures the field, the input is required
+   * (an INPUT error when it is left out).
+   */
+  private missingIt(
+    input: string,
+    name: string,
+    type: IrValueType,
+    ctx: WCtx
+  ): { code: string; type: IrValueType } | undefined {
+    if (input !== "optional") return undefined;
+    const fi = this.model.fieldInfo(ctx.s, name);
+    const R = this.use("Rt");
+    const code = this.x.fieldValue(
+      `${R}.required($v.${fi.java}, ${str(name)})`,
+      fi.boxed,
+      fi.type,
+      type
+    ).code;
+    return { code, type };
+  }
+
   /** A field reference in the write context: input value, or the inlined derive. */
   fieldRef(name: string, type: IrValueType, ctx: WCtx): CExpr {
     const override = this.st.overrides.get(name);
@@ -458,7 +496,10 @@ export class WriteEmitter extends Emitter<WCtx> {
       throw new Error(`derive cycle through ${name} in ${ctx.s.name}`);
     }
     this.st.inlining.push(name);
-    const d = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
+    const d = this.x.compile(
+      derive,
+      this.exprCtx({ ...ctx, it: this.missingIt(input, name, type, ctx) })
+    );
     this.st.inlining.pop();
     if (input !== "optional") return d;
     const fi = this.model.fieldInfo(ctx.s, name);
@@ -601,7 +642,10 @@ export class WriteEmitter extends Emitter<WCtx> {
           this.emitFieldValue(f, this.unboxed(inputCode(), vt, fi.boxed), fctx, L, ext, "value")
         );
         c.block("else", () => {
-          const d = this.expr(f.derive!, fctx);
+          const d = this.expr(f.derive!, {
+            ...fctx,
+            it: this.missingIt(f.input, f.name, vt, fctx)
+          });
           this.emitFieldValue(f, this.x.to(d, vt, ectx), fctx, L, ext, cls);
         });
         return;
@@ -731,9 +775,11 @@ export class WriteEmitter extends Emitter<WCtx> {
         .map(n => `$v.${this.model.fieldInfo(ctx.s, n).java} != null`)
         .join(" && ");
       const fixed = placement.givenBy
-        ? `${given} ? Long.valueOf(${this.num(placement.offset, ctx)}) : null`
+        ? `${given} ? java.lang.Long.valueOf(${this.givenOffset(placement.offset, placement.givenBy, ctx)}) : null`
         : "null";
-      const min = placement.min ? `Long.valueOf(${this.num(placement.min, ctx)})` : "null";
+      const min = placement.min
+        ? `java.lang.Long.valueOf(${this.num(placement.min, ctx)})`
+        : "null";
       opts = `new ${Pl}.PlaceOptions(${k ? longLit(BigInt(k.modulus)) : "0L"}, ${k ? longLit(BigInt(k.remainder)) : "0L"}, ${fixed}, ${min})`;
     }
     const body = this.entryClosure(() => {

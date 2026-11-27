@@ -747,6 +747,12 @@ export type IrBuiltinFn =
    */
   | "isNull"
   /**
+   * given(field): write side only. True if the input gives the field (a field of a conditional
+   * branch). Derives a size that is also its block's condition (`if (n != 0) { u8 d[] @size(n) }`:
+   * `n` is `d`'s size when the input gives `d`, else 0).
+   */
+  | "given"
+  /**
    * written(obj.field): write side only. The bytes the writer produced for a field of another
    * struct's value that a `from` stream rebuilds (its input has none, or a stale one). The
    * argument is a `member`; a formula using it is computed once that value is written.

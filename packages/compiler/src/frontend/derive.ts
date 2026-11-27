@@ -268,6 +268,22 @@ function deriveFromSources(
     if (!lin || !lin.x || lin.a === 0n) continue;
     // A name declared in several exclusive branches: each declaration the source can see
     for (const x of visibleFrom(byName.get(lin.x.name), src.field)) {
+      // a length behind an `as` (`u16 len as it - 0xb000  u8 d[len]`): an optional input, used
+      // exactly when given (files keep their bytes), derived from what it measures otherwise
+      if (
+        (src.kind === "len" || src.kind === "size") &&
+        transformDerivable(x) &&
+        !x.ir.derive &&
+        isPrefix(src.field.frames, x.sym.frames, true) &&
+        !containsIt(src.measure)
+      ) {
+        x.ir.derive = invertLinear(lin, src.measure);
+        x.ir.deriveKind = "auto";
+        x.ir.input = "optional";
+        x.deriveDisplay = printIrExpr(x.ir.derive);
+        x.deriveSource = src.describe;
+        continue;
+      }
       // an explicit formula, or already derived by an earlier source (shared count)
       if (!derivable(x) || x.ir.derive) continue;
       if (!isPrefix(src.field.frames, x.sym.frames, src.kind !== "at")) continue;
@@ -402,30 +418,155 @@ function splitParams(e: IrExpr): { fieldPart: IrExpr; paramPart: IrExpr } | unde
  * branches of one if/else or switch after it is derived from the branch taken (where a branch
  * doesn't use it, it stays as given: a normalizing formula).
  */
+/**
+ * A field measured only in branches (decision 3: C6's one-branch `@size`, G2's guarded offset,
+ * N6's size that is its block's condition). Measured in every branch: derived. Otherwise an optional
+ * input, used exactly when given (files keep their bytes); left out, it is the measure of the
+ * branch taken, else the single value that makes the guard false (`if (n != 0)`: 0), else `it`:
+ * the input is required there (an INPUT error naming the field).
+ */
 function deriveFromBranches(result: StructResult, sources: Source[], fields: FieldResult[]): void {
   for (const x of fields) {
     if (!x.sym.name || x.sym.frames.length || !derivable(x) || x.ir.derive) continue;
     if (x.ir.input !== "required") continue;
     const uses = sources.filter(src => {
-      // lengths and sizes (an offset stays fixed: its target goes where it says)
-      if (src.kind !== "len" && src.kind !== "size") return false;
+      if (src.kind !== "len" && src.kind !== "size" && src.kind !== "at") return false;
       const lin = linear(src.expr);
+      // an offset: the bare field (`at o`), whose target then goes where the layout puts it
+      if (src.kind === "at" && (lin?.a !== 1n || lin.b !== 0n)) return false;
       return lin?.x?.name === x.sym.name && lin.a !== 0n && src.field.order > x.sym.order;
     });
     if (!uses.length || uses.some(u => !u.field.frames.length)) continue;
+    // offsets and lengths don't mix
+    const at = uses.filter(u => u.kind === "at");
+    if (at.length && at.length !== uses.length) continue;
     const d = branchDerivation(result, uses, e => {
       const lin = linear(e);
       return lin && lin.x?.name === x.sym.name ? lin : undefined;
     });
-    // a condition on the field itself (`if (n > 0) { u8 items[n] }`): it stays an input
-    if (!d || fieldRefs(d).has(x.sym.name)) continue;
-    if (containsIt(d)) {
-      const it: IrExpr = { kind: "convert", operand: { kind: "it", type: x.value }, type: BIGINT };
-      x.ir.derive = mapExpr(d, e => (e.kind === "it" ? it : e));
-      x.ir.deriveKind = "formula";
-      x.deriveDisplay = printIrExpr(x.ir.derive);
-    } else setDerived(x, d, uses[0]!.describe);
+    if (!d) continue;
+    const it: IrExpr = { kind: "convert", operand: { kind: "it", type: x.value }, type: BIGINT };
+    let derive: IrExpr | undefined;
+    if (fieldRefs(d).has(x.sym.name)) {
+      // a condition on the field itself (`if (n != 0) { u8 d[] @size(n) }`)
+      if (at.length) continue;
+      derive = selfGuardDerivation(result, x, uses, it);
+      if (!derive) continue;
+    } else if (!containsIt(d)) {
+      setDerived(x, d, uses[0]!.describe);
+      for (const u of at) givenBy(result, u, x);
+      continue;
+    } else derive = mapExpr(d, e => (e.kind === "it" ? it : e));
+    x.ir.derive = derive;
+    x.ir.deriveKind = "auto";
+    x.ir.input = "optional";
+    x.deriveDisplay = printIrExpr(derive);
+    x.deriveSource = uses[0]!.describe;
+    for (const u of at) givenBy(result, u, x);
   }
+}
+
+/** An offset field `x` the placement of `u` is given by: exactly there when the input has it. */
+function givenBy(result: StructResult, u: Source, x: FieldResult): void {
+  const placement = (result.fields.get(u.field)?.ir as IrField | undefined)?.placement;
+  if (placement) placement.givenBy = [...new Set([...(placement.givenBy ?? []), x.sym.name])];
+}
+
+/**
+ * `u8 n  if (n != 0) { u8 d[] @size(n) }` (N6): left out, `n` is the measure of `d` when the
+ * input gives `d` (content that would make the condition false is an INPUT error), else the single
+ * value that makes the condition false (0 for `n != 0`, or `n > 0` unsigned), else required.
+ */
+function selfGuardDerivation(
+  result: StructResult,
+  x: FieldResult,
+  uses: Source[],
+  it: IrExpr
+): IrExpr | undefined {
+  const fr = (u: Source): ReturnType<typeof irFrames> => {
+    const f = result.fields.get(u.field)?.ir;
+    return f && isIrField(f) ? irFrames(result.ir.members, f) : undefined;
+  };
+  const frames = uses.map(fr);
+  const block = frames[0]?.[0]?.member;
+  // the uses in the then-branch of one `if`
+  if (!block || block.kind !== "block" || !block.condition) return undefined;
+  if (frames.some(f => !f || f.length !== 1 || f[0]!.member !== block || f[0]!.branch !== 0))
+    return undefined;
+  const use = uses[0]!;
+  const lin = linear(use.expr);
+  if (!lin || lin.x?.name !== x.sym.name) return undefined;
+  // the writer decides the block from the value before writing it: the measure must be known then
+  const pre = measureBeforeWrite(result, use);
+  if (!pre) return undefined;
+  const measure = invertLinear(lin, pre);
+  const cond = block.condition;
+  const withMeasure = mapExpr(cond, e =>
+    e.kind === "field" && e.name === x.sym.name
+      ? { kind: "convert", operand: measure, type: e.type }
+      : e
+  );
+  const taken: IrExpr = { kind: "cond", test: withMeasure, then: measure, else: it, type: BIGINT };
+  const given: IrExpr = {
+    kind: "call",
+    callee: { kind: "builtin", name: "given" },
+    args: [
+      {
+        kind: "field",
+        name: use.field.name,
+        type: valueTypeOf(result.fields.get(use.field)!.ir.type)
+      }
+    ],
+    type: BOOL
+  };
+  const off = falseValue(cond, x);
+  return { kind: "cond", test: given, then: taken, else: off ?? it, type: BIGINT };
+}
+
+/**
+ * A measure the writer knows before writing the field: a count (`len(items)`), or the plain
+ * encoding's size of a byte array (`encodedSize(d, 0)` of `u8 d[]` is its length).
+ */
+function measureBeforeWrite(result: StructResult, use: Source): IrExpr | undefined {
+  const m = use.measure;
+  if (m.kind !== "call" || m.callee.kind !== "builtin") return undefined;
+  if (m.callee.name === "len") return m;
+  if (m.callee.name !== "encodedSize" || literalInt(m.args[1]!) !== 0n) return undefined;
+  const f = result.fields.get(use.field)?.ir;
+  if (!f || !isIrField(f)) return undefined;
+  let t = f.type;
+  while (t.kind === "layered") t = t.inner;
+  if (t.kind !== "bytes") return undefined;
+  return {
+    kind: "call",
+    callee: { kind: "builtin", name: "len" },
+    args: [m.args[0]!],
+    type: BIGINT
+  };
+}
+
+/** The single value of `x` that makes `cond` false, if there is exactly one. */
+function falseValue(cond: IrExpr, x: FieldResult): IrExpr | undefined {
+  if (cond.kind !== "binary") return undefined;
+  const isX = (e: IrExpr): boolean => {
+    while (e.kind === "convert") e = e.operand;
+    return e.kind === "field" && e.name === x.sym.name;
+  };
+  const unsigned = x.value.kind === "int" && !x.value.signed;
+  let op = cond.op;
+  let c: bigint | undefined;
+  if (isX(cond.left)) c = literalInt(cond.right);
+  else if (isX(cond.right)) {
+    c = literalInt(cond.left);
+    // `0 < n` is `n > 0`
+    const flip: Record<string, string> = { "<": ">", ">": "<", "<=": ">=", ">=": "<=" };
+    op = (flip[op] ?? op) as typeof op;
+  }
+  if (c === undefined) return undefined;
+  // `n != c` is false only at c; `n > 0` / `n >= 1` on an unsigned field only at 0
+  if (op === "!=" || (unsigned && ((op === ">" && c === 0n) || (op === ">=" && c === 1n))))
+    return intLit(op === "!=" ? c : 0n);
+  return undefined;
 }
 
 /** The declarations of a name that a use in `at` can refer to (not in an exclusive branch). */
@@ -710,6 +851,17 @@ function sizeExprs(t: IrType): IrExpr[] {
     out.push(...sizeExprs(t.inner));
   } else if (t.kind === "transform") out.push(...sizeExprs(t.inner));
   return out;
+}
+
+/** An integer field behind an `as` with an inverse (written back through it). */
+function transformDerivable(x: FieldResult): boolean {
+  if (!isIrField(x.ir) || x.ir.placement || x.ir.from || x.ir.input !== "required") return false;
+  let t = x.ir.type;
+  if (t.kind === "layered") t = t.inner;
+  if (t.kind !== "transform" || !t.write) return false;
+  let inner = t.inner;
+  if (inner.kind === "layered") inner = inner.inner;
+  return inner.kind === "prim" && isIntType(x.value);
 }
 
 function derivable(x: FieldResult): boolean {

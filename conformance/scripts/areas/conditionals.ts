@@ -128,17 +128,15 @@ add(
     size: 2,
     b: [1, 2]
   }),
-  ser(
-    "length derived in the first branch",
+  // left out, the length is the measure of the branch taken; given, it is used exactly
+  ser("length derived in the first branch", "LengthPerBranch", { k: 1, a: "aabb" }, "01 02 aabb"),
+  ser("length derived in the second branch", "LengthPerBranch", { k: 2, b: [3] }, "02 01 0300"),
+  serr(
+    "length given that disagrees with its branch",
     "LengthPerBranch",
     { k: 1, size: 9, a: "aabb" },
-    "01 02 aabb"
-  ),
-  ser(
-    "length derived in the second branch",
-    "LengthPerBranch",
-    { k: 2, size: 9, b: [3] },
-    "02 01 0300"
+    "DERIVE",
+    ["a"]
   ),
   ser(
     "length kept where no branch uses it",
@@ -230,6 +228,62 @@ add(
     { end: 4, m: { x: 0xaa, s: { a: 0xbb } } },
     "DERIVE"
   )
+);
+
+// Decision 3: optional inputs measured only in some branches, or behind an `as`.
+add(
+  // B5: a length behind `as`
+  parse("length behind as", "OptLenAs", "02b0 aabb", { len: 2, d: "aabb" }),
+  ser("length behind as derived when left out", "OptLenAs", { d: "aabbcc" }, "03b0 aabbcc"),
+  // C6: @size in one branch
+  parse("one-branch size", "OptSizeOneBranch", "01 02 aabb", { k: 1, length: 2, d: "aabb" }),
+  ser(
+    "one-branch size derived when left out",
+    "OptSizeOneBranch",
+    { k: 1, d: "aabbcc" },
+    "01 03 aabbcc"
+  ),
+  parse("one-branch size given in the other branch", "OptSizeOneBranch", "02 09 07", {
+    k: 2,
+    length: 9,
+    other: 7
+  }),
+  serr(
+    "one-branch size left out where no branch measures it",
+    "OptSizeOneBranch",
+    { k: 2, other: 7 },
+    "INPUT",
+    ["length"]
+  ),
+  // G2: an offset used only inside an `if`: given, the target goes exactly there
+  parse("guarded offset", "OptGuardedOffset", "01 03 00 aabb", { k: 1, o: 3, data: "aabb" }),
+  ser(
+    "guarded offset derived when left out",
+    "OptGuardedOffset",
+    { k: 1, data: "aabb" },
+    "01 02 aabb"
+  ),
+  parse("guarded offset given, its block absent", "OptGuardedOffset", "00 05", { k: 0, o: 5 }),
+  serr("guarded offset left out, its block absent", "OptGuardedOffset", { k: 0 }, "INPUT", ["o"]),
+  // N6: a size that is also its block's condition
+  parse("size that is its block's condition", "OptSelfGuard", "02 aabb", { n: 2, d: "aabb" }),
+  parse("size that is its block's condition, block absent", "OptSelfGuard", "00", { n: 0 }),
+  ser("size that is its block's condition derived", "OptSelfGuard", { d: "aabbcc" }, "03 aabbcc"),
+  ser("size that is its block's condition, no content", "OptSelfGuard", {}, "00"),
+  serr(
+    "size that is its block's condition, content that makes it false",
+    "OptSelfGuard",
+    { d: "" },
+    "INPUT",
+    ["n"]
+  ),
+  ser(
+    "count that is its block's condition derived",
+    "OptSelfGuardCount",
+    { items: "0102" },
+    "02 0102"
+  ),
+  ser("count that is its block's condition, no content", "OptSelfGuardCount", {}, "00")
 );
 
 export default area(

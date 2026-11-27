@@ -460,6 +460,7 @@ export class WriteEmitter {
     return {
       mode: "write",
       field: (name, type) => this.fieldRef(name, type, ctx),
+      given: name => `(${prop("$v", name)} !== undefined)`,
       param: (name, type) => {
         const p = s.params.find(q => q.name === name);
         if (p?.origin === "endian" || name === "endian") return { code: ctx.endian, repr: "other" };
@@ -523,7 +524,13 @@ export class WriteEmitter {
     if (this.st.inlining.includes(name))
       throw new Error(`derive cycle through ${name} in ${ctx.s.name}`);
     this.st.inlining.push(name);
-    const raw = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
+    // an optional input's derive reads `it` where nothing measures the field: the input is
+    // required there (IR.md §3.1)
+    const it =
+      input === "optional"
+        ? { code: `$rt.req(${prop("$v", name)}, ${str(name)})`, type }
+        : undefined;
+    const raw = this.x.compile(derive, this.exprCtx({ ...ctx, it }));
     this.st.inlining.pop();
     // the formula's value as the field holds it (`u8 lens[2] = map(…)`: numbers, not bigints)
     const conv = this.x.toType(raw, derive.type, type);
@@ -699,7 +706,9 @@ export class WriteEmitter {
         const present = `${prop("$v", f.name)} !== undefined`;
         c.block(`if (${present})`, () => this.emitFieldValue(f, own, fctx, L, ext, "value"));
         c.block("else", () => {
-          const d = this.expr(f.derive!, fctx);
+          // `it` where nothing measures the field: the input is required there
+          const it = { code: `$rt.req(${prop("$v", f.name)}, ${str(f.name)})`, type: vt };
+          const d = this.expr(f.derive!, { ...fctx, it });
           this.emitFieldValue(f, this.x.to(d, vt), fctx, L, ext, deferredClass);
         });
         return;

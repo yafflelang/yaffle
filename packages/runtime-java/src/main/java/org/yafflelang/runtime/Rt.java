@@ -157,6 +157,15 @@ public final class Rt {
     throw new YaffleException(ErrorCode.DERIVE, "$end is not available on write");
   }
 
+  /**
+   * An optional input where nothing derives it (no branch measures it): the value, or an INPUT
+   * error naming the field when the input leaves it out.
+   */
+  public static <T> T required(T v, String field) {
+    if (v == null) throw new YaffleException(ErrorCode.INPUT, "missing required field " + field);
+    return v;
+  }
+
   /** A required input value: INPUT (path = the field) when it is missing. */
   public static <T> T req(T v, String field) {
     if (v == null) {

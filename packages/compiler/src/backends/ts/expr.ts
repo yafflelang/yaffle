@@ -56,6 +56,8 @@ export interface ExprCtx {
   mode: "read" | "write";
   /** Code for a field reference. */
   field(name: string, type: IrValueType): CExpr;
+  /** Write side: code testing whether the input gives a field (`given(field)`). */
+  given?(name: string): string;
   param(name: string, type: IrValueType): CExpr;
   it(type: IrValueType): CExpr;
   lambda(name: string): string;
@@ -805,6 +807,11 @@ export class ExprCompiler {
         const o = this.compile(m.object, ctx);
         const obj = m.object.type.kind === "nullable" ? `${o.code}!` : o.code;
         return this.typed(`($w.written(${obj}, ${str(m.name)}) as Uint8Array)`, e.type);
+      }
+      case "given": {
+        const a = e.args[0];
+        if (a?.kind !== "field" || !ctx.given) throw new Error("given() needs a field, on write");
+        return { code: ctx.given(a.name), repr: "bool" };
       }
       case "isNull": {
         // `x == null` for a nullable pointer value (lazy targets in views are forced first).

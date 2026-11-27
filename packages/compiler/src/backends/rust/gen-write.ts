@@ -189,6 +189,22 @@ export class WriteGen {
     return v;
   }
 
+  /**
+   * `it` in an optional input's derive: where nothing measures the field, the input is required
+   * (an INPUT error when it is left out).
+   */
+  private requiredIt(f: FieldInfo): ExprCtx["it"] {
+    if (f.input !== "optional" || f.shape.k !== "int") return undefined;
+    const value = load("(*__x)", f.shape).code;
+    const missing = `yr::YaffleError::input(${strLit(`missing required field ${f.name}`)})`;
+    return {
+      e: {
+        code: `(match ${fieldAccess(f, "v").code} { Some(__x) => Ok(${value} as i128), None => Err(${missing}) }?)`,
+        t: { k: "int" }
+      }
+    };
+  }
+
   /** Expression context in the write context (eager or late). */
   ctx(
     env: WEnv,
@@ -202,13 +218,18 @@ export class WriteGen {
       m: this.m,
       sm,
       mode,
+      given: name => {
+        const f = fieldAt(sm, name, env.scope ?? []);
+        if (!f) throw new BackendError(`${sm.name} has no field ${name}`);
+        return `${fieldAccess(f, "v").code}.is_some()`;
+      },
       field: (name): FieldRef => {
         const f = fieldAt(sm, name, env.scope ?? []);
         if (!f) throw new BackendError(`${sm.name} has no field ${name}`);
         if (f.derive && f.input !== "required") {
           if (visiting.has(name))
             throw new BackendError(`${sm.name}.${name}: cyclic derived values`);
-          const inner = this.ctx(env, mode, undefined, new Set([...visiting, name]));
+          const inner = this.ctx(env, mode, this.requiredIt(f), new Set([...visiting, name]));
           let e = compile(inner, f.derive);
           e = this.derivedValueView(f, e, inner);
           if (f.input === "optional") {
@@ -290,13 +311,17 @@ export class WriteGen {
   }
 
   /** A derived field's value as seen by expressions (transforms read the raw derive). */
-  private derivedValueView(f: FieldInfo, raw: CExpr, ctx: ExprCtx): CExpr {
-    const t = f.type ? effectiveLayers(this.m, f.type).inner : undefined;
-    if (t && t.kind === "transform") {
-      const c2 = { ...ctx, it: { e: raw } };
-      return compile(c2, t.read);
-    }
+  private derivedValueView(f: FieldInfo, raw: CExpr, _ctx: ExprCtx): CExpr {
+    // a transform field's derive is its value (IR.md §3.2), not the raw one
+    void f;
     return raw;
+  }
+
+  /** A transform field's derived value as the raw value it stores (through `write`). */
+  private derivedRaw(info: FieldInfo, value: CExpr, ctx: ExprCtx): CExpr {
+    const t = info.type ? effectiveLayers(this.m, info.type).inner : undefined;
+    if (t?.kind !== "transform" || !t.write) return value;
+    return compile({ ...ctx, it: { e: value } }, t.write);
   }
 
   generate(): string[] {
@@ -1056,15 +1081,21 @@ export class WriteGen {
     } else if (f.derive && f.input !== "required") {
       type = stripTransform(f.type);
       const d = tmp("d");
-      const raw = compile(this.ctx(env, "eager"), f.derive);
+      const dctx = this.ctx(env, "eager", this.requiredIt(info));
+      const raw = this.derivedRaw(info, compile(dctx, f.derive), dctx);
       const shape = this.m.shapeOfType(type, "");
       // Computed values that contain structs (derived arrays) are borrowed by the writer for
       // its whole lifetime ('a), like inputs, so they live in the writer's arena.
       const pinned = holdsStructs(type);
       const rt = this.m.rustType(shape);
+      const isTransform = effectiveLayers(this.m, f.type).inner.kind === "transform";
+      // a given transform value is stored through `write` too
+      const given = isTransform
+        ? toStored(dctx, this.derivedRaw(info, load("(*__x)", info.shape), dctx), shape)
+        : "__x.clone()";
       const value =
         f.input === "optional"
-          ? `match ${fieldAccess(info, "v").code} { Some(__x) => __x.clone(), None => ${toStored(this.ctx(env, "eager"), raw, shape)} }`
+          ? `match ${fieldAccess(info, "v").code} { Some(__x) => ${given}, None => ${toStored(this.ctx(env, "eager"), raw, shape)} }`
           : toStored(this.ctx(env, "eager"), raw, shape);
       this.emit(
         pinned ? `let ${d}: &'a ${rt} = w.arena()?.alloc(${value});` : `let ${d}: ${rt} = ${value};`
@@ -1171,7 +1202,10 @@ export class WriteGen {
   /** The late value of a derived field, as an expression evaluated in a fixup closure. */
   private lateValue(info: FieldInfo, env: WEnv): CExpr {
     if (!info.derive) throw new BackendError("lateValue of a field without a formula");
-    return compile(this.ctx(env, "late", env.late?.it), info.derive);
+    const ctx = this.ctx(env, "late", env.late?.it ?? this.requiredIt(info));
+    const v = compile(ctx, info.derive);
+    // a normalizer's `it` is the raw input; a derive is the field's value
+    return env.late?.it ? v : this.derivedRaw(info, v, ctx);
   }
 
   /** Late byte-reads (slots read by bytesof/encode/crc of non-bytes) of an expression, transitively. */

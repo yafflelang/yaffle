@@ -335,14 +335,20 @@
     {
       "name": "length derived in the first branch",
       "root": "LengthPerBranch",
-      "input": { "k": 1, "size": 9, "a": "aabb" },
+      "input": { "k": 1, "a": "aabb" },
       "bytes": "01 02 aabb"
     },
     {
       "name": "length derived in the second branch",
       "root": "LengthPerBranch",
-      "input": { "k": 2, "size": 9, "b": [3] },
+      "input": { "k": 2, "b": [3] },
       "bytes": "02 01 0300"
+    },
+    {
+      "name": "length given that disagrees with its branch",
+      "root": "LengthPerBranch",
+      "input": { "k": 1, "size": 9, "a": "aabb" },
+      "error": { "phase": "serialize", "code": "DERIVE", "path": ["a"] }
     },
     {
       "name": "length kept where no branch uses it",
@@ -428,6 +434,108 @@
       "root": "OffsetInLaidOutTarget",
       "input": { "end": 4, "m": { "x": 170, "s": { "a": 187 } } },
       "error": { "phase": "serialize", "code": "DERIVE" }
+    },
+    {
+      "name": "length behind as",
+      "root": "OptLenAs",
+      "bytes": "02b0 aabb",
+      "json": { "len": 2, "d": "aabb" }
+    },
+    {
+      "name": "length behind as derived when left out",
+      "root": "OptLenAs",
+      "input": { "d": "aabbcc" },
+      "bytes": "03b0 aabbcc"
+    },
+    {
+      "name": "one-branch size",
+      "root": "OptSizeOneBranch",
+      "bytes": "01 02 aabb",
+      "json": { "k": 1, "length": 2, "d": "aabb" }
+    },
+    {
+      "name": "one-branch size derived when left out",
+      "root": "OptSizeOneBranch",
+      "input": { "k": 1, "d": "aabbcc" },
+      "bytes": "01 03 aabbcc"
+    },
+    {
+      "name": "one-branch size given in the other branch",
+      "root": "OptSizeOneBranch",
+      "bytes": "02 09 07",
+      "json": { "k": 2, "length": 9, "other": 7 }
+    },
+    {
+      "name": "one-branch size left out where no branch measures it",
+      "root": "OptSizeOneBranch",
+      "input": { "k": 2, "other": 7 },
+      "error": { "phase": "serialize", "code": "INPUT", "path": ["length"] }
+    },
+    {
+      "name": "guarded offset",
+      "root": "OptGuardedOffset",
+      "bytes": "01 03 00 aabb",
+      "json": { "k": 1, "o": 3, "data": "aabb" }
+    },
+    {
+      "name": "guarded offset derived when left out",
+      "root": "OptGuardedOffset",
+      "input": { "k": 1, "data": "aabb" },
+      "bytes": "01 02 aabb"
+    },
+    {
+      "name": "guarded offset given, its block absent",
+      "root": "OptGuardedOffset",
+      "bytes": "00 05",
+      "json": { "k": 0, "o": 5 }
+    },
+    {
+      "name": "guarded offset left out, its block absent",
+      "root": "OptGuardedOffset",
+      "input": { "k": 0 },
+      "error": { "phase": "serialize", "code": "INPUT", "path": ["o"] }
+    },
+    {
+      "name": "size that is its block's condition",
+      "root": "OptSelfGuard",
+      "bytes": "02 aabb",
+      "json": { "n": 2, "d": "aabb" }
+    },
+    {
+      "name": "size that is its block's condition, block absent",
+      "root": "OptSelfGuard",
+      "bytes": "00",
+      "json": { "n": 0 }
+    },
+    {
+      "name": "size that is its block's condition derived",
+      "root": "OptSelfGuard",
+      "input": { "d": "aabbcc" },
+      "bytes": "03 aabbcc"
+    },
+    {
+      "name": "size that is its block's condition, no content",
+      "root": "OptSelfGuard",
+      "input": {},
+      "bytes": "00"
+    },
+    {
+      "name": "size that is its block's condition, content that makes it false",
+      "root": "OptSelfGuard",
+      "input": { "d": "" },
+      "error": { "phase": "serialize", "code": "INPUT", "path": ["n"] }
+    },
+    {
+      "name": "count that is its block's condition derived",
+      "root": "OptSelfGuardCount",
+      "input": { "items": "0102" },
+      "bytes": "02 0102"
+    },
+    {
+      "name": "count that is its block's condition, no content",
+      "root": "OptSelfGuardCount",
+      "input": {},
+      "bytes": "00"
     }
   ]
 }

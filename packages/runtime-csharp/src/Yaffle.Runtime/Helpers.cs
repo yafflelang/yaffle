@@ -90,6 +90,13 @@ public static class Check
     }
 
     /// <summary>
+    /// An optional input where nothing derives it (no branch measures it) and the input leaves it
+    /// out: an INPUT error naming the field.
+    /// </summary>
+    public static T Missing<T>(string name) =>
+        throw new YaffleException(ErrorCode.INPUT, $"missing required field {name}");
+
+    /// <summary>
     /// An enum value a host returned (an extern fn's result, an extern type's value): an unknown
     /// value is a <c>CODEC</c> error for a closed enum and passes through for an open one.
     /// </summary>

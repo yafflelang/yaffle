@@ -449,6 +449,15 @@ struct Asset @base {                      // offsets inside count from the start
 - **Element-wise offsets** (`u32 offsets[n]  Entry items[n] at offsets[$index]`) are optional
   in the input too, when nothing else reads them: given, each element goes exactly at its offset;
   left out, the elements are laid out in order and `offsets` is derived from where they went.
+- **A field measured only in some branches, or behind an `as`,** is optional in the input:
+  a length behind an `as` (`u16 len as it - 0xb000  u8 d[len]`), a size or length used in one
+  branch (`if (k == 1) { u8 d[] @size(length) }`), an offset used only inside an `if`
+  (`if (k == 1) { u8 data[2] at o }`), and a size that is also its block's condition
+  (`if (n != 0) { u8 d[] @size(n) }`). Given, it is used exactly (files keep their bytes; content
+  that disagrees is a `DERIVE` error). Left out, it is derived from the branch that measures it;
+  where no branch does, it is the single value that makes the guard false (0 for `n != 0`, or for
+  `n > 0` on an unsigned field), and otherwise an `INPUT` error naming the field. Content given
+  that would make its block's condition false (`d = ""` above) is an `INPUT` error too.
 - **An empty `at` array** is placed at the current position, whatever its offset expression.
 - **`$offset` while writing a target:** known inside a fixed placement (its offset); inside a
   target the layout places, a condition or length using it is a `DERIVE` error.
@@ -593,7 +602,8 @@ to `Blob(n)` whose `u8 data[n]` measures it derives `n` from the target (`T(n) *
   formula and derivation: inside a branch it means that branch's declaration, and after the
   branches (same type required) the one that was taken. A use under a structurally identical
   guard (`if (v >= 1) { u8 n } … if (v >= 1) { u8 d[n] }`) derives a length or size like a use in
-  its own branch (an offset used there stays an input).
+  its own branch (an offset used there stays an input); one used in only some branches is an
+  optional input (§4).
 - **`=` with `it`** (`u32 flags = it | 0x80`) normalizes the value on write, and the field stays
   an input. Without `it` it's a computed field, or a constant (checked on read).
 - **Integers are exact.** Arithmetic has no overflow; values are range-checked where they reach a

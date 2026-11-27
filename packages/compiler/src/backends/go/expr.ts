@@ -90,6 +90,8 @@ export interface ExprCtx {
   field(name: string, type: IrValueType): CExpr;
   param(name: string, type: IrValueType): CExpr;
   it(type: IrValueType): CExpr;
+  /** Write side: code testing whether the input gives a field (`given(field)`). */
+  given?(name: string): string;
   /** Code of a lambda parameter (an `int`). */
   lambda(name: string): string;
   /** `$offset`, `$end`, `$index` (Go `int` code). */
@@ -877,6 +879,12 @@ export class ExprCompiler {
       case "indicesWhere":
       case "sortedBy":
         return this.derivedArray(name, e, ctx);
+      case "given": {
+        const a = e.args[0];
+        if (a?.kind !== "field" || !ctx.given)
+          throw new BackendError("given() needs a field, on write");
+        return { code: ctx.given(a.name), kind: "bool", gt: "bool" } as CExpr;
+      }
       case "written": {
         // a field of another struct's value rebuilt by a `from` stream: what the writer wrote
         const m = e.args[0]!;

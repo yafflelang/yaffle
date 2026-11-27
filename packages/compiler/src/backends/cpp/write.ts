@@ -361,6 +361,11 @@ export class WriteEmitter extends Emitter<WCtx> {
     return {
       ...this.baseExprCtx(ctx),
       field: (name, type) => this.fieldRef(name, type, ctx),
+      given: name => {
+        const ref = this.model.field(ctx.s, name, ctx.scope ?? []);
+        if (!ref) throw new Error(`unknown field ${name} in ${ctx.s.name}`);
+        return `static_cast<bool>(self->${this.model.member(this.model.slotOf(ctx.s, ref))})`;
+      },
       builtin: name => {
         if (name === "offset") return ctx.offsetCode ?? "w.position()";
         if (name === "end") return ctx.endCode ?? "yaffle::end_unavailable()";
@@ -408,7 +413,12 @@ export class WriteEmitter extends Emitter<WCtx> {
     if (this.st.inlining.includes(name))
       throw new Error(`derive cycle through ${name} in ${ctx.s.name}`);
     this.st.inlining.push(name);
-    const d = this.x.compile(derive, this.exprCtx({ ...ctx, it: undefined }));
+    // `it` in an optional input's derive: where nothing measures it, the input is required
+    const it =
+      input === "optional"
+        ? { code: `yaffle::required(self->${this.model.member(slot)}, ${str(name)})`, type }
+        : undefined;
+    const d = this.x.compile(derive, this.exprCtx({ ...ctx, it }));
     this.st.inlining.pop();
     if (input === "optional") {
       const m = `self->${this.model.member(slot)}`;
@@ -585,7 +595,9 @@ export class WriteEmitter extends Emitter<WCtx> {
           [
             "else",
             () => {
-              const d = this.expr(f.derive!, fctx);
+              // `it` where nothing measures the field: the input is required there
+              const it = { code: `yaffle::required(${m}, ${str(f.name)})`, type: vt };
+              const d = this.expr(f.derive!, { ...fctx, it });
               this.emitFieldValue(f, this.x.to(d, vt), fctx, L, ext, cls);
             }
           ]
@@ -632,9 +644,15 @@ export class WriteEmitter extends Emitter<WCtx> {
             return `self->${this.model.member(this.model.slotOf(ctx.s, ref))}`;
           })
           .join(" && ");
-        c.line(
-          `if (${given}) ${po}.fixed = ${this.x.asOffset(this.expr(f.placement.offset, ctx))};`
-        );
+        // computed from the given values
+        const saved = new Map(this.st.overrides);
+        for (const n of f.placement.givenBy) {
+          const ref = this.model.field(ctx.s, n, ctx.scope ?? [])!;
+          this.st.overrides.set(n, `(*self->${this.model.member(this.model.slotOf(ctx.s, ref))})`);
+        }
+        const off = this.x.asOffset(this.expr(f.placement.offset, ctx));
+        this.st.overrides = saved;
+        c.line(`if (${given}) ${po}.fixed = ${off};`);
       }
       if (f.placement.min)
         c.line(`${po}.min = ${this.x.asOffset(this.expr(f.placement.min, ctx))};`);
