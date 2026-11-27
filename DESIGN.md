@@ -551,6 +551,10 @@ struct Overlay {
 | `it`                                   | this field's own value, in `as`, `=` and `where`                        |
 | `null`                                 | the null pointer, in comparisons                                        |
 
+`sizeof`, `offsetof` and `bytesof` of a pointer field measure the pointer itself (its storage
+bytes), not its target. A target's size reaches its struct through derivation instead: a pointer
+to `Blob(n)` whose `u8 data[n]` measures it derives `n` from the target (`T(n) *p`).
+
 ## 8. Syntax details
 
 - **Line rules.** Members end at a line break, `;`, or where the next member starts
