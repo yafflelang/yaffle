@@ -562,6 +562,11 @@ export interface IrCheck {
   message: string;
   /** Only checked when strict (struct or layer). Constant/in/where checks are never strict-only. */
   strictOnly: boolean;
+  /**
+   * `@verify` on a computed field (`it == formula`): checked on read once the struct's members
+   * are read (the formula may read later fields), never on write (the writer stores the formula).
+   */
+  deferred?: true;
 }
 
 export interface IrLayoutItem {

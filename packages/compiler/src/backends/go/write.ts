@@ -799,6 +799,8 @@ export class WriteEmitter extends Emitter<WCtx> {
     code: "CHECK" | "DERIVE"
   ): void {
     for (const ch of checks) {
+      // `@verify` holds: the writer stores the formula
+      if (ch.deferred) continue;
       let usesEnd = false;
       walkExpr(ch.expr, e => {
         if (e.kind === "builtinValue" && e.name === "end") usesEnd = true;

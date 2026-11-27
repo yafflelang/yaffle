@@ -635,7 +635,8 @@ class Validator {
     for (const ch of m.checks)
       this.checkExpr(ch.expr, {
         ...c,
-        visible: new Set(visible),
+        // `@verify` runs once the members are read: every field is visible
+        visible: ch.deferred ? undefined : new Set(visible),
         it: true,
         where: `check of ${m.name}`
       });

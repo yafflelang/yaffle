@@ -871,7 +871,9 @@ export class WriteEmitter {
     code: "CHECK" | "DERIVE"
   ): void {
     for (const ch of checks) {
-      // `$end` is unknown while writing; such checks only apply on read.
+      // `$end` is unknown while writing; such checks only apply on read. `@verify` holds: the
+      // writer stores the formula.
+      if (ch.deferred) continue;
       if (someExpr(ch.expr, e => e.kind === "builtinValue" && e.name === "end")) continue;
       const cond = this.expr(ch.expr, { ...ctx, it: { code: value, type: vt } }).code;
       this.code.line(
@@ -900,12 +902,14 @@ export class WriteEmitter {
     const phase = cls === "content" ? 2 : 0;
     const vt = valueTypeOf(this.model, t);
     const compute = (raw: string): string => {
-      if (!checks.length) return `() => ${raw}`;
+      // `@verify` holds: the writer stores the formula
+      if (!checks.some(ch => !ch.deferred)) return `() => ${raw}`;
       const body = new Code();
       body.line("() => {");
       body.indent(() => {
         body.line(`const $it = ${raw};`);
         for (const ch of checks) {
+          if (ch.deferred) continue;
           const cond = this.expr(ch.expr, {
             ...ctx,
             deferred: true,

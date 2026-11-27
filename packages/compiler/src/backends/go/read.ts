@@ -48,6 +48,8 @@ interface StructState {
   needExtent: Set<string>;
   /** Statements run after the members (pointers with `@origin`). */
   deferred: string[];
+  /** `@verify` checks are queued in `verify`, run after the members. */
+  verify?: boolean;
   /** Views: fields whose codec regions a shallow scan may skip. */
   lazyVia: Set<string>;
   /** Views: stream pieces a shallow scan may leave undecoded. */
@@ -93,6 +95,7 @@ export class ReadEmitter extends Emitter<RCtx> {
     const ctx: RCtx = { ...structCtx(s, "index", name), r: "r" };
     this.emitMembers(s.members, ctx);
     for (const d of this.st.deferred) body.line(d);
+    if (this.st.verify) body.block("for _, c := range verify", () => body.line("c()"));
     const ends = s.base ? s.layers.filter(l => l.kind === "alignEnd") : [];
     if (s.base) body.line(`r.MarkInline()`);
     if (ends.length) {
@@ -114,6 +117,7 @@ export class ReadEmitter extends Emitter<RCtx> {
         if (e.useEnd) fn.line(`${e.end} := -1`);
       }
       fn.line(`fr := r.EnterV(v)`);
+      if (this.st.verify) fn.line("var verify []func()");
       if (this.views) {
         const args = s.params.map(p => (p.origin === "endian" ? "endian" : local(p.name)));
         fn.block("if r.Scanning()", () =>
@@ -327,7 +331,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       }
       if (ext) c.line(`${ext.end} = ${ctx.r}.Pos`);
     }
-    this.emitChecks(f.checks, f.type, this.value(g), start, ctx);
+    this.emitChecks(f.checks, f.type, this.value(g), start, ctx, f.name);
   }
 
   /** An `at` field: its target is read at the offset. Returns the address local. */
@@ -380,19 +384,34 @@ export class ReadEmitter extends Emitter<RCtx> {
   }
 
   private emitChecks(
-    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean }[],
+    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean; deferred?: true }[],
     t: IrType,
     value: string,
     start: string,
-    ctx: RCtx
+    ctx: RCtx,
+    field?: string
   ): void {
     for (const ch of checks) {
       const it = this.x.typed(value, valueTypeOf(this.model, t));
       const cond = this.expr(ch.expr, { ...ctx, it }).code;
       const guard = ch.strictOnly ? `${this.strictCode(ctx)} && ` : "";
-      this.code.block(`if ${guard}!${wrapNot(cond)}`, () => {
-        this.code.line(`${ctx.r}.CheckFail(${goStr(ch.message)}, ${start})`);
+      const fail = (): void => {
+        this.code.block(`if ${guard}!${wrapNot(cond)}`, () => {
+          this.code.line(`${ctx.r}.CheckFail(${goStr(ch.message)}, ${start})`);
+        });
+      };
+      if (!ch.deferred) {
+        fail();
+        continue;
+      }
+      // `@verify`: once the members are read (the formula may read later fields)
+      this.st.verify = true;
+      this.code.line("verify = append(verify, func() {");
+      this.code.indent(() => {
+        this.code.line(`${ctx.r}.Field(fr, ${goStr(field ?? "")})`);
+        fail();
       });
+      this.code.line("})");
     }
   }
 
@@ -806,7 +825,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       c.line(`${ctx.r}.Field(fr, ${goStr(f.name)})`);
       const g = this.model.goFieldOfDecl(ctx.s, f);
       c.line(this.assign(g, this.bitValue(f.type, raw, f.width, ctx, s)));
-      this.emitChecks(f.checks, f.type, this.value(g), s, ctx);
+      this.emitChecks(f.checks, f.type, this.value(g), s, ctx, f.name);
     }
   }
 

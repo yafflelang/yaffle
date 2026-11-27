@@ -351,6 +351,31 @@ add(
   )
 );
 
+// B15: `@verify` checks a computed field on read
+{
+  const crc = crc32([0xaa, 0xbb]);
+  const good = w().u8(2).u32(crc).raw([0xaa, 0xbb]);
+  const bad = w()
+    .u8(2)
+    .u32(crc ^ 1)
+    .raw([0xaa, 0xbb]);
+  cases.push(
+    parse("verified computed field", "Verified", "01 02 03", { a: 1, b: 2, sum: 3 }),
+    perr("verified computed field that differs", "Verified", "01 02 04", "CHECK", ["sum"]),
+    parse("verified over a later field", "VerifiedLater", good, { n: 2, crc, data: "aabb" }),
+    perr("verified over a later field that differs", "VerifiedLater", bad, "CHECK", ["crc"]),
+    // the check selects the variant: a wrong checksum falls through to the next one
+    parse("verified field selects a union variant", "PickVerified", good, {
+      v: { type: "VerifiedLater", value: { n: 2, crc, data: "aabb" } }
+    }),
+    parse("verified field in a branch", "VerifiedCond", "01 01 02 03", { k: 1, a: 1, b: 2, s: 3 }),
+    perr("verified field in a branch that differs", "VerifiedCond", "01 01 02 04", "CHECK", ["s"]),
+    parse("verified field rejects a union variant", "PickVerified", bad, {
+      v: { type: "RawRest", value: { rest: bad.hex().replace(/ /g, "") } }
+    })
+  );
+}
+
 export default area(
   "formulas",
   "Computed fields: sizeof, offsetof, crc32, adler32, encode, min/max, extern fn, later fields, chosen formulas for non-derivable fields.",

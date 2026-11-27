@@ -48,7 +48,7 @@ import type {
   IrType,
   IrValueType
 } from "../ir/index.ts";
-import { containsIt } from "../ir/walk.ts";
+import { containsIt, walkExpr as walkIrExpr } from "../ir/walk.ts";
 import { partRange, invertVirtual, type PartRange } from "./virtual.ts";
 import { checkSliceCarriers, markSliceCarriers } from "./slices.ts";
 import type { FieldResult, StructResult } from "./model.ts";
@@ -632,6 +632,9 @@ class BodyLowerer {
       switch (spec.name) {
         case "hidden":
           flags.hidden = a;
+          break;
+        case "verify":
+          // checked in lowerFormula
           break;
         case "relative":
           flags.relative = a;
@@ -1673,7 +1676,14 @@ class BodyLowerer {
     const ir = p.ir;
     const value = fr.value;
     const formula = f.clauses.formula ?? p.base?.extras?.spec.clauses.formula;
-    if (!formula || f.virtual || (f.clauses.asRead && !f.clauses.formula)) return;
+    const verify = f.attrs.find(a => a.name.name === "verify");
+    const noVerify = (why: string): void => {
+      if (verify) el.report(wctx, verify.span, "invalid-attribute-target", `@verify ${why}`);
+    };
+    if (!formula || f.virtual || (f.clauses.asRead && !f.clauses.formula)) {
+      noVerify("applies to computed fields (`= formula`).");
+      return;
+    }
     const fctx: Ctx = f.clauses.formula
       ? wctx
       : { ...p.base!.extras!.ctx, side: "write", it: value, out: this.ctx.out };
@@ -1701,7 +1711,9 @@ class BodyLowerer {
     ir.derive = e;
     if (containsIt(e)) {
       ir.deriveKind = "formula";
+      noVerify("applies to computed fields; a formula using `it` normalizes an input.");
     } else if (isConstantFormula(e)) {
+      noVerify("is implied for constants (they are checked on read).");
       ir.deriveKind = "constant";
       ir.input = "absent";
       ir.checks.push({
@@ -1713,7 +1725,44 @@ class BodyLowerer {
     } else {
       ir.deriveKind = "formula";
       ir.input = "absent";
+      if (verify) this.verifyCheck(wctx, ir, e, formula, p.sym.name, value, noVerify);
     }
+  }
+
+  /**
+   * `@verify` (B15): on read, the stored value must equal the formula, checked once the struct's
+   * members are read (the formula may read later fields).
+   */
+  private verifyCheck(
+    ctx: Ctx,
+    ir: IrField | IrBitField,
+    e: IrExpr,
+    formula: A.Expr,
+    name: string,
+    value: IrValueType,
+    noVerify: (why: string) => void
+  ): void {
+    let writeOnly: string | undefined;
+    walkIrExpr(e, x => {
+      if (x.kind === "call" && x.callee.kind === "builtin")
+        if (["written", "given", "offsets", "encodedSize"].includes(x.callee.name))
+          writeOnly ??= x.callee.name;
+    });
+    if (writeOnly) {
+      noVerify(`needs a formula that can be evaluated on read (${writeOnly}() is write-only).`);
+      return;
+    }
+    if (value.kind === "struct" || value.kind === "union") {
+      noVerify("needs a scalar, string or bytes field.");
+      return;
+    }
+    void ctx;
+    ir.checks.push({
+      expr: { kind: "binary", op: "==", left: { kind: "it", type: value }, right: e, type: BOOL },
+      message: `${name} == ${printExpr(formula)}`,
+      strictOnly: false,
+      deferred: true
+    });
   }
 
   /** `?= default`: an optional input, with the default when the input omits it. */

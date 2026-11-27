@@ -297,7 +297,7 @@ export class ReadEmitter extends Emitter<RCtx> {
     const dst = this.dest(slot, ctx);
     const v = this.expr(f.virtual!.read, ctx);
     c.line(`${dst} = ${this.x.to(v, valueTypeOf(this.model, f.type))};`);
-    this.emitChecks(f.checks, f.type, dst, `${ctx.r}.pos`, ctx);
+    this.emitChecks(f.checks, f.type, dst, `${ctx.r}.pos`, ctx, f.name);
   }
 
   emitField(f: IrField, ctx: RCtx): void {
@@ -352,7 +352,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       });
       if (ext) c.line(`${ext.end} = ${ctx.r}.pos;`);
     }
-    this.emitChecks(f.checks, f.type, dst, start, ctx);
+    this.emitChecks(f.checks, f.type, dst, start, ctx, f.name);
   }
 
   /** `o` = an `at` field's offset, `addr` = its absolute address (locals). */
@@ -386,19 +386,33 @@ export class ReadEmitter extends Emitter<RCtx> {
   }
 
   emitChecks(
-    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean }[],
+    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean; deferred?: true }[],
     t: IrType,
     value: string,
     start: string,
-    ctx: RCtx
+    ctx: RCtx,
+    field?: string
   ): void {
     for (const ch of checks) {
       const ictx: RCtx = { ...ctx, it: { code: value, type: valueTypeOf(this.model, t) } };
       const cond = this.expr(ch.expr, ictx).code;
       const guard = ch.strictOnly ? `${this.strictCode(ctx)} && ` : "";
-      this.code.line(
-        `if (${guard}!${parenthesized(cond)}) ${ctx.r}.check_fail(${str(ch.message)}, ${start});`
-      );
+      if (!ch.deferred) {
+        this.code.line(
+          `if (${guard}!${parenthesized(cond)}) ${ctx.r}.check_fail(${str(ch.message)}, ${start});`
+        );
+        continue;
+      }
+      // `@verify`: once the members are read (the formula may read later fields)
+      this.st.deferred = true;
+      this.code.line(`deferred_.push_back([&, vs_ = static_cast<std::int64_t>(${start})]() {`);
+      this.code.indent(() => {
+        this.code.line(`fr.field = ${str(field ?? "")};`);
+        this.code.line(
+          `if (${guard}!${parenthesized(cond)}) ${ctx.r}.check_fail(${str(ch.message)}, vs_);`
+        );
+      });
+      this.code.line(`});`);
     }
   }
 
@@ -957,7 +971,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       }
       const dst = this.dest(slot, ctx);
       this.bitValue(f.type, raw, f.width, dst, ctx, s);
-      this.emitChecks(f.checks, f.type, dst, s, ctx);
+      this.emitChecks(f.checks, f.type, dst, s, ctx, f.name);
     }
   }
 

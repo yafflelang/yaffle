@@ -166,3 +166,12 @@ export struct ArgFromStructBytes { Pair p  ArgSized(sum8(bytesof(p))) b }
 struct HashBody { u8 a  u8 b }
 export struct HashLater { u8 k  u8 id = k == 1 ? sum8(bytesof(body)) : it  HashBody body }
 export struct HashLaterBytes { char kind[4]  u8 id[2] = kind == "Main" ? bytesof(body) : it  HashBody body }
+
+// `@verify`: a computed field checked on read (B15), also against later fields; a mismatch is a
+// CHECK error, which rejects a union variant.
+export struct Verified { u8 a  u8 b  u8 sum = a + b @verify }
+export struct VerifiedLater { u8 n  u32 crc = crc32(bytesof(data)) @verify  u8 data[n] }
+struct RawRest { u8 rest[] }
+union VerifiedOrRaw { VerifiedLater RawRest }
+export struct PickVerified { VerifiedOrRaw v }
+export struct VerifiedCond { u8 k  if (k == 1) { u8 a  u8 b  u8 s = a + b @verify } }

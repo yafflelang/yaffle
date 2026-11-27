@@ -176,6 +176,9 @@ export class ReadEmitter {
           );
         }
         out.line(`let $f = "";`);
+        // `@verify` checks, run once the members are read
+        if (this.st.deferred.some(d => d.startsWith("$verify")))
+          out.line(`const $verify: (() => void)[] = [];`);
         for (let i = 0; i < this.st.maxDepth; i++) out.line(`let $i${i} = -1;`);
         const idx = Array.from({ length: this.st.maxDepth }, (_, i) => `, $i${i}`).join("");
         if (s.base) {
@@ -189,7 +192,9 @@ export class ReadEmitter {
             "try",
             () => {
               out.append(body);
-              for (const d of this.st.deferred) out.line(d);
+              for (const d of this.st.deferred) if (!d.startsWith("$verify")) out.line(d);
+              if (this.st.deferred.some(d => d.startsWith("$verify")))
+                out.line(`for (const $c of $verify) $c();`);
               if (ends.length) out.line(`$f = "";`);
               out.append(tail);
             }
@@ -526,7 +531,7 @@ export class ReadEmitter {
   }
 
   emitChecks(
-    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean }[],
+    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean; deferred?: true }[],
     t: IrType,
     value: string,
     start: string,
@@ -536,9 +541,13 @@ export class ReadEmitter {
       const ictx: RCtx = { ...ctx, it: { code: value, type: valueTypeOf(this.model, t) } };
       const cond = this.expr(ch.expr, ictx).code;
       const guard = ch.strictOnly ? `${this.strictCode(ctx)} && ` : "";
-      this.code.line(
-        `if (${guard}!${group(cond)}) ${ctx.r}.checkFail(${str(ch.message)}, ${start});`
-      );
+      const fail = `if (${guard}!${group(cond)}) ${ctx.r}.checkFail(${str(ch.message)}, ${start});`;
+      if ("deferred" in ch && ch.deferred) {
+        // `@verify`: once the members are read (the formula may read later fields), at the
+        // field's path
+        this.code.line(`$verify.push((($fv) => () => { $f = $fv; ${fail} })($f));`);
+        if (!this.st.deferred.includes("$verify")) this.st.deferred.push("$verify");
+      } else this.code.line(fail);
     }
   }
 

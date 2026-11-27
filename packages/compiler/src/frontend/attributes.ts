@@ -127,6 +127,11 @@ const DEFINITIONS: Record<string, AttrDefinition> = {
     args: [],
     doc: "Pointers and `at` offsets inside count from this struct's first byte."
   },
+  verify: {
+    targets: ["field"],
+    args: [],
+    doc: "A computed field checked on read: a stored value that differs from its formula is a CHECK error (which also rejects a union variant)."
+  },
   hidden: {
     targets: ["field"],
     args: [],

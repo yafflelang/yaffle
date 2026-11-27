@@ -59,6 +59,8 @@ interface StructState {
   maxDepth: number;
   /** Statements run after the members (pointers with `@origin`). */
   deferred: string[];
+  /** `@verify` checks are queued in `__verify`, run after the members. */
+  verify?: boolean;
   /** The raw value of the last one-way transform read. */
   rawLocal: string | undefined;
 }
@@ -122,6 +124,9 @@ export class ReadEmitter extends Emitter<RCtx> {
         );
       }
       out.line(`string __f = "";`);
+      // `@verify` checks, run once the members are read
+      if (this.st.verify)
+        out.line(`var __verify = new System.Collections.Generic.List<System.Action>();`);
       const idx = Array.from({ length: this.st.maxDepth }, (_, i) => `__i${i}`);
       if (idx.length) out.line(`long ${idx.map(i => `${i} = -1`).join(", ")};`);
       if (s.base) {
@@ -136,6 +141,7 @@ export class ReadEmitter extends Emitter<RCtx> {
           () => {
             out.append(body);
             for (const d of this.st.deferred) out.line(d);
+            if (this.st.verify) out.line(`foreach (var __c in __verify) __c();`);
             if (ends.length) out.line(`__f = "";`);
             out.append(tail);
             if (s.base) {
@@ -416,7 +422,7 @@ export class ReadEmitter extends Emitter<RCtx> {
           ? `${tgt}.GetValueOrDefault()`
           : `${tgt}!`
         : checkValue;
-    this.emitChecks(f.checks, valueTypeOf(this.model, f.type), itCode, start, ctx);
+    this.emitChecks(f.checks, valueTypeOf(this.model, f.type), itCode, start, ctx, f.name);
     if (ctx.scan) {
       // View bookkeeping: the field's range and what was read (commits compare against it).
       const fi = this.viewIndex(ctx.s, f.name);
@@ -437,7 +443,7 @@ export class ReadEmitter extends Emitter<RCtx> {
     const tmp = c.fresh("vv");
     c.line(`var ${tmp} = ${this.x.to(this.expr(f.virtual!.read, ctx), vt, f.name)};`);
     c.line(`__v.${this.model.member(ctx.s, f.name)} = ${tmp};`);
-    this.emitChecks(f.checks, vt, tmp, `${ctx.r}.Pos`, ctx);
+    this.emitChecks(f.checks, vt, tmp, `${ctx.r}.Pos`, ctx, f.name);
     if (ctx.scan)
       c.line(`__n.Field(${this.viewIndex(ctx.s, f.name)}, ${ctx.r}.Pos, ${ctx.r}.Pos, ${tmp});`);
   }
@@ -738,18 +744,24 @@ export class ReadEmitter extends Emitter<RCtx> {
   }
 
   private emitChecks(
-    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean }[],
+    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean; deferred?: true }[],
     vt: IrValueType,
     value: string,
     start: string,
-    ctx: RCtx
+    ctx: RCtx,
+    field?: string
   ): void {
     for (const ch of checks) {
       const cond = this.expr(ch.expr, { ...ctx, it: { code: value, type: vt } }).code;
       const guard = ch.strictOnly ? `${this.strictCode(ctx)} && ` : "";
-      this.code.line(
-        `if (${guard}!${paren(cond)}) ${ctx.r}.CheckFail(${str(ch.message)}, ${start});`
-      );
+      const line = `if (${guard}!${paren(cond)}) ${ctx.r}.CheckFail(${str(ch.message)}, ${start});`;
+      if (!ch.deferred) {
+        this.code.line(line);
+        continue;
+      }
+      // `@verify`: once the members are read (the formula may read later fields)
+      this.st.verify = true;
+      this.code.line(`__verify.Add(() => { __f = ${str(field ?? "")}; ${line} });`);
     }
   }
 
@@ -1179,7 +1191,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       const tmp = c.fresh("bv");
       c.line(`var ${tmp} = ${val};`);
       c.line(`__v.${this.model.member(ctx.s, f.name)} = ${tmp};`);
-      this.emitChecks(f.checks, valueTypeOf(this.model, f.type), tmp, s, ctx);
+      this.emitChecks(f.checks, valueTypeOf(this.model, f.type), tmp, s, ctx, f.name);
       if (ctx.scan)
         c.line(`__n.Field(${this.viewIndex(ctx.s, f.name)}, ${s}, ${ctx.r}.Pos, ${tmp});`);
     }

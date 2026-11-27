@@ -82,7 +82,7 @@ export class ScanEmitter {
       this.fieldStore(f, fi, ctx, s0, lazy, dst);
     }
     c.line(`${fs}.end = ${r}.pos;`);
-    if (!lazy) rd.emitChecks(f.checks, f.type, dst, start, ctx);
+    if (!lazy) rd.emitChecks(f.checks, f.type, dst, start, ctx, f.name);
   }
 
   /** The struct values of a lazy `at` field's target at `addr`, for child views. */

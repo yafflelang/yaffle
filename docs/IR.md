@@ -95,7 +95,10 @@ only when their value types agree).
   fields only) and range-check the value against the field's declared type, which is an integer
   prim (`RANGE`, like any typed location, §6). Nothing is read with the prim.
 - **Checks:** after reading the value, evaluate every check with `it` = the value. A false check is
-  a `CHECK` error (CONFORMANCE.md §Errors). Strict-only checks run only in strict mode.
+  a `CHECK` error (CONFORMANCE.md §Errors). Strict-only checks run only in strict mode. A `deferred`
+  check (`@verify` on a computed field: `it == formula`) is evaluated once the struct's members
+  are read, so the formula may read later fields; its error has the field's path, and inside a
+  union variant it rejects the variant. Writers skip it (they store the formula).
 
 ### 2.3 Types
 

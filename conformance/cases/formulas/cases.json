@@ -434,6 +434,56 @@
       "root": "HashLaterBytes",
       "input": { "kind": "Main", "id": "0000", "body": { "a": 2, "b": 3 } },
       "bytes": "4d61696e 0203 0203"
+    },
+    {
+      "name": "verified computed field",
+      "root": "Verified",
+      "bytes": "01 02 03",
+      "json": { "a": 1, "b": 2, "sum": 3 }
+    },
+    {
+      "name": "verified computed field that differs",
+      "root": "Verified",
+      "bytes": "01 02 04",
+      "error": { "phase": "parse", "code": "CHECK", "path": ["sum"] }
+    },
+    {
+      "name": "verified over a later field",
+      "root": "VerifiedLater",
+      "bytes": "02982c8249aabb",
+      "json": { "n": 2, "crc": 1233267864, "data": "aabb" }
+    },
+    {
+      "name": "verified over a later field that differs",
+      "root": "VerifiedLater",
+      "bytes": "02992c8249aabb",
+      "error": { "phase": "parse", "code": "CHECK", "path": ["crc"] }
+    },
+    {
+      "name": "verified field selects a union variant",
+      "root": "PickVerified",
+      "bytes": "02982c8249aabb",
+      "json": {
+        "v": { "type": "VerifiedLater", "value": { "n": 2, "crc": 1233267864, "data": "aabb" } }
+      }
+    },
+    {
+      "name": "verified field in a branch",
+      "root": "VerifiedCond",
+      "bytes": "01 01 02 03",
+      "json": { "k": 1, "a": 1, "b": 2, "s": 3 }
+    },
+    {
+      "name": "verified field in a branch that differs",
+      "root": "VerifiedCond",
+      "bytes": "01 01 02 04",
+      "error": { "phase": "parse", "code": "CHECK", "path": ["s"] }
+    },
+    {
+      "name": "verified field rejects a union variant",
+      "root": "PickVerified",
+      "bytes": "02992c8249aabb",
+      "json": { "v": { "type": "RawRest", "value": { "rest": "02992c8249aabb" } } }
     }
   ]
 }

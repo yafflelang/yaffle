@@ -799,6 +799,8 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     code: "CHECK" | "DERIVE"
   ): void {
     for (const ch of checks) {
+      // `@verify` holds: the writer stores the formula
+      if (ch.deferred) continue;
       // `$end` is unknown while writing: such checks only apply on read.
       if (someExpr(ch.expr, e => e.kind === "builtinValue" && e.name === "end")) continue;
       const cond = this.expr(ch.expr, { ...ctx, it: { code: value, type: vt } }).code;
@@ -820,10 +822,11 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     const vt = valueTypeOf(this.model, t);
     const compute = (raw: string): string =>
       this.closure(false, () => {
-        if (!checks.length) return stripParens(raw);
+        if (!checks.some(ch => !ch.deferred)) return stripParens(raw);
         const it = this.code.fresh("it");
         this.code.line(`${it} = ${stripParens(raw)}`);
         for (const ch of checks) {
+          if (ch.deferred) continue;
           const cond = this.expr(ch.expr, { ...ctx, it: { code: it, type: vt } }).code;
           this.code.line(
             `if not ${paren(cond)}: _rt.fail("DERIVE", ${pyStr(`check failed: ${ch.message}`)})`

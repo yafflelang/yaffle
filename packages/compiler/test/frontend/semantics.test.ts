@@ -273,6 +273,19 @@ describe("placements and derivations", () => {
     expect(field(struct(p, "G"), "es").memberFills).toMatchObject([{ member: "size", each: true }]);
   });
 
+  it("@verify checks a computed field on read (decision 7, B15)", () => {
+    const p = ok("export struct S { u8 n  u32 c = crc32(bytesof(d)) @verify  u8 d[n] }");
+    expect(field(struct(p, "S"), "c").checks).toMatchObject([
+      { deferred: true, message: "c == crc32(bytesof(d))" }
+    ]);
+    expectDiag("export struct S { u8 n ⟦@verify⟧ }", "invalid-attribute-target", "computed fields");
+    expectDiag(
+      "export struct S { u8 n = it | 1 ⟦@verify⟧ }",
+      "invalid-attribute-target",
+      "normalizes"
+    );
+  });
+
   it("a length behind an `as` is an optional input (decision 3, B5)", () => {
     const p = ok("export struct S { u16 len as it - 0xb000  u8 d[len] }");
     expect(field(struct(p, "S"), "len")).toMatchObject({ input: "optional", deriveKind: "auto" });

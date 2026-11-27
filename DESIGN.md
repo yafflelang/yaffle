@@ -226,6 +226,7 @@ struct Node {
 | -------------------------------- | ----------------------------- | --------------------------------------------------- | --- |
 | `@strict`                        | field, block, struct, `bits`  | fills, reserved bits and `bool` are checked on read | 3.3 |
 | `@hidden`                        | field                         | not in the input or output; derived or computed     | 6.4 |
+| `@verify`                        | computed field                | the stored value is checked against the formula     | 4.1 |
 | `@encoding("latin1" \| "ascii")` | `char` fields, aliases        | text encoding                                       | 2.3 |
 | `@open`                          | enum                          | unknown values pass through as numbers              | 4.2 |
 | `@bitorder(msb)`                 | `bits`, struct                | bit order within the storage unit                   | 5.3 |
@@ -257,7 +258,9 @@ struct Node {
 
 - `=` gives the **raw value written**, always computed. Without `it` the field leaves the input;
   with `it` it normalizes the input on write, and the field stays an input (§4.2). Formulas are
-  not checked on read, except constants. A formula that measures sizes, positions or content is
+  not checked on read, except constants and fields marked `@verify` (`u32 crc = crc32(body)
+@verify`): once the struct is read, a stored value that differs from the formula is a `CHECK`
+  error, which also rejects a union variant (a checksum selects the variant). A formula that measures sizes, positions or content is
   computed after layout, also for a field placed with `at` (`u32 size at pos = sizeof(b)`).
 - A formula that never agrees with the read side is an error, and one that agrees only for some
   values is a warning. A formula equal to what the field would be derived as is redundant. A

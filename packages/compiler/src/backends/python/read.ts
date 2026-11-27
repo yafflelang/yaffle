@@ -356,7 +356,7 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
       // No bytes: the value is computed from earlier fields.
       const v = this.virtualValue(f, this.expr(f.virtual.read, ctx), ctx);
       this.assignTarget(f, ctx.s, v);
-      this.emitChecks(f.checks, f.type, this.target(f, ctx.s), `${ctx.r}.pos`, ctx);
+      this.emitChecks(f.checks, f.type, this.target(f, ctx.s), `${ctx.r}.pos`, ctx, f.name);
       return;
     }
     const attr = this.attr(ctx.s, f.name);
@@ -405,7 +405,7 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
         );
         c.line(`_R[${pyStr(attr)}] = (${addr}, ${addr})`);
         if (ext) this.assignState(ext.end, size !== undefined ? `${addr} + ${size}` : addr);
-        this.emitChecks(f.checks, f.type, `_rt.force(${tgt})`, start, ctx);
+        this.emitChecks(f.checks, f.type, `_rt.force(${tgt})`, start, ctx, f.name);
         return;
       }
       const call = this.targetCall(f.type, addr, key, fctx);
@@ -444,7 +444,7 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
     }
     const checkValue =
       ctx.scan && this.lazyField(ctx.s, f.name, ctx.scope) ? `_rt.force(${tgt})` : tgt;
-    this.emitChecks(f.checks, f.type, checkValue, start, ctx);
+    this.emitChecks(f.checks, f.type, checkValue, start, ctx, f.name);
   }
 
   /** A pointer or `at` target read at `addr` (the call, without `await`). */
@@ -489,19 +489,21 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
   }
 
   private emitChecks(
-    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean }[],
+    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean; deferred?: true }[],
     t: IrType,
     value: string,
     start: string,
-    ctx: RCtx
+    ctx: RCtx,
+    field?: string
   ): void {
     for (const ch of checks) {
       const ictx: RCtx = { ...ctx, it: { code: value, type: valueTypeOf(this.model, t) } };
       const cond = this.expr(ch.expr, ictx).code;
       const guard = ch.strictOnly ? `${this.strictCode(ctx)} and ` : "";
-      this.code.line(
-        `if ${guard}not ${paren(cond)}: ${ctx.r}.check_fail(${pyStr(ch.message)}, ${start})`
-      );
+      const line = `if ${guard}not ${paren(cond)}: ${ctx.r}.check_fail(${pyStr(ch.message)}, ${start})`;
+      // `@verify`: once the members are read (the formula may read later fields)
+      if (ch.deferred) this.st.deferred.push([`_p[0] = ${pyStr(field ?? "")}`, line]);
+      else this.code.line(line);
     }
   }
 
@@ -950,7 +952,7 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
         this.st.hidden.set(f.name, target);
         this.assignState(target, val);
       }
-      this.emitChecks(f.checks, f.type, target, s, ctx);
+      this.emitChecks(f.checks, f.type, target, s, ctx, f.name);
     }
   }
 

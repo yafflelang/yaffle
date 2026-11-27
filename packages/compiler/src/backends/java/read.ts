@@ -61,6 +61,8 @@ interface StructState {
   maxDepth: number;
   /** Statements run after the members (pointers with `@origin`). */
   deferred: string[];
+  /** `@verify` checks are queued in `$verify`, run after the members. */
+  verify?: boolean;
 }
 
 type ArrayType = Extract<IrType, { kind: "array" }>;
@@ -139,6 +141,9 @@ export class ReadEmitter extends Emitter<RCtx> {
       }
       const F = this.use("Frame");
       out.line(`final ${F} $fr = new ${F}(${this.st.maxDepth || ""});`);
+      // `@verify` checks, run once the members are read
+      if (this.st.verify)
+        out.line(`final java.util.List<Runnable> $verify = new java.util.ArrayList<>();`);
       if (s.base) {
         out.line(`final int $start = $r.pos;`);
         out.line(`final int $base = $r.base;`);
@@ -152,6 +157,7 @@ export class ReadEmitter extends Emitter<RCtx> {
           () => {
             out.append(body);
             for (const d of this.st.deferred) out.line(d);
+            if (this.st.verify) out.line(`for (Runnable $c : $verify) $c.run();`);
             if (ends.length) out.line(`$fr.f = "";`);
             out.append(tail);
           }
@@ -379,7 +385,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       if (this.lastRaw && isOneWay(f.type) && raw) c.line(`$v.${raw.java} = ${this.lastRaw};`);
       if (ext !== undefined) c.line(`$x[${ext + 1}] = ${ctx.r}.pos;`);
     }
-    this.emitChecks(f.checks, f.type, this.itCode(ctx.s, f.name, f.type), start, ctx);
+    this.emitChecks(f.checks, f.type, this.itCode(ctx.s, f.name, f.type), start, ctx, f.name);
   }
 
   /** A virtual field's value: computed from earlier fields, range-checked against its type. */
@@ -531,19 +537,25 @@ export class ReadEmitter extends Emitter<RCtx> {
   }
 
   emitChecks(
-    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean }[],
+    checks: readonly { expr: IrExpr; message: string; strictOnly: boolean; deferred?: true }[],
     t: IrType,
     value: string,
     start: string,
-    ctx: RCtx
+    ctx: RCtx,
+    field?: string
   ): void {
     for (const ch of checks) {
       const ictx: RCtx = { ...ctx, it: { code: value, type: this.model.valueTypeOf(t) } };
       const cond = this.expr(ch.expr, ictx).code;
       const guard = ch.strictOnly ? `${this.strictCode(ctx)} && ` : "";
-      this.code.line(
-        `if (${guard}!${wrap(cond)}) throw ${ctx.r}.checkFail(${str(ch.message)}, ${start});`
-      );
+      const line = `if (${guard}!${wrap(cond)}) throw ${ctx.r}.checkFail(${str(ch.message)}, ${start});`;
+      if (!ch.deferred) {
+        this.code.line(line);
+        continue;
+      }
+      // `@verify`: once the members are read (the formula may read later fields)
+      this.st.verify = true;
+      this.code.line(`$verify.add(() -> { $fr.f = ${str(field ?? "")}; ${line} });`);
     }
   }
 
@@ -1059,7 +1071,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       c.line(`$fr.f = ${str(f.name)};`);
       c.line(`${this.target(ctx, f.name)} = ${this.bitValue(f.type, bits, f.width, ctx, s)};`);
       if (ctx.scan) c.line(`${ctx.vs}.range(${str(f.name)}, ${s}, ${s} + ${size});`);
-      this.emitChecks(f.checks, f.type, this.itCode(ctx.s, f.name, f.type), s, ctx);
+      this.emitChecks(f.checks, f.type, this.itCode(ctx.s, f.name, f.type), s, ctx, f.name);
     }
   }
 

@@ -729,6 +729,18 @@ export class ReadGen {
     env: Env
   ): void {
     for (const c of checks) {
+      if (c.deferred) {
+        // `@verify`: once the members are read (the formula may read later fields); a
+        // conditional field's value is in its `Option` local by then
+        const at = info.conditional ? "(*__vf)" : place;
+        const ctx = this.ctx(env, { place: at, shape: info.shape });
+        const cond = asBool(compile(ctx, c.expr));
+        const check = `if !${cond} { return Err(yr::check_failed(${info.conditional ? `${env.rv}.pos` : o}, ${strLit(c.message)}).in_field(${strLit(info.name)})); }`;
+        this.deferred.push(
+          info.conditional ? `if let Some(__vf) = &${info.local} { ${check} }` : check
+        );
+        continue;
+      }
       const ctx = this.ctx(env, { place, shape: info.shape });
       const cond = asBool(compile(ctx, c.expr));
       const guard = c.strictOnly ? `${env.rv}.strict && !${cond}` : `!${cond}`;
