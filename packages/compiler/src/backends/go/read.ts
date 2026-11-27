@@ -462,6 +462,8 @@ export class ReadEmitter extends Emitter<RCtx> {
         if (t.length.kind === "count")
           return `${r}.${t.exact ? "StrExact" : "Str"}(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le})`;
         if (t.length.kind === "until") return `${r}.StrUntil(${t.unit}, ${enc}, ${le})`;
+        if (t.exact)
+          return `${r}.StrExact((${r}.End-${r}.Pos)/${t.unit}, ${t.unit}, ${enc}, ${le})`;
         return `${r}.StrRest(${t.unit}, ${enc}, ${le})`;
       }
       case "bytes":

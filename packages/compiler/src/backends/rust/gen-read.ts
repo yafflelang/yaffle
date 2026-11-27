@@ -895,7 +895,9 @@ export class ReadGen {
             ? `yr::StrLen::${t.exact ? "Exact" : "Count"}(${this.lengthOf(t.length.expr, env)})`
             : t.length.kind === "until"
               ? "yr::StrLen::Until"
-              : "yr::StrLen::Rest";
+              : t.exact
+                ? "yr::StrLen::RestExact"
+                : "yr::StrLen::Rest";
         return `${rv}.string(${encodingRust(t.encoding)}, ${endianCode(t.endian, env.endian)}, ${len})?`;
       }
       case "bytes":

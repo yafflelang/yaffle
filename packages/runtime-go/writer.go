@@ -238,6 +238,12 @@ func (w *Writer) Str(v string, unit int, enc Encoding, le bool, mode byte, n int
 
 // StrExact writes a counted string of n units whose length is derived from it: NULs are written
 // as is, the rest padded with NUL units (longer is INPUT).
+// StrRestExact writes text to the end of its region keeping its NULs (a rest string whose
+// window size is derived from it).
+func (w *Writer) StrRestExact(v string, enc Encoding, le bool) {
+	w.B.bytes(encodeString(v, enc, le, true))
+}
+
 func (w *Writer) StrExact(v string, unit int, enc Encoding, le bool, n int) {
 	b := encodeString(v, enc, le, true)
 	if len(b) > n*unit {

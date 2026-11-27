@@ -858,7 +858,8 @@ export class WriteEmitter extends Emitter<WCtx> {
         const le = t.unit === 1 ? "true" : this.leOf(t.endian, ctx);
         const mode =
           t.length.kind === "count" ? "Count" : t.length.kind === "until" ? "Until" : "Rest";
-        const n = t.length.kind === "count" ? `, ${this.len(t.length.expr, ctx)}` : "";
+        const n =
+          t.length.kind === "count" ? `, ${this.len(t.length.expr, ctx)}` : t.exact ? ", 0" : "";
         const exact = t.exact ? ", true" : "";
         c.line(
           `w.str(${value}, ${t.unit}, yaffle::Encoding::${t.encoding}, ${le}, yaffle::Writer::StrMode::${mode}${n}${exact});`

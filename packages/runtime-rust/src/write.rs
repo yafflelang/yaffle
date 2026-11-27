@@ -597,7 +597,7 @@ impl<'a> Writer<'a> {
     pub fn string(&mut self, s: &str, enc: Encoding, e: Endian, len: StrLen) -> Result<()> {
         let b = match len {
             // An exact counted string keeps its NULs.
-            StrLen::Exact(_) => encode_units(s, enc, e),
+            StrLen::Exact(_) | StrLen::RestExact => encode_units(s, enc, e),
             _ => encode(s, enc, e),
         }
         .map_err(YaffleError::input)?;
@@ -620,7 +620,7 @@ impl<'a> Writer<'a> {
                 let buf = &mut self.units[self.cur].buf;
                 buf.resize(buf.len() + unit, 0);
             }
-            StrLen::Rest => self.bytes(&b),
+            StrLen::Rest | StrLen::RestExact => self.bytes(&b),
         }
         Ok(())
     }

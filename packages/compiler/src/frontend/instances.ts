@@ -6,7 +6,7 @@
  */
 import { BOUND_PREFIX, OUTER_PREFIX, type UseSite } from "./ctx.ts";
 import { inlineMemberDerives } from "./memberderive.ts";
-import { markFillingWindows } from "./windows.ts";
+import { markExactWindowStrings, markFillingWindows } from "./windows.ts";
 import { isPlaceholder, type Elaborator } from "./elaborate.ts";
 import type { Fix } from "./diagnostics.ts";
 import type {
@@ -87,6 +87,7 @@ export function assembleProgram(el: Elaborator, modules: ModuleInfo[]): IrProgra
   const program = programOf(el, modules, roots, a.order);
   inlineMemberDerives(program);
   markFillingWindows(program);
+  markExactWindowStrings(program);
   return program;
 }
 

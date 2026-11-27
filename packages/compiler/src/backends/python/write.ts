@@ -899,7 +899,8 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         return null;
       case "string": {
         const le = t.unit === 1 ? "True" : this.leOf(t.endian, ctx);
-        const n = t.length.kind === "count" ? `, ${this.len(t.length.expr, ctx)}` : "";
+        const n =
+          t.length.kind === "count" ? `, ${this.len(t.length.expr, ctx)}` : t.exact ? ", 0" : "";
         const exact = t.exact ? ", True" : "";
         c.line(
           `_w.str(${v}, ${t.unit}, ${pyStr(t.encoding)}, ${le}, ${pyStr(t.length.kind)}${n}${exact})`

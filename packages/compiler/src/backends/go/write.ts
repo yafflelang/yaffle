@@ -881,6 +881,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         const n = t.length.kind === "count" ? this.len(t.length.expr, ctx) : "0";
         if (t.exact && t.length.kind === "count")
           c.line(`w.StrExact(${value}, ${t.unit}, ${encConst(t.encoding)}, ${le}, ${n})`);
+        else if (t.exact) c.line(`w.StrRestExact(${value}, ${encConst(t.encoding)}, ${le})`);
         else c.line(`w.Str(${value}, ${t.unit}, ${encConst(t.encoding)}, ${le}, ${mode}, ${n})`);
         return null;
       }

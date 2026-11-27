@@ -631,6 +631,9 @@ export class ReadEmitter {
           return `${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${str(t.encoding)}, ${le}${exact})`;
         }
         if (t.length.kind === "until") return `${r}.strUntil(${t.unit}, ${str(t.encoding)}, ${le})`;
+        // a rest string whose window size is derived from it keeps every unit
+        if (t.exact)
+          return `${r}.str(Math.floor((${r}.end - ${r}.pos) / ${t.unit}), ${t.unit}, ${str(t.encoding)}, ${le}, true)`;
         return `${r}.strRest(${t.unit}, ${str(t.encoding)}, ${le})`;
       }
       case "bytes":

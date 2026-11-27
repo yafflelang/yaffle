@@ -141,6 +141,8 @@ pub enum StrLen {
     Until,
     /// Code units up to the region end.
     Rest,
+    /// Code units up to the region end, NULs included (its window size is derived from it).
+    RestExact,
 }
 
 pub struct Reader<'a> {
@@ -425,13 +427,17 @@ impl<'a> Reader<'a> {
                     None => return Err(YaffleError::eof(self.end, "unterminated string")),
                 }
             }
-            StrLen::Rest => {
+            StrLen::Rest | StrLen::RestExact => {
                 let n = self.end.saturating_sub(self.pos);
                 if !n.is_multiple_of(unit) {
                     return Err(YaffleError::eof(self.end, "region end splits a code unit"));
                 }
                 let b = self.take(n)?;
-                &b[..find_nul(b, unit).unwrap_or(b.len())]
+                if matches!(len, StrLen::RestExact) {
+                    b
+                } else {
+                    &b[..find_nul(b, unit).unwrap_or(b.len())]
+                }
             }
         };
         decode(units, enc, e).map_err(|m| YaffleError::check(start, m))

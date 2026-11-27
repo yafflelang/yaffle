@@ -3,8 +3,16 @@
  * in such a field): written shorter than the window, the padding would read back as content, so
  * the writer must not pad them (IR.md §3.5). Marks their size layers `fills`.
  */
-import type { IrLayer, IrMember, IrProgram, IrStruct, IrType } from "../ir/index.ts";
-import { visitStruct } from "../ir/walk.ts";
+import type {
+  IrExpr,
+  IrLayer,
+  IrMember,
+  IrProgram,
+  IrStringType,
+  IrStruct,
+  IrType
+} from "../ir/index.ts";
+import { flatFields, visitStruct, walkExpr } from "../ir/walk.ts";
 
 export function markFillingWindows(program: IrProgram): void {
   const byId = new Map(program.structs.map(s => [s.id, s]));
@@ -97,4 +105,113 @@ export function markFillingWindows(program: IrProgram): void {
       }
     });
   }
+}
+
+/**
+ * A rest string at the end of a field's `@size` window whose size is derived from the window's
+ * content (`u8 n  P p @size(n)` with `P { char text[] }`): like a counted string whose length is
+ * derived from it, it keeps every unit (NULs included), so the window is rebuilt byte-exact.
+ * Marks such strings `exact`.
+ */
+export function markExactWindowStrings(program: IrProgram): void {
+  const byId = new Map(program.structs.map(s => [s.id, s]));
+  const seen = new Set<string>();
+  // structs on the way to the string: it is marked only if every use of them is such a window
+  let chain: string[] = [];
+
+  /** The rest string that ends the content of `t` (through struct last members), if any. */
+  const restStringAtEnd = (t: IrType): IrStringType | undefined => {
+    switch (t.kind) {
+      case "string":
+        return t.length.kind === "rest" ? t : undefined;
+      case "transform":
+        return restStringAtEnd(t.inner);
+      case "layered":
+        return t.layers.some(boundsContent) ? undefined : restStringAtEnd(t.inner);
+      case "struct": {
+        const s = byId.get(t.struct);
+        if (!s || seen.has(s.id) || s.layers.some(boundsContent)) return undefined;
+        seen.add(s.id);
+        chain.push(s.id);
+        try {
+          return lastMember(s.members);
+        } finally {
+          seen.delete(s.id);
+        }
+      }
+      default:
+        return undefined;
+    }
+  };
+  const lastMember = (members: readonly IrMember[]): IrStringType | undefined => {
+    for (let i = members.length - 1; i >= 0; i--) {
+      const m = members[i]!;
+      if (m.kind === "field") {
+        if (m.placement || m.from || m.virtual) continue;
+        return restStringAtEnd(m.type);
+      }
+      if (m.kind === "block" && !m.condition && !m.layers.some(boundsContent))
+        return lastMember(m.members);
+      return undefined;
+    }
+    return undefined;
+  };
+
+  const uses = new Map<string, number>();
+  for (const s of program.structs)
+    visitStruct(s, {
+      type: t => {
+        if (t.kind === "struct") uses.set(t.struct, (uses.get(t.struct) ?? 0) + 1);
+      }
+    });
+  const found: { str: IrStringType; chain: string[] }[] = [];
+  const reached = new Map<string, number>();
+  for (const s of program.structs) {
+    for (const f of flatFields(s.members)) {
+      if (f.kind !== "field" || f.type.kind !== "layered") continue;
+      const layers = f.type.layers;
+      layers.forEach((l, i) => {
+        if (l.kind !== "size" || !derivedFrom(s, l.size, f.name, i)) return;
+        // only the content inside this window (no inner window or codec in between)
+        if (layers.slice(0, i).some(boundsContent)) return;
+        chain = [];
+        const str = restStringAtEnd((f.type as Extract<IrType, { kind: "layered" }>).inner);
+        if (!str) return;
+        found.push({ str, chain });
+        for (const id of chain) reached.set(id, (reached.get(id) ?? 0) + 1);
+      });
+    }
+  }
+  for (const { str, chain: ids } of found)
+    if (ids.every(id => reached.get(id) === uses.get(id))) str.exact = true;
+}
+
+/** A layer that bounds its content by itself (the content doesn't read to the outer end). */
+function boundsContent(l: IrLayer): boolean {
+  return l.kind === "size" || l.kind === "via" || l.kind === "padUntil" || l.kind === "padAfter";
+}
+
+/** Whether `size` reads a field of `s` derived from `encodedSize(field, layer)`. */
+function derivedFrom(s: IrStruct, size: IrExpr, field: string, layer: number): boolean {
+  let hit = false;
+  walkExpr(size, e => {
+    if (hit || e.kind !== "field") return;
+    for (const d of flatFields(s.members)) {
+      if (d.name !== e.name || !d.derive || d.input === "required") continue;
+      walkExpr(d.derive, x => {
+        if (
+          x.kind === "call" &&
+          x.callee.kind === "builtin" &&
+          x.callee.name === "encodedSize" &&
+          x.args[0]?.kind === "field" &&
+          x.args[0].name === field &&
+          x.args[1]?.kind === "literal" &&
+          x.args[1].value.kind === "int" &&
+          Number(x.args[1].value.value) === layer
+        )
+          hit = true;
+      });
+    }
+  });
+  return hit;
 }

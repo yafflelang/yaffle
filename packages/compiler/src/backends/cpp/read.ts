@@ -456,6 +456,10 @@ export class ReadEmitter extends Emitter<RCtx> {
           );
         else if (t.length.kind === "until")
           c.line(`${dst} = ${r}.str_until(${t.unit}, ${enc}, ${le});`);
+        else if (t.exact)
+          c.line(
+            `${dst} = ${r}.str((${r}.end() - ${r}.pos) / ${t.unit}, ${t.unit}, ${enc}, ${le}, true);`
+          );
         else c.line(`${dst} = ${r}.str_rest(${t.unit}, ${enc}, ${le});`);
         return;
       }

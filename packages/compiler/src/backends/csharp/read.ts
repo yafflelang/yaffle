@@ -839,6 +839,8 @@ export class ReadEmitter extends Emitter<RCtx> {
         if (t.length.kind === "count")
           return `${r}.Str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le}${t.exact ? ", true" : ""})`;
         if (t.length.kind === "until") return `${r}.StrUntil(${t.unit}, ${enc}, ${le})`;
+        if (t.length.kind === "rest" && t.exact)
+          return `${r}.Str((${r}.End - ${r}.Pos) / ${t.unit}, ${t.unit}, ${enc}, ${le}, true)`;
         if (t.length.kind === "rest") return `${r}.StrRest(${t.unit}, ${enc}, ${le})`;
         throw new Error(`not implemented: ${t.length.kind} strings`);
       }

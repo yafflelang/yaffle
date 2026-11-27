@@ -172,6 +172,25 @@ add(
   )
 );
 
+// A4 variant: a rest string in a window whose size is derived from it keeps its NULs
+add(
+  parse("rest string in a derived window keeps NULs", "WindowRestText", "04 61006200 ff", {
+    n: 4,
+    p: { text: "a\u0000b\u0000" },
+    after: 0xff
+  }),
+  ser(
+    "rest string in a derived window on write",
+    "WindowRestText",
+    { p: { text: "ab" }, after: 1 },
+    "02 6162 01"
+  ),
+  parseOnly("rest string in a constant window stops at NUL", "FixedWindowText", "61006200 ff", {
+    p: { text: "a" },
+    after: 0xff
+  })
+);
+
 export default area(
   "strings",
   "Fixed char[n], str/str16/str32, char16/char32 arrays, length-prefixed text, utf8/latin1/ascii.",

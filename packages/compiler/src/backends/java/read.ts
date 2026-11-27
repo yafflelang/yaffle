@@ -689,6 +689,8 @@ export class ReadEmitter extends Emitter<RCtx> {
           return `${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le}${exact})`;
         }
         if (t.length.kind === "until") return `${r}.strUntil(${t.unit}, ${enc}, ${le})`;
+        if (t.exact)
+          return `${r}.str((${r}.end - ${r}.pos) / ${t.unit}, ${t.unit}, ${enc}, ${le}, true)`;
         return `${r}.strRest(${t.unit}, ${enc}, ${le})`;
       }
       case "bytes":

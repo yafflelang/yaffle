@@ -606,6 +606,8 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
           const exact = t.exact ? ", True" : "";
           return `${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${tail.slice(0, -1)}${exact})`;
         }
+        if (t.length.kind === "rest" && t.exact)
+          return `${r}.str((${r}.end - ${r}.pos) // ${t.unit}, ${tail.slice(0, -1)}, True)`;
         return t.length.kind === "until" ? `${r}.str_until(${tail}` : `${r}.str_rest(${tail}`;
       }
       case "bytes":

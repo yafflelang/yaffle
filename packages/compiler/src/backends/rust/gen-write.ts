@@ -1428,7 +1428,9 @@ export class WriteGen {
             ? `yr::StrLen::${t.exact ? "Exact" : "Count"}(yr::int::len(${asInt(compile(this.ctx(env, "eager"), t.length.expr))})?)`
             : t.length.kind === "until"
               ? "yr::StrLen::Until"
-              : "yr::StrLen::Rest";
+              : t.exact
+                ? "yr::StrLen::RestExact"
+                : "yr::StrLen::Rest";
         return this.emit(
           `w.string(&${p}, ${encodingRust(t.encoding)}, ${endianCode(t.endian, env.endian)}, ${len})?;`
         );

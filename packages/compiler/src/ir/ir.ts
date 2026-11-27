@@ -313,7 +313,8 @@ export interface IrStringType {
   length: IrLength;
   /**
    * A counted string whose length field is derived from it (`u8 n  char s[n]`): the value is
-   * every code unit, NULs included, and a NUL in the value is written as is. Only with `count`.
+   * every code unit, NULs included, and a NUL in the value is written as is. Also a `rest` string that
+   * ends a `@size` window whose size is derived from it (it reads every unit to the window's end).
    */
   exact?: true;
 }

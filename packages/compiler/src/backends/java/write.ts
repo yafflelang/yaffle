@@ -946,7 +946,7 @@ export class WriteEmitter extends Emitter<WCtx> {
           );
         } else if (t.length.kind === "until") {
           c.line(`$w.strUntil(${value}, ${t.unit}, ${enc}, ${le});`);
-        } else c.line(`$w.strRest(${value}, ${t.unit}, ${enc}, ${le});`);
+        } else c.line(`$w.strRest(${value}, ${t.unit}, ${enc}, ${le}${t.exact ? ", true" : ""});`);
         return null;
       }
       case "bytes": {

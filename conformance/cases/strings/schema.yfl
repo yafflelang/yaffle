@@ -29,3 +29,10 @@ export struct AsciiCstr { char s[until 0] @encoding("ascii") }
 
 export struct List { str names[until ""] }
 export struct CountedList { u8 n  str names[n] }
+
+// A rest string ending a window whose size is derived from it keeps every unit (A4 variant).
+struct WinText { char text[] @encoding("latin1") }
+export struct WindowRestText { u8 n  WinText p @size(n)  u8 after }
+// a constant window still pads: the text stops at its first NUL
+struct FixedText { char text[] @encoding("latin1") }
+export struct FixedWindowText { FixedText p @size(4)  u8 after }

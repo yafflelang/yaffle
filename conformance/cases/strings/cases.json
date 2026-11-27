@@ -436,6 +436,25 @@
       "root": "CountedList",
       "input": { "names": ["p", "", "q"] },
       "bytes": "037000007100"
+    },
+    {
+      "name": "rest string in a derived window keeps NULs",
+      "root": "WindowRestText",
+      "bytes": "04 61006200 ff",
+      "json": { "n": 4, "p": { "text": "a\u0000b\u0000" }, "after": 255 }
+    },
+    {
+      "name": "rest string in a derived window on write",
+      "root": "WindowRestText",
+      "input": { "p": { "text": "ab" }, "after": 1 },
+      "bytes": "02 6162 01"
+    },
+    {
+      "name": "rest string in a constant window stops at NUL",
+      "root": "FixedWindowText",
+      "roundtrip": false,
+      "bytes": "61006200 ff",
+      "json": { "p": { "text": "a" }, "after": 255 }
     }
   ]
 }

@@ -280,7 +280,12 @@ public final class Writer {
 
   /** Text to the end of the region. */
   public void strRest(String v, int unit, Encoding enc, boolean le) {
-    b.bytes(enc.encode(v, le), null);
+    strRest(v, unit, enc, le, false);
+  }
+
+  /** To the end of the region; {@code exact} keeps NULs (its window size is derived from it). */
+  public void strRest(String v, int unit, Encoding enc, boolean le, boolean exact) {
+    b.bytes(enc.encode(v, le, exact), null);
   }
 
   // ── padding ─────────────────────────────────────────────────────────────────
