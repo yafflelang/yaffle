@@ -205,6 +205,33 @@ export class WriteGen {
     };
   }
 
+  /** B4: `v` rebound to a copy whose field values get the members the input leaves out. */
+  private emitMemberFills(s: IrStruct, env: WEnv): void {
+    for (const f of s.members) {
+      if (f.kind !== "field" || !f.memberFills?.length) continue;
+      const holder = fieldAt(this.sm, f.name, []);
+      if (!holder) continue;
+      for (const fill of f.memberFills) {
+        let t = effectiveLayers(this.m, f.type).inner;
+        if (fill.each && t.kind === "array") t = effectiveLayers(this.m, t.element).inner;
+        if (t.kind !== "struct") continue;
+        const m = this.m.struct(t.struct).fields.get(fill.member);
+        if (!m || m.shape.k !== "int") continue;
+        const it = this.m.rustType(m.shape);
+        const v = compile(this.ctx(env, "eager"), fill.value);
+        if (!fill.each) {
+          this.emit(
+            `let v: &'a Self = if v.${holder.ident}.${m.ident}.is_none() { let __x: i128 = ${asInt(v)}; let mut __c = v.clone(); __c.${holder.ident}.${m.ident} = Some(yr::int::to::<${it}>(__x)?); w.arena()?.alloc(__c) } else { v };`
+          );
+          continue;
+        }
+        this.emit(
+          `let v: &'a Self = if v.${holder.ident}.iter().any(|__e| __e.${m.ident}.is_none()) { let __vals: Vec<i128> = (${v.code}).iter().map(|__x| *__x as i128).collect(); let mut __c = v.clone(); for (__i, __e) in __c.${holder.ident}.iter_mut().enumerate() { if __e.${m.ident}.is_none() { if let Some(__x) = __vals.get(__i) { __e.${m.ident} = Some(yr::int::to::<${it}>(*__x)?); } } } w.arena()?.alloc(__c) } else { v };`
+        );
+      }
+    }
+  }
+
   /** Expression context in the write context (eager or late). */
   ctx(
     env: WEnv,
@@ -334,6 +361,8 @@ export class WriteGen {
     );
     const body: string[] = [];
     this.out = body;
+    // members of other structs this one fills in (B4), on a copy, before anything reads them
+    this.emitMemberFills(s, topEnv(endianVar(sm)));
     if (s.base) this.emit("w.begin_base();");
     for (const sv of new Set(this.slotVars.values())) this.emit(`let ${sv} = w.slot();`);
     // shared with the fixups that read the element positions (`offsets(items)`)

@@ -22,7 +22,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { blocksAround, boundStructLayers, visitStruct } from "../../ir/walk.ts";
+import { blocksAround, boundStructLayers, flatFields, visitStruct } from "../../ir/walk.ts";
 import {
   elementUsesIndex,
   exprUses,
@@ -156,8 +156,16 @@ export class WriteEmitter extends Emitter<WCtx> {
     if (own) body.line(`L->own(${own});`);
     this.emitMembers(s.members, ctx, hasL ? "L" : undefined);
 
+    const fills = this.memberFills(s, ctx);
     out.block(this.prototype(s), () => {
-      out.line(`[[maybe_unused]] const ${this.model.structName(s.id)}* const self = &v_;`);
+      if (!fills.length)
+        out.line(`[[maybe_unused]] const ${this.model.structName(s.id)}* const self = &v_;`);
+      else {
+        // members of other structs this one fills in (B4), on a copy, before anything reads them
+        out.line(`std::optional<${this.model.structName(s.id)}> filled_;`);
+        out.line(`const ${this.model.structName(s.id)}* self = &v_;`);
+        for (const l of fills) out.line(l);
+      }
       out.line(`[[maybe_unused]] const bool le = endian == yaffle::Endian::le;`);
       out.line(`[[maybe_unused]] const std::int64_t index = w.index;`);
       const emitBody = (): void => {
@@ -392,6 +400,37 @@ export class WriteEmitter extends Emitter<WCtx> {
   }
 
   /** A field reference in the write context: the input value, or the inlined derive. */
+  /** B4: statements filling in members of field values the input leaves out (on `filled_`). */
+  private memberFills(s: IrStruct, ctx: WCtx): string[] {
+    const out: string[] = [];
+    for (const f of flatFields(s.members)) {
+      if (!("memberFills" in f)) continue;
+      for (const fill of f.memberFills ?? []) {
+        let t = stripLayers(f.type);
+        if (fill.each && t.kind === "array") t = stripLayers(t.element);
+        if (t.kind !== "struct" || this.model.isShared(t.struct)) continue;
+        const ms = this.model.struct(t.struct);
+        const ref = this.model.field(ms, fill.member, []);
+        if (!ref?.field) continue;
+        const holder = this.model.member(this.model.slotOf(s, this.model.field(s, f.name, [])!));
+        const m = this.model.member(this.model.slotOf(ms, ref));
+        const mt = this.types.type(ref.field.type);
+        const v = this.expr(fill.value, ctx);
+        const copy = `if (!filled_) { filled_ = *self; self = &*filled_; }`;
+        if (!fill.each) {
+          out.push(
+            `if (!self->${holder}.${m}) { const auto v_fill = ${this.x.asI128(v)}; ${copy} filled_->${holder}.${m} = static_cast<${mt}>(v_fill); }`
+          );
+          continue;
+        }
+        out.push(
+          `if (std::any_of(self->${holder}.begin(), self->${holder}.end(), [](const auto& e_) { return !e_.${m}; })) { const auto vals_ = ${v.code}; ${copy} for (std::size_t i_ = 0; i_ < filled_->${holder}.size() && i_ < vals_.size(); i_++) if (!filled_->${holder}[i_].${m}) filled_->${holder}[i_].${m} = static_cast<${mt}>(vals_[i_]); }`
+        );
+      }
+    }
+    return out;
+  }
+
   fieldRef(name: string, type: IrValueType, ctx: WCtx): CExpr {
     const override = this.st.overrides.get(name);
     if (override) return this.x.typed(override, type);

@@ -5,7 +5,7 @@
 import type * as A from "./ast.ts";
 import { DiagnosticBag, removalFix, replaceFix, type Diag, type Fix } from "./diagnostics.ts";
 import { Elaborator, type ElaboratorOptions } from "./elaborate.ts";
-import { reportHiddenUnderivable } from "./derive.ts";
+import { applyMemberFills, reportHiddenUnderivable } from "./derive.ts";
 import { assembleProgram } from "./instances.ts";
 import { parse } from "./parser.ts";
 import { SourceFile, type Span } from "./source.ts";
@@ -347,6 +347,8 @@ function checkAll(el: Elaborator, modules: ModuleInfo[]): void {
     }
   }
   for (const m of modules) for (const d of allDecls(m)) if (d.kind === "struct") el.structResult(d);
+  // counts and lengths stored in other structs (B4): filled in by the struct using them
+  applyMemberFills(el.results.values());
   // @hidden fields must be derivable; pieces of `from arr[*].piece` streams are
   const pieces = new Set<string>();
   for (const r of el.model.structs.values()) {

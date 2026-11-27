@@ -22,7 +22,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { boundStructLayers, visitStruct } from "../../ir/walk.ts";
+import { boundStructLayers, flatFields, visitStruct } from "../../ir/walk.ts";
 import { Code, group, ident, prop, slotKey, str, ungroup } from "./code.ts";
 import { ExprCompiler, formatInt, type CExpr, type ExprCtx } from "./expr.ts";
 import {
@@ -219,9 +219,12 @@ export class WriteEmitter {
       `export ${async ? "async " : ""}function ${fn}($w: $rt.Writer, $in: ${name}Input${params.map(p => ", " + p).join("")}): ${async ? `Promise<${ret}>` : ret}`,
       () => {
         if (s.params.some(p => p.origin === "endian")) out.line(`const $le = endian === "le";`);
-        out.line(`const $v = $in as unknown as ${name}$W;`);
+        const fills = this.memberFills(s, ctx);
+        out.line(`${fills.length ? "let" : "const"} $v = $in as unknown as ${name}$W;`);
         const req = this.requiredFields(s.members);
         out.line(`$rt.need($v, [${req.map(str).join(", ")}]);`);
+        // members of other structs this one fills in (B4), before anything reads them
+        for (const l of fills) out.line(l);
         if (usesIndex(s) || (dynLayout && layoutUsesIndex(s.layout!)))
           out.line(`const $index = $w.index;`);
         const emitBody = (): void => {
@@ -547,6 +550,32 @@ export class WriteEmitter {
       return { ...d, code: `(${prop("$v", name)} !== undefined ? ${i.code} : ${d.code})` };
     }
     return d;
+  }
+
+  /** B4: statements filling in the members of field values the input leaves out. */
+  private memberFills(s: IrStruct, ctx: WCtx): string[] {
+    const out: string[] = [];
+    for (const f of flatFields(s.members)) {
+      if (!("memberFills" in f) || !f.memberFills?.length) continue;
+      for (const fill of f.memberFills) {
+        let t = stripLayers(f.type);
+        if (fill.each && t.kind === "array") t = stripLayers(t.element);
+        if (t.kind !== "struct") continue;
+        const m = this.model
+          .struct(t.struct)
+          .members.find((x): x is IrField => x.kind === "field" && x.name === fill.member);
+        const mt = m && valueTypeOf(this.model, m.type);
+        const v = this.expr(fill.value, ctx);
+        const cur = prop("$v", f.name);
+        // numbers or bigints, as the member holds them
+        const conv = mt?.kind === "int" && mt.bits > 48 ? "BigInt" : "Number";
+        const code = fill.each
+          ? `$rt.fillEach(${cur}, ${str(fill.member)}, () => Array.from(${v.code} as ArrayLike<number | bigint>, x => ${conv}(x)))`
+          : `$rt.fillMember(${cur}, ${str(fill.member)}, () => ${mt ? this.x.to(v, mt) : v.code})`;
+        out.push(`$v = { ...$v, ${JSON.stringify(f.name)}: ${code} } as typeof $v;`);
+      }
+    }
+    return out;
   }
 
   expr(e: IrExpr, ctx: WCtx): CExpr {

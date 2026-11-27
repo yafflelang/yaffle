@@ -458,6 +458,12 @@ struct Asset @base {                      // offsets inside count from the start
   where no branch does, it is the single value that makes the guard false (0 for `n != 0`, or for
   `n > 0` on an unsigned field), and otherwise an `INPUT` error naming the field. Content given
   that would make its block's condition false (`d = ""` above) is an `INPUT` error too.
+- **A count or length stored in another struct** (`H h  T arr[h.count]`,
+  `u8[entries[$index].size] files[n]`, `B(hs[$index].len) bs[n]`) is an optional input of that
+  struct: left out, the struct using it fills it in (`arr.length`, each file's length); given,
+  it is checked as before. Where nothing fills it (`H` written on its own), it is required. The
+  measure must be known before the member is written: a count, a byte array's length, or a struct
+  argument derived from one.
 - **An empty `at` array** is placed at the current position, whatever its offset expression.
 - **`$offset` while writing a target:** known inside a fixed placement (its offset); inside a
   target the layout places, a condition or length using it is a `DERIVE` error.

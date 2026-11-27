@@ -263,6 +263,16 @@ describe("placements and derivations", () => {
     );
   });
 
+  it("a count stored in another struct is filled in by the struct using it (decision 2, B4)", () => {
+    const p = ok(
+      "struct H { u32 count  u8 kind }\nexport struct M { H h  u16 arr[h.count] }\nstruct E { u8 size }\nexport struct G { u8 n  E es[n]  u8[es[$index].size] fs[n] }"
+    );
+    expect(field(struct(p, "H"), "count")).toMatchObject({ input: "optional", deriveKind: "auto" });
+    expect(field(struct(p, "M"), "h").memberFills).toMatchObject([{ member: "count" }]);
+    expect(field(struct(p, "E"), "size").input).toBe("optional");
+    expect(field(struct(p, "G"), "es").memberFills).toMatchObject([{ member: "size", each: true }]);
+  });
+
   it("a length behind an `as` is an optional input (decision 3, B5)", () => {
     const p = ok("export struct S { u16 len as it - 0xb000  u8 d[len] }");
     expect(field(struct(p, "S"), "len")).toMatchObject({ input: "optional", deriveKind: "auto" });

@@ -141,6 +141,15 @@ export interface IrField {
   type: IrType;
   /** `T x at expr`. The offset is relative to the current base. */
   placement?: IrPlacement;
+  /**
+   * Write side: members of this field's struct value (`each`: of every element of this array of
+   * structs) that the input may leave out, filled in by this struct before anything reads them
+   * (`H h  T arr[h.count]`: `h.count` is `len(arr)`). `value` is evaluated at the start of the
+   * struct, in the write context (with `each`, an array: element i gets `value[i]`). A member the
+   * input gives is used as is (and checked as before). The member is `input: "optional"` in its
+   * struct, with `it` as its derive (required where nothing fills it).
+   */
+  memberFills?: { member: string; value: IrExpr; each?: true }[];
   /** `T x from stream`. */
   from?: IrFrom;
   /**

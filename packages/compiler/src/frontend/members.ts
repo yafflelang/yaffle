@@ -131,6 +131,7 @@ export function lowerStructBody(
     paramDerivations: new Map(),
     streamFields: new Set(),
     hiddenCandidates: [],
+    memberFills: [],
     done: false
   };
   el.results.set(key, result);

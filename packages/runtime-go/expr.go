@@ -384,6 +384,17 @@ func IndexOf[T comparable](s []T, v T) int64 {
 }
 
 // Or returns *p, or the default computed by f when p is nil (optional inputs).
+// AnyMissing reports whether a non-nil element of es lacks a member (missing reports it): B4's
+// element-wise member fills.
+func AnyMissing[E any](es []*E, missing func(*E) bool) bool {
+	for _, e := range es {
+		if e != nil && missing(e) {
+			return true
+		}
+	}
+	return false
+}
+
 // Required is an optional input where nothing derives it (no branch measures it): *p, or an INPUT
 // error naming the field when the input leaves it out.
 func Required[T any](p *T, name string) T {

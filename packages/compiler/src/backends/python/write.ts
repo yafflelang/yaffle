@@ -21,7 +21,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { blocksAround, boundStructLayers, visitStruct } from "../../ir/walk.ts";
+import { blocksAround, boundStructLayers, flatFields, visitStruct } from "../../ir/walk.ts";
 import {
   alignEnds,
   decodedSize,
@@ -160,6 +160,17 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       () => {
         if (s.params.some(p => p.origin === "endian")) out.line(`_le = endian == "le"`);
         out.line(`_rt.need(_v, ${needList(this.requiredFields(s.members, s))})`);
+        // members of other structs this one fills in (B4), before anything reads them
+        for (const f of flatFields(s.members)) {
+          if (!("memberFills" in f)) continue;
+          for (const fill of f.memberFills ?? []) {
+            const v = this.expr(fill.value, ctx).code;
+            const fn = fill.each ? "fill_each" : "fill_member";
+            out.line(
+              `_v = _rt.${fn}(_v, ${pyStr(this.attr(s, f.name))}, ${pyStr(this.memberAttr(f.type, fill.member, fill.each === true))}, lambda: ${v})`
+            );
+          }
+        }
         if (usesIndex(s, true)) out.line(`_index = _w.index`);
         const emitBody = (): void => {
           // A base's `@alignEnd` pads its whole region, after its targets.
@@ -457,6 +468,14 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       return { ...d, code: `(${g} if (${g} := ${inputExpr}) is not None else ${dc})` };
     }
     return d;
+  }
+
+  /** The attribute of member `name` of the struct type `t` holds (`each`: of its elements). */
+  private memberAttr(t: IrType, name: string, each: boolean): string {
+    let x = stripType(t);
+    if (each && x.kind === "array") x = stripType(x.element);
+    if (x.kind !== "struct") throw new Error("member fills need a struct field");
+    return this.attr(this.model.struct(x.struct), name);
   }
 
   // ── members ───────────────────────────────────────────────────────────────

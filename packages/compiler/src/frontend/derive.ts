@@ -54,6 +54,8 @@ interface Elementwise {
   field: FieldSym;
   /** The array field holding the per-element lengths. */
   target: string;
+  /** `entries[$index].size`: the member of the target's elements holding them (B4). */
+  member?: string;
   measure: IrExpr;
 }
 
@@ -100,6 +102,7 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
   deriveFromSources(result, sources, byName);
   deriveFromBranches(result, sources, fields);
   deriveElementwise(elementwise, byName);
+  collectMemberFills(result, sources, elementwise, byName);
   markFixedPlacements(fields, byName);
   if (ctx.report) {
     for (const x of fields) {
@@ -635,6 +638,7 @@ function constrain(result: StructResult, src: Source, lin: { a: bigint; b: bigin
 
 function deriveElementwise(elementwise: Elementwise[], byName: Map<string, FieldResult[]>): void {
   for (const ew of elementwise) {
+    if (ew.member) continue;
     for (const x of visibleFrom(byName.get(ew.target), ew.field)) {
       if (x.ir.derive || !isIrField(x.ir) || x.ir.placement || x.ir.from) continue;
       const t = coreType(x.ir.type);
@@ -884,6 +888,98 @@ function elementwiseTarget(e: IrExpr): string | undefined {
   return i.kind === "builtinValue" && i.name === "index" ? e.object.name : undefined;
 }
 
+/** `entries[$index].size` (possibly converted): the array `entries` and the member `size`. */
+function elementwiseMember(e: IrExpr): { target: string; member: string } | undefined {
+  while (e.kind === "convert") e = e.operand;
+  if (e.kind !== "member") return undefined;
+  const target = elementwiseTarget(e.object);
+  return target ? { target, member: e.name } : undefined;
+}
+
+/**
+ * B4: a count or length stored in another struct (`H h  T arr[h.count]`, `u8[entries[$index].size]
+ * files[n]`, `B(hs[$index].len) bs[n]`): the member is filled in by this struct when the input
+ * leaves it out (applied by `applyMemberFills` once every struct is lowered).
+ */
+function collectMemberFills(
+  result: StructResult,
+  sources: Source[],
+  elementwise: Elementwise[],
+  byName: Map<string, FieldResult[]>
+): void {
+  const holderOf = (name: string): FieldResult | undefined => {
+    const hs = byName.get(name) ?? [];
+    return hs.length === 1 && !hs[0]!.sym.frames.length ? hs[0] : undefined;
+  };
+  for (const src of sources) {
+    if (src.kind !== "len" && src.kind !== "size") continue;
+    if (src.field.frames.length) continue;
+    // `h.count` (with a coefficient: `h.count * 2`), as a stand-in variable
+    let access: Extract<IrExpr, { kind: "member" }> | undefined;
+    const stub = mapExpr(src.expr, e => {
+      if (e.kind !== "member" || e.object.kind !== "field" || access) return e;
+      access = e;
+      return { kind: "field", name: "\0member", type: e.type };
+    });
+    const lin = access && linear(stub);
+    if (!access || !lin?.x || lin.x.name !== "\0member" || lin.a === 0n) continue;
+    const holder = holderOf((access.object as { name: string }).name);
+    // the measure must be known before the holder is written
+    const pre = src.kind === "len" ? src.measure : measureBeforeWrite(result, src);
+    if (!holder || !pre) continue;
+    result.memberFills.push({
+      holder,
+      member: access.name,
+      value: invertLinear(lin, pre),
+      each: false
+    });
+  }
+  for (const ew of elementwise) {
+    if (!ew.member || ew.field.frames.length) continue;
+    const holder = holderOf(ew.target);
+    if (holder)
+      result.memberFills.push({ holder, member: ew.member, value: ew.measure, each: true });
+  }
+}
+
+/**
+ * Applies the member fills of every struct (B4): the member becomes an optional input of its
+ * struct (required where nothing fills it), and the holder field fills it in on write. Only an
+ * unconditional integer member that is an input of its own struct qualifies.
+ */
+export function applyMemberFills(results: Iterable<StructResult>): void {
+  const all = [...results];
+  const byId = new Map(all.map(r => [r.ir.id, r]));
+  for (const r of all) {
+    for (const fill of r.memberFills) {
+      const hir = fill.holder.ir as IrField;
+      let t = coreType(hir.type);
+      if (fill.each) {
+        if (t.kind !== "array") continue;
+        t = coreType(t.element);
+      }
+      if (t.kind !== "struct") continue;
+      const owner = byId.get(t.struct);
+      const m = owner && [...owner.fields.values()].find(f => f.sym.name === fill.member);
+      if (!m || m.sym.frames.length || !derivable(m) || m.ir.derive) continue;
+      if (m.ir.input !== "required" || (isIrField(m.ir) && m.ir.hidden)) continue;
+      const it: IrExpr = { kind: "convert", operand: { kind: "it", type: m.value }, type: BIGINT };
+      m.ir.derive = it;
+      m.ir.deriveKind = "auto";
+      m.ir.input = "optional";
+      m.deriveDisplay = "filled in by the struct using it";
+      m.deriveSource = `${r.name}.${fill.holder.sym.name}`;
+      const fills = (hir.memberFills ??= []);
+      if (!fills.some(f => f.member === fill.member))
+        fills.push({
+          member: fill.member,
+          value: fill.value,
+          ...(fill.each ? { each: true as const } : {})
+        });
+    }
+  }
+}
+
 /**
  * True if the branches `a` are the first of `b`. With `sameGuard`, also the same branch of an
  * `if` with a structurally identical condition (two blocks under the same guard:
@@ -983,10 +1079,12 @@ function collectSources(
       if (elt.kind === "pointer") elt = coreType(elt.target);
       if ((elt.kind === "array" || elt.kind === "bytes") && elt.length.kind === "count") {
         const target = elementwiseTarget(elt.length.expr);
-        if (target)
+        const member = target ? undefined : elementwiseMember(elt.length.expr);
+        if (target || member)
           elementwise.push({
             field: f.sym,
-            target,
+            target: target ?? member!.target,
+            ...(member ? { member: member.member } : {}),
             measure: call("lengths", [fe], { kind: "array", element: BIGINT })
           });
       }
@@ -1128,9 +1226,11 @@ function elementArgumentSources(
   const x: IrExpr = { kind: "lambdaParam", name: param, type: elType };
   inst.sym.params.forEach((p, idx) => {
     const arg = st.args[idx + 1];
+    // `B(lens[$index])`, or through a member of another array's elements (`B(hs[$index].len)`, B4)
     const target = arg && elementwiseTarget(arg);
+    const member = arg && !target ? elementwiseMember(arg) : undefined;
     const d = callee.paramDerivations.get(p.name);
-    if (!target || !d || containsIt(d)) return;
+    if ((!target && !member) || !d || containsIt(d)) return;
     const body = argumentMeasure(callee, st, d, x, () => undefined);
     // the other arguments it reads must be the same for every element
     let perElement = false;
@@ -1138,7 +1238,8 @@ function elementArgumentSources(
     if (!body || perElement) return;
     out.push({
       field: f.sym,
-      target,
+      target: target ?? member!.target,
+      ...(member ? { member: member.member } : {}),
       measure: call("map", [fe, { kind: "lambda", param, body, type: elType }], {
         kind: "array",
         element: BIGINT

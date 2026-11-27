@@ -157,6 +157,24 @@ public final class Rt {
     throw new YaffleException(ErrorCode.DERIVE, "$end is not available on write");
   }
 
+  /** B4: the number of values in a derived array ({@code lengths(…)}, {@code map(…)}). */
+  public static int fillCount(Object values) {
+    if (values instanceof java.util.List<?> l) return l.size();
+    if (values instanceof long[] a) return a.length;
+    if (values instanceof int[] a) return a.length;
+    if (values instanceof byte[] a) return a.length;
+    throw new IllegalArgumentException("not an array of integers");
+  }
+
+  /** B4: value i of a derived array, for element i's filled-in member. */
+  public static long fillValue(Object values, int i) {
+    if (values instanceof java.util.List<?> l) return ((Number) l.get(i)).longValue();
+    if (values instanceof long[] a) return a[i];
+    if (values instanceof int[] a) return a[i];
+    if (values instanceof byte[] a) return a[i] & 0xff;
+    throw new IllegalArgumentException("not an array of integers");
+  }
+
   /**
    * An optional input where nothing derives it (no branch measures it): the value, or an INPUT
    * error naming the field when the input leaves it out.

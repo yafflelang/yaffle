@@ -384,6 +384,68 @@
       "root": "ElemArgPtrs",
       "input": { "xs": [{ "d": "aabb" }, { "d": "cc" }] },
       "bytes": "02 0201 05 07 aabb cc"
+    },
+    {
+      "name": "count in a nested struct",
+      "root": "MemberCount",
+      "bytes": "02000000 07 0100 0200",
+      "json": { "h": { "count": 2, "kind": 7 }, "arr": [1, 2] }
+    },
+    {
+      "name": "count in a nested struct filled in when left out",
+      "root": "MemberCount",
+      "input": { "h": { "kind": 7 }, "arr": [1, 2, 3] },
+      "bytes": "03000000 07 010002000300"
+    },
+    {
+      "name": "count in a nested struct given, disagreeing",
+      "root": "MemberCount",
+      "input": { "h": { "count": 5, "kind": 7 }, "arr": [1] },
+      "error": { "phase": "serialize", "code": "DERIVE", "path": ["arr"] }
+    },
+    {
+      "name": "count left out where nothing fills it",
+      "root": "CountHead",
+      "input": { "kind": 7 },
+      "error": { "phase": "serialize", "code": "INPUT", "path": ["count"] }
+    },
+    {
+      "name": "lengths in another array's elements",
+      "root": "MemberLengths",
+      "bytes": "02 0201 0102 aabb cc",
+      "json": {
+        "count": 2,
+        "entries": [
+          { "size": 2, "flags": 1 },
+          { "size": 1, "flags": 2 }
+        ],
+        "files": ["aabb", "cc"]
+      }
+    },
+    {
+      "name": "lengths in another array's elements filled in",
+      "root": "MemberLengths",
+      "input": { "entries": [{ "flags": 1 }, { "flags": 2 }], "files": ["aabb", "cc"] },
+      "bytes": "02 0201 0102 aabbcc"
+    },
+    {
+      "name": "arguments from another array's elements",
+      "root": "MemberArgs",
+      "bytes": "02 0300 0100 aabbcc dd",
+      "json": {
+        "n": 2,
+        "hs": [
+          { "len": 3, "pad": 0 },
+          { "len": 1, "pad": 0 }
+        ],
+        "ws": [{ "d": "aabbcc" }, { "d": "dd" }]
+      }
+    },
+    {
+      "name": "arguments from another array's elements filled in",
+      "root": "MemberArgs",
+      "input": { "hs": [{ "pad": 0 }, { "pad": 0 }], "ws": [{ "d": "aabbcc" }, { "d": "dd" }] },
+      "bytes": "02 0300 0100 aabbcc dd"
     }
   ]
 }

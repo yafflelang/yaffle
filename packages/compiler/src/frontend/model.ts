@@ -54,6 +54,8 @@ export interface StructResult {
   streamFields: Set<string>;
   /** `@hidden` fields without a derive, reported once all structs are checked. */
   hiddenCandidates: FieldResult[];
+  /** Members of other structs this struct fills in on write (B4), applied once all are lowered. */
+  memberFills: { holder: FieldResult; member: string; value: IrExpr; each: boolean }[];
   /** True while being lowered (recursion guard). */
   done: boolean;
 }

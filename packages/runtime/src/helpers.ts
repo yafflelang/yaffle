@@ -117,6 +117,28 @@ export function need(v: unknown, fields: readonly string[]): void {
   }
 }
 
+/**
+ * B4: an input struct value whose member `name` the input leaves out gets it from the struct
+ * using it (`H h  T arr[h.count]`): a copy with the member set (the input is not changed).
+ */
+export function fillMember<T>(v: T, name: string, value: () => unknown): T {
+  if (typeof v !== "object" || v === null) return v;
+  if ((v as Record<string, unknown>)[name] !== undefined) return v;
+  return { ...v, [name]: value() };
+}
+
+/** `fillMember` for each element of an array of structs: element i gets `values()[i]`. */
+export function fillEach<T>(arr: T, name: string, values: () => ArrayLike<unknown>): T {
+  if (!Array.isArray(arr)) return arr;
+  const missing = (e: unknown): boolean =>
+    typeof e === "object" && e !== null && (e as Record<string, unknown>)[name] === undefined;
+  if (!arr.some(missing)) return arr;
+  const vs = values();
+  return arr.map((e: unknown, i) =>
+    missing(e) && i < vs.length ? { ...(e as object), [name]: vs[i] } : e
+  ) as T;
+}
+
 /** A required field of an input value (INPUT error if missing). */
 export function req<T>(v: T | undefined, name: string): T {
   if (v === undefined) fail("INPUT", `missing required field ${name}`);

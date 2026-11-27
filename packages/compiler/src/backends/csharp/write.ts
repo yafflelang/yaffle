@@ -158,6 +158,8 @@ export class WriteEmitter extends Emitter<WCtx> {
         out.line(
           `var __v = __in ?? throw new Rt.YaffleException(Rt.ErrorCode.INPUT, "expected an object, got null");`
         );
+        // before the presence checks, so they hold for the copy
+        this.memberFills(out, s, ctx);
         for (const [f, m] of this.requiredRefFields(s, s.members))
           out.line(`if (__v.${m} is null) throw Rt.Err.Missing(${str(f)});`);
         if (usesIndex(s, true)) out.line(`long __index = __w.Index;`);
@@ -308,6 +310,61 @@ export class WriteEmitter extends Emitter<WCtx> {
       } else if (m.kind === "block" && !m.condition) out.push(...this.requiredFields(m.members));
     }
     return out;
+  }
+
+  /**
+   * B4: members of field values the input leaves out, filled in by this struct before anything
+   * reads them, on copies (the input is not changed).
+   */
+  private memberFills(c: Code, s: IrStruct, ctx: WCtx): void {
+    for (const f of flatFields(s.members)) {
+      if (!("memberFills" in f)) continue;
+      for (const fill of f.memberFills ?? []) {
+        let t = stripLayers(f.type);
+        if (fill.each && t.kind === "array") t = stripLayers(t.element);
+        if (t.kind !== "struct") continue;
+        const ms = this.model.struct(t.struct);
+        const ref = this.model.field(ms, fill.member, []);
+        if (!ref?.field) continue;
+        const holder = this.model.member(s, f.name);
+        const info = this.types.field(ms, ref);
+        const cls = this.model.className(t.struct);
+        const v = this.expr(fill.value, ctx);
+        if (!fill.each) {
+          const val = this.x.to(v, valueTypeOf(this.model, ref.field.type), fill.member);
+          c.block(`if (__v.${holder} is not null && __v.${holder}.${info.member} is null)`, () => {
+            c.line(`var __vc = __v.__Clone();`);
+            c.line(`var __hc = __v.${holder}!.__Clone();`);
+            c.line(`__hc.${info.member} = (${info.base})(${val});`);
+            c.line(`__vc.${holder} = __hc;`);
+            c.line(`__v = __vc;`);
+          });
+          continue;
+        }
+        c.block(
+          `if (__v.${holder} is not null && System.Linq.Enumerable.Any(__v.${holder}, __e => __e is not null && __e.${info.member} is null))`,
+          () => {
+            c.line(`var __vals = ${v.code};`);
+            c.line(`var __vc = __v.__Clone();`);
+            c.line(`var __src = __v.${holder}!;`);
+            c.line(`var __es = new System.Collections.Generic.List<${cls}>(__src.Count);`);
+            c.block(`for (int __i = 0; __i < __src.Count; __i++)`, () => {
+              c.line(`var __e = __src[__i];`);
+              c.block(
+                `if (__e is not null && __e.${info.member} is null && __i < __vals.Count)`,
+                () => {
+                  c.line(`__e = __e.__Clone();`);
+                  c.line(`__e.${info.member} = (${info.base})__vals[__i];`);
+                }
+              );
+              c.line(`__es.Add(__e!);`);
+            });
+            c.line(`__vc.${holder} = __es;`);
+            c.line(`__v = __vc;`);
+          }
+        );
+      }
+    }
   }
 
   /** Emits presence checks for the required fields of a taken branch. */

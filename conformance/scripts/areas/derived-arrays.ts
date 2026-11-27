@@ -238,6 +238,57 @@ add(
   )
 );
 
+// B4: counts and lengths stored in another struct, filled in by the struct using them
+add(
+  parse("count in a nested struct", "MemberCount", "02000000 07 0100 0200", {
+    h: { count: 2, kind: 7 },
+    arr: [1, 2]
+  }),
+  ser(
+    "count in a nested struct filled in when left out",
+    "MemberCount",
+    { h: { kind: 7 }, arr: [1, 2, 3] },
+    "03000000 07 010002000300"
+  ),
+  serr(
+    "count in a nested struct given, disagreeing",
+    "MemberCount",
+    { h: { count: 5, kind: 7 }, arr: [1] },
+    "DERIVE",
+    ["arr"]
+  ),
+  // where nothing fills it, it is required
+  serr("count left out where nothing fills it", "CountHead", { kind: 7 }, "INPUT", ["count"]),
+  parse("lengths in another array's elements", "MemberLengths", "02 0201 0102 aabb cc", {
+    count: 2,
+    entries: [
+      { size: 2, flags: 1 },
+      { size: 1, flags: 2 }
+    ],
+    files: ["aabb", "cc"]
+  }),
+  ser(
+    "lengths in another array's elements filled in",
+    "MemberLengths",
+    { entries: [{ flags: 1 }, { flags: 2 }], files: ["aabb", "cc"] },
+    "02 0201 0102 aabbcc"
+  ),
+  parse("arguments from another array's elements", "MemberArgs", "02 0300 0100 aabbcc dd", {
+    n: 2,
+    hs: [
+      { len: 3, pad: 0 },
+      { len: 1, pad: 0 }
+    ],
+    ws: [{ d: "aabbcc" }, { d: "dd" }]
+  }),
+  ser(
+    "arguments from another array's elements filled in",
+    "MemberArgs",
+    { hs: [{ pad: 0 }, { pad: 0 }], ws: [{ d: "aabbcc" }, { d: "dd" }] },
+    "02 0300 0100 aabbcc dd"
+  )
+);
+
 export default area(
   "derived-arrays",
   "Derived arrays: indicesWhere (a set index), map, filter, unique, concat and sortedBy in formulas (counts derived from them), a check stating the rule, sorted keys by code point, bytes and computed keys, arrays of structs and u16, x == null, and range errors.",

@@ -199,6 +199,13 @@ whether the input gives a field: a size that is also its block's condition deriv
 `given(d) ? (len(d) != 0 ? len(d) : it) : 0`. A transform field's `derive` is its value (the
 writer stores it through `write`), like its input value.
 
+A struct-typed field (or an array of structs) with `memberFills` fills in members of its value(s)
+that the input leaves out, before anything reads them: `H h  T arr[h.count]` gives `h`
+`memberFills: [{ member: "count", value: len(arr) }]`, and `H.count` is `input: "optional"` with
+`it` as its derive (required where nothing fills it). With `each`, `value` is an array and element
+i's member gets `value[i]`. Backends fill a copy; the caller's input is not changed. A member the
+input gives is used as is, and checked by the expressions that read it as before.
+
 - A `derive` that uses `it` normalizes the input (`u32 flags = it | 0x80`): `it` is the field's
   input value, the field stays `input: "required"`, and the writer stores the value of `derive`. A
   `derive` without `it` comes with `input: "absent"` or `"optional"`.

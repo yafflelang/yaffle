@@ -37,7 +37,7 @@ import {
   usesIt,
   writeExtentFields
 } from "./analysis.ts";
-import { boundStructLayers, visitStruct } from "../../ir/walk.ts";
+import { boundStructLayers, flatFields, visitStruct } from "../../ir/walk.ts";
 import { Code, ident, longLit, str, stripParens, wrap } from "./code.ts";
 import { codecKey, Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import type { CExpr, ExprCtx } from "./expr.ts";
@@ -161,11 +161,19 @@ export class WriteEmitter extends Emitter<WCtx> {
     const params = s.params.map(p => `${this.model.javaValueType(p.type)} ${ident(p.name)}`);
     const ret = this.returnsL(s) ? this.use("LStruct") : "void";
     const W = this.use("Writer");
-    out.block(`static ${ret} write(${[`${W} $w`, `${name} $v`, ...params].join(", ")})`, () => {
+    const fills = this.memberFills(s, ctx);
+    const vin = fills.length ? "$in" : "$v";
+    out.block(`static ${ret} write(${[`${W} $w`, `${name} ${vin}`, ...params].join(", ")})`, () => {
       if (s.params.some(p => p.origin === "endian")) {
         out.line(`final boolean $le = endian == ${this.use("Endian")}.LE;`);
       }
-      out.line(`${this.use("Rt")}.need($v);`);
+      out.line(`${this.use("Rt")}.need(${vin});`);
+      if (fills.length) {
+        // members of other structs this one fills in (B4), on copies, before anything reads them
+        out.line(`${name} $vf = $in;`);
+        for (const l of fills) out.line(l);
+        out.line(`final ${name} $v = $vf;`);
+      }
       for (const req of this.requiredChecks(s, s.members)) out.line(req);
       if (this.structUsesIndex(s)) out.line(`final long $index = $w.index;`);
       const ownThis = this.st.extents.has("this") && !s.base;
@@ -436,6 +444,40 @@ export class WriteEmitter extends Emitter<WCtx> {
       return this.x.fieldValue(`$v.${fi.raw.java}`, boxed, fi.type, type);
     }
     return this.x.fieldValue(`$v.${fi.java}`, fi.boxed, fi.type, type);
+  }
+
+  /** B4: statements filling in (on `$vf`) members of field values the input leaves out. */
+  private memberFills(s: IrStruct, ctx: WCtx): string[] {
+    const out: string[] = [];
+    const R = this.use("Rt");
+    const prim = (boxed: string): string =>
+      ({ Integer: "int", Long: "long", Short: "short", Byte: "byte" })[boxed] ?? "long";
+    for (const f of flatFields(s.members)) {
+      if (!("memberFills" in f)) continue;
+      for (const fill of f.memberFills ?? []) {
+        let t = unlayer(f.type);
+        if (fill.each && t.kind === "array") t = unlayer(t.element);
+        if (t.kind !== "struct") continue;
+        const ms = this.model.struct(t.struct);
+        const holder = this.model.fieldInfo(s, f.name).java;
+        const m = this.model.fieldInfo(ms, fill.member);
+        if (!m.boxed) continue;
+        // the value reads the input before `$v` is bound: through `$in`
+        const c0 = this.x.compile(fill.value, this.exprCtx({ ...ctx, it: undefined }));
+        const v = { ...c0, code: c0.code.replaceAll("$v.", "$in.") };
+        const box = (x: string): string => `${m.type}.valueOf((${prim(m.type)}) (${x}))`;
+        if (!fill.each) {
+          out.push(
+            `if ($vf.${holder} != null && $vf.${holder}.${m.java} == null) { $vf = $vf.copy(); $vf.${holder} = $vf.${holder}.copy(); $vf.${holder}.${m.java} = ${box(this.x.to(v, { kind: "int", bits: 64, signed: true }, this.exprCtx(ctx)))}; }`
+          );
+          continue;
+        }
+        out.push(
+          `if ($vf.${holder} != null && $vf.${holder}.stream().anyMatch(e -> e != null && e.${m.java} == null)) { final Object $vals = ${v.code}; $vf = $vf.copy(); final java.util.List<${this.model.className(t.struct)}> $es = new java.util.ArrayList<>($vf.${holder}); for (int i = 0; i < $es.size(); i++) { var e = $es.get(i); if (e != null && e.${m.java} == null && i < ${R}.fillCount($vals)) { e = e.copy(); e.${m.java} = ${box(`${R}.fillValue($vals, i)`)}; $es.set(i, e); } } $vf.${holder} = $es; }`
+        );
+      }
+    }
+    return out;
   }
 
   /** An offset where the input gives its `givenBy` fields: computed from their input values. */

@@ -39,6 +39,7 @@ import {
   blocksAround,
   boundStructLayers,
   containsIt,
+  flatFields,
   visitStruct,
   walkExpr
 } from "../../ir/walk.ts";
@@ -199,6 +200,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         const emitBody = (): void => {
           fn.line(`fr := w.Enter()`);
           this.emitNeeds(fn, s, s.members, false);
+          this.emitMemberFills(fn, s, ctx);
           if (s.base) {
             for (const l of s.layers) if (l.kind === "alignEnd") fn.line(this.alignEnd(l, ctx));
           }
@@ -250,6 +252,61 @@ export class WriteEmitter extends Emitter<WCtx> {
     for (const l of ends) out.line(this.alignEnd(l, ctx));
     const layers = ends.length ? s.layers.filter(l => l.kind !== "alignEnd") : undefined;
     return this.struct(s.id, args, value, ctx, layers);
+  }
+
+  /**
+   * B4: members of field values the input leaves out, filled in by this struct before anything
+   * reads them, on copies (the input is not changed).
+   */
+  private emitMemberFills(c: Code, s: IrStruct, ctx: WCtx): void {
+    for (const f of flatFields(s.members)) {
+      if (!("memberFills" in f)) continue;
+      for (const fill of f.memberFills ?? []) {
+        let t = stripLayers(f.type);
+        if (fill.each && t.kind === "array") t = stripLayers(t.element);
+        if (t.kind !== "struct") continue;
+        const holder = this.model.goField(s, f.name);
+        const ms = this.model.struct(t.struct);
+        const m = this.model.goField(ms, fill.member);
+        if (!m.ptr) continue;
+        const v = this.expr(fill.value, ctx);
+        const st = this.model.structName(t.struct);
+        if (!fill.each) {
+          const mf = ms.members.find(
+            (x): x is IrField => x.kind === "field" && x.name === fill.member
+          );
+          if (!mf) continue;
+          const mt = valueTypeOf(this.model, mf.type);
+          const val = this.x.to(v, mt, this.exprCtx(ctx), fill.member);
+          c.block(`if v.${holder.go} != nil && v.${holder.go}.${m.go} == nil`, () => {
+            c.line(`vc, hc := *v, *v.${holder.go}`);
+            c.line(`x := ${m.valueType}(${val})`);
+            c.line(`hc.${m.go} = &x`);
+            c.line(`vc.${holder.go} = &hc`);
+            c.line(`v = &vc`);
+          });
+          continue;
+        }
+        c.block(
+          `if yaffle.AnyMissing(v.${holder.go}, func(e *${st}) bool { return e.${m.go} == nil })`,
+          () => {
+            c.line(`vals := ${v.code}`);
+            c.line(`vc := *v`);
+            c.line(`vc.${holder.go} = make([]*${st}, len(v.${holder.go}))`);
+            c.block(`for i, e := range v.${holder.go}`, () => {
+              c.block(`if e != nil && e.${m.go} == nil && i < len(vals)`, () => {
+                c.line(`ec := *e`);
+                c.line(`x := ${m.valueType}(vals[i])`);
+                c.line(`ec.${m.go} = &x`);
+                c.line(`e = &ec`);
+              });
+              c.line(`vc.${holder.go}[i] = e`);
+            });
+            c.line(`v = &vc`);
+          }
+        );
+      }
+    }
   }
 
   /** `yaffle.Need` for each required field of a member list (missing values are INPUT). */
