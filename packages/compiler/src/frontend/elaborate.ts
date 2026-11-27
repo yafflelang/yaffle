@@ -1651,7 +1651,10 @@ export class Elaborator {
   ): IrLength {
     if (a.mode === "rest" || !a.expr) return { kind: "rest" };
     const expr = a.expr;
-    const usesIt = someExpr(expr, x => x.kind === "It");
+    // `until` with `it`, or with a bool expression when the elements aren't bool: a predicate
+    const usesIt =
+      someExpr(expr, x => x.kind === "It") ||
+      (a.mode === "until" && elem.kind !== "bool" && this.isBoolExpr(ctx, expr, elem));
     if (a.mode === "before" || usesIt) {
       if (target !== "array") {
         this.report(
@@ -1729,6 +1732,16 @@ export class Elaborator {
     if (n !== undefined && n < 0n)
       this.report(ctx, expr.span, "value-out-of-range", "An array length can't be negative.");
     return { kind: "count", expr: v };
+  }
+
+  /** Whether `expr`, as an `until` condition over elements `elem`, is a bool (lowered silently). */
+  private isBoolExpr(ctx: Ctx, expr: A.Expr, elem: IrValueType): boolean {
+    const probe = lowerExpr(
+      this,
+      { ...ctx, it: elem, insideArray: true, report: false, record: false },
+      expr
+    );
+    return !isError(probe) && probe.type.kind === "bool";
   }
 
   /** `[until v]` / `[before v]` on an array: elements are compared with `v` as values. */

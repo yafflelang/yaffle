@@ -376,6 +376,28 @@ describe("chains and non-consuming terminators", () => {
       "must be bool"
     );
   });
+  it("a bool until expression without it is a predicate (L2)", () => {
+    const s = struct(
+      ok(
+        "struct B { u8 x }\nexport struct S { u8 end  B bs[until $offset >= end]  u16 xs[until $offset >= end] }"
+      ),
+      "S"
+    );
+    for (const name of ["bs", "xs"])
+      expect(field(s, name).type).toMatchObject({
+        kind: "array",
+        length: { kind: "untilPredicate", predicate: { kind: "binary", op: ">=" } }
+      });
+    // bool elements compare with the value
+    const b = struct(ok("export struct S { bool flags[until true] }"), "S");
+    expect(field(b, "flags").type).toMatchObject({ length: { kind: "until" } });
+    // a byte array has no predicates yet
+    expectDiag(
+      "export struct S { u8 end  u8 d⟦[until $offset >= end]⟧ }",
+      "not-implemented",
+      "with a predicate"
+    );
+  });
 });
 
 describe("optional inputs with defaults", () => {

@@ -46,7 +46,40 @@ add(
     },
     "CHECK",
     ["banks", 0]
-  )
+  ),
+  // L2: a bool expression without `it` is a predicate too
+  parse("until predicate without it", "UntilOffsetNoIt", "05 0101 0202 09", {
+    end: 5,
+    banks: [
+      { v: 1, next: 1 },
+      { v: 2, next: 2 }
+    ],
+    after: 9
+  }),
+  serr(
+    "until predicate without it ended early on write",
+    "UntilOffsetNoIt",
+    {
+      end: 3,
+      banks: [
+        { v: 1, next: 1 },
+        { v: 2, next: 2 }
+      ],
+      after: 9
+    },
+    "CHECK",
+    ["banks", 0]
+  ),
+  parse("until predicate without it over scalars", "UntilOffsetScalars", "05 0100 0200 09", {
+    end: 5,
+    xs: [1, 2],
+    after: 9
+  }),
+  // bool elements: `true` is the terminator value (not part of the array)
+  parse("until a bool terminator", "UntilBoolValue", "00 00 01 07", {
+    flags: [false, false],
+    after: 7
+  })
 );
 
 // `before ""`: the empty string is left for `tail`.

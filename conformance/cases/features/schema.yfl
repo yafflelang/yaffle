@@ -14,6 +14,11 @@ struct Bank {
 export struct UntilIt { Bank banks[until it.next == 0]  u8 after }
 // A predicate on `$offset` sees the position after the element, also on write.
 export struct UntilOffset { u8 end  Bank banks[until $offset >= end && it.v >= 0]  u8 after }
+// A bool `until` expression is a predicate even without `it` (checked after each element); only
+// bool elements read it as a terminator value.
+export struct UntilOffsetNoIt { u8 end  Bank banks[until $offset >= end]  u8 after }
+export struct UntilOffsetScalars { u8 end  u16 xs[until $offset >= end]  u8 after }
+export struct UntilBoolValue { bool flags[until true]  u8 after }
 
 // `before`: stops before an element equal to the terminator, without consuming it.
 export struct Before { str pool[before ""]  str tail }

@@ -47,6 +47,44 @@
       "error": { "phase": "serialize", "code": "CHECK", "path": ["banks", 0] }
     },
     {
+      "name": "until predicate without it",
+      "root": "UntilOffsetNoIt",
+      "bytes": "05 0101 0202 09",
+      "json": {
+        "end": 5,
+        "banks": [
+          { "v": 1, "next": 1 },
+          { "v": 2, "next": 2 }
+        ],
+        "after": 9
+      }
+    },
+    {
+      "name": "until predicate without it ended early on write",
+      "root": "UntilOffsetNoIt",
+      "input": {
+        "end": 3,
+        "banks": [
+          { "v": 1, "next": 1 },
+          { "v": 2, "next": 2 }
+        ],
+        "after": 9
+      },
+      "error": { "phase": "serialize", "code": "CHECK", "path": ["banks", 0] }
+    },
+    {
+      "name": "until predicate without it over scalars",
+      "root": "UntilOffsetScalars",
+      "bytes": "05 0100 0200 09",
+      "json": { "end": 5, "xs": [1, 2], "after": 9 }
+    },
+    {
+      "name": "until a bool terminator",
+      "root": "UntilBoolValue",
+      "bytes": "00 00 01 07",
+      "json": { "flags": [false, false], "after": 7 }
+    },
+    {
       "name": "before does not consume the terminator",
       "root": "Before",
       "bytes": "6100620000",

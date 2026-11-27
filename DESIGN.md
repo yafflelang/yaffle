@@ -81,7 +81,10 @@ struct Table {
 - **`T x[]` with struct elements** repeats until the region ends. With an `at` over `$index`, each
   element goes at its own offset (§6.4). A byte string (`u8 x[n]`) or a string is one value, so
   an `at` over `$index` on it is an error.
-- **`until`** takes a terminator value, or a boolean expression over `it` (the element just read).
+- **`until`** takes a terminator value, or a boolean expression: a stop predicate, checked after
+  each element (`it` is the element just read; `$offset` the position after it), so
+  `Bank banks[until $offset >= end]` needs no `it`. Only an array of `bool` elements reads a bool
+  expression as its terminator value.
 
 ### 2.3 Strings
 
