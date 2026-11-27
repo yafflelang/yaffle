@@ -664,6 +664,36 @@ describe("diagnostics: quick fixes and details", () => {
       "layout-cycle"
     );
   });
+  it("no formula-mismatch for a string length counting its NUL padding (B13)", () => {
+    expectNoDiag("struct S { u8 n = (s.length + 1) * 2  char16 s[n / 2] }", "formula-mismatch");
+    expectNoDiag("struct S { u8 n = s.length + 1  char s[n] }", "formula-mismatch");
+    // a count of elements must match exactly
+    expectDiag("struct S { u8 n ⟦= d.length + 1⟧  u8 d[n] }", "contradictory-formula");
+  });
+  it("no layout-not-placeable for fixed placements (B13)", () => {
+    expectNoDiag(
+      "struct M { u8 x }\nstruct H { u8 o  u8 p }\nstruct S { H h  M a at h.o  M b at h.p  layout { b  a } }",
+      "layout-not-placeable"
+    );
+  });
+  it("layout-cycle for a value behind a codec that measures later data", () => {
+    // F2: its encoded size depends on its value, known only once `data` is written
+    const d = expectDiag(
+      "extern codec c @streaming\nstruct S { u8 ⟦cs⟧ = sizeof(data) @via(c)  u8 data[2] }",
+      "layout-cycle"
+    );
+    expect(d.message).toMatch(/goes through a codec/);
+    expectDiag(
+      "extern codec c @streaming\nstruct S { u8 ⟦n⟧ @via(c)  u8 d[] @size(n) }",
+      "layout-cycle"
+    );
+    // earlier data is written already
+    expectNoDiag(
+      "extern codec c @streaming\nstruct S { u8 data[2]  u8 cs = sizeof(data) @via(c) }",
+      "layout-cycle"
+    );
+    expectNoDiag("extern codec c @streaming\nstruct S { u8 n @via(c)  u8 d[n] }", "layout-cycle");
+  });
   it("layout-cycle for a target sized by derived positions", () => {
     // J2: the layout places `a`, then `d`, once their sizes are known
     const d = expectDiag(

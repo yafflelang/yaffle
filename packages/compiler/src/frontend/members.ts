@@ -2045,8 +2045,10 @@ class BodyLowerer {
       type = fr.type;
       const ir = fr.ir as IrField;
       const core = coreType(fr.type);
+      // fixed placements too: the layout reaches them in the order it lists them (B13)
       placeable =
-        (ir.kind === "field" && !!ir.placement && !ir.placement.fixed) ||
+        (ir.kind === "field" && !!ir.placement) ||
+        (core.kind === "array" && !!core.elementPlacement) ||
         core.kind === "pointer" ||
         (core.kind === "array" && coreType(core.element).kind === "pointer");
     }

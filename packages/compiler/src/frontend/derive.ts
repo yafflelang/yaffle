@@ -641,6 +641,47 @@ function reportLayoutCycles(
       break;
     }
   }
+  // A value behind a codec measuring what is written after it (`u8 cs = sizeof(data) @via(c)  u8
+  // data[2]`): its encoded size depends on its value, which isn't known until those bytes are.
+  const laterMeasure = (
+    e: IrExpr,
+    from: FieldResult,
+    seen: Set<FieldResult>
+  ): string | undefined => {
+    let hit: string | undefined;
+    walkExpr(e, x => {
+      if (hit) return;
+      if (x.kind === "builtinValue" && x.name === "end") hit = "$end";
+      if (x.kind === "call" && x.callee.kind === "builtin" && EXTENT_MEASURES.has(x.callee.name)) {
+        const a = x.args[0];
+        if (a?.kind === "this") hit = "this";
+        else if (a?.kind === "field") {
+          const t = visibleFrom(byName.get(a.name), from.sym);
+          if (t.some(o => o.sym.order >= from.sym.order || (isIrField(o.ir) && o.ir.placement)))
+            hit = a.name;
+        }
+      }
+      if (x.kind === "field")
+        for (const o of visibleFrom(byName.get(x.name), from.sym)) {
+          if (seen.has(o) || !o.ir.derive || o.ir.input === "required") continue;
+          seen.add(o);
+          hit ??= laterMeasure(o.ir.derive, from, seen);
+        }
+    });
+    return hit;
+  };
+  for (const f of fields) {
+    if (!f.ir.derive || f.ir.input === "required" || !isIrField(f.ir)) continue;
+    if (f.ir.type.kind !== "layered" || !f.ir.type.layers.some(l => l.kind === "via")) continue;
+    const later = laterMeasure(f.ir.derive, f, new Set([f]));
+    if (!later) continue;
+    el.report(
+      ctx,
+      f.sym.nameSpan,
+      "layout-cycle",
+      `'${f.sym.name}' goes through a codec, so its encoded size depends on its value, which measures ${later.startsWith("$") || later === "this" ? later : `'${later}'`} (not written yet). Compute it from earlier fields, or make it an input.`
+    );
+  }
   for (const f of fields) {
     if (!f.ir.derive || !isIrField(f.ir)) continue;
     if (el.staticSize(f.type) !== undefined) continue;
@@ -1094,7 +1135,12 @@ function analyzeFormula(
     if (typeof xv !== "bigint") return;
     const ev = evalRead(xv);
     if (typeof ev !== "bigint") return;
-    if (ev === v) matches++;
+    // a string's measure is in bytes, its length in code units; reading more units than it has
+    // reads its NUL padding, the same text (B13)
+    const unit = BigInt(src.string?.unit ?? 1);
+    if (v % unit !== 0n) continue;
+    const back = ev * unit;
+    if (back === v || (src.string && !src.string.exact && back > v)) matches++;
     else {
       mismatches++;
       if (firstBad === undefined && v > 0n) firstBad = v;
