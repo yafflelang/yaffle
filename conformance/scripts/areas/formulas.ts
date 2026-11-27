@@ -324,6 +324,33 @@ add(
   )
 );
 
+// A8 variants: a normalizing formula over bytesof() of a later field
+add(
+  parse("hash of a later field", "HashLater", "01 05 0203", { k: 1, id: 5, body: { a: 2, b: 3 } }),
+  parse("hash of a later field, kept as given", "HashLater", "00 09 0203", {
+    k: 0,
+    id: 9,
+    body: { a: 2, b: 3 }
+  }),
+  ser(
+    "hash of a later field on write",
+    "HashLater",
+    { k: 1, id: 0, body: { a: 2, b: 3 } },
+    "01 05 0203"
+  ),
+  parse("bytes of a later field", "HashLaterBytes", "4d61696e 0203 0203", {
+    kind: "Main",
+    id: "0203",
+    body: { a: 2, b: 3 }
+  }),
+  ser(
+    "bytes of a later field on write",
+    "HashLaterBytes",
+    { kind: "Main", id: "0000", body: { a: 2, b: 3 } },
+    "4d61696e 0203 0203"
+  )
+);
+
 export default area(
   "formulas",
   "Computed fields: sizeof, offsetof, crc32, adler32, encode, min/max, extern fn, later fields, chosen formulas for non-derivable fields.",

@@ -404,6 +404,36 @@
       "root": "ArgFromStructBytes",
       "input": { "p": { "a": 1, "b": 2 }, "b": { "d": "aabbcc" } },
       "bytes": "0102 aabbcc"
+    },
+    {
+      "name": "hash of a later field",
+      "root": "HashLater",
+      "bytes": "01 05 0203",
+      "json": { "k": 1, "id": 5, "body": { "a": 2, "b": 3 } }
+    },
+    {
+      "name": "hash of a later field, kept as given",
+      "root": "HashLater",
+      "bytes": "00 09 0203",
+      "json": { "k": 0, "id": 9, "body": { "a": 2, "b": 3 } }
+    },
+    {
+      "name": "hash of a later field on write",
+      "root": "HashLater",
+      "input": { "k": 1, "id": 0, "body": { "a": 2, "b": 3 } },
+      "bytes": "01 05 0203"
+    },
+    {
+      "name": "bytes of a later field",
+      "root": "HashLaterBytes",
+      "bytes": "4d61696e 0203 0203",
+      "json": { "kind": "Main", "id": "0203", "body": { "a": 2, "b": 3 } }
+    },
+    {
+      "name": "bytes of a later field on write",
+      "root": "HashLaterBytes",
+      "input": { "kind": "Main", "id": "0000", "body": { "a": 2, "b": 3 } },
+      "bytes": "4d61696e 0203 0203"
     }
   ]
 }

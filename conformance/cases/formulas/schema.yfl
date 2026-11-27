@@ -161,3 +161,8 @@ export struct SizedTags {
 struct ArgSized(u8 n) { u8 d[n] }
 export struct ArgFromBytes { u8 hdr[2]  ArgSized(sum8(bytesof(hdr))) b }
 export struct ArgFromStructBytes { Pair p  ArgSized(sum8(bytesof(p))) b }
+
+// A normalizing formula over the bytes of a later field (par2, journal hashes).
+struct HashBody { u8 a  u8 b }
+export struct HashLater { u8 k  u8 id = k == 1 ? sum8(bytesof(body)) : it  HashBody body }
+export struct HashLaterBytes { char kind[4]  u8 id[2] = kind == "Main" ? bytesof(body) : it  HashBody body }
