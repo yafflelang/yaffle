@@ -37,8 +37,8 @@
       "out": "../../.out/gen/enums/csharp",
       "externs": {
         "shade": "../../externs/csharp/kinds.cs",
-        "openOf": "../../externs/csharp/kinds.cs",
-        "KindByte": "../../externs/csharp/kinds.cs"
+        "openOf": "../../externs/csharp/kinds.cs#Externs.OpenOf<Open>",
+        "KindByte": "../../externs/csharp/kinds.cs#KindByte<Kind>"
       }
     },
     "java": {

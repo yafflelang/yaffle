@@ -29,7 +29,8 @@ describe.skipIf(!hasDotnet())("C# output builds warning-free", () => {
     const externFiles = new Set<string>();
     const add = (sources: string[], dir: string, ns: string): void => {
       const externs = externsOf(join(dir, "yaffle.json"));
-      for (const p of Object.values(externs)) externFiles.add(p);
+      // the file, without the `#Item` it names
+      for (const p of Object.values(externs)) externFiles.add(p.replace(/#.*$/, ""));
       files.push(...gen(irOfFiles(sources), ns, externs));
     };
     for (const root of ["conformance/cases"]) {

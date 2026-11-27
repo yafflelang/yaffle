@@ -27,6 +27,8 @@ func (kindByte) Size([]byte, []any) (int, bool, error) { return 1, true, nil }
 // Read returns any byte as a Kind: an unknown value is the runtime's CODEC error.
 func (kindByte) Read(b []byte, _ []any) (Kind, error) { return Kind(b[0]), nil }
 
-func (kindByte) Write(v Kind, _ []any) ([]byte, error) { return []byte{byte(kindOrder[kindIndex(v)])}, nil }
+func (kindByte) Write(v Kind, _ []any) ([]byte, error) {
+	return []byte{byte(kindOrder[kindIndex(v)])}, nil
+}
 
 var KindByte = kindByte{}
