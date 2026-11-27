@@ -653,10 +653,11 @@ export class ExprCompiler {
       });
       const ret = x.kind === "fn" ? x.returns : e.type;
       const cs = this.types.valueType(ret);
-      return this.typed(
-        `Rt.Check.Host<${cs}>(() => ${ctx.externFn(e.callee.extern)}(${args.join(", ")}), ${str(x.name)})`,
-        ret
-      );
+      let call = `Rt.Check.Host<${cs}>(() => ${ctx.externFn(e.callee.extern)}(${args.join(", ")}), ${str(x.name)})`;
+      // an unknown value of a closed enum is the host's error (IR.md §5)
+      if (ret.kind === "enum")
+        call = `Rt.Check.HostEnum(${call}, ${this.model.enum(ret.enum).open ? "true" : "false"}, ${str(x.name)})`;
+      return this.typed(call, ret);
     }
     const name = e.callee.name;
     const fieldArg = (): string => {

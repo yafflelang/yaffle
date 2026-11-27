@@ -51,8 +51,43 @@ add(
   serr("enum with in rejects on write", "InEnum", { kind: "Other" }, "CHECK", ["kind"])
 );
 
+// Enum values across the extern boundary (IR.md §5; hosts in conformance/externs/*/kinds.*).
+// `shade(k, by)` is the member `by` places after `k` (Sys, Vram, Other); `openOf(v)` is `v`;
+// KindByte reads a member's value from one byte. The TS host returns some results as integers
+// (`shade` for an odd `by`, `openOf`, KindByte's read), which are converted to members.
+add(
+  // the round trip computes `shaded` (host: 1 → Vram) and `o` (host: 1 → A); `x` matches Vram
+  parse("enum values from hosts", "HostEnums", "01 0000 0100 01 01 55", {
+    by: 1,
+    k: "Sys",
+    shaded: "Vram",
+    o: "A",
+    x: "Vram",
+    vram: 0x55
+  }),
+  parse("enum member names from hosts", "HostEnums", "02 0100 0000 02 10", {
+    by: 2,
+    k: "Vram",
+    shaded: "Sys",
+    o: "B",
+    x: "Other"
+  }),
+  // an unknown value of an open enum passes through
+  parse("unknown value of an open enum from a host", "HostEnums", "07 0000 0100 07 00", {
+    by: 7,
+    k: "Sys",
+    shaded: "Vram",
+    o: 7,
+    x: "Sys"
+  }),
+  // an unknown value of a closed enum is the host's error
+  perr("unknown value of a closed enum from a host", "HostEnums", "01 0000 0100 01 63", "CODEC", [
+    "x"
+  ])
+);
+
 export default area(
   "enums",
-  "Closed and @open enums, signed and u64 storage, endianness, arrays, enums in conditions and `in`.",
+  "Closed and @open enums, signed and u64 storage, endianness, arrays, enums in conditions and `in`, enum values across the extern boundary.",
   cases
 );

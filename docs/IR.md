@@ -417,9 +417,13 @@ export const VarInt = {
 ```
 
 Arguments and results use the target's value types (the same as in the generated API, see each
-target's page). In particular an **enum argument** arrives as the target's enum value: in TS the
-member name (a string; a number for an unknown value of an open enum), in Go, C#, Java, Python, Rust
-and C++ their generated enum type.
+target's page). In particular **enum values** cross the boundary as the target's enum value, both
+ways: extern fn arguments and results, and the values an extern type with an enum value type reads
+and writes. In TS that is the member name (a string; a number for an unknown value of an open enum),
+in Go, C#, Java, Python, Rust and C++ their generated enum type. A host may return the storage
+integer instead (a number in TS, an `int` in Python, a `Number` from a Java extern type, a cast
+integer in Go, C# and C++): the runtime converts it to the member. An unknown value of a closed enum
+is a `CODEC` error; an unknown value of an open enum passes through as it does when read from bytes.
 
 Built-in extern types: `uleb128` (value `u64`) and `sleb128` (value `i64`) have `builtin: true`,
 `module: ""` and exactly those ids. Every runtime implements them; they need no `externs` entry.

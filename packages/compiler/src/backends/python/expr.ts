@@ -509,7 +509,15 @@ export class ExprCompiler {
     const k = this.kindOf(ret);
     if (k === "int") return this.typed(`_rt.host_int(${call}, ${pyStr(x.name)})`, ret);
     if (k === "float") return this.typed(`_rt.host_float(${call}, ${pyStr(x.name)})`, ret);
+    // enums cross the boundary as members; integers are converted (IR.md §5)
+    if (ret.kind === "enum") return this.typed(this.hostEnum(call, ret.enum, x.name, ctx), ret);
     return this.typed(call, ret);
+  }
+
+  /** A host's enum value (`_rt.host_enum`): a member, or a storage integer converted. */
+  hostEnum(code: string, id: string, host: string, ctx: ExprCtx): string {
+    const open = this.model.enum(id).open;
+    return `_rt.host_enum(${ctx.enumRef(id, "members")}, ${code}, ${pyBool(open)}, ${pyStr(host)})`;
   }
 
   private builtinCall(

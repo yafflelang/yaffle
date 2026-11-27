@@ -783,10 +783,14 @@ export class ExprCompiler {
     });
     const ret = x.kind === "fn" ? x.returns : e.type;
     const fn = CALLS[this.model.javaValueType(ret, false)] ?? "call";
-    return this.typed(
-      `${ctx.use("Rt")}.${fn}(() -> ${ctx.externCall(id, args)}, ${str(x.name)})`,
-      ret
-    );
+    let call = `${ctx.use("Rt")}.${fn}(() -> ${ctx.externCall(id, args)}, ${str(x.name)})`;
+    // enums cross the boundary as the enum's values; integers are converted (IR.md §5)
+    if (ret.kind === "enum") {
+      const j = this.model.javaValueType(ret, false);
+      const of = this.model.enum(ret.enum).open ? "of" : "fromValue";
+      call = `${ctx.use("Rt")}.hostEnum(${call}, ${j}.class, ${j}::${of}, ${str(x.name)})`;
+    }
+    return this.typed(call, ret);
   }
 
   /** `min`/`max` of several values (or, with one array argument, of its elements). */

@@ -505,9 +505,12 @@ export class ReadEmitter extends Emitter<RCtx> {
         const args = this.args(xd.params, t.args, ctx);
         const fixed = xd.kind === "type" && xd.fixedSize !== undefined ? xd.fixedSize : -1;
         const vt = this.types.type(t);
-        c.line(
-          `${dst} = static_cast<${vt}>(${r}.extern_read(${this.names.extern(t.extern)}, ${fixed}${args.map(a => ", " + a).join("")}));`
-        );
+        let read = `static_cast<${vt}>(${r}.extern_read(${this.names.extern(t.extern)}, ${fixed}${args.map(a => ", " + a).join("")}))`;
+        // an unknown value of a closed enum is the host's error (IR.md §5)
+        const v = xd.kind === "type" ? xd.valueType : undefined;
+        if (v?.kind === "enum" && !this.model.enum(v.enum).open)
+          read = `yaffle::host_enum(${read}, valid_${this.model.enumName(v.enum)}, ${str(xd.name)})`;
+        c.line(`${dst} = ${read};`);
         return;
       }
       case "union":

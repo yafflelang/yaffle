@@ -1,5 +1,5 @@
 {
-  "description": "Closed and @open enums, signed and u64 storage, endianness, arrays, enums in conditions and `in`.",
+  "description": "Closed and @open enums, signed and u64 storage, endianness, arrays, enums in conditions and `in`, enum values across the extern boundary.",
   "generatedBy": "conformance/scripts/areas/enums.ts",
   "cases": [
     { "name": "closed enum first member", "root": "E", "bytes": "0000", "json": { "kind": "Sys" } },
@@ -160,6 +160,30 @@
       "root": "InEnum",
       "input": { "kind": "Other" },
       "error": { "phase": "serialize", "code": "CHECK", "path": ["kind"] }
+    },
+    {
+      "name": "enum values from hosts",
+      "root": "HostEnums",
+      "bytes": "01 0000 0100 01 01 55",
+      "json": { "by": 1, "k": "Sys", "shaded": "Vram", "o": "A", "x": "Vram", "vram": 85 }
+    },
+    {
+      "name": "enum member names from hosts",
+      "root": "HostEnums",
+      "bytes": "02 0100 0000 02 10",
+      "json": { "by": 2, "k": "Vram", "shaded": "Sys", "o": "B", "x": "Other" }
+    },
+    {
+      "name": "unknown value of an open enum from a host",
+      "root": "HostEnums",
+      "bytes": "07 0000 0100 07 00",
+      "json": { "by": 7, "k": "Sys", "shaded": "Vram", "o": 7, "x": "Sys" }
+    },
+    {
+      "name": "unknown value of a closed enum from a host",
+      "root": "HostEnums",
+      "bytes": "01 0000 0100 01 63",
+      "error": { "phase": "parse", "code": "CODEC", "path": ["x"] }
     }
   ]
 }

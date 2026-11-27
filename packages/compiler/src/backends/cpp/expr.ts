@@ -601,10 +601,11 @@ export class ExprCompiler {
       });
       const ret = x.kind === "fn" ? x.returns : e.type;
       const fn = ctx.externFn(e.callee.extern);
-      return this.typed(
-        `static_cast<${this.types.valueType(ret)}>(yaffle::call_host(${str(x.name)}, [&](auto&&... a_) { return ${fn}(a_...); }${args.map(a => ", " + a).join("")}))`,
-        ret
-      );
+      let call = `static_cast<${this.types.valueType(ret)}>(yaffle::call_host(${str(x.name)}, [&](auto&&... a_) { return ${fn}(a_...); }${args.map(a => ", " + a).join("")}))`;
+      // an unknown value of a closed enum is the host's error (IR.md §5)
+      if (ret.kind === "enum" && !this.model.enum(ret.enum).open)
+        call = `yaffle::host_enum(${call}, valid_${this.model.enumName(ret.enum)}, ${str(x.name)})`;
+      return this.typed(call, ret);
     }
     const name = e.callee.name;
     const fieldArg = (): string => {

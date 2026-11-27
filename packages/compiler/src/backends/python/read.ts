@@ -646,6 +646,9 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
           const k = this.x.kindOf(x.valueType);
           if (k === "int") return `_rt.host_int(${call}, ${pyStr(x.name)})`;
           if (k === "float") return `_rt.host_float(${call}, ${pyStr(x.name)})`;
+          // enums cross the boundary as members; integers are converted (IR.md §5)
+          if (x.valueType.kind === "enum")
+            return this.x.hostEnum(call, x.valueType.enum, x.name, this.exprCtx(ctx));
         }
         return call;
       }

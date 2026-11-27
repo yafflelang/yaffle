@@ -8,11 +8,20 @@ import importlib
 import importlib.util
 import os
 import sys
-from typing import Any, Callable, NoReturn
+from typing import Any, Callable, Mapping, NoReturn
 
 from .errors import YaffleError, describe, fail
 
-__all__ = ["call_host", "host_float", "host_int", "load_extern", "missing_extern", "sleb128", "uleb128"]
+__all__ = [
+    "call_host",
+    "host_enum",
+    "host_float",
+    "host_int",
+    "load_extern",
+    "missing_extern",
+    "sleb128",
+    "uleb128",
+]
 
 
 def call_host(fn: Callable[..., Any], name: str, *args: Any) -> Any:
@@ -32,6 +41,19 @@ def host_int(v: Any, name: str) -> int:
     if isinstance(v, float) and v.is_integer():
         return int(v)
     fail("CODEC", f"extern {name} returned {describe(v)}, expected an integer")
+
+
+def host_enum(members: Mapping[int, Any], v: Any, is_open: bool, name: str) -> Any:
+    """An enum value returned by host code: a member, or a storage integer converted to its member.
+    An unknown value is a CODEC error for a closed enum and passes through (an int) for an open one."""
+    if isinstance(v, bool) or not isinstance(v, int):
+        fail("CODEC", f"extern {name} returned {describe(v)}, expected an enum value")
+    m = members.get(int(v))
+    if m is not None:
+        return m
+    if is_open:
+        return int(v)
+    fail("CODEC", f"extern {name} returned {int(v)}, which is not a member of the enum")
 
 
 def host_float(v: Any, name: str) -> float:

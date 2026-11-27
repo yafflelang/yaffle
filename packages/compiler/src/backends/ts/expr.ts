@@ -388,6 +388,12 @@ export class ExprCompiler {
     return { param, body: this.compile(e.body, inner) };
   }
 
+  /** A host's enum value (`$rt.hostEnum`): a member name, or a storage integer converted. */
+  hostEnum(code: string, id: string, host: string): string {
+    const open = this.model.enum(id).open;
+    return `$rt.hostEnum(${this.enumNames(id)}, ${this.enumValues(id)}, ${code}, ${open}, ${str(host)})`;
+  }
+
   enumNames(id: string): string {
     return `$enum_${this.model.enumName(id)}_names`;
   }
@@ -634,10 +640,10 @@ export class ExprCompiler {
       const x = this.model.extern(e.callee.extern);
       const args = this.args(e.args, x.kind === "fn" ? x.params : [], ctx);
       const ret = x.kind === "fn" ? x.returns : e.type;
-      return this.typed(
-        `$rt.callHost(${ctx.externFn(e.callee.extern)}, ${str(x.name)}${args.map(a => ", " + a).join("")})`,
-        ret
-      );
+      const call = `$rt.callHost(${ctx.externFn(e.callee.extern)}, ${str(x.name)}${args.map(a => ", " + a).join("")})`;
+      // enums cross the boundary as member names; integers are converted (IR.md §5)
+      if (ret.kind === "enum") return this.typed(this.hostEnum(call, ret.enum, x.name), ret);
+      return this.typed(call, ret);
     }
     const name = e.callee.name;
     const fieldArg = (): string => {

@@ -22,3 +22,19 @@ export struct Cond {
 }
 
 export struct InEnum { Kind kind in (Kind.Sys, Kind.Vram) }
+
+// Enum values cross the extern boundary as the target's enum values (IR.md §5): extern fn
+// arguments and results, and extern types with an enum value type. A host returning a storage
+// integer is converted; an unknown value is a CODEC error for a closed enum and passes through for
+// an open one (conformance/externs/*/kinds.*).
+extern fn shade(Kind k, u8 by) -> Kind
+extern fn openOf(u8 v) -> Open
+extern type KindByte : Kind @size(1)
+export struct HostEnums {
+  u8 by
+  Kind k
+  Kind shaded = shade(k, by)
+  Open o = openOf(by)
+  KindByte x
+  if (x == Kind.Vram) { u8 vram }
+}

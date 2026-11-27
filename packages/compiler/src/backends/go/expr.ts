@@ -824,11 +824,11 @@ export class ExprCompiler {
       });
       const ret = x.kind === "fn" ? x.returns : e.type;
       const rt = this.model.goValueType(ret);
-      return this.typed(
-        `yaffle.CallFn(${goStr(x.name)}, func() ${rt} { return ${ctx.externFn(e.callee.extern)}(${args.join(", ")}) })`,
-        ret,
-        false
-      );
+      let call = `yaffle.CallFn(${goStr(x.name)}, func() ${rt} { return ${ctx.externFn(e.callee.extern)}(${args.join(", ")}) })`;
+      // an unknown value of a closed enum is the host's error (IR.md §5)
+      if (ret.kind === "enum")
+        call = `yaffle.HostEnum(${call}, ${this.model.enum(ret.enum).open}, ${goStr(x.name)})`;
+      return this.typed(call, ret, false);
     }
     const name = e.callee.name;
     const fieldArg = (): string => {

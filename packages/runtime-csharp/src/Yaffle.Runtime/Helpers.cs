@@ -89,6 +89,17 @@ public static class Check
         }
     }
 
+    /// <summary>
+    /// An enum value a host returned (an extern fn's result, an extern type's value): an unknown
+    /// value is a <c>CODEC</c> error for a closed enum and passes through for an open one.
+    /// </summary>
+    public static T HostEnum<T>(T v, bool open, string name) where T : struct, Enum
+    {
+        if (!open && !Enum.IsDefined(v))
+            throw new YaffleException(ErrorCode.CODEC, $"extern {name} returned {v:D}, which is not a member of the enum");
+        return v;
+    }
+
     /// <summary>Sign-extends the low <paramref name="width"/> bits.</summary>
     public static long SignExtend(ulong v, int width)
     {

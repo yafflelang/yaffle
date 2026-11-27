@@ -672,7 +672,7 @@ export class ReadEmitter {
         const args = this.x.args(t.args, x.params, this.exprCtx(ctx));
         const fixed = x.kind === "type" && x.fixedSize !== undefined ? `, ${x.fixedSize}` : "";
         const call = `${r}.extern(${this.mod.extern(t.extern)}, [${args.join(", ")}]${fixed})`;
-        return x.kind === "type" ? this.hostValue(call, x.valueType) : call;
+        return x.kind === "type" ? this.hostValue(call, x.valueType, x.name) : call;
       }
       case "union": {
         const vctx: RCtx = { ...ctx, scan: false };
@@ -704,7 +704,10 @@ export class ReadEmitter {
   }
 
   /** Validates/converts a value returned by host code to its declared value type. */
-  hostValue(code: string, t: IrValueType): string {
+  hostValue(code: string, t: IrValueType, host: string): string {
+    // enums cross the boundary as member names; integers are converted (IR.md §5)
+    if (t.kind === "enum")
+      return `(${this.x.hostEnum(code, t.enum, host)} as ${this.types.valueType(t, "out")})`;
     if (t.kind === "int")
       return t.bits > 48
         ? `$rt.big(${code} as bigint | number)`

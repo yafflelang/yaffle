@@ -496,7 +496,11 @@ export class ReadEmitter extends Emitter<RCtx> {
         const args = this.args(t.args, x.params, ctx);
         const vt = this.model.goValueType(x.valueType);
         const fixed = x.fixedSize ?? -1;
-        return `yaffle.ReadExtern[${vt}](${r}, ${this.mod.extern(t.extern)}, []any{${args.join(", ")}}, ${fixed})`;
+        const read = `yaffle.ReadExtern[${vt}](${r}, ${this.mod.extern(t.extern)}, []any{${args.join(", ")}}, ${fixed})`;
+        // an unknown value of a closed enum is the host's error (IR.md §5)
+        if (x.valueType.kind !== "enum") return read;
+        const open = this.model.enum(x.valueType.enum).open;
+        return `yaffle.HostEnum(${read}, ${open}, ${goStr(x.name)})`;
       }
       case "union":
         return this.union(t, ctx);

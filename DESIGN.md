@@ -391,6 +391,11 @@ u16 level    : 4
 - An extern type's implementation provides `size(bytes, ...args)` (returning "need more bytes"
   when it can't tell yet), `read(bytes, ...args)` and `write(value, ...args)`. LEB128 (`uleb128`,
   `sleb128`) and common checksums are built in.
+- Enum values cross the host boundary (extern fn arguments and results, extern types with an enum
+  value type such as `extern type Id : ElementId`) as the target's enum values: member names in
+  TS, the generated enum type elsewhere. A host may return the storage integer instead; it is
+  converted. An unknown value is a `CODEC` error for a closed enum and passes through for an
+  `@open` one.
 - A bitfield's storage unit follows `$endian`.
 
 ### 5.4 Modules and externs

@@ -878,7 +878,11 @@ export class ReadEmitter extends Emitter<RCtx> {
         const x = this.model.extern(t.extern);
         const args = this.args(t.args, x.params, ctx);
         const fixed = x.kind === "type" && x.fixedSize !== undefined ? x.fixedSize : -1;
-        return `${r}.Extern(${this.mod.extern(t.extern)}, new object[] { ${args.join(", ")} }, ${fixed})`;
+        const read = `${r}.Extern(${this.mod.extern(t.extern)}, new object[] { ${args.join(", ")} }, ${fixed})`;
+        // an unknown value of a closed enum is the host's error (IR.md §5)
+        if (x.kind !== "type" || x.valueType.kind !== "enum") return read;
+        const open = this.model.enum(x.valueType.enum).open;
+        return `Rt.Check.HostEnum(${read}, ${open}, ${str(x.name)})`;
       }
       case "union":
         return this.union(t, ctx);

@@ -46,6 +46,45 @@ export function enumValue(
   return fail("INPUT", `expected an enum member name, got ${describe(v)}`);
 }
 
+/**
+ * An enum value a host returned (an extern fn's result, an extern type's value): a member name,
+ * or a storage integer, which is converted to its member name. An unknown value is a `CODEC` error
+ * for a closed enum and passes through (as the integer) for an open one.
+ */
+export function hostEnum<T>(
+  names: ReadonlyMap<number | bigint, T>,
+  values: Readonly<Record<string, number | bigint>>,
+  v: unknown,
+  open: boolean,
+  host: string
+): T {
+  if (typeof v === "string") {
+    if (Object.hasOwn(values, v)) return v as T;
+    return fail(
+      "CODEC",
+      `extern ${host} returned ${JSON.stringify(v)}, which is not a member of the enum`
+    );
+  }
+  if (typeof v === "number" || typeof v === "bigint") {
+    // the names are keyed by number or by bigint (64-bit storage)
+    const big = typeof names.keys().next().value === "bigint";
+    let k: number | bigint = v;
+    if (big && typeof v === "number" && Number.isInteger(v)) k = BigInt(v);
+    else if (
+      !big &&
+      typeof v === "bigint" &&
+      v >= BigInt(Number.MIN_SAFE_INTEGER) &&
+      v <= BigInt(Number.MAX_SAFE_INTEGER)
+    )
+      k = Number(v);
+    const n = names.get(k);
+    if (n !== undefined) return n;
+    if (open) return k as T;
+    return fail("CODEC", `extern ${host} returned ${String(v)}, which is not a member of the enum`);
+  }
+  return fail("CODEC", `extern ${host} returned ${describe(v)}, not an enum value`);
+}
+
 /** Array/bytes index with a bounds check. */
 export function at<T>(arr: ArrayLike<T>, i: number): T {
   if (i < 0 || i >= arr.length) fail("RANGE", `index ${i} is out of bounds (length ${arr.length})`);

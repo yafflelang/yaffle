@@ -119,6 +119,26 @@ public final class Rt {
     throw new YaffleException(ErrorCode.CODEC, "extern returned " + Json.describe(v) + ", not a number");
   }
 
+  /**
+   * An enum value a host returned (an extern fn's result, an extern type's value): the enum's
+   * value, or a storage integer, which {@code of} converts (null: not a member of a closed enum, a
+   * CODEC error; open enums keep unknown values).
+   */
+  public static <T> T hostEnum(
+      Object v, Class<T> type, java.util.function.LongFunction<T> of, String name) {
+    if (type.isInstance(v)) return type.cast(v);
+    if (v instanceof Number n && !(v instanceof Double) && !(v instanceof Float)) {
+      T e = of.apply(n.longValue());
+      if (e != null) return e;
+      throw new YaffleException(
+          ErrorCode.CODEC,
+          "extern " + name + " returned " + v + ", which is not a member of the enum");
+    }
+    throw new YaffleException(
+        ErrorCode.CODEC,
+        "extern " + name + " returned " + Json.describe(v) + ", not a " + type.getSimpleName());
+  }
+
   public static <T> T hostValue(Object v, Class<T> type) {
     if (type.isInstance(v)) return type.cast(v);
     throw new YaffleException(

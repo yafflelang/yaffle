@@ -722,7 +722,7 @@ export class ReadEmitter extends Emitter<RCtx> {
         const args = this.argCodes(x.params, t.args, ctx);
         const fixed = x.kind === "type" && x.fixedSize !== undefined ? x.fixedSize : -1;
         const call = `${r}.extern(${this.cls.externObj(t.extern)}, new Object[] {${args.join(", ")}}, ${fixed})`;
-        return x.kind === "type" ? this.hostValue(call, x.valueType) : call;
+        return x.kind === "type" ? this.hostValue(call, x.valueType, x.name) : call;
       }
       case "union": {
         const u = this.model.unionOfT(t);
@@ -773,9 +773,14 @@ export class ReadEmitter extends Emitter<RCtx> {
   }
 
   /** Validates/converts a value returned by host code to its declared value type. */
-  hostValue(code: string, t: IrValueType): string {
+  hostValue(code: string, t: IrValueType, host: string): string {
     const j = this.model.javaValueType(t, false);
     const R = this.use("Rt");
+    // enums cross the boundary as the enum's values; integers are converted (IR.md §5)
+    if (t.kind === "enum") {
+      const of = this.model.enum(t.enum).open ? "of" : "fromValue";
+      return `${R}.hostEnum(${code}, ${j}.class, ${j}::${of}, ${str(host)})`;
+    }
     switch (j) {
       case "int":
         return `(int) ${R}.hostLong(${code})`;

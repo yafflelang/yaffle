@@ -1,0 +1,61 @@
+{
+  "sources": ["schema.yfl"],
+  "targets": {
+    "ts": {
+      "out": "../../.out/gen/enums/ts",
+      "externs": {
+        "shade": "../../externs/ts/kinds.ts",
+        "openOf": "../../externs/ts/kinds.ts",
+        "KindByte": "../../externs/ts/kinds.ts"
+      }
+    },
+    "rust": {
+      "out": "../../.out/gen/enums/rust",
+      "externs": {
+        "shade": "../../externs/rust/typed/kinds.rs#shade",
+        "openOf": "../../externs/rust/typed/kinds.rs#open_of",
+        "KindByte": "../../externs/rust/typed/kinds.rs#KIND_BYTE"
+      }
+    },
+    "python": {
+      "out": "../../.out/gen/enums/python",
+      "externs": {
+        "shade": "../../externs/python/kinds.py",
+        "openOf": "../../externs/python/kinds.py",
+        "KindByte": "../../externs/python/kinds.py"
+      }
+    },
+    "go": {
+      "out": "../../.out/gen/enums/go",
+      "externs": {
+        "shade": "../../externs/go/_typed/kinds.go",
+        "openOf": "../../externs/go/_typed/kinds.go",
+        "KindByte": "../../externs/go/_typed/kinds.go"
+      }
+    },
+    "csharp": {
+      "out": "../../.out/gen/enums/csharp",
+      "externs": {
+        "shade": "../../externs/csharp/kinds.cs",
+        "openOf": "../../externs/csharp/kinds.cs",
+        "KindByte": "../../externs/csharp/kinds.cs"
+      }
+    },
+    "java": {
+      "out": "../../.out/gen/enums/java",
+      "externs": {
+        "shade": "../../externs/java/kinds.java#shade",
+        "openOf": "../../externs/java/kinds.java#openOf",
+        "KindByte": "../../externs/java/kinds.java#KIND_BYTE"
+      }
+    },
+    "cpp": {
+      "out": "../../.out/gen/enums/cpp",
+      "externs": {
+        "shade": "../../externs/cpp/kinds.hpp",
+        "openOf": "../../externs/cpp/kinds.hpp",
+        "KindByte": "../../externs/cpp/kinds.hpp"
+      }
+    }
+  }
+}

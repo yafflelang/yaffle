@@ -9,6 +9,7 @@
 #pragma once
 
 #include <future>
+#include <type_traits>
 
 #include "core.hpp"
 
@@ -118,6 +119,17 @@ auto call_host(const char* name, F&& f, A&&... args) -> decltype(f(std::forward<
   } catch (const std::exception& e) {
     fail(ErrorCode::Codec, std::string("extern ") + name + ": " + e.what());
   }
+}
+
+/// An enum value a host returned (an extern fn's result, an extern type's value), for a closed
+/// enum: an unknown value is a CODEC error.
+template <class E, class V>
+E host_enum(E v, V valid, const char* name) {
+  if (!valid(v))
+    fail(ErrorCode::Codec, std::string("extern ") + name + " returned " +
+                               to_string(static_cast<i128>(static_cast<std::underlying_type_t<E>>(v))) +
+                               ", which is not a member of the enum");
+  return v;
 }
 
 // ── reuse ───────────────────────────────────────────────────────────────────────

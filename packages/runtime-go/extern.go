@@ -113,6 +113,15 @@ func WriteExtern[T any](w *Writer, host ExternType[T], v T, args []any, fixed in
 	w.B.bytes(out)
 }
 
+// HostEnum checks an enum value a host returned (an extern fn's result, an extern type's value):
+// an unknown value is a CODEC error for a closed enum and passes through for an open one.
+func HostEnum[E interface{ IsKnown() bool }](v E, open bool, name string) E {
+	if !open && !v.IsKnown() {
+		Fail(CODEC, "extern %s returned %v, which is not a member of the enum", name, v)
+	}
+	return v
+}
+
 // CallFn calls a host function (extern fn); a panic in it is a CODEC error.
 func CallFn[R any](name string, f func() R) (v R) {
 	callHost("extern "+name, -1, func() error {
