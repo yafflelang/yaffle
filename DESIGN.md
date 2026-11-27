@@ -429,7 +429,10 @@ struct Asset @base {                      // offsets inside count from the start
 }
 ```
 
-- **Shared targets:** the same offset gives the same object on read, and it's written once.
+- **Shared targets:** the same offset gives the same object on read, and it's written once. A
+  target's identity is its address, its type (struct arguments and lengths included) and its own
+  `@size` window: `T t at ofs @size(size)` read twice at one address with sizes 0 and 4 is two
+  values; with the same size, one.
 - **`at` offsets that aren't derivable** stay inputs: the target goes exactly there, and overlaps
   are `OVERLAP` errors. Alternatively, compute it: `= offsetof(t) - base`.
 - **An offset relative to a parameter** (`at base + start`, `base` an argument, an outer field or a

@@ -5,6 +5,7 @@ import (
 	"context"
 	"reflect"
 	"sort"
+	"strings"
 	"unsafe"
 )
 
@@ -102,6 +103,8 @@ type Node struct {
 	index  int
 	strict bool
 	args   []any
+	// window: the @size windows of the target the node is the value of (part of its identity).
+	window string
 	ver    int
 	sc     *scanState
 	obj    any
@@ -433,6 +436,9 @@ func (n *Node) TargetView(field string, idx int, path ...any) (*Node, bool, erro
 	}
 	c := &Node{doc: n.doc, pos: t.addr, base: t.base, end: t.end, index: -1, strict: t.strict, ver: -1, fver: -1,
 		path: append(p, path...)}
+	if i := strings.LastIndex(t.key, "@size("); i >= 0 {
+		c.window = t.key[i:]
+	}
 	c.inSpace = t.space || n.scanner.inSpace
 	c.scan = func(r *Reader) any {
 		if r.sc != nil {

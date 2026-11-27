@@ -17,7 +17,15 @@
 import type { IrExpr, IrField, IrRoot, IrType } from "../../ir/index.ts";
 import { indent } from "./emit.ts";
 import { tmp } from "./expr.ts";
-import { ReadGen, argAsParam, endianCode, identityPart, typeHash, type Env } from "./gen-read.ts";
+import {
+  ReadGen,
+  argAsParam,
+  endianCode,
+  identityPart,
+  isWindowedStruct,
+  typeHash,
+  type Env
+} from "./gen-read.ts";
 import { paramBinds, paramField } from "./gen-root.ts";
 import { WriteGen } from "./gen-write.ts";
 import {
@@ -374,7 +382,7 @@ export class ViewGen {
       "    let version = ctx.version();",
       `    let yr::Scan { ${cache ? "mut " : ""}value, spans, end_pos, args, .. } = s;`,
       ...(cache ? ["    value.__cache.share();"] : []),
-      `    let state = ctx.node(loc.region, loc.start, ${strLit(name)}, &[${this.sm.params.flatMap(p => identityPart(p, `args.${p.v}`) ?? []).join(", ")}], move || std::cell::RefCell::new(yr::ViewState { value, spans, end_pos, version, edits: Default::default() }));`,
+      `    let state = ctx.node(loc.region, loc.start, ${strLit(name)}, &loc.ident_parts(&[${this.sm.params.flatMap(p => identityPart(p, `args.${p.v}`) ?? []).join(", ")}]), move || std::cell::RefCell::new(yr::ViewState { value, spans, end_pos, version, edits: Default::default() }));`,
       `    ${name}View { ctx: ctx.clone(), loc, args: Rc::new(args), state }`,
       "}",
       "/// Where the struct's members start, and its base and region end.",
@@ -493,7 +501,7 @@ export class ViewGen {
     };
     visit(sm.members);
     // the arguments that are part of the identity, as the reader's `begin_ident` gets them
-    const idParts = `&[${sm.params.flatMap(p => identityPart(p, `self.args.${p.v}`) ?? []).join(", ")}]`;
+    const idParts = `&self.loc.ident_parts(&[${sm.params.flatMap(p => identityPart(p, `self.args.${p.v}`) ?? []).join(", ")}])`;
     // Structural edits (set_ with a size change, or fields with placeholders).
     for (const mm of sm.members) {
       if (mm.k !== "field" || !this.editable(mm)) continue;
@@ -571,7 +579,7 @@ export class ViewGen {
           return [
             ...head,
             `    let __t = self.__view_${k}()?;`,
-            `    let __rc = self.ctx.follow(__t.loc().region, __t.loc().start, ${strLit(typeHash(st))}, &[${parts.join(", ")}], ${stub}, || __t.materialize())?;`,
+            `    let __rc = self.ctx.follow(__t.loc().region, __t.loc().start, ${strLit(typeHash(st))}, &__t.loc().ident_parts(&[${parts.join(", ")}]), ${stub}, || __t.materialize())?;`,
             `    Ok(${wrap("(*__rc).clone()")})`,
             "}"
           ];
@@ -634,7 +642,7 @@ export class ViewGen {
       : "None";
     // The same identity as the reader's: integer-like arguments are part of the type.
     const parts = tsm.params.flatMap(p => identityPart(p, `${v}.args.${p.v}`) ?? []);
-    return `self.ctx.follow(${v}.loc().region, ${v}.loc().start, ${strLit(typeHash(t.target))}, &[${parts.join(", ")}], ${stub}, || ${v}.materialize())?`;
+    return `self.ctx.follow(${v}.loc().region, ${v}.loc().start, ${strLit(typeHash(t.target))}, &${v}.loc().ident_parts(&[${parts.join(", ")}]), ${stub}, || ${v}.materialize())?`;
   }
 
   /**
@@ -670,6 +678,8 @@ export class ViewGen {
           ...binds,
           ...this.readerAt(start),
           ...this.paramBinds(),
+          // a target with its own @size window: the window is part of its identity
+          ...(f.placement && isWindowedStruct(f.type) ? ["r.window_target(true);"] : []),
           `let __s: ${scanTy} = (|| -> yr::Result<${scanTy}> { Ok(${expr}) })()?;`,
           `Ok(${vn}View::open(&self.ctx, __s))`
         ]),

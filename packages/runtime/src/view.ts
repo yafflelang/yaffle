@@ -834,27 +834,47 @@ export function plain(v: unknown, seen = new Map<unknown, unknown>()): unknown {
 
 // ── helpers called by generated scan functions ─────────────────────────────────
 
-function nodeKey(space: Space, pos: number, info: StructInfo, args: unknown[]): string {
-  return `${space.id}:${pos}:${info.key}(${args.map(a => (typeof a === "object" ? "o" : String(a))).join(",")})`;
+function nodeKey(
+  space: Space,
+  pos: number,
+  info: StructInfo,
+  args: unknown[],
+  window: string | undefined
+): string {
+  const k = `${space.id}:${pos}:${info.key}(${args.map(a => (typeof a === "object" ? "o" : String(a))).join(",")})`;
+  // a target's own @size windows are part of its identity
+  return window === undefined ? k : `${k}@size(${window})`;
 }
 
-/** An inline struct: a child view (scanned now only if its size is not static). */
+/**
+ * An inline struct: a child view (scanned now only if its size is not static). `window`: the
+ * `@size` windows of the target it is the value of, which are part of its identity.
+ */
 export function child<T = object>(
   r: Reader,
   info: StructInfo,
   args: unknown[],
-  seg: () => PathSegment[]
+  seg: () => PathSegment[],
+  window?: string
 ): T {
   const c = current();
   const path = pathIn(c, seg());
-  const node = c.root.node(c.space, r.pos, info, args, path, {
-    base: r.base,
-    end: r.rawEnd,
-    index: r.index,
-    strict: r.strict,
-    parent: c.node,
-    path
-  });
+  const node = c.root.node(
+    c.space,
+    r.pos,
+    info,
+    args,
+    path,
+    {
+      base: r.base,
+      end: r.rawEnd,
+      index: r.index,
+      strict: r.strict,
+      parent: c.node,
+      path
+    },
+    window
+  );
   if (info.staticSize !== undefined && !info.base) {
     if (r.rawEnd !== UNKNOWN_END && !r.covers(r.pos + info.staticSize)) {
       // Scan it now, so the error names the field that runs out of bytes (as `parse` does).
@@ -1387,9 +1407,10 @@ export class ViewRoot {
     info: StructInfo,
     args: unknown[],
     path: readonly PathSegment[],
-    ctx: NodeCtx
+    ctx: NodeCtx,
+    window?: string
   ): StructNode {
-    let k = nodeKey(space, pos, info, args);
+    let k = nodeKey(space, pos, info, args, window);
     // Same address and type is the same value, except for zero-size structs: those of different
     // paths (the elements of `Z(0) zs[3]`) are distinct values.
     const hit = this.nodes.get(k);

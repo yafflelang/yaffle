@@ -325,6 +325,8 @@ pub struct Writer<'a> {
     window: Option<usize>,
     /// Fields rebuilt by `from` streams, by value identity and name (see `written`).
     records: HashMap<(usize, &'static str), Vec<u8>>,
+    /// What the first placement of a shared target measured inside it (see `share_slots`).
+    place_slots: HashMap<PlaceId, Vec<Option<Span>>>,
 }
 
 /// The identity of a value (its address), for `Writer::record` and `written`.
@@ -397,6 +399,7 @@ impl<'a> Writer<'a> {
             windows: Vec::new(),
             window: None,
             records: HashMap::new(),
+            place_slots: HashMap::new(),
         };
         // A dummy unit 0 so `cur` is always valid.
         let s = w.new_scope();
@@ -879,6 +882,21 @@ impl<'a> Writer<'a> {
         self.cur = saved_unit;
         self.scope_stack.truncate(saved_scopes);
         r.map(|_| pid)
+    }
+
+    /// After `place` of a target with identity: `slots` are measured inside it. The same object
+    /// placed again isn't written again, so its slots are the ones its first placement measured.
+    pub fn share_slots(&mut self, pid: PlaceId, slots: &[SlotId]) {
+        if slots.iter().all(|&s| self.slots[s].is_some()) {
+            let spans: Vec<Option<Span>> = slots.iter().map(|&s| self.slots[s].clone()).collect();
+            self.place_slots.entry(pid).or_insert(spans);
+        } else if let Some(spans) = self.place_slots.get(&pid) {
+            for (&s, sp) in slots.iter().zip(spans) {
+                if self.slots[s].is_none() {
+                    self.slots[s] = sp.clone();
+                }
+            }
+        }
     }
 
     /// Records an inline struct value written here (its identity and type), so pointers and `at`

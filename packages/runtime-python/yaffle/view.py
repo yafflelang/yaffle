@@ -643,11 +643,14 @@ def plain(v: Any, seen: dict[int, Any] | None = None) -> Any:
 # ── helpers called by generated scan functions ─────────────────────────────────
 
 
-def view_child(r: Reader, info: StructInfo, args: Sequence[Any], seg: Sequence[PathSegment]) -> Any:
-    """An inline struct: a child view (scanned now only if its size is not static)."""
+def view_child(
+    r: Reader, info: StructInfo, args: Sequence[Any], seg: Sequence[PathSegment], window: Any = None
+) -> Any:
+    """An inline struct: a child view (scanned now only if its size is not static). ``window``: the
+    ``@size`` windows of the target it is the value of, which are part of its identity."""
     c = _current()
     path = [*c.path, *clean_path(seg)]
-    node = c.root.node(c.space, r.pos, info, args, NodeCtx(r.base, r.end, r.index, r.strict, c.node, path))
+    node = c.root.node(c.space, r.pos, info, args, NodeCtx(r.base, r.end, r.index, r.strict, c.node, path), window)
     static = info.static_size if not info.base else None
     if static is not None and r.pos + static <= r.end:
         r.pos += static
@@ -971,8 +974,13 @@ class ViewRoot:
             self, self.space, self.spec.info, 0, self.spec.args, NodeCtx(0, self.space.size, -1, self.spec.strict, None, [])
         )
 
-    def node(self, space: Space, pos: int, info: StructInfo, args: Sequence[Any], ctx: NodeCtx) -> StructNode:
+    def node(
+        self, space: Space, pos: int, info: StructInfo, args: Sequence[Any], ctx: NodeCtx, window: Any = None
+    ) -> StructNode:
         k: Any = (space.id, pos, info.key, tuple(a if isinstance(a, (int, str, float, bool)) else "o" for a in args))
+        if window is not None:
+            # a target's own @size windows are part of its identity
+            k = (*k, "@size", window)
         # Same address and type is the same value, except for zero-size structs: those of different
         # paths (the elements of `Z(0) zs[3]`) are distinct values.
         hit = self.nodes.get(k)

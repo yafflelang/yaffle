@@ -52,6 +52,7 @@ import {
   type SwitchModel
 } from "./model.ts";
 import { sanitize, strLit } from "./names.ts";
+import { windowSizes } from "../../ir/walk.ts";
 
 /** Short stable hash of a type key, for pointer identity keys. */
 export function typeHash(t: IrType): string {
@@ -222,20 +223,23 @@ export class ReadGen {
       `pub(crate) fn ${this.scan ? "scan_body" : "read_body"}(r: &mut yr::Reader<'_>${params.map(p => ", " + p).join("")}) -> yr::Result<${ret}> {`
     );
     const body: string[] = [];
+    const ident = this.m.identStructs.has(s.id);
+    // the window of the target this struct is the value of (part of its identity), taken first
+    body.push(ident || this.scan ? "let __win = r.take_window();" : "r.take_window();");
     if (this.scan) {
       body.push(
-        "let __loc = yr::Loc::of(r);",
+        "let __loc = yr::Loc::of(r, __win);",
         `let mut __spans: Vec<Option<yr::FieldSpan>> = vec![None; ${this.fieldIndex.size}];`
       );
     }
     if (s.base) body.push("let __saved_base = r.base;", "r.base = r.pos;");
     body.push("let __this_o: i128 = r.pos as i128 - r.base as i128;");
-    const ident = this.m.identStructs.has(s.id);
-    // the arguments that are part of the identity, as `follow_keyed` gets them
-    const idParts = `&[${sm.params.flatMap(p => identityPart(p, p.v) ?? []).join(", ")}]`;
+    // the arguments that are part of the identity, as `follow_keyed` gets them, and the window
+    const idParts = "&__idp";
     if (ident)
       body.push(
         "let __id_at = r.pos;",
+        `let __idp = yr::ident_parts(&[${sm.params.flatMap(p => identityPart(p, p.v) ?? []).join(", ")}], __win);`,
         `let __id = r.begin_ident(${strLit(sm.name)}, ${idParts});`
       );
     if (s.strict) body.push("let __saved_strict = r.strict;", "r.strict = true;");
@@ -614,10 +618,13 @@ export class ReadGen {
       const parts = this.structIdParts(st, fenv).join(", ");
       return `match ${rv}.stub_here(${strLit(sn)}, &[${parts}]) { Some(__i) => ${this.ty(this.m.shapeOfType(st, "", false))} { __id: __i, ..Default::default() }, None => ${e} }`;
     };
+    // a struct target with its own @size window: the window is part of its identity
+    const windowed = isWindowedStruct(f.type);
+    const readIt = `(|| -> yr::Result<${ty}> { Ok(${boxed(info.shape, stubbed(this.readType(f.type, fenv)))}) })()`;
     const read = (at: string, into: string) => [
       `let ${at} = ${rv}.pos;`,
       ...(ms ? [`o_${ms} = ${rv}.offset();`] : []),
-      `let ${into}: ${ty} = (|| -> yr::Result<${ty}> { Ok(${boxed(info.shape, stubbed(this.readType(f.type, fenv)))}) })().map_err(|e| ${rv}.past_end(${at}, e)).rf(${name}, ${at})?;`,
+      `let ${into}: ${ty} = ${windowed ? `{ ${rv}.window_target(true); let __x = ${readIt}; ${rv}.window_target(false); __x }` : readIt}.map_err(|e| ${rv}.past_end(${at}, e)).rf(${name}, ${at})?;`,
       ...(ms ? [`s_${ms} = (${rv}.pos - ${at}) as i128;`] : []),
       `${rv}.leave(${saved});`
     ];
@@ -1182,6 +1189,13 @@ export function identityPart(p: ParamModel, code: string): string | undefined {
     default:
       return undefined;
   }
+}
+
+/** A struct target type with its own `@size` windows (which are part of its identity). */
+export function isWindowedStruct(t: IrType): boolean {
+  let x = t;
+  while (x.kind === "layered") x = x.inner;
+  return x.kind === "struct" && windowSizes(t).length > 0;
 }
 
 /** An owned copy of a reader parameter (for a view's stored arguments). */

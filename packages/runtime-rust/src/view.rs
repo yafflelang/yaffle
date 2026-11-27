@@ -86,11 +86,14 @@ pub struct Loc {
     pub index: Option<usize>,
     /// The region the struct is in (0: the document).
     pub region: u32,
+    /// The end of the `@size` window of the target the struct is the value of, if it is one (part
+    /// of its identity).
+    pub window: Option<usize>,
 }
 
 impl Loc {
-    /// The location of a struct about to be read by `r`.
-    pub fn of(r: &Reader<'_>) -> Self {
+    /// The location of a struct about to be read by `r` (`window`: from [`Reader::take_window`]).
+    pub fn of(r: &Reader<'_>, window: Option<usize>) -> Self {
         Loc {
             start: r.pos,
             base: r.base,
@@ -98,7 +101,12 @@ impl Loc {
             strict: r.strict,
             index: r.index,
             region: r.region(),
+            window,
         }
+    }
+    /// The identity parts of the struct value here: its arguments' (`parts`) and its window.
+    pub fn ident_parts(&self, parts: &[i128]) -> Vec<i128> {
+        super::read::ident_parts(parts, self.window)
     }
 }
 

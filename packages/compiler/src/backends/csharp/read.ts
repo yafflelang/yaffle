@@ -25,7 +25,7 @@ import {
   usesIndex,
   valueTypeOf
 } from "./analysis.ts";
-import { boundStructLayers } from "../../ir/walk.ts";
+import { boundStructLayers, windowSizes } from "../../ir/walk.ts";
 import { Code, ident, str } from "./code.ts";
 import { codecKey, Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
@@ -46,6 +46,11 @@ export interface RCtx extends EmitCtx {
   node?: string | undefined;
   /** Path segments (C# expressions) of the current value relative to the node (scan mode). */
   seg?: string[] | undefined;
+  /**
+   * Identity key of the struct target being read: the struct read right inside it is that object.
+   * In scan mode, the code of the target's own `@size` windows, which its view node is keyed by.
+   */
+  identKey?: string | undefined;
 }
 
 interface StructState {
@@ -781,7 +786,10 @@ export class ReadEmitter extends Emitter<RCtx> {
     if (ctx.scan)
       return this.loadTarget(t, ctx.node!, "-1", addr, `${ctx.r}.Base`, `${ctx.r}.End`, key, ctx);
     const async = ctx.async && this.model.isAsyncType(t);
-    const body = this.lambda(() => this.read(t, { ...ctx, async, lvalue: undefined }), { async });
+    const identKey = isStructType(t) ? key : undefined;
+    const body = this.lambda(() => this.read(t, { ...ctx, async, lvalue: undefined, identKey }), {
+      async
+    });
     const cs = this.types.nonNull(this.types.type(t));
     const m = isStructType(t) ? "TargetStruct" : "Target";
     if (async) return `await ${ctx.r}.${m}Async<${cs}>(${addr}, ${key}, ${body})`;
@@ -800,7 +808,8 @@ export class ReadEmitter extends Emitter<RCtx> {
     ctx: RCtx
   ): string {
     const rt = this.code.fresh("rt");
-    const body = this.lambda(() => this.read(t, { ...ctx, r: rt, lvalue: undefined }), {
+    const identKey = this.windowKey(t, ctx);
+    const body = this.lambda(() => this.read(t, { ...ctx, r: rt, lvalue: undefined, identKey }), {
       params: `Rt.Reader ${rt}`
     });
     const cs = this.types.nonNull(this.types.type(t));
@@ -814,9 +823,11 @@ export class ReadEmitter extends Emitter<RCtx> {
     // Struct values pointers can target are one object per (address, type), inline elements
     // included. (View scans: Rt.Views.Child keeps identity per view.)
     if (t.kind === "struct" && !ctx.scan && this.model.identityStructs.has(t.struct)) {
-      const key = this.targetKey(t, ctx);
+      const key = ctx.identKey ?? this.targetKey(t, ctx);
       const async = ctx.async && this.model.isAsyncType(t);
-      const body = this.lambda(() => this.readInner(t, { ...ctx, async }), { async });
+      const body = this.lambda(() => this.readInner(t, { ...ctx, async, identKey: undefined }), {
+        async
+      });
       const cs = this.model.className(t.struct);
       return async
         ? `await ${ctx.r}.InlineAsync<${cs}>(${key}, ${body})`
@@ -937,7 +948,7 @@ export class ReadEmitter extends Emitter<RCtx> {
         const y = c.fresh("y");
         const yn = c.fresh("yn");
         const segs = inner.seg ?? [];
-        return `Rt.Views.Child<${cls}>(${inner.r}, ${inner.node}, ${IMPL}.Info_${cls}, new object[] { ${locals.join(", ")} }, new object[] { ${segs.join(", ")} }, (${cls} ${y}, Rt.ViewNode ${yn}) => ${IMPL}.Scan_${cls}(${[inner.r, y, yn, ...locals].join(", ")}))`;
+        return `Rt.Views.Child<${cls}>(${inner.r}, ${inner.node}, ${IMPL}.Info_${cls}, new object[] { ${locals.join(", ")} }, new object[] { ${segs.join(", ")} }, (${cls} ${y}, Rt.ViewNode ${yn}) => ${IMPL}.Scan_${cls}(${[inner.r, y, yn, ...locals].join(", ")})${inner.identKey !== undefined ? `, ${inner.identKey}` : ""})`;
       }
       const async = this.model.bodyAsync(id);
       if (async && !inner.async) throw new Error(`async struct ${s.name} read in a sync context`);
@@ -1106,7 +1117,10 @@ export class ReadEmitter extends Emitter<RCtx> {
     return "default!";
   }
 
-  /** Identity key of a target: type key, plus argument values for parameterized structs. */
+  /**
+   * Identity key of a target: type key, plus argument values for parameterized structs, lengths
+   * and the target's own `@size` windows.
+   */
   private targetKey(t: IrType, ctx: RCtx): string {
     const inner = stripType(t);
     // Layers don't change which value sits at an address: key by the type underneath.
@@ -1119,9 +1133,24 @@ export class ReadEmitter extends Emitter<RCtx> {
     ) {
       exprs.push(inner.length.expr);
     }
-    if (!exprs.length) return str(base);
+    const wins = windowSizes(t);
+    if (!exprs.length && !wins.length) return str(base);
     const parts = exprs.map(a => `{${paren(this.expr(a, ctx).code)}}`);
-    return `$"${base.replace(/[{}"\\]/g, ch => (ch === "{" ? "{{" : ch === "}" ? "}}" : `\\${ch}`))}(${parts.join(",")})"`;
+    const escaped = base.replace(/[{}"\\]/g, ch =>
+      ch === "{" ? "{{" : ch === "}" ? "}}" : `\\${ch}`
+    );
+    // the same struct in another window is another value
+    const win = wins.length
+      ? `@size(${wins.map(a => `{${paren(this.expr(a, ctx).code)}}`).join(",")})`
+      : "";
+    return `$"${escaped}${exprs.length ? `(${parts.join(",")})` : ""}${win}"`;
+  }
+
+  /** Views: code of a struct target's own `@size` windows (none: undefined). */
+  private windowKey(t: IrType, ctx: RCtx): string | undefined {
+    const wins = windowSizes(t);
+    if (!isStructType(t) || !wins.length) return undefined;
+    return `$"${wins.map(a => `{${paren(this.expr(a, ctx).code)}}`).join(",")}"`;
   }
 
   private emitBits(b: IrBits, ctx: RCtx): void {

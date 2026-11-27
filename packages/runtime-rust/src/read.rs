@@ -158,6 +158,20 @@ pub struct Reader<'a> {
     pub index: Option<usize>,
     region: u32,
     shared: &'a SharedCell,
+    /// The struct read next is the value of a target with its own `@size` window (see
+    /// [`Reader::take_window`]).
+    window: bool,
+}
+
+/// The identity parts of a struct value: its arguments' (`parts`), plus the end of the `@size`
+/// window of the target it is the value of (the same struct in another window is another value).
+pub fn ident_parts(parts: &[i128], window: Option<usize>) -> Vec<i128> {
+    let mut v = parts.to_vec();
+    if let Some(end) = window {
+        v.push(i128::MIN);
+        v.push(end as i128);
+    }
+    v
 }
 
 impl<'a> Reader<'a> {
@@ -167,7 +181,7 @@ impl<'a> Reader<'a> {
 
     /// A reader over a space's bytes, in region `region` (views).
     pub fn over(src: Src<'a>, region: u32, shared: &'a SharedCell, strict: bool) -> Self {
-        Reader { src, pos: 0, base: 0, end: src.len(), strict, index: None, region, shared }
+        Reader { src, pos: 0, base: 0, end: src.len(), strict, index: None, region, shared, window: false }
     }
 
     /// A reader over a decoded region or a stream (base 0, end = its length).
@@ -581,6 +595,21 @@ impl<'a> Reader<'a> {
     }
 
     // ─── Pointers ────────────────────────────────────────────────────────────
+
+    /// Marks (or unmarks) the struct read next as the value of a target with its own `@size`
+    /// window.
+    pub fn window_target(&mut self, on: bool) {
+        self.window = on;
+    }
+    /// Called first by every struct read: the end of the `@size` window of the target it is the
+    /// value of, if it is one (that window is part of its identity, see [`ident_parts`]).
+    pub fn take_window(&mut self) -> Option<usize> {
+        if std::mem::take(&mut self.window) {
+            Some(self.end)
+        } else {
+            None
+        }
+    }
 
     /// Registers the struct value starting here: every read of one address and type within a
     /// parse gets the same identity. Pair with [`Reader::end_ident`].

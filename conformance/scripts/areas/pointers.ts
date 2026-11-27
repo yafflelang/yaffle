@@ -524,6 +524,46 @@ add(
   })
 );
 
+// the @size window is part of a target's identity
+add(
+  parse("same address, other windows", "WinAtOnce", "02 0500 0502 aabb", {
+    n: 2,
+    es: [
+      { ofs: 5, size: 0, t: { d: "" } },
+      { ofs: 5, size: 2, t: { d: "aabb" } }
+    ]
+  }),
+  parse("same address, same window", "WinAtOnce", "02 0502 0502 aabb", {
+    n: 2,
+    es: [
+      { ofs: 5, size: 2, t: { d: "aabb" } },
+      { ofs: 5, size: 2, t: { $ref: "/es/0/t" } }
+    ]
+  }),
+  // (overlapping targets that differ are laid out apart on write: no round trip)
+  parseOnly("same address and arguments, other windows", "WinArgAtOnce", "02 0501 0503 aabbcc", {
+    n: 2,
+    es: [
+      { ofs: 5, size: 1, t: { h: "aa", d: "" } },
+      { ofs: 5, size: 3, t: { h: "aa", d: "bbcc" } }
+    ]
+  }),
+  parse("byte targets at one address, other windows", "WinBytesAtOnce", "02 0500 0502 aabb", {
+    n: 2,
+    es: [
+      { ofs: 5, size: 0, t: "" },
+      { ofs: 5, size: 2, t: "aabb" }
+    ]
+  }),
+  parseOnly("overlapping byte targets, other windows", "WinBytesAtOnce", "02 0501 0502 aabb", {
+    n: 2,
+    es: [
+      { ofs: 5, size: 1, t: "aa" },
+      { ofs: 5, size: 2, t: "aabb" }
+    ]
+  })
+);
+
 // J3: element-wise offsets are optional (given: exact, gaps and order kept; left out: derived)
 const ofsItems = [
   { len: 1, d: "aa" },

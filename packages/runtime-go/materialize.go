@@ -24,14 +24,16 @@ type matKey struct {
 	pos   int
 	typ   reflect.Type
 	args  string
-	n     int
+	// window: a target's own @size windows (the same struct in another window is another value)
+	window string
+	n      int
 }
 
 // NewMat starts a materialization.
 func NewMat() *Mat { return &Mat{seen: map[matKey]any{}} }
 
 func (n *Node) matKey(typ reflect.Type, count int) matKey {
-	k := matKey{doc: n.doc, pos: n.pos, typ: n.typ, n: count}
+	k := matKey{doc: n.doc, pos: n.pos, typ: n.typ, window: n.window, n: count}
 	if n.scanner != nil && n.scanner.inSpace {
 		k.space = n.scanner
 	}
@@ -55,7 +57,7 @@ func MatGet[T any](m *Mat, n *Node) (*T, bool) {
 	if v, ok := m.seen[k]; ok {
 		return v.(*T), true
 	}
-	if n.scanner == nil || !n.scanner.inSpace {
+	if (n.scanner == nil || !n.scanner.inSpace) && n.window == "" {
 		for ik, v := range n.doc.inlines {
 			if p, ok := v.(*T); ok && ik.addr == n.pos {
 				m.seen[k] = p

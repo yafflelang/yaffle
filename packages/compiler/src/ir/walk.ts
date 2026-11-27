@@ -259,6 +259,17 @@ export function mapLayer(l: IrLayer, fn: (e: IrExpr) => IrExpr): IrLayer {
 }
 
 /**
+ * The sizes of a pointer or `at` target's own `@size` windows, outermost first. They are part of
+ * the target's identity: the same struct, arguments and address in another window is another value.
+ */
+export function windowSizes(t: IrType): IrExpr[] {
+  const out: IrExpr[] = [];
+  for (; t.kind === "layered" || t.kind === "transform"; t = t.inner)
+    if (t.kind === "layered") for (const l of t.layers) if (l.kind === "size") out.push(l.size);
+  return out;
+}
+
+/**
  * A struct's own layers as they apply at a use site: its parameters replaced by the use site's
  * arguments (`args`, one per `s.params` entry). Struct layers are applied where the struct is
  * used, around the call, so they read the arguments, not the callee's parameters.

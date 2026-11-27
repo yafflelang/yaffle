@@ -93,7 +93,9 @@ export class ScanEmitter {
     rd.code.block(guard, () => {
       // its own @size window, else past the windows being read, the byte space
       const end = this.windowEnd(t, addr, ctx) ?? `${ctx.r}.target_end(${addr})`;
-      if (x.kind === "struct") this.pushKid(x, this.loc(addr, "-1", ctx, end), ctx);
+      // keyed as the target (its own @size windows are part of its identity)
+      if (x.kind === "struct")
+        this.pushKid(x, this.loc(addr, "-1", ctx, end), ctx, rd.targetKey(t, ctx));
       else this.peekKids(x, addr, ctx);
     });
   }
@@ -328,13 +330,16 @@ export class ScanEmitter {
     return cc;
   }
 
-  /** Records the location and arguments of a struct value of the field being scanned. */
-  pushKid(t: StructType, loc: string, ctx: RCtx): void {
+  /**
+   * Records the location and arguments of a struct value of the field being scanned. `key`: its
+   * identity key (default: the struct's own).
+   */
+  pushKid(t: StructType, loc: string, ctx: RCtx, key?: string): void {
     const rd = this.r;
     const name = rd.model.structName(t.struct);
     const args = rd.structArgs(t.struct, t.args, ctx);
     rd.code.line(
-      `ns.fields[${ctx.fieldIndex}].kids.push_back(yaffle::Kid{${loc}, std::make_shared<const ${name}_Args>(${name}_Args{${args.join(", ")}}), ${rd.targetKey(t, ctx)}});`
+      `ns.fields[${ctx.fieldIndex}].kids.push_back(yaffle::Kid{${loc}, std::make_shared<const ${name}_Args>(${name}_Args{${args.join(", ")}}), ${key ?? rd.targetKey(t, ctx)}});`
     );
   }
 
@@ -365,8 +370,10 @@ export class ScanEmitter {
   pointerTarget(t: Extract<IrType, { kind: "pointer" }>, addr: string, ctx: RCtx): boolean {
     const tx = stripLayers(t.target);
     if (ctx.depth === 0) this.r.code.line(`ns.fields[${ctx.fieldIndex}].target = ${addr};`);
-    if (tx.kind === "struct")
-      this.pushKid(tx, this.loc(addr, "-1", ctx, `${ctx.r}.target_end(${addr})`), ctx);
+    if (tx.kind === "struct") {
+      const loc = this.loc(addr, "-1", ctx, `${ctx.r}.target_end(${addr})`);
+      this.pushKid(tx, loc, ctx, this.r.targetKey(t.target, ctx));
+    }
     if (ctx.scanMode !== "kids") return true;
     if (tx.kind === "array" && lazyType(tx.element)) this.peekKids(tx, addr, ctx);
     return false;

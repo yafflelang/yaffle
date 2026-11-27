@@ -19,7 +19,7 @@ import { encConst, formatInt, type ExprCtx } from "./expr.ts";
 import { isOneWay, literalInt, readSideExtents, stripLayers, usesIndex } from "./irutil.ts";
 import { BackendError, primGo, primSize, valueTypeOf, type GoField } from "./model.ts";
 import { childSafe, needsDeepScan, scanFacts } from "./viewinfo.ts";
-import { boundStructLayers } from "../../ir/walk.ts";
+import { boundStructLayers, windowSizes } from "../../ir/walk.ts";
 
 interface RCtx extends EmitCtx {
   /** Reader variable. */
@@ -31,6 +31,8 @@ interface RCtx extends EmitCtx {
   lazyVia?: boolean | undefined;
   /** Views: this stream piece may be left undecoded by a shallow scan (yaffle.JoinPieces). */
   lazyPiece?: boolean | undefined;
+  /** Identity key of the struct target being read: the struct read right inside it is that object. */
+  identKey?: string | undefined;
 }
 
 /** Locals holding a field's start and end, for read-side sizeof/offsetof/bytesof. */
@@ -337,7 +339,9 @@ export class ReadEmitter extends Emitter<RCtx> {
     const addr = c.fresh("at");
     c.line(`${addr} := ${ctx.r}.Base + ${o}`);
     if (ext) c.line(`${ext.start} = ${addr}`);
-    const follow = `${this.targetFn(f.type)}(${ctx.r}, ${addr}, ${this.targetKey(f.type, ctx)}, ${this.inClosure(f.type, ctx)})`;
+    const key = this.targetKey(f.type, ctx);
+    const body = this.inClosure(f.type, { ...ctx, identKey: structKey(f.type, key) });
+    const follow = `${this.targetFn(f.type)}(${ctx.r}, ${addr}, ${key}, ${body})`;
     if (placement.emptyIsNull) {
       c.chain([
         [
@@ -442,8 +446,10 @@ export class ReadEmitter extends Emitter<RCtx> {
       ctx = { ...ctx, lazyVia: false };
     if (ctx.lazyPiece && t.kind !== "layered") ctx = { ...ctx, lazyPiece: false };
     if (t.kind === "struct" && this.model.identityStructs.has(t.struct)) {
-      const key = this.targetKey(t, ctx);
-      const body = this.closureOf(this.model.goType(t), () => this.readInner(t, ctx));
+      const key = ctx.identKey ?? this.targetKey(t, ctx);
+      const body = this.closureOf(this.model.goType(t), () =>
+        this.readInner(t, { ...ctx, identKey: undefined })
+      );
       return `yaffle.Inline(${ctx.r}, ${key}, ${body})`;
     }
     return this.readInner(t, ctx);
@@ -700,7 +706,11 @@ export class ReadEmitter extends Emitter<RCtx> {
       : `${r}.Base + ${origin !== undefined ? `${origin} + ` : ""}${off}`;
     const key = this.targetKey(t.target, ctx);
     const goT = this.model.goType(t);
-    const body = this.inClosure(t.target, { ...ctx, lvalue: undefined });
+    const body = this.inClosure(t.target, {
+      ...ctx,
+      lvalue: undefined,
+      identKey: structKey(t.target, key)
+    });
     let follow = `${this.targetFn(t.target)}(${r}, ${addr}, ${key}, ${body})`;
     if (goT !== this.model.goType(t.target)) follow = `yaffle.Ptr(${follow})`;
     const emit = (assign: (v: string) => string): string => {
@@ -742,7 +752,10 @@ export class ReadEmitter extends Emitter<RCtx> {
     return tmp;
   }
 
-  /** Identity key of a target: type key, plus argument values for parameterized structs. */
+  /**
+   * Identity key of a target: type key, plus argument values for parameterized structs, lengths
+   * and the target's own `@size` windows.
+   */
   private targetKey(t: IrType, ctx: RCtx): string {
     const keyed = stripLayers(t);
     let inner = keyed;
@@ -755,13 +768,19 @@ export class ReadEmitter extends Emitter<RCtx> {
       inner.length.kind === "count"
     )
       exprs.push(inner.length.expr);
-    if (!exprs.length) return goStr(base);
-    const parts = exprs.map(a => {
-      const ce = this.expr(a, ctx);
-      const typed = (ce.kind === "int" && ce.gt === "untyped") || ce.kind === "enum";
-      return `yaffle.KeyArg(${typed ? `int64(${ce.code})` : ce.code})`;
-    });
-    return `${goStr(base + "(")} + ${parts.join(` + "," + `)} + ")"`;
+    const parts = (es: IrExpr[]): string =>
+      es
+        .map(a => {
+          const ce = this.expr(a, ctx);
+          const typed = (ce.kind === "int" && ce.gt === "untyped") || ce.kind === "enum";
+          return `yaffle.KeyArg(${typed ? `int64(${ce.code})` : ce.code})`;
+        })
+        .join(` + "," + `);
+    let key = exprs.length ? `${goStr(base + "(")} + ${parts(exprs)} + ")"` : goStr(base);
+    // the windows last, as `@size(…)` (views key materialized values by them)
+    const wins = windowSizes(t);
+    if (wins.length) key = `${key} + "@size(" + ${parts(wins)} + ")"`;
+    return key;
   }
 
   private emitBits(b: IrBits, ctx: RCtx): void {
@@ -1025,4 +1044,9 @@ export function emptyValue(t: IrType, model: { goType(t: IrType): string }): str
 
 function wrapNot(cond: string): string {
   return cond.startsWith("(") && stripParens(cond) !== cond ? cond : `(${cond})`;
+}
+
+/** A struct target's key, for the struct read right inside it (other targets: none). */
+function structKey(t: IrType, key: string): string | undefined {
+  return stripLayers(t).kind === "struct" ? key : undefined;
 }

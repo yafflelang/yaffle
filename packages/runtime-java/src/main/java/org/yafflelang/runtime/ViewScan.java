@@ -71,8 +71,17 @@ public final class ViewScan {
 
   /** An inline struct: a child node (scanned now only if its size is not static). */
   public Object child(Reader r, StructInfo info, Object[] args, Frame fr) {
+    return child(r, info, args, fr, null);
+  }
+
+  /**
+   * An inline struct that is the value of a target with {@code @size} windows: {@code window}
+   * (their sizes) is part of its identity.
+   */
+  public Object child(Reader r, StructInfo info, Object[] args, Frame fr, String window) {
     ViewNode n =
-        root.node(space, r.pos, info, args, r.base, r.end, r.index, r.strict, node, pathOf(fr));
+        root.node(
+            space, r.pos, info, args, r.base, r.end, r.index, r.strict, node, pathOf(fr), window);
     if (info.staticSize >= 0 && !info.base) {
       if ((long) r.pos + info.staticSize > r.end) {
         // Too short: scanning it now raises the error parsing would (at the field that crosses).

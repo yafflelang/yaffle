@@ -13,12 +13,14 @@ public static class Views
 
     /// <summary>
     /// An inline struct: one object per (space, position, type), scanned now (shallowly). The scan
-    /// delegate fills the object and its node at the reader's position.
+    /// delegate fills the object and its node at the reader's position. <paramref name="window"/>:
+    /// the <c>@size</c> windows of the target it is the value of, which are part of its identity.
     /// </summary>
-    public static T Child<T>(Reader r, ViewNode parent, StructInfo info, object[] args, object[] seg, Action<T, ViewNode> scan) where T : class, new()
+    public static T Child<T>(Reader r, ViewNode parent, StructInfo info, object[] args, object[] seg, Action<T, ViewNode> scan, string? window = null) where T : class, new()
     {
         var root = parent.Root;
         string key = Key(info, args);
+        if (window is not null) key += "@size(" + window + ")";
         var path = YaffleException.Segments(parent.PathWith(seg)).ToArray();
         // Same address and type is the same value, except for zero-size structs: those of different
         // paths (the elements of `Z(0) zs[3]`) are distinct values.

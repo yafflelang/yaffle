@@ -105,8 +105,11 @@ public final class ViewRoot {
       int index,
       boolean strict,
       ViewNode parent,
-      List<Object> path) {
+      List<Object> path,
+      String window) {
     String k = sp.id + ":" + pos + ":" + info.key + Arrays.toString(args);
+    // a target's own @size windows are part of its identity
+    if (window != null) k += "@size(" + window + ")";
     // Same address and type is the same value, except for zero-size structs: those of different
     // paths (the elements of `Z(0) zs[3]`) are distinct values.
     ViewNode hit = nodes.get(k);

@@ -133,6 +133,17 @@ struct ArgTwo(u8 k) { switch (k) { case 1: u8 a  default: u8 b[2] } }
 struct ArgTwoEntry { u8 ofs  u8 k  ArgTwo(k) t at ofs }
 export struct ArgTwoAtOnce { u8 n  ArgTwoEntry es[n] }
 
+// The @size window is part of a target's identity: one struct at one address in two windows is
+// two values; in the same window it is one.
+struct WinBody { u8 d[] }
+struct WinEntry { u8 ofs  u8 size  WinBody t at ofs @size(size) }
+export struct WinAtOnce { u8 n  WinEntry es[n] }
+struct WinArgBody(u8 k) { u8 h[k]  u8 d[] }
+struct WinArgEntry { u8 ofs  u8 size  WinArgBody(1) t at ofs @size(size) }
+export struct WinArgAtOnce { u8 n  WinArgEntry es[n] }
+struct WinBytesEntry { u8 ofs  u8 size  u8 t[] at ofs @size(size) }
+export struct WinBytesAtOnce { u8 n  WinBytesEntry es[n] }
+
 // Element-wise offsets (`at offsets[$index]`) are an optional input: given, each element goes
 // exactly there; left out, the elements are laid out in order and the offsets derived.
 struct OfsItem { u8 len  u8 d[len] }

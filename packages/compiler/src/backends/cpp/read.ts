@@ -14,7 +14,7 @@ import type {
   IrStruct,
   IrType
 } from "../../ir/index.ts";
-import { boundStructLayers } from "../../ir/walk.ts";
+import { boundStructLayers, windowSizes } from "../../ir/walk.ts";
 import {
   elementUsesIndex,
   extentFields,
@@ -906,7 +906,10 @@ export class ReadEmitter extends Emitter<RCtx> {
     c.line(`});`);
   }
 
-  /** Identity key of a target: type key, plus argument values for parameterized structs. */
+  /**
+   * Identity key of a target: type key, plus argument values for parameterized structs, lengths
+   * and the target's own `@size` windows.
+   */
   targetKey(t: IrType, ctx: RCtx): string {
     const inner = strip(t);
     const base = this.model.typeKey(stripLayers(t));
@@ -917,9 +920,14 @@ export class ReadEmitter extends Emitter<RCtx> {
       inner.length.kind === "count"
     )
       exprs.push(inner.length.expr);
-    if (!exprs.length) return `std::string(${str(base)})`;
-    const parts = exprs.map(a => `yaffle::key_part(${this.expr(a, ctx).code})`);
-    return `std::string(${str(base + "(")}) + ${parts.join(' + "," + ')} + ")"`;
+    const part = (a: IrExpr): string => `yaffle::key_part(${this.expr(a, ctx).code})`;
+    let key = exprs.length
+      ? `std::string(${str(base + "(")}) + ${exprs.map(part).join(' + "," + ')} + ")"`
+      : `std::string(${str(base)})`;
+    // the same struct in another window is another value
+    const wins = windowSizes(t);
+    if (wins.length) key = `${key} + "@size(" + ${wins.map(part).join(' + "," + ')} + ")"`;
+    return key;
   }
 
   emitBits(b: IrBits, ctx: RCtx): void {

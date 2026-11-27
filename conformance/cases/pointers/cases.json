@@ -695,6 +695,68 @@
       }
     },
     {
+      "name": "same address, other windows",
+      "root": "WinAtOnce",
+      "bytes": "02 0500 0502 aabb",
+      "json": {
+        "n": 2,
+        "es": [
+          { "ofs": 5, "size": 0, "t": { "d": "" } },
+          { "ofs": 5, "size": 2, "t": { "d": "aabb" } }
+        ]
+      }
+    },
+    {
+      "name": "same address, same window",
+      "root": "WinAtOnce",
+      "bytes": "02 0502 0502 aabb",
+      "json": {
+        "n": 2,
+        "es": [
+          { "ofs": 5, "size": 2, "t": { "d": "aabb" } },
+          { "ofs": 5, "size": 2, "t": { "$ref": "/es/0/t" } }
+        ]
+      }
+    },
+    {
+      "name": "same address and arguments, other windows",
+      "root": "WinArgAtOnce",
+      "roundtrip": false,
+      "bytes": "02 0501 0503 aabbcc",
+      "json": {
+        "n": 2,
+        "es": [
+          { "ofs": 5, "size": 1, "t": { "h": "aa", "d": "" } },
+          { "ofs": 5, "size": 3, "t": { "h": "aa", "d": "bbcc" } }
+        ]
+      }
+    },
+    {
+      "name": "byte targets at one address, other windows",
+      "root": "WinBytesAtOnce",
+      "bytes": "02 0500 0502 aabb",
+      "json": {
+        "n": 2,
+        "es": [
+          { "ofs": 5, "size": 0, "t": "" },
+          { "ofs": 5, "size": 2, "t": "aabb" }
+        ]
+      }
+    },
+    {
+      "name": "overlapping byte targets, other windows",
+      "root": "WinBytesAtOnce",
+      "roundtrip": false,
+      "bytes": "02 0501 0502 aabb",
+      "json": {
+        "n": 2,
+        "es": [
+          { "ofs": 5, "size": 1, "t": "aa" },
+          { "ofs": 5, "size": 2, "t": "aabb" }
+        ]
+      }
+    },
+    {
       "name": "element offsets given: gaps kept",
       "root": "ElemOffsets",
       "bytes": "02 0306 01aa 00 01bb",

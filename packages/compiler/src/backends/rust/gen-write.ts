@@ -1253,6 +1253,10 @@ export class WriteGen {
         "})?;"
       );
       for (const s of allSlots) this.emit(`w.set_slot(${s}, yr::Span::Place(${pid}));`);
+      // the same object placed again isn't written again: what it measured is the first's
+      const inner = [...withoutAll(slots).values()].flat();
+      if (ident !== "None" && inner.length)
+        this.emit(`w.share_slots(${pid}, &[${inner.join(", ")}]);`);
     }
     const all = allSlots[0];
     // The offset expression must agree with where the layout put the target.
