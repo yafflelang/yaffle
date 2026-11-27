@@ -283,7 +283,18 @@ add(
     { items: "0102" },
     "02 0102"
   ),
-  ser("count that is its block's condition, no content", "OptSelfGuardCount", {}, "00")
+  ser("count that is its block's condition, no content", "OptSelfGuardCount", {}, "00"),
+  parse("offset used in both branches, given", "OptOffsetBothBranches", "01 03 00 aabb", {
+    k: 1,
+    o: 3,
+    a: "aabb"
+  }),
+  ser(
+    "offset used in both branches, derived",
+    "OptOffsetBothBranches",
+    { k: 2, b: "cc" },
+    "02 02 cc"
+  )
 );
 
 export default area(

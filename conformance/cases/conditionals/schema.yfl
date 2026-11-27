@@ -153,3 +153,5 @@ export struct OptSizeOneBranch {
 export struct OptGuardedOffset { u8 k  u8 o  if (k == 1) { u8 data[2] at o } }
 export struct OptSelfGuard { u8 n  if (n != 0) { u8 d[] @size(n) } }
 export struct OptSelfGuardCount { u8 n  if (n > 0) { u8 items[n] } }
+// An offset used in both branches stays as given (files keep their gaps); left out, it is derived.
+export struct OptOffsetBothBranches { u8 k  u8 o  if (k == 1) { u8 a[2] at o } else { u8 b[1] at o } }

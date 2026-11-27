@@ -536,6 +536,18 @@
       "root": "OptSelfGuardCount",
       "input": {},
       "bytes": "00"
+    },
+    {
+      "name": "offset used in both branches, given",
+      "root": "OptOffsetBothBranches",
+      "bytes": "01 03 00 aabb",
+      "json": { "k": 1, "o": 3, "a": "aabb" }
+    },
+    {
+      "name": "offset used in both branches, derived",
+      "root": "OptOffsetBothBranches",
+      "input": { "k": 2, "b": "cc" },
+      "bytes": "02 02 cc"
     }
   ]
 }

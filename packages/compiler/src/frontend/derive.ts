@@ -455,11 +455,14 @@ function deriveFromBranches(result: StructResult, sources: Source[], fields: Fie
       if (at.length) continue;
       derive = selfGuardDerivation(result, x, uses, it);
       if (!derive) continue;
-    } else if (!containsIt(d)) {
+    } else if (!containsIt(d) && !at.length) {
+      // a length or size measured in every branch: derived
       setDerived(x, d, uses[0]!.describe);
-      for (const u of at) givenBy(result, u, x);
       continue;
-    } else derive = mapExpr(d, e => (e.kind === "it" ? it : e));
+    } else {
+      // an offset stays given when given (its target goes exactly there), as B2's
+      derive = mapExpr(d, e => (e.kind === "it" ? it : e));
+    }
     x.ir.derive = derive;
     x.ir.deriveKind = "auto";
     x.ir.input = "optional";
