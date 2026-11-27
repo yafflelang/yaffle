@@ -1,5 +1,5 @@
 {
-  "description": "@padBefore/@padAfter/@align/@padUntil/@alignEnd/@size, fill bytes and functions, @strict, attribute order.",
+  "description": "@padBefore/@padAfter/@align/@alignEnd/@size (with fill and strict), fill bytes and functions, @strict, attribute order.",
   "generatedBy": "conformance/scripts/areas/padding.ts",
   "cases": [
     {
@@ -110,61 +110,61 @@
       "json": { "a": 1, "b": "2", "c": 3, "d": 4 }
     },
     {
-      "name": "pad until",
+      "name": "size window with custom fill",
       "root": "PadUntil",
       "bytes": "68656c6c6f00ffff07",
       "json": { "name": "hello", "after": 7 }
     },
     {
-      "name": "pad until writes the fill",
+      "name": "size window with fill writes the fill",
       "root": "PadUntil",
       "input": { "name": "hi", "after": 1 },
       "bytes": "686900ffffffffff01"
     },
     {
-      "name": "pad until exactly full",
+      "name": "size window with fill exactly full",
       "root": "PadUntil",
       "input": { "name": "1234567", "after": 1 },
       "bytes": "313233343536370001"
     },
     {
-      "name": "pad until content too large",
+      "name": "size window content too large",
       "root": "PadUntil",
       "bytes": "68656c6c6f68656c6c6f0001",
-      "error": { "phase": "parse", "code": "CHECK", "path": ["name"] }
+      "error": { "phase": "parse", "code": "EOF", "path": ["name"] }
     },
     {
-      "name": "pad until content too large on write",
+      "name": "size window content too large on write",
       "root": "PadUntil",
       "input": { "name": "12345678", "after": 1 },
-      "error": { "phase": "serialize", "code": "INPUT", "path": ["name"] }
+      "error": { "phase": "serialize", "code": "DERIVE", "path": ["name"] }
     },
     {
-      "name": "pad until exact size",
+      "name": "size window exact size",
       "root": "PadUntilExact",
       "bytes": "4142434401",
       "json": { "tag": "ABCD", "after": 1 }
     },
     {
-      "name": "pad until a struct",
+      "name": "size window around a struct",
       "root": "PadUntilStruct",
       "bytes": "01020000000003",
       "json": { "s": { "a": 1, "b": 2 }, "after": 3 }
     },
     {
-      "name": "pad until a struct on write",
+      "name": "size window around a struct on write",
       "root": "PadUntilStruct",
       "input": { "s": { "a": 1, "b": 2 }, "after": 3 },
       "bytes": "01020000000003"
     },
     {
-      "name": "struct-level pad until",
+      "name": "struct-level size window",
       "root": "UsesHeader",
       "bytes": "5445535405000000000000000000000001",
       "json": { "h": { "tag": "TEST", "n": 5 }, "after": 1 }
     },
     {
-      "name": "struct-level pad until on write",
+      "name": "struct-level size window on write",
       "root": "UsesHeader",
       "input": { "h": { "n": 5 }, "after": 1 },
       "bytes": "5445535405000000000000000000000001"

@@ -22,6 +22,7 @@ export type PunctKind =
   | "."
   | ".."
   | "="
+  | "?="
   | "=="
   | "!="
   | "<="
@@ -55,10 +56,6 @@ export type TokenKind =
   | "string"
   /** `x"5f2a 91c3"`; `value` is lowercase hex without spaces. */
   | "hexbytes"
-  /** `b64"…"`; `value` is lowercase hex of the decoded bytes. */
-  | "b64bytes"
-  /** `'ARCV'`; `value` is the characters. */
-  | "fourcc"
   /** `/re/` (only directly after `in`); `value` is the pattern source. */
   | "regex"
   | PunctKind
@@ -89,7 +86,7 @@ export interface LexResult {
   comments: Comment[];
 }
 
-const PUNCT2 = ["..", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "->", "=>"];
+const PUNCT2 = ["..", "?=", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "->", "=>"];
 const PUNCT1 = "{}()[]<>,;:.=!~+-*/%&|^?";
 
 const ID_START = /[\p{ID_Start}_]/u;
@@ -143,11 +140,7 @@ class Lexer {
       else if (c === "/" && text[this.i + 1] === "/") this.lineComment();
       else if (c === "/" && text[this.i + 1] === "*") this.blockComment();
       else if (c === "/" && this.afterIn()) this.regex();
-      else if (
-        (c === "x" && text[this.i + 1] === '"') ||
-        (text.startsWith("b64", this.i) && text[this.i + 3] === '"')
-      )
-        this.byteString(c === "x");
+      else if (c === "x" && text[this.i + 1] === '"') this.byteString();
       else if (this.atIdentStart()) {
         const start = this.i;
         this.i = scanIdent(text, this.i);
@@ -155,8 +148,19 @@ class Lexer {
       } else if (c === "$" || c === "@") this.sigil(c);
       else if (isDigit(c))
         this.i = scanNumber(text, this.i, this.file, this.diagnostics, this.push);
-      else if (c === '"' || c === "'") this.quoted(c);
-      else this.punctuation(c);
+      else if (c === '"') this.quoted();
+      else if (c === "'") {
+        const start = this.i;
+        const { end } = scanString(text, start, "'");
+        this.report(
+          start,
+          end,
+          "invalid-character",
+          "FourCC literals ('...') were removed; use double-quoted strings (`char s[4] = \"ARCV\"`) or hex integers."
+        );
+        this.i = end;
+        this.push("error", start, end);
+      } else this.punctuation(c);
     }
     this.tokens.push({
       kind: "eof",
@@ -255,11 +259,11 @@ class Lexer {
     this.i = end;
   }
 
-  /** `x"…"` (hex) or `b64"…"`; the token value is lowercase hex. */
-  private byteString(isHex: boolean): void {
+  /** `x"…"` (hex); the token value is lowercase hex. */
+  private byteString(): void {
     const { text } = this;
     const start = this.i;
-    const qStart = isHex ? start + 1 : start + 3;
+    const qStart = start + 1;
     const { end, closed } = scanQuoted(text, qStart, '"');
     const inner = text.slice(qStart + 1, closed ? end - 1 : end);
     if (!closed)
@@ -270,26 +274,18 @@ class Lexer {
         "Unterminated byte string: missing closing quote."
       );
     let hex = "";
-    if (isHex) {
-      const digits = inner.replace(/[\s_]/g, "");
-      if (!/^[0-9a-fA-F]*$/.test(digits))
-        this.report(
-          start,
-          end,
-          "invalid-hex-bytes",
-          "Hex bytes may only contain hex digits and spaces."
-        );
-      else if (digits.length % 2 !== 0)
-        this.report(start, end, "invalid-hex-bytes", "Hex bytes need an even number of digits.");
-      else hex = digits.toLowerCase();
-      this.push("hexbytes", start, end, hex);
-    } else {
-      const b64 = inner.replace(/\s/g, "");
-      if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || (b64.length % 4 !== 0 && b64.includes("=")))
-        this.report(start, end, "invalid-base64", 'Invalid base64 in b64"…" literal.');
-      else hex = Buffer.from(b64, "base64").toString("hex");
-      this.push("b64bytes", start, end, hex);
-    }
+    const digits = inner.replace(/[\s_]/g, "");
+    if (!/^[0-9a-fA-F]*$/.test(digits))
+      this.report(
+        start,
+        end,
+        "invalid-hex-bytes",
+        "Hex bytes may only contain hex digits and spaces."
+      );
+    else if (digits.length % 2 !== 0)
+      this.report(start, end, "invalid-hex-bytes", "Hex bytes need an even number of digits.");
+    else hex = digits.toLowerCase();
+    this.push("hexbytes", start, end, hex);
     this.i = end;
   }
 
@@ -320,20 +316,13 @@ class Lexer {
     this.i = j;
   }
 
-  /** A string literal, or a character code in single quotes. */
-  private quoted(quote: '"' | "'"): void {
+  /** A string literal. */
+  private quoted(): void {
     const { text } = this;
     const start = this.i;
-    const { end, closed, value, badEscapes } = scanString(text, start, quote);
+    const { end, closed, value, badEscapes } = scanString(text, start, '"');
     if (!closed)
-      this.report(
-        start,
-        end,
-        "unterminated-string",
-        quote === '"'
-          ? "Unterminated string: missing closing quote."
-          : "Unterminated four-character code: missing closing '."
-      );
+      this.report(start, end, "unterminated-string", "Unterminated string: missing closing quote.");
     for (const b of badEscapes)
       this.report(
         b.start,
@@ -341,10 +330,7 @@ class Lexer {
         "invalid-escape",
         `Unknown escape sequence ${text.slice(b.start, b.end)}.`
       );
-    const ascii = [...value].every(ch => ch.charCodeAt(0) < 0x80);
-    if (quote === "'" && closed && (value.length === 0 || value.length > 8 || !ascii))
-      this.report(start, end, "invalid-fourcc", "A character code needs 1 to 8 ASCII characters.");
-    this.push(quote === '"' ? "string" : "fourcc", start, end, value);
+    this.push("string", start, end, value);
     this.i = end;
   }
 

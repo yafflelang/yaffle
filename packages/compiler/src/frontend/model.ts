@@ -6,7 +6,7 @@ import type * as A from "./ast.ts";
 import type { IrBitField, IrExpr, IrField, IrStruct, IrType, IrValueType } from "../ir/index.ts";
 import type { LowerOutputs, TypeArgBinding } from "./ctx.ts";
 import type { Span } from "./source.ts";
-import type { FieldSym, ModuleInfo, ParamSym, StructSym, Sym } from "./symbols.ts";
+import type { CondFrame, FieldSym, ModuleInfo, ParamSym, StructSym, Sym } from "./symbols.ts";
 
 export interface SymRef {
   span: Span;
@@ -52,6 +52,8 @@ export interface StructResult {
   paramDerivations: Map<string, IrExpr>;
   /** Fields consumed by a `from` stream of this struct (derived by the writer). */
   streamFields: Set<string>;
+  /** Hidden `_ptr_<name>` slots created from `*name : S` pointer fields. */
+  ptrSlots: { ir: IrField; owner: FieldSym; frames: CondFrame[] }[];
   /** `@hidden` fields without a derive, reported once all structs are checked. */
   hiddenCandidates: FieldResult[];
   /** Members of other structs this struct fills in on write (B4), applied once all are lowered. */

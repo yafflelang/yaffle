@@ -341,6 +341,9 @@ function checkAll(el: Elaborator, modules: ModuleInfo[]): void {
         case "union":
           el.checkUnion(d);
           break;
+        case "fn":
+          el.checkFn(d);
+          break;
         case "struct":
           break;
       }
@@ -361,8 +364,7 @@ function checkAll(el: Elaborator, modules: ModuleInfo[]): void {
       const t = arr && coreType(arr.type);
       if (!t || t.kind !== "array") continue;
       let e = t.element;
-      while (e.kind === "layered" || e.kind === "transform" || e.kind === "pointer")
-        e = e.kind === "pointer" ? e.target : e.inner;
+      while (e.kind === "layered" || e.kind === "transform") e = e.inner;
       if (e.kind !== "struct") continue;
       const inst = el.instancesById.get(e.struct);
       if (inst) pieces.add(`${el.idOf(inst.sym)}.${ir.from.stream.field}`);

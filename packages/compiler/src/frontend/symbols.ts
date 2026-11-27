@@ -34,7 +34,15 @@ interface ImportBinding {
 }
 
 export type DeclSym =
-  StructSym | EnumSym | UnionSym | AliasSym | ExternFnSym | CodecSym | ExternTypeSym | ConstSym;
+  | StructSym
+  | EnumSym
+  | UnionSym
+  | AliasSym
+  | FnSym
+  | ExternFnSym
+  | CodecSym
+  | ExternTypeSym
+  | ConstSym;
 
 export type Sym =
   | DeclSym
@@ -58,11 +66,8 @@ interface SymBase {
 export interface StructSym extends SymBase {
   kind: "struct";
   decl: A.StructDecl;
-  parent?: StructSym;
-  /** Qualified name inside the module: "Chunk.Record". */
+  /** Qualified name inside the module. */
   qualified: string;
-  /** Nested declarations. */
-  nested: Map<string, DeclSym>;
   typeParams: TypeParamSym[];
   params: ParamSym[];
   /** All fields in declaration order (flattened). */
@@ -75,7 +80,6 @@ export interface StructSym extends SymBase {
 export interface EnumSym extends SymBase {
   kind: "enum";
   decl: A.EnumDecl;
-  parent?: StructSym;
   qualified: string;
   members: EnumMemberSym[];
   exported: boolean;
@@ -92,7 +96,6 @@ export interface EnumMemberSym extends SymBase {
 export interface UnionSym extends SymBase {
   kind: "union";
   decl: A.UnionDecl;
-  parent?: StructSym;
   qualified: string;
   typeParams: TypeParamSym[];
   params: ParamSym[];
@@ -103,6 +106,13 @@ export interface AliasSym extends SymBase {
   kind: "alias";
   decl: A.TypeAliasDecl;
   typeParams: TypeParamSym[];
+  params: ParamSym[];
+  exported: boolean;
+}
+
+export interface FnSym extends SymBase {
+  kind: "fn";
+  decl: A.FnDecl;
   params: ParamSym[];
   exported: boolean;
 }
@@ -160,7 +170,7 @@ export interface FieldSym extends SymBase {
 export interface ParamSym extends SymBase {
   kind: "param";
   decl: A.ParamDecl;
-  owner: StructSym | UnionSym | AliasSym | ExternFnSym | CodecSym | ExternTypeSym;
+  owner: StructSym | UnionSym | AliasSym | FnSym | ExternFnSym | CodecSym | ExternTypeSym;
   index: number;
   bound: boolean;
   valueType?: IrValueType;
@@ -210,6 +220,8 @@ const RESERVED_TYPE_NAMES = new Set([
   "enum",
   "union",
   "type",
+  "fn",
+  "let",
   "extern",
   "import",
   "export",
@@ -226,8 +238,11 @@ const RESERVED_TYPE_NAMES = new Set([
   "from",
   "as",
   "in",
+  "is",
   "where",
   "until",
+  "while",
+  "peek",
   "true",
   "false",
   "it",
@@ -237,8 +252,8 @@ const RESERVED_TYPE_NAMES = new Set([
   "null"
 ]);
 
-/** Words that are literals in expressions, so a field with that name could never be read. */
-const RESERVED_VALUE_NAMES = new Set(["it", "true", "false", "le", "be", "this", "null"]);
+/** Words that are literals or infix keywords in expressions, so a field with that name could never be read. */
+const RESERVED_VALUE_NAMES = new Set(["it", "true", "false", "le", "be", "this", "null", "is"]);
 
 function checkReserved(
   mod: ModuleInfo,
@@ -285,7 +300,7 @@ export function bindModule(mod: ModuleInfo, diags: DiagnosticBag): void {
     if ("typeParams" in d)
       for (const tp of d.typeParams)
         checkReserved(mod, tp, RESERVED_TYPE_NAMES, "type parameter", diags);
-    const sym = createDeclSym(d, mod, undefined, diags);
+    const sym = createDeclSym(d, mod, diags);
     if (!sym || !d.name.name) continue;
     const existing = mod.decls.get(d.name.name);
     if (existing) {
@@ -304,9 +319,8 @@ export function bindModule(mod: ModuleInfo, diags: DiagnosticBag): void {
 }
 
 function createDeclSym(
-  d: Exclude<A.Decl, A.ImportDecl> | A.StructDecl | A.EnumDecl | A.UnionDecl,
+  d: Exclude<A.Decl, A.ImportDecl>,
   mod: ModuleInfo,
-  parent: StructSym | undefined,
   diags: DiagnosticBag
 ): DeclSym | undefined {
   const base = {
@@ -316,7 +330,7 @@ function createDeclSym(
     ...(d.doc ? { doc: d.doc } : {}),
     exported: d.exported
   };
-  const qualified = parent ? `${parent.qualified}.${d.name.name}` : d.name.name;
+  const qualified = d.name.name;
   switch (d.kind) {
     case "StructDecl": {
       const sym: StructSym = {
@@ -324,12 +338,10 @@ function createDeclSym(
         ...base,
         decl: d,
         qualified,
-        nested: new Map(),
         typeParams: [],
         params: [],
         fields: [],
-        fieldsByName: new Map(),
-        ...(parent ? { parent } : {})
+        fieldsByName: new Map()
       };
       bindGenericParams(sym, d, mod, diags);
       bindStructBody(sym, diags);
@@ -341,8 +353,7 @@ function createDeclSym(
         ...base,
         decl: d,
         qualified,
-        members: [],
-        ...(parent ? { parent } : {})
+        members: []
       };
       const seen = new Map<string, EnumMemberSym>();
       for (const m of d.members) {
@@ -379,8 +390,7 @@ function createDeclSym(
         decl: d,
         qualified,
         typeParams: [],
-        params: [],
-        ...(parent ? { parent } : {})
+        params: []
       };
       bindGenericParams(sym, d, mod, diags);
       return sym;
@@ -388,6 +398,11 @@ function createDeclSym(
     case "TypeAliasDecl": {
       const sym: AliasSym = { kind: "alias", ...base, decl: d, typeParams: [], params: [] };
       bindGenericParams(sym, d, mod, diags);
+      return sym;
+    }
+    case "FnDecl": {
+      const sym: FnSym = { kind: "fn", ...base, decl: d, params: [] };
+      sym.params = bindParams(d.params, sym, mod, diags);
       return sym;
     }
     case "ExternFnDecl": {
@@ -522,25 +537,9 @@ function bindStructBody(sym: StructSym, diags: DiagnosticBag): void {
         case "SwitchMember":
           m.cases.forEach((c, i) => visit(c.members, [...frames, { member: m, branch: i }]));
           break;
-        case "StructDecl":
-        case "EnumDecl":
-        case "UnionDecl": {
-          checkReserved(mod, m.name, RESERVED_TYPE_NAMES, "declaration", diags);
-          const nested = createDeclSym(m, mod, sym, diags);
-          if (!nested || !m.name.name) break;
-          const prev = sym.nested.get(m.name.name);
-          if (prev)
-            reportDuplicate(
-              diags,
-              mod,
-              m.name.span,
-              "duplicate-declaration",
-              `'${m.name.name}' is already declared in this struct.`,
-              prev.nameSpan
-            );
-          else sym.nested.set(m.name.name, nested);
+        case "LetMember":
+          checkReserved(mod, m.name, RESERVED_VALUE_NAMES, "let", diags);
           break;
-        }
         case "LayoutMember":
           break;
       }
@@ -601,13 +600,7 @@ export function coversAllPaths(paths: CondFrame[][], depth: number): boolean {
   return false;
 }
 
-/** All declaration symbols of a module, including nested ones. */
+/** All declaration symbols of a module. */
 export function allDecls(mod: ModuleInfo): DeclSym[] {
-  const out: DeclSym[] = [];
-  const visit = (d: DeclSym) => {
-    out.push(d);
-    if (d.kind === "struct") for (const n of d.nested.values()) visit(n);
-  };
-  for (const d of mod.decls.values()) visit(d);
-  return out;
+  return [...mod.decls.values()];
 }

@@ -1,6 +1,6 @@
 // Bitfields: `bits` blocks with an explicit storage unit (LSB first, or @bitorder(msb)), bool and
 // enum members, signed members (sign-extended), reserved bits (0 on write, checked in strict
-// mode), constants and derived counts in bits, and C-style runs of `T name : width`.
+// mode), constants and derived counts in bits.
 
 enum MemKind : u8 { Sys = 0, Vram = 1, Pool = 5 }
 
@@ -65,21 +65,6 @@ export struct BitCount {
   u8 data[n]
 }
 
-// C style: consecutive fields of the same integer type share one storage unit.
-export struct CStyle {
-  u16 sizeHigh : 12
-  u16 level    : 4
-  u8  after
-}
-
-// A different type starts a new unit.
-export struct CStyleBreak {
-  u8  a : 3
-  u8  b : 5
-  u16 c : 9
-  u16 d : 7
-}
-
 export struct Bits64 {
   bits u64 {
     u64 lo   : 40
@@ -103,8 +88,10 @@ export struct BitsTransform {
     u8 w : 4 as it + 1
     u8 h : 4
   }
-  u8 lo : 4 as it * 2
-  u8 hi : 4
+  bits u8 {
+    u8 lo : 4 as it * 2
+    u8 hi : 4
+  }
 }
 
 // A normalizing formula (`= … it …`) on a bit field applies on write.

@@ -436,63 +436,17 @@ export function splitStream(
   return out;
 }
 
-/** One `from raw[start..end]` field's encoding, for `assembleSlices`. */
-export interface SlicePart {
-  /** Field name (error messages). */
-  name: string;
-  start: number;
-  /** Slice end (exclusive); undefined: to the end of the stream. */
-  end: number | undefined;
-  bytes: Uint8Array;
-}
-
-/**
- * Write side of stream slices: the sliced bytes are a zero-filled buffer
- * of `length` bytes (undefined: the largest slice end) with every slice field's encoding written
- * at its start. An encoding longer than its slice, or overlapping slices whose bytes differ, is a
- * DERIVE error.
- */
-export function assembleSlices(
-  length: number | undefined,
-  parts: readonly SlicePart[]
+/** Returns a copy of `b` with each `[start, end)` byte range zeroed (for self-zeroing `bytesof(this)`). */
+export function zeroRanges(
+  b: Uint8Array,
+  ranges: readonly (readonly [number, number])[]
 ): Uint8Array {
-  let size = 0;
-  for (const p of parts) {
-    if (!Number.isSafeInteger(p.start) || p.start < 0)
-      fail("RANGE", `slice start ${p.start} of ${p.name} is invalid`);
-    if (p.end !== undefined) {
-      if (!Number.isSafeInteger(p.end) || p.end < p.start)
-        fail("RANGE", `slice [${p.start}, ${p.end}) of ${p.name} is invalid`);
-      if (p.bytes.length > p.end - p.start) {
-        fail(
-          "DERIVE",
-          `${p.name} encodes to ${p.bytes.length} bytes, its slice [${p.start}, ${p.end}) has ${p.end - p.start}`
-        );
-      }
-    }
-    size = Math.max(size, p.end ?? p.start + p.bytes.length, p.start + p.bytes.length);
+  const out = b.slice();
+  for (const [start, end] of ranges) {
+    const lo = Math.max(0, start);
+    const hi = Math.min(out.length, end);
+    for (let i = lo; i < hi; i++) out[i] = 0;
   }
-  if (length !== undefined) {
-    if (size > length)
-      fail("DERIVE", `the slices need ${size} bytes, the sliced field has ${length}`);
-    size = length;
-  }
-  const out = new Uint8Array(size);
-  const owner = new Int32Array(size).fill(-1);
-  parts.forEach((p, k) => {
-    for (let i = 0; i < p.bytes.length; i++) {
-      const at = p.start + i;
-      const prev = owner[at]!;
-      if (prev >= 0 && out[at] !== p.bytes[i]) {
-        fail(
-          "DERIVE",
-          `overlapping slices ${parts[prev]!.name} and ${p.name} disagree at byte 0x${at.toString(16)}`
-        );
-      }
-      out[at] = p.bytes[i]!;
-      owner[at] = k;
-    }
-  });
   return out;
 }
 

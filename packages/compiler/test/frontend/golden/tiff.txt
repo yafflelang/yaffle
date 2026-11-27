@@ -7,12 +7,14 @@ struct Tiff [Tiff] (endian endian: endian = le)  {base}
   block @endian(order == "MM" ? be : le) {
     magic: u16  = 42 [constant]  input absent
       check it == 42  "magic == 42"
-    first: *Ifd($endian) : u32
+    _ptr_first: u32  = offsetof(first) [auto]  input absent  hidden
+    first: Ifd($endian)  at _ptr_first
   }
 struct Ifd [Ifd] (endian endian: endian = le)  {usesEndian}
   count: u16  = entries.length [auto]  input absent
   entries: IfdEntry($endian)[count]
-  next: *Ifd($endian) : u32 nullable(0)
+  _ptr_next: u32  = next == null ? 0 : offsetof(next) [auto]  input absent  hidden
+  next: Ifd($endian)  at _ptr_next nullable(_ptr_next == 0)
 struct IfdEntry [IfdEntry] (endian endian: endian = le)  {usesEndian}
   tag: u16
   type: enum TagType

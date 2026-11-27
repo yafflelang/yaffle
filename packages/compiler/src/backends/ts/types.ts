@@ -7,6 +7,7 @@ import type {
   IrLiteral,
   IrMember,
   IrStruct,
+  IrSwitchCaseValue,
   IrType,
   IrValueType
 } from "../../ir/index.ts";
@@ -103,22 +104,24 @@ export class TypeEmitter {
             ? "bigint | number"
             : "bigint"
           : "number";
+      case "dynInt":
+        return side === "in" ? "bigint | number" : "bigint";
       case "bool":
         return "boolean";
       case "string":
         return "string";
       case "bytes":
         return "Uint8Array";
-      case "array":
-        return `${arrayElem(this.type(t.element, side))}[]`;
+      case "array": {
+        let elem = this.type(t.element, side);
+        if (t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull)
+          elem = `${elem} | null`;
+        return `${arrayElem(elem)}[]`;
+      }
       case "struct":
         return this.structRef(t.struct, side);
       case "enum":
         return this.enumRef(t.enum);
-      case "pointer": {
-        const target = this.type(t.target, side);
-        return t.nullValue !== undefined && !t.emptyIsNull ? `${target} | null` : target;
-      }
       case "extern": {
         const x = this.model.extern(t.extern);
         return x.kind === "type" ? this.valueType(x.valueType, side) : "unknown";
@@ -135,7 +138,7 @@ export class TypeEmitter {
     }
   }
 
-  /** The type of a field, with literal narrowing. */
+  /** The type of a field, with literal narrowing and placement nullability. */
   fieldType(f: IrField, side: Side): string {
     if (f.literals && f.literals.length) {
       const lits = f.literals.map(l => this.literalLike(l, f.type));
@@ -147,7 +150,23 @@ export class TypeEmitter {
         return this.literalLike(l, f.type);
       }
     }
-    return this.type(f.type, side);
+    const base = this.type(f.type, side);
+    return f.placement?.nullWhen && !f.placement.emptyIsNull ? `${base} | null` : base;
+  }
+
+  private switchCaseTypes(v: IrSwitchCaseValue, t: IrType, side: Side): string {
+    if (v.kind !== "range") return this.literalLike(v, t);
+    if (v.low.kind === "int" && v.high.kind === "int") {
+      const lo = BigInt(v.low.value);
+      const hi = BigInt(v.high.value);
+      if (hi >= lo && hi - lo <= 32n) {
+        const big = this.type(t, "out") === "bigint";
+        const out: string[] = [];
+        for (let k = lo; k <= hi; k++) out.push(big ? `${k}n` : k.toString());
+        return out.join(" | ");
+      }
+    }
+    return this.type(t, side);
   }
 
   private literalLike(l: IrLiteral, t: IrType): string {
@@ -193,7 +212,7 @@ export class TypeEmitter {
               if (disc && disc.output && (side === "out" || disc.input !== "absent")) {
                 alt.push({
                   name: disc.name,
-                  type: c.values.map(v => this.literalLike(v, disc.type)).join(" | "),
+                  type: c.values.map(v => this.switchCaseTypes(v, disc.type, side)).join(" | "),
                   optional: false
                 });
               }
@@ -264,7 +283,11 @@ export class TypeEmitter {
       if (f.field) {
         // Writers see @hidden fields too (stream pieces are handed to them as overrides).
         if (!f.field.output && side === "out") continue;
-        add(f.name, this.type(f.field.type, side));
+        const base = this.type(f.field.type, side);
+        add(
+          f.name,
+          f.field.placement?.nullWhen && !f.field.placement.emptyIsNull ? `${base} | null` : base
+        );
       } else if (f.bit) add(f.name, this.type(f.bit.type, side));
     }
     if (!types.size) return "{ [key: string]: never }";

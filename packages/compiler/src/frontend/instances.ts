@@ -4,7 +4,7 @@
  * every path, assigns implicit parameters, fills implicit arguments at every use site, and
  * computes the `async` / `usesEndian` flags.
  */
-import { BOUND_PREFIX, OUTER_PREFIX, type UseSite } from "./ctx.ts";
+import { BOUND_PREFIX, type UseSite } from "./ctx.ts";
 import { inlineMemberDerives } from "./memberderive.ts";
 import { markExactWindowStrings, markFillingWindows } from "./windows.ts";
 import { isPlaceholder, type Elaborator } from "./elaborate.ts";
@@ -25,7 +25,7 @@ import type {
   IrValueType
 } from "../ir/index.ts";
 import { IR_VERSION } from "../ir/index.ts";
-import { visitExpr, visitMembers, visitStruct } from "../ir/walk.ts";
+import { visitExpr, visitMembers, visitStruct, walkExpr } from "../ir/walk.ts";
 import type { StructResult } from "./model.ts";
 import type { SourceFile, Span } from "./source.ts";
 import type { FieldSym, ModuleInfo, ParamSym, StructSym } from "./symbols.ts";
@@ -42,40 +42,22 @@ interface BoundNeed {
   witness: Witness;
 }
 
-interface OuterNeed {
-  key: string;
-  owner: StructSym;
-  member: string;
-  memberKind: "field" | "param";
-  sym: FieldSym | ParamSym;
-  type: IrValueType;
-  witness: Witness;
-}
-
 interface InstanceInfo {
   result: StructResult;
   bound: Map<string, BoundNeed>;
-  outer: Map<string, OuterNeed>;
   index?: Witness;
   /** Final implicit parameter names. */
   boundNames: Map<string, string>;
-  outerNames: Map<string, string>;
   /** Uses of this instance from other instances. */
   callers: { from: InstanceInfo; use: UseSite }[];
-}
-
-interface OuterError {
-  use: UseSite;
-  need: OuterNeed;
-  from: InstanceInfo;
 }
 
 export function assembleProgram(el: Elaborator, modules: ModuleInfo[]): IrProgram {
   const roots = exportRoots(el, modules);
   const a = new Assembly(el, roots);
   a.collectDirectNeeds();
-  const outerErrors = a.propagateNeeds();
-  a.reportNeeds(outerErrors);
+  a.propagateNeeds();
+  a.reportNeeds();
   a.reportShadowing();
   reportBoundTypeConflicts(el);
   a.assignImplicitParams();
@@ -123,9 +105,7 @@ class Assembly {
         info = {
           result: r,
           bound: new Map(),
-          outer: new Map(),
           boundNames: new Map(),
-          outerNames: new Map(),
           callers: []
         };
         this.infos.set(r.key, info);
@@ -152,7 +132,7 @@ class Assembly {
     return this.infos.get(this.el.instanceId(u.target, u.typeArgs));
   }
 
-  /** What each instance reads itself: `$names`, enclosing structs' fields, `$index`. */
+  /** What each instance reads itself: `$names` and `$index`. */
   collectDirectNeeds(): void {
     for (const info of this.order) {
       const out = info.result.out;
@@ -164,29 +144,14 @@ class Assembly {
             witness: { kind: "read", file: b.file, span: b.span }
           });
       }
-      for (const o of out.outerReads) {
-        const key = `${this.el.idOf(o.owner)}.${o.member}`;
-        if (!info.outer.has(key)) {
-          info.outer.set(key, {
-            key,
-            owner: o.owner,
-            member: o.member,
-            memberKind: o.memberKind,
-            sym: o.sym,
-            type: o.expr.type,
-            witness: { kind: "read", file: o.file, span: o.span }
-          });
-        }
-      }
       const index = out.indexReads[0];
       if (index) info.index = { kind: "read", file: index.file, span: index.span };
     }
   }
 
   /** Propagates needs from used instances to their users, to a fixpoint. */
-  propagateNeeds(): Map<string, OuterError> {
+  propagateNeeds(): void {
     const { el } = this;
-    const outerErrors = new Map<string, OuterError>();
     let changed = true;
     while (changed) {
       changed = false;
@@ -213,23 +178,6 @@ class Assembly {
             });
             changed = true;
           }
-          const sym = info.result.sym;
-          for (const need of target.outer.values()) {
-            const errorKey = `${u.file.path}:${u.span.start}:${need.key}`;
-            if (sym === need.owner) {
-              // available if the field is declared before the use
-              if (need.memberKind === "field" && (need.sym as FieldSym).order >= u.position)
-                outerErrors.set(errorKey, { use: u, need, from: info });
-            } else if (!isNestedIn(sym, need.owner)) {
-              outerErrors.set(errorKey, { use: u, need, from: info });
-            } else if (!info.outer.has(need.key)) {
-              info.outer.set(need.key, {
-                ...need,
-                witness: { kind: "use", use: u, target: target.result }
-              });
-              changed = true;
-            }
-          }
           if (target.index && !u.insideArray && !info.index) {
             info.index = { kind: "use", use: u, target: target.result };
             changed = true;
@@ -237,11 +185,10 @@ class Assembly {
         }
       }
     }
-    return outerErrors;
   }
 
-  /** Missing bindings on root paths, `$index` outside arrays, unavailable outer fields. */
-  reportNeeds(outerErrors: Map<string, OuterError>): void {
+  /** Missing bindings on root paths and `$index` outside arrays. */
+  reportNeeds(): void {
     const { el } = this;
     const reportedReads = new Set<string>();
     for (const r of this.roots) {
@@ -288,26 +235,6 @@ class Assembly {
           `Nothing binds $${b.name}. Bind it with a field \`u32 $${b.name}\` in an enclosing struct, or declare a parameter \`struct S(u32 $${b.name})\`.`
         );
       }
-    }
-    for (const { use, need, from } of outerErrors.values()) {
-      const fs = need.sym;
-      el.diags.report(
-        use.file,
-        use.span,
-        "outer-unavailable",
-        from.result.sym === need.owner
-          ? `'${use.target.name}' reads '${need.member}' of ${need.owner.name}, which is declared after this use.`
-          : `'${use.target.name}' reads '${need.member}' of the enclosing struct ${need.owner.name}, so it can only be used inside ${need.owner.name}.`,
-        {
-          related: [
-            {
-              file: fs.module.file,
-              span: fs.nameSpan,
-              message: `'${need.member}' is declared here`
-            }
-          ]
-        }
-      );
     }
   }
 
@@ -358,7 +285,7 @@ class Assembly {
     }
   }
 
-  /** Implicit `bound` parameters sorted by name, then `outer` ones sorted by key (IR.md §1). */
+  /** Implicit `bound` parameters sorted by name (IR.md §1). */
   assignImplicitParams(): void {
     const { el } = this;
     for (const info of this.order) {
@@ -379,14 +306,6 @@ class Assembly {
           origin: "bound",
           boundName: name
         });
-      }
-      for (const key of [...info.outer.keys()].sort()) {
-        const need = info.outer.get(key)!;
-        let pname = need.member;
-        while (taken.has(pname)) pname = `${pname}_outer`;
-        taken.add(pname);
-        info.outerNames.set(key, pname);
-        implicit.push({ name: pname, type: need.type, origin: "outer" });
       }
       // keep only the declared params (a re-assembly must not duplicate implicit ones)
       ir.params = [
@@ -440,29 +359,13 @@ class Assembly {
         }
         for (const p of target.result.ir.params.slice(1 + u.target.params.length)) {
           if (p.origin === "bound") args.push(pass(p.boundName ?? p.name, p.type));
-          else if (p.origin === "outer") {
-            const key = [...target.outerNames.entries()].find(([, n]) => n === p.name)?.[0];
-            const need = key ? target.outer.get(key) : undefined;
-            if (need && sym === need.owner)
-              args.push({
-                kind: need.memberKind === "field" ? "field" : "param",
-                name: need.member,
-                type: need.type
-              });
-            else if (need)
-              args.push({
-                kind: "param",
-                name: info.outerNames.get(need.key) ?? need.member,
-                type: need.type
-              });
-          }
         }
         u.type.args = args;
       }
     }
   }
 
-  /** Renames the provisional `\0b:`/`\0o:` parameter references to the assigned names. */
+  /** Renames the provisional `\0b:` parameter references to the assigned names. */
   renameProvisionalParams(): void {
     for (const info of this.order) {
       visitStruct(info.result.ir, {
@@ -471,9 +374,6 @@ class Assembly {
           if (e.name.startsWith(BOUND_PREFIX)) {
             const n = e.name.slice(BOUND_PREFIX.length);
             e.name = info.boundNames.get(n) ?? n;
-          } else if (e.name.startsWith(OUTER_PREFIX)) {
-            const key = e.name.slice(OUTER_PREFIX.length);
-            e.name = info.outerNames.get(key) ?? key.split(".").pop()!;
           }
         }
       });
@@ -484,11 +384,6 @@ class Assembly {
 /** A use inside a generic body checked with opaque type parameters: no instance exists. */
 function isOpenGenericUse(u: UseSite): boolean {
   return u.target.typeParams.length > 0 && !u.typeArgs.length;
-}
-
-function isNestedIn(s: StructSym, owner: StructSym): boolean {
-  for (let p = s.parent; p; p = p.parent) if (p === owner) return true;
-  return false;
 }
 
 /** Bindings of one `$name` must have compatible types (integer widths may differ). */
@@ -697,15 +592,15 @@ function structUsesEndianDirect(s: IrStruct): boolean {
       case "prim":
         if (!overridden && t.endian === "inherit" && PRIMS[t.prim].bytes > 1) uses = true;
         break;
+      case "dynInt":
+        if (!overridden && t.endian === "inherit") uses = true;
+        exprUses(t.width, overridden);
+        break;
       case "enum":
         if (!overridden && t.endian === "inherit") uses = true;
         break;
       case "string":
         if (!overridden && t.endian === "inherit" && t.unit > 1) uses = true;
-        break;
-      case "pointer":
-        if (!overridden && t.storageEndian === "inherit" && PRIMS[t.storage].bytes > 1) uses = true;
-        typeUses(t.target, overridden);
         break;
       case "array":
         typeUses(t.element, overridden);
@@ -725,6 +620,10 @@ function structUsesEndianDirect(s: IrStruct): boolean {
   };
   const exprUses = (e: IrExpr, overridden: boolean) => {
     if (!overridden && readsEndianParam(e)) uses = true;
+    walkExpr(e, x => {
+      if (x.kind === "peek") typeUses(x.targetType, overridden);
+      if (x.kind === "call" && x.argType) typeUses(x.argType, overridden);
+    });
   };
   const members = (ms: IrMember[], overridden: boolean) => {
     for (const m of ms) {
@@ -771,9 +670,6 @@ function structTargets(s: IrStruct): { all: string[]; inheriting: string[] } {
           inheriting.push(t.struct);
         break;
       }
-      case "pointer":
-        typeWalk(t.target, overridden);
-        break;
       case "array":
         typeWalk(t.element, overridden);
         break;
@@ -790,14 +686,24 @@ function structTargets(s: IrStruct): { all: string[]; inheriting: string[] } {
         break;
     }
   };
+  const exprWalk = (e: IrExpr, overridden: boolean) =>
+    walkExpr(e, x => {
+      if (x.kind === "peek") typeWalk(x.targetType, overridden);
+      if (x.kind === "call" && x.argType) typeWalk(x.argType, overridden);
+    });
   const members = (ms: IrMember[], overridden: boolean) => {
     for (const m of ms) {
-      if (m.kind === "field") typeWalk(m.type, overridden);
-      else if (m.kind === "block") {
+      if (m.kind === "field") {
+        typeWalk(m.type, overridden);
+        if (m.derive) exprWalk(m.derive, overridden);
+        for (const c of m.checks) exprWalk(c.expr, overridden);
+      } else if (m.kind === "block") {
         const ov = overridden || fixesEndian(m.layers);
+        if (m.condition) exprWalk(m.condition, overridden);
         members(m.members, ov);
         if (m.else) members(m.else, ov);
       } else if (m.kind === "switch") {
+        exprWalk(m.discriminant, overridden);
         for (const c of m.cases) members(c.members, overridden);
         if (m.default) members(m.default, overridden);
       }

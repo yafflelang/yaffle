@@ -45,8 +45,7 @@ export function markFillingWindows(program: IrProgram): void {
     for (let i = 0; i < k; i++) {
       const kind = layers[i]!.kind;
       // an inner window or a codec bounds the content itself; padding after it is separate
-      if (kind === "size" || kind === "via" || kind === "padUntil" || kind === "padAfter")
-        return false;
+      if (kind === "size" || kind === "via" || kind === "padAfter") return false;
     }
     return fills(inner);
   };
@@ -67,8 +66,7 @@ export function markFillingWindows(program: IrProgram): void {
   ): boolean => {
     for (let i = 0; i < k; i++) {
       const kind = layers[i]!.kind;
-      if (kind === "size" || kind === "via" || kind === "padUntil" || kind === "padAfter")
-        return false;
+      if (kind === "size" || kind === "via" || kind === "padAfter") return false;
     }
     return membersFill(members);
   };
@@ -188,7 +186,7 @@ export function markExactWindowStrings(program: IrProgram): void {
 
 /** A layer that bounds its content by itself (the content doesn't read to the outer end). */
 function boundsContent(l: IrLayer): boolean {
-  return l.kind === "size" || l.kind === "via" || l.kind === "padUntil" || l.kind === "padAfter";
+  return l.kind === "size" || l.kind === "via" || l.kind === "padAfter";
 }
 
 /** Whether `size` reads a field of `s` derived from `encodedSize(field, layer)`. */

@@ -24,18 +24,17 @@ const {
   fr,
   len,
   vt,
-  ptr,
+  ptrFields,
+  ptrArrayFields,
   layered,
   L,
-  layoutItem,
-  layoutGroup
+  layoutItem
 } = ir;
 
-describe("alignment origin and offset", () => {
-  it("offset from the base, and from: file inside a nested @base", async () => {
+describe("alignment origin", () => {
+  it("from: file aligns from file start inside a nested @base", async () => {
     const P = program({
       structs: [
-        S("A", [f("a", u8), f("b", layered(u8, L.align(4, undefined, { offset: 1 })))]),
         S("In", [f("x", u8), f("y", layered(u8, L.align(4, undefined, { from: "file" })))], {
           base: true
         }),
@@ -43,14 +42,11 @@ describe("alignment origin and offset", () => {
         S("Out", [f("p", u16), f("in", ref("In")), f("q", u8)]),
         S("OutB", [f("p", u16), f("in", ref("InB"))]),
         S("T", [f("x", u8), f("y", layered(u8, L.align(8, undefined, { from: "file" })))]),
-        S("R", [f("t", ptr(ref("T"), "u8")), f("z", u8)])
+        S("R", [...ptrFields("t", ref("T"), "u8"), f("z", u8)])
       ],
-      roots: ["A", "Out", "OutB", "R"]
+      roots: ["Out", "OutB", "R"]
     });
     const m = await build("align-origin", P);
-    // (1 + 1) % 4 != 0 → pad until pos 3: (3 + 1) % 4 == 0.
-    expect(m.A.parse(hex("01 0000 07"))).toEqual({ a: 1, b: 7 });
-    expect(toHex(m.A.serialize({ a: 1, b: 7 }))).toBe("01000007");
     // In starts at 2; y is aligned to 4 from the file start (pos 4), not from In's start (pos 6).
     expect(m.Out.parse(hex("0100 05 00 09 0c"))).toEqual({ p: 1, in: { x: 5, y: 9 }, q: 12 });
     expect(toHex(m.Out.serialize({ p: 1, in: { x: 5, y: 9 }, q: 12 }))).toBe("01000500090c");
@@ -65,29 +61,29 @@ describe("alignment origin and offset", () => {
     expect(v.q).toBe(12);
   });
 
-  it("a base's @alignEnd with an offset, and layout items with an offset", async () => {
+  it("a base's @alignEnd, and layout items", async () => {
     const P = program({
       structs: [
-        S("B", [f("x", u8)], { base: true, layers: [L.alignEnd(4, undefined, { offset: 1 })] }),
+        S("B", [f("x", u8)], { base: true, layers: [L.alignEnd(4)] }),
         S("W", [f("b", ref("B")), f("z", u8)]),
         S("Leaf", [f("v", u8)]),
-        S("L2", [f("a", ptr(ref("Leaf"), "u8"))], {
-          layout: [layoutItem("a", L.align(4, undefined, { offset: 2 }))]
+        S("L2", [...ptrFields("a", ref("Leaf"), "u8")], {
+          layout: [layoutItem("a", L.align(4))]
         })
       ],
       roots: ["W", "L2"]
     });
-    const m = await build("align-end-offset", P);
-    // B is 1 byte, padded until (size + 1) % 4 == 0 → 3 bytes.
-    expect(m.W.parse(hex("07 0000 09"))).toEqual({ b: { x: 7 }, z: 9 });
-    expect(toHex(m.W.serialize({ b: { x: 7 }, z: 9 }))).toBe("07000009");
-    // The target goes where (pos + 2) % 4 == 0: pos 2.
+    const m = await build("align-end", P);
+    // B is 1 byte, padded to multiple of 4 → 4 bytes.
+    expect(m.W.parse(hex("07 000000 09"))).toEqual({ b: { x: 7 }, z: 9 });
+    expect(toHex(m.W.serialize({ b: { x: 7 }, z: 9 }))).toBe("0700000009");
+    // The target goes at pos 4.
     const out = m.L2.serialize({ a: { v: 5 } });
-    expect(toHex(out)).toBe("02" + "00" + "05");
+    expect(toHex(out)).toBe("04" + "000000" + "05");
     expect(m.L2.parse(out)).toEqual({ a: { v: 5 } });
   });
 
-  it("from source: aligns from the file start inside a base, with an offset, and checks strict padding", async () => {
+  it("from source: aligns from the file start inside a base and checks strict padding", async () => {
     const m = await buildSource(
       "align-src",
       `struct Inner @base {
@@ -99,8 +95,8 @@ describe("alignment origin and offset", () => {
          u8    pre[3]
          Inner inner
          u8    n
-         u8    head[n] @align(4, offset: 3)
-         @padUntil(0x30, strict) { u8 a }
+         u8    head[n] @align(4)
+         @size(0x30, strict) { u8 a }
        }`
     );
     const value = {
@@ -125,24 +121,24 @@ describe("alignment origin and offset", () => {
     expect(() => m.A.view(bad).$plain()).toThrow(/CHECK/);
   });
 
-  it("from source: sticky view commits keep a target that meets a layout item's file-origin residue", async () => {
+  it("from source: sticky view commits keep a target that meets a layout item's file-origin alignment", async () => {
     const m = await buildSource(
       "sticky-residue-src",
       `struct Blk @base {
          u8 n
          u8 ofs
          u8 data[n] at ofs
-         layout { data @align(8, from: file, offset: 2) }
+         layout { data @align(8, from: file) }
        }
        export struct L { u8 pre[3]  Blk blk }`
     );
-    // blk at 3; data at file position p with (p + 2) % 8 == 0 → 6, which is 3 from the base.
+    // blk at 3; data at file position p with p % 8 == 0 → 8, which is 5 from the base.
     const bytes: Uint8Array = m.L.serialize({ pre: hex("010203"), blk: { data: hex("dddd") } });
-    expect(toHex(bytes)).toBe("010203" + "0203" + "00" + "dddd");
+    expect(toHex(bytes)).toBe("010203" + "0205" + "000000" + "dddd");
     expect(toHex(m.L.view(bytes).$commit({ rewrite: true }))).toBe(toHex(bytes));
     const v = m.L.view(bytes);
     v.pre = hex("090909");
-    expect(toHex(v.$commit({ rewrite: true }))).toBe("090909" + "0203" + "00" + "dddd");
+    expect(toHex(v.$commit({ rewrite: true }))).toBe("090909" + "0205" + "000000" + "dddd");
   });
 });
 
@@ -152,7 +148,7 @@ describe("strict padding layers", () => {
       structs: [
         S("P", [
           f("a", layered(u8, L.padAfter(3, undefined, { strict: true }))),
-          f("b", layered(u16, L.padUntil(4, ir.fillByte(0xff), { strict: true }))),
+          f("b", layered(u16, L.size(4, ir.fillByte(0xff), { strict: true }))),
           f("c", layered(u8, L.padAfter(1)))
         ])
       ],
@@ -175,10 +171,10 @@ describe("strict padding layers", () => {
   });
 });
 
-describe("per-element layout groups", () => {
+describe("per-element layout items", () => {
   const structs = (layout?: IrLayoutItem[]) => [
     S("Leaf", [f("v", u8)]),
-    S("Vol", [f("a", ptr(ref("Leaf"), "u8")), f("b", ptr(ref("Leaf"), "u8"))]),
+    S("Vol", [...ptrFields("a", ref("Leaf"), "u8"), ...ptrFields("b", ref("Leaf"), "u8")]),
     S(
       "Top",
       [
@@ -195,7 +191,7 @@ describe("per-element layout groups", () => {
     ]
   };
 
-  it("places each element's items in order", async () => {
+  it("places wildcard items across all elements in order", async () => {
     const plain = await build("groups-none", program({ structs: structs(), roots: ["Top"] }));
     expect(toHex(plain.Top.serialize(value))).toBe("02" + "0506" + "0708" + "01020304");
     const flat = await build(
@@ -205,54 +201,49 @@ describe("per-element layout groups", () => {
         roots: ["Top"]
       })
     );
-    expect(toHex(flat.Top.serialize(value))).toBe("02" + "0705" + "0806" + "02040103");
-    const grouped = await build(
-      "groups",
-      program({
-        structs: structs([layoutGroup("vols", [layoutItem("b"), layoutItem("a")])]),
-        roots: ["Top"]
-      })
-    );
-    const out = grouped.Top.serialize(value);
-    expect(toHex(out)).toBe("02" + "0605" + "0807" + "02010403");
-    expect(grouped.Top.parse(out)).toEqual({ n: 2, ...value });
+    const out = flat.Top.serialize(value);
+    expect(toHex(out)).toBe("02" + "0705" + "0806" + "02040103");
+    expect(flat.Top.parse(out)).toEqual({ n: 2, ...value });
   });
 
-  it("elements that are targets come first in their group", async () => {
+  it("elements that are targets can be placed before their wildcard fields", async () => {
     const P = program({
       structs: [
         S("Leaf", [f("v", u8)]),
-        S("Vol", [f("a", ptr(ref("Leaf"), "u8")), f("b", ptr(ref("Leaf"), "u8"))]),
+        S("Vol", [...ptrFields("a", ref("Leaf"), "u8"), ...ptrFields("b", ref("Leaf"), "u8")]),
         S(
           "Top",
           [
             derived("n", u8, len(fr("vols", vt.array(vt.struct("Vol"))))),
-            f("vols", array(ptr(ref("Vol"), "u8"), count(fr("n", vt.int(8)))))
+            ...ptrArrayFields("vols", ref("Vol"), "u8", count(fr("n", vt.int(8))))
           ],
-          { layout: [layoutGroup("vols", [layoutItem("b"), layoutItem("a")])] }
+          { layout: [layoutItem("vols[*]"), layoutItem("vols[*].b"), layoutItem("vols[*].a")] }
         )
       ],
       roots: ["Top"]
     });
     const m = await build("groups-ptrs", P);
     const out = m.Top.serialize(value);
-    // vol0 @3, its b @5 and a @6; vol1 @7, its b @9 and a @10.
-    expect(toHex(out)).toBe("02" + "0307" + "0605" + "02" + "01" + "0a09" + "04" + "03");
+    // vol0 @3, vol1 @5, b0 @7, b1 @8, a0 @9, a1 @10.
+    expect(toHex(out)).toBe("02" + "0305" + "0907" + "0a08" + "02040103");
     expect(m.Top.parse(out)).toEqual({ n: 2, ...value });
   });
 
-  it("groups apply their layers, and nested paths and leftovers work", async () => {
+  it("nested wildcard paths apply their layers, and leftovers work", async () => {
     const P = program({
       structs: [
         S("Leaf", [f("v", u8)]),
-        S("Piece", [f("p", ptr(ref("Leaf"), "u8"))]),
+        S("Piece", [...ptrFields("p", ref("Leaf"), "u8")]),
         S("Vol", [
           f("pieces", array(ref("Piece"), count(2))),
-          f("c", ptr(ref("Leaf"), "u8")),
-          f("d", ptr(ref("Leaf"), "u8"))
+          ...ptrFields("c", ref("Leaf"), "u8"),
+          ...ptrFields("d", ref("Leaf"), "u8")
         ]),
         S("Top", [f("vols", array(ref("Vol"), count(2)))], {
-          layout: [layoutGroup("vols", [layoutItem("d"), layoutItem("pieces[*].p")], L.align(2))]
+          layout: [
+            layoutItem("vols[*].d", L.align(2)),
+            layoutItem("vols[*].pieces[*].p", L.align(2))
+          ]
         })
       ],
       roots: ["Top"]
@@ -266,12 +257,12 @@ describe("per-element layout groups", () => {
       ]
     };
     const out = m.Top.serialize(val);
-    // inline 8 bytes; group order: d0 p0 p1 d1 p2 p3 (aligned 2), then leftovers c0 c1.
-    expect(toHex(out.subarray(8))).toBe("0400010002000800050006" + "03" + "07");
+    // inline 8 bytes; vols[*].d (aligned 2), vols[*].pieces[*].p (aligned 2), then leftovers c0 c1.
+    expect(toHex(out.subarray(8))).toBe("0400080001000200050006" + "03" + "07");
     expect(m.Top.parse(out)).toEqual(val);
   });
 
-  it("from source: places each element's group items in order, then the leftovers", async () => {
+  it("from source: wildcard paths place matching items in order, then the leftovers", async () => {
     const m = await buildSource(
       "groups-src",
       `struct Piece { u8 n }
@@ -283,7 +274,7 @@ describe("per-element layout groups", () => {
        export struct G {
          u8     nv
          Volume vols[nv]
-         layout { vols[*] { pieces[*] } }
+         layout { vols[*].pieces[*] }
        }`
     );
     const value = {
@@ -343,7 +334,7 @@ describe("layout items that read fields", () => {
          u8     shift
          u8     nv
          Vol(1) vols[nv]
-         layout { vols[*] { pieces[*] @align(1 << shift) } }
+         layout { vols[*].pieces[*] @align(1 << shift) }
        }
        struct Rec { u8 n  u8 ofs  u8 body[n] at ofs }
        export struct R {

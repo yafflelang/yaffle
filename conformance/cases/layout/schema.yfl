@@ -133,7 +133,7 @@ struct MiniRecord {
 }
 
 export struct MiniContainer @alignEnd(0x10) {
-  @padUntil(0x10) {
+  @size(0x10) {
     char magic[4] = "CHNK"
     u8   r
     u8   s

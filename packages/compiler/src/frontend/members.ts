@@ -1,13 +1,13 @@
 /**
  * Struct body lowering: fields (types, arrays, pointers, transforms, layers, placement, streams,
- * formulas, checks), bitfields, blocks, if/else, switch and layout. Pass A lowers everything the
- * read side needs in declaration order; pass B lowers write-side formulas (which may reference any
- * field) and checks; then derive.ts fills in derived fields.
+ * formulas, checks), `let` bindings, bitfields, blocks, if/else, switch and layout. Pass A lowers
+ * everything the read side needs in declaration order; pass B lowers write-side formulas (which
+ * may reference any field) and checks; then derive.ts fills in derived fields.
  */
 import type * as A from "./ast.ts";
 import { someExpr, typeRefName, unparen, walkExpr } from "./ast.ts";
 import { ATTRIBUTES } from "./attributes.ts";
-import type { Ctx, TypeArgBinding } from "./ctx.ts";
+import type { Ctx, LetBinding, TypeArgBinding } from "./ctx.ts";
 import { newOutputs } from "./ctx.ts";
 import { analyzeDerivations } from "./derive.ts";
 import { removalFix, replaceFix, type Fix } from "./diagnostics.ts";
@@ -17,6 +17,7 @@ import {
   coerce,
   convertTo,
   errorExpr,
+  inferExprIrType,
   isError,
   lowerExpr,
   lowerFieldRef,
@@ -33,24 +34,24 @@ import type {
   IrField,
   IrLayer,
   IrLayoutItem,
+  IrLength,
   IrLiteral,
   IrMember,
   IrParam,
   IrPathSegment,
-  IrPointerType,
   IrPrimKind,
   IrSourceRef,
   IrStreamExpr,
   IrStringType,
   IrStruct,
   IrSwitch,
+  IrSwitchCaseValue,
   IrTransformType,
   IrType,
   IrValueType
 } from "../ir/index.ts";
-import { containsIt, walkExpr as walkIrExpr } from "../ir/walk.ts";
+import { containsIt, mapExpr as mapIrExpr, walkExpr as walkIrExpr } from "../ir/walk.ts";
 import { partRange, invertVirtual, type PartRange } from "./virtual.ts";
-import { checkSliceCarriers, markSliceCarriers } from "./slices.ts";
 import type { FieldResult, StructResult } from "./model.ts";
 import { printExpr, printInItems, printIrExpr } from "./printer.ts";
 import { widenLeft, type Span } from "./source.ts";
@@ -65,11 +66,13 @@ import {
 import {
   BIGINT,
   BOOL,
+  BYTES,
   ENDIAN,
   ERROR_TYPE,
   PRIMS,
   coreType,
   displayValueType,
+  fieldValueTypeOf,
   intPrim,
   intType,
   isErrorType,
@@ -130,6 +133,7 @@ export function lowerStructBody(
     fields: new Map(),
     paramDerivations: new Map(),
     streamFields: new Set(),
+    ptrSlots: [],
     hiddenCandidates: [],
     memberFills: [],
     done: false
@@ -149,7 +153,7 @@ function sourceRef(mod: ModuleInfo, span: Span): IrSourceRef {
 
 interface Flags {
   hidden?: A.Attribute;
-  relative?: A.Attribute;
+  fixed?: A.Attribute;
   nullable?: { attr: A.Attribute; value: string; empty?: boolean };
   origin?: A.Attribute;
   ref?: A.Attribute;
@@ -164,21 +168,29 @@ interface Flags {
       };
 }
 
-/** The struct a layout item's path is resolved in. */
-interface LayoutScope {
-  sym: StructSym;
-  fields: Map<FieldSym, FieldResult>;
-}
-
 interface PendingField {
   sym: FieldSym;
   decl: A.FieldDecl;
   frames: CondFrame[];
   guards: Ctx["guards"];
+  lets: Map<string, LetBinding>;
   ir: IrField | IrBitField;
   base?: BaseType;
-  /** Endianness of the primitive (for four-character code constants). */
-  endian?: IrEndianSpec;
+}
+
+interface OriginTask {
+  attr: A.Attribute;
+  decl: A.FieldDecl;
+  sym: FieldSym;
+  frames: CondFrame[];
+  guards: Ctx["guards"];
+  lets: Map<string, LetBinding>;
+  target: IrField;
+  ptrSlot?: IrField;
+  arrayTarget?: boolean;
+  rawOffset?: IrExpr;
+  nullValue?: string;
+  emptyIsNull?: boolean;
 }
 
 class BodyLowerer {
@@ -191,7 +203,8 @@ class BodyLowerer {
   private cursor = 0;
   private bitOrder: "lsb" | "msb" = "lsb";
   private layoutMember?: A.LayoutMember;
-  private readonly origins = new Map<A.FieldDecl, { attr: A.Attribute; pointer: IrPointerType }>();
+  private readonly origins: OriginTask[] = [];
+  private readonly fixedFields = new Set<FieldSym>();
 
   constructor(el: Elaborator, ctx: Ctx, sym: StructSym, result: StructResult) {
     this.el = el;
@@ -249,30 +262,11 @@ class BodyLowerer {
       else if (spec.layer) layerAttrs.push(a);
     }
     ir.layers = this.containerLayers({ ...ctx, position: 0 }, layerAttrs, "struct");
-    ir.members = this.lowerMembers(sym.decl.members, [], []);
+    ir.members = this.lowerMembers(sym.decl.members, [], [], new Map());
     for (const p of this.pending) this.lowerWriteSide(p);
-    for (const p of this.pending) {
-      const o = this.origins.get(p.decl);
-      if (!o) continue;
-      const octx: Ctx = {
-        ...this.fieldCtx(p.sym, p.frames, p.guards),
-        side: "write",
-        position: Number.MAX_SAFE_INTEGER
-      };
-      const arg = o.attr.args?.[0];
-      const e = arg ? lowerExpr(el, octx, arg.value, BIGINT) : errorExpr();
-      if (!isError(e) && !isIntType(e.type))
-        el.report(
-          octx,
-          arg!.value.span,
-          "invalid-attribute-argument",
-          "@origin takes an integer offset (e.g. offsetof(values))."
-        );
-      else if (!isError(e)) o.pointer.origin = e;
-    }
-    // fields consumed by `from` streams are derived on write: a `from field` carrier leaves the
-    // input; a `from arr[*].piece` array is split by the writer; a field read only through slices
-    // is assembled from them (slices.ts).
+    this.lowerOrigins();
+    this.markZeroSelf();
+    // fields consumed by `from` streams are derived on write
     const consumers = new Map<string, FieldSym[]>();
     for (const fr of result.fields.values()) {
       if (!isIrField(fr.ir) || !fr.ir.from) continue;
@@ -292,10 +286,8 @@ class BodyLowerer {
       }
     }
     this.deriveVirtualParts();
-    const sliceCarriers = markSliceCarriers(el, ctx, result);
-    analyzeDerivations(el, ctx, result);
-    checkSliceCarriers(el, ctx, result, sliceCarriers);
-    this.checkRestNotLast(sym.decl.members);
+    analyzeDerivations(el, ctx, result, this.fixedFields);
+    this.handleRestTails(ir.members);
     if (this.layoutMember) {
       const layout = this.lowerLayout(this.layoutMember);
       if (layout) ir.layout = layout;
@@ -303,6 +295,190 @@ class BodyLowerer {
     // record the derive display for constants / formulas
     for (const f of result.fields.values()) {
       if (f.ir.derive && !f.deriveDisplay) f.deriveDisplay = printIrExpr(f.ir.derive);
+    }
+  }
+
+  private lowerOrigins(): void {
+    const { el } = this;
+    for (const o of this.origins) {
+      const octx: Ctx = {
+        ...this.fieldCtx(o.sym, o.frames, o.guards, o.lets),
+        side: "write",
+        position: Number.MAX_SAFE_INTEGER
+      };
+      const arg = o.attr.args?.[0];
+      let orig = arg ? lowerExpr(el, octx, arg.value, BIGINT) : errorExpr();
+      if (isError(orig)) continue;
+      if (!isIntType(orig.type)) {
+        el.report(
+          octx,
+          arg!.value.span,
+          "invalid-attribute-argument",
+          "@origin takes an integer offset (e.g. offsetof(values))."
+        );
+        continue;
+      }
+      if (o.ptrSlot && !o.arrayTarget) {
+        const slotVT = valueTypeOf(o.ptrSlot.type, undefined, el.externValueType);
+        const slotOff: IrExpr = {
+          kind: "call",
+          callee: { kind: "builtin", name: "offsetof" },
+          args: [{ kind: "field", name: o.ptrSlot.name, type: slotVT }],
+          type: BIGINT
+        };
+        orig = mapIrExpr(orig, x =>
+          x.kind === "builtinValue" && x.name === "offset" ? slotOff : x
+        );
+      }
+      const addOff = (base: IrExpr): IrExpr => ({
+        kind: "binary",
+        op: "+",
+        left: convertTo(base, BIGINT),
+        right: convertTo(orig, BIGINT),
+        type: BIGINT
+      });
+      const subOrig = (measure: IrExpr): IrExpr => ({
+        kind: "binary",
+        op: "-",
+        left: convertTo(measure, BIGINT),
+        right: convertTo(orig, BIGINT),
+        type: BIGINT
+      });
+      const targetCore = coreType(o.target.type);
+      const needsDefer = (): boolean => {
+        let defer = false;
+        const slotName = o.ptrSlot?.name;
+        walkIrExpr(orig, x => {
+          if (x.kind === "builtinValue" && x.name === "end") defer = true;
+          if (x.kind === "field" && x.name !== slotName) {
+            const fs = this.sym.fieldsByName.get(x.name) ?? [];
+            if (fs.some(f => f.order >= o.sym.order)) defer = true;
+          }
+          if (
+            x.kind === "call" &&
+            x.callee.kind === "builtin" &&
+            ["offsetof", "sizeof", "bytesof", "encode"].includes(x.callee.name)
+          ) {
+            const a0 = x.args[0];
+            if (a0?.kind === "this") defer = true;
+            else if (a0?.kind === "field" && a0.name !== slotName) {
+              const fs = this.sym.fieldsByName.get(a0.name) ?? [];
+              if (fs.some(f => f.order >= o.sym.order)) defer = true;
+            }
+          }
+        });
+        return defer;
+      };
+      const defer = needsDefer();
+      if (o.ptrSlot && o.arrayTarget) {
+        if (targetCore.kind === "array" && targetCore.elementPlacement) {
+          targetCore.elementPlacement.offset = addOff(targetCore.elementPlacement.offset);
+          const args: IrExpr[] = [
+            {
+              kind: "field",
+              name: o.target.name,
+              type: fieldValueTypeOf(o.target, undefined, el.externValueType)
+            },
+            orig
+          ];
+          if (o.nullValue !== undefined) {
+            args.push({
+              kind: "literal",
+              value: { kind: "int", value: o.nullValue },
+              type: BIGINT
+            });
+          }
+          o.ptrSlot.derive = {
+            kind: "call",
+            callee: { kind: "builtin", name: "offsets" },
+            args,
+            type: { kind: "array", element: BIGINT }
+          };
+        }
+      } else if (o.ptrSlot && o.target.placement) {
+        o.target.placement.offset = addOff(o.target.placement.offset);
+        if (defer) o.target.placement.deferred = true;
+        const fe: IrExpr = {
+          kind: "field",
+          name: o.target.name,
+          type: fieldValueTypeOf(o.target, undefined, el.externValueType)
+        };
+        const off: IrExpr = {
+          kind: "call",
+          callee: { kind: "builtin", name: "offsetof" },
+          args: [fe],
+          type: BIGINT
+        };
+        const shifted = subOrig(off);
+        if (o.nullValue !== undefined) {
+          const nv: IrExpr = {
+            kind: "literal",
+            value: { kind: "int", value: o.nullValue },
+            type: BIGINT
+          };
+          const test: IrExpr = o.emptyIsNull
+            ? {
+                kind: "binary",
+                op: "==",
+                left: {
+                  kind: "call",
+                  callee: { kind: "builtin", name: "len" },
+                  args: [fe],
+                  type: BIGINT
+                },
+                right: { kind: "literal", value: { kind: "int", value: "0" }, type: BIGINT },
+                type: BOOL
+              }
+            : { kind: "call", callee: { kind: "builtin", name: "isNull" }, args: [fe], type: BOOL };
+          o.ptrSlot.derive = { kind: "cond", test, then: nv, else: shifted, type: BIGINT };
+        } else {
+          o.ptrSlot.derive = shifted;
+        }
+      } else if (o.arrayTarget && targetCore.kind === "array" && targetCore.elementPlacement) {
+        targetCore.elementPlacement.offset = addOff(targetCore.elementPlacement.offset);
+      } else if (o.target.placement) {
+        o.target.placement.offset = addOff(o.target.placement.offset);
+        if (defer) o.target.placement.deferred = true;
+      }
+    }
+  }
+
+  private markZeroSelf(): void {
+    const usesThisBytes = (e: IrExpr): boolean => {
+      let hit = false;
+      walkIrExpr(e, x => {
+        if (
+          x.kind === "call" &&
+          x.callee.kind === "builtin" &&
+          (x.callee.name === "bytesof" || x.callee.name === "encode") &&
+          x.args[0]?.kind === "this"
+        ) {
+          hit = true;
+        }
+      });
+      return hit;
+    };
+    let rank = 0;
+    for (const fr of [...this.result.fields.values()].sort((a, b) => a.sym.order - b.sym.order)) {
+      const hasDerive = fr.ir.derive ? usesThisBytes(fr.ir.derive) : false;
+      const hasVerify = fr.ir.checks.some(c => c.deferred && usesThisBytes(c.expr));
+      if (!hasDerive && !hasVerify) continue;
+      if (
+        !isIrField(fr.ir) ||
+        fr.ir.placement ||
+        fr.ir.from ||
+        fr.ir.virtual ||
+        this.el.staticSize(fr.type) === undefined
+      ) {
+        this.el.report(
+          this.ctx,
+          fr.sym.nameSpan,
+          "layout-cycle",
+          `'${fr.sym.name}' uses bytesof(this) or encode(this) and must be a fixed-size inline field.`
+        );
+        continue;
+      }
+      fr.ir.zeroSelf = rank++;
     }
   }
 
@@ -321,17 +497,22 @@ class BodyLowerer {
   private symOf(f: A.FieldDecl): FieldSym {
     const s = this.fieldOf.get(f);
     if (s) return s;
-    // shouldn't happen: the binder saw every field
     return this.sym.fields[this.cursor]!;
   }
 
-  private fieldCtx(fs: FieldSym, frames: CondFrame[], guards: Ctx["guards"]): Ctx {
+  private fieldCtx(
+    fs: FieldSym,
+    frames: CondFrame[],
+    guards: Ctx["guards"],
+    lets: Map<string, LetBinding>
+  ): Ctx {
     return {
       ...this.ctx,
       side: "read",
       position: fs.order,
       frames,
       guards,
+      lets,
       self: fs,
       fieldName: fs.name
     };
@@ -342,44 +523,57 @@ class BodyLowerer {
   private lowerMembers(
     members: A.Member[],
     frames: CondFrame[],
-    guards: Ctx["guards"]
+    guards: Ctx["guards"],
+    lets: Map<string, LetBinding>
   ): IrMember[] {
     const out: IrMember[] = [];
-    for (let i = 0; i < members.length; i++) {
-      const m = members[i]!;
+    for (const m of members) {
       switch (m.kind) {
-        case "FieldDecl": {
-          if (m.bitWidth && !m.pointer) {
-            const run: A.FieldDecl[] = [m];
-            while (i + 1 < members.length) {
-              const n = members[i + 1]!;
-              if (n.kind !== "FieldDecl" || !n.bitWidth || n.pointer) break;
-              run.push(n);
-              i++;
-            }
-            out.push(...this.lowerCBitfields(run, frames, guards));
+        case "FieldDecl":
+          out.push(...this.lowerField(m, frames, guards, lets));
+          break;
+        case "LetMember": {
+          const position = this.nextOrder();
+          const lctx: Ctx = { ...this.ctx, position, frames, guards, lets };
+          const val = m.value ? lowerExpr(this.el, lctx, m.value) : errorExpr();
+          const irType = isError(val) ? undefined : inferExprIrType(this.el, lctx, m.value, val);
+          if (lets.has(m.name.name)) {
+            this.el.report(
+              lctx,
+              m.name.span,
+              "duplicate-declaration",
+              `'${m.name.name}' is already declared in this scope.`
+            );
           } else {
-            const f = this.lowerField(m, frames, guards);
-            if (f) out.push(f);
+            lets.set(m.name.name, {
+              ir: val,
+              ...(irType ? { irType } : {}),
+              span: m.name.span
+            });
           }
           break;
         }
         case "BitsMember":
-          out.push(...this.lowerBitsBlock(m, frames, guards));
+          out.push(...this.lowerBitsBlock(m, frames, guards, lets));
           break;
         case "BlockMember": {
           const position = this.nextOrder();
-          const bctx: Ctx = { ...this.ctx, position, frames, guards };
+          const bctx: Ctx = { ...this.ctx, position, frames, guards, lets };
           const layers = this.containerLayers(bctx, m.attrs, "block");
-          const members = this.lowerMembers(m.members, frames, guards);
-          out.push({ kind: "block", source: sourceRef(this.sym.module, m.span), members, layers });
+          const inner = this.lowerMembers(m.members, frames, guards, new Map(lets));
+          out.push({
+            kind: "block",
+            source: sourceRef(this.sym.module, m.span),
+            members: inner,
+            layers
+          });
           break;
         }
         case "IfMember":
-          out.push(this.lowerIf(m, frames, guards));
+          out.push(this.lowerIf(m, frames, guards, lets));
           break;
         case "SwitchMember":
-          out.push(...this.lowerSwitch(m, frames, guards));
+          out.push(...this.lowerSwitch(m, frames, guards, lets));
           break;
         case "LayoutMember":
           if (this.layoutMember) {
@@ -390,10 +584,6 @@ class BodyLowerer {
               "A struct can have only one layout block."
             );
           } else this.layoutMember = m;
-          break;
-        case "StructDecl":
-        case "EnumDecl":
-        case "UnionDecl":
           break;
       }
     }
@@ -407,9 +597,14 @@ class BodyLowerer {
       : this.sym.fields.length;
   }
 
-  private lowerIf(m: A.IfMember, frames: CondFrame[], guards: Ctx["guards"]): IrBlock {
+  private lowerIf(
+    m: A.IfMember,
+    frames: CondFrame[],
+    guards: Ctx["guards"],
+    lets: Map<string, LetBinding>
+  ): IrBlock {
     const position = this.nextOrder();
-    const cctx: Ctx = { ...this.ctx, position, frames, guards };
+    const cctx: Ctx = { ...this.ctx, position, frames, guards, lets };
     let condition: IrExpr = errorExpr();
     if (m.condition) {
       condition = lowerExpr(this.el, cctx, m.condition, BOOL);
@@ -425,7 +620,12 @@ class BodyLowerer {
     const layers = this.containerLayers(cctx, m.attrs, "block");
     const thenGuards = m.condition ? [...guards, { expr: m.condition, positive: true }] : guards;
     const elseGuards = m.condition ? [...guards, { expr: m.condition, positive: false }] : guards;
-    const members = this.lowerMembers(m.then, [...frames, { member: m, branch: 0 }], thenGuards);
+    const members = this.lowerMembers(
+      m.then,
+      [...frames, { member: m, branch: 0 }],
+      thenGuards,
+      new Map(lets)
+    );
     const block: IrBlock = {
       kind: "block",
       source: sourceRef(this.sym.module, m.span),
@@ -434,14 +634,24 @@ class BodyLowerer {
       layers
     };
     if (m.else)
-      block.else = this.lowerMembers(m.else, [...frames, { member: m, branch: 1 }], elseGuards);
+      block.else = this.lowerMembers(
+        m.else,
+        [...frames, { member: m, branch: 1 }],
+        elseGuards,
+        new Map(lets)
+      );
     return block;
   }
 
-  private lowerSwitch(m: A.SwitchMember, frames: CondFrame[], guards: Ctx["guards"]): IrMember[] {
+  private lowerSwitch(
+    m: A.SwitchMember,
+    frames: CondFrame[],
+    guards: Ctx["guards"],
+    lets: Map<string, LetBinding>
+  ): IrMember[] {
     const { el } = this;
     const position = this.nextOrder();
-    const sctx: Ctx = { ...this.ctx, position, frames, guards };
+    const sctx: Ctx = { ...this.ctx, position, frames, guards, lets };
     const disc = m.discriminant ? lowerExpr(el, sctx, m.discriminant) : errorExpr();
     const sw: IrSwitch = {
       kind: "switch",
@@ -462,70 +672,117 @@ class BodyLowerer {
       );
     }
     const allowed = this.literalsOf(disc);
-    const seen = new Map<string, A.Expr>();
+    const seen = new Map<string, Span>();
+    const numVal = (x: IrLiteral): bigint | undefined => {
+      if (x.kind === "int") return BigInt(x.value);
+      if (x.kind === "enum") {
+        const en = el.enumsById.get(x.enum);
+        return en ? el.enumInfo(en).values.get(x.member) : undefined;
+      }
+      return undefined;
+    };
     let sawDefault: A.SwitchCase | undefined;
     m.cases.forEach((c, i) => {
       const cframes = [...frames, { member: m, branch: i }];
-      const values: IrLiteral[] = [];
+      const values: IrSwitchCaseValue[] = [];
       for (const v of c.values) {
-        if (isError(disc)) {
-          lowerExpr(el, { ...sctx, report: false }, v);
-          continue;
-        }
-        const e = lowerOperandIn(el, sctx, v, disc);
-        if (isError(e)) continue;
-        if (e.kind !== "literal") {
-          if (e.kind === "cond" && v.kind === "FourCC") {
+        if (v.kind === "CaseValue") {
+          if (isError(disc)) {
+            lowerExpr(el, { ...sctx, report: false }, v.value);
+            continue;
+          }
+          const e = lowerOperandIn(el, sctx, v.value, disc);
+          if (isError(e)) continue;
+          if (e.kind !== "literal") {
+            el.report(sctx, v.span, "invalid-case", "Case values must be constants.");
+            continue;
+          }
+          if (!caseCompatible(disc.type, e.type)) {
             el.report(
               sctx,
               v.span,
-              "fourcc-endian",
-              `'${v.value}' depends on the endianness of '${printIrExpr(disc)}', which is inherited. Give the field a fixed endianness (e.g. u32le) or compare a char[4] field with a string.`
+              "invalid-case",
+              `A ${displayValueType(e.type, el.displayName)} case can't match a ${displayValueType(disc.type, el.displayName)} discriminant.`
             );
-          } else el.report(sctx, v.span, "invalid-case", "Case values must be constants.");
-          continue;
-        }
-        if (!caseCompatible(disc.type, e.type)) {
-          el.report(
-            sctx,
-            v.span,
-            "invalid-case",
-            `A ${displayValueType(e.type, el.displayName)} case can't match a ${displayValueType(disc.type, el.displayName)} discriminant.`
-          );
-          continue;
-        }
-        const k = JSON.stringify(e.value);
-        const prev = seen.get(k);
-        if (prev) {
-          el.report(
-            sctx,
-            v.span,
-            "unreachable-case",
-            `This case is unreachable: ${printExpr(v)} is already handled.`,
-            {
-              related: [
-                { file: this.sym.module.file, span: prev.span, message: "first handled here" }
-              ],
-              tags: ["unnecessary"]
+            continue;
+          }
+          const k = JSON.stringify(e.value);
+          const prev = seen.get(k);
+          if (prev) {
+            el.report(
+              sctx,
+              v.span,
+              "unreachable-case",
+              `This case is unreachable: ${printExpr(v.value)} is already handled.`,
+              {
+                related: [
+                  { file: this.sym.module.file, span: prev, message: "first handled here" }
+                ],
+                tags: ["unnecessary"]
+              }
+            );
+            continue;
+          }
+          seen.set(k, v.span);
+          if (allowed && !allowed.some(a => JSON.stringify(a) === k)) {
+            el.report(
+              sctx,
+              v.span,
+              "unreachable-case",
+              `This case is unreachable: '${printIrExpr(disc)}' can only be ${allowed.map(a => printIrExpr({ kind: "literal", value: a, type: disc.type })).join(", ")}.`,
+              { tags: ["unnecessary"] }
+            );
+          }
+          values.push(e.value);
+        } else {
+          if (isError(disc)) {
+            lowerExpr(el, { ...sctx, report: false }, v.low);
+            lowerExpr(el, { ...sctx, report: false }, v.high);
+            continue;
+          }
+          const lo = lowerOperandIn(el, sctx, v.low, disc);
+          const hi = lowerOperandIn(el, sctx, v.high, disc);
+          if (isError(lo) || isError(hi)) continue;
+          if (lo.kind !== "literal" || hi.kind !== "literal") {
+            el.report(sctx, v.span, "invalid-case", "Range bounds must be constants.");
+            continue;
+          }
+          if (!caseCompatible(disc.type, lo.type) || !caseCompatible(disc.type, hi.type)) {
+            el.report(
+              sctx,
+              v.span,
+              "invalid-case",
+              `A range can't match a ${displayValueType(disc.type, el.displayName)} discriminant.`
+            );
+            continue;
+          }
+          const ln = numVal(lo.value);
+          const hn = numVal(hi.value);
+          if (ln === undefined || hn === undefined) {
+            el.report(sctx, v.span, "invalid-case", "Case ranges need integer or enum bounds.");
+            continue;
+          }
+          if (ln > hn) {
+            el.report(
+              sctx,
+              v.span,
+              "invalid-case",
+              "Case range lower bound must not exceed upper bound."
+            );
+            continue;
+          }
+          if (hn - ln <= 256n) {
+            for (let n = ln; n <= hn; n++) {
+              if (lo.value.kind === "int") {
+                const k = JSON.stringify({ kind: "int", value: n.toString() });
+                if (!seen.has(k)) seen.set(k, v.span);
+              }
             }
-          );
-          continue;
+          }
+          values.push({ kind: "range", low: lo.value, high: hi.value });
         }
-        seen.set(k, v);
-        if (allowed && !allowed.some(a => JSON.stringify(a) === k)) {
-          el.report(
-            sctx,
-            v.span,
-            "unreachable-case",
-            `This case is unreachable: '${printIrExpr(disc)}' can only be ${allowed.map(a => printIrExpr({ kind: "literal", value: a, type: disc.type })).join(", ")}.`,
-            {
-              tags: ["unnecessary"]
-            }
-          );
-        }
-        values.push(e.value);
       }
-      const members = this.lowerMembers(c.members, cframes, guards);
+      const members = this.lowerMembers(c.members, cframes, guards, new Map(lets));
       if (c.isDefault) {
         if (sawDefault)
           el.report(sctx, c.span, "unreachable-case", "Only one default case is allowed.");
@@ -619,13 +876,12 @@ class BodyLowerer {
         continue;
       }
       seen.add(spec.name);
-      const emptyNullable = spec.name === "nullable" && isWordArg(a, "empty");
-      if (spec.pointerOnly && !pointer && !(emptyNullable && hasAt)) {
+      if (spec.placementOnly && !pointer && !hasAt) {
         el.report(
           ctx,
           a.name.span,
           "pointer-attribute",
-          `@${spec.name} only applies to pointer fields (\`T *name : u64\`).`
+          `@${spec.name} only applies to pointer or \`at\` fields.`
         );
         continue;
       }
@@ -633,11 +889,11 @@ class BodyLowerer {
         case "hidden":
           flags.hidden = a;
           break;
+        case "fixed":
+          flags.fixed = a;
+          break;
         case "verify":
           // checked in lowerFormula
-          break;
-        case "relative":
-          flags.relative = a;
           break;
         case "ref":
           flags.ref = a;
@@ -647,7 +903,7 @@ class BodyLowerer {
           break;
         case "nullable": {
           let value = "0";
-          if (emptyNullable) {
+          if (isWordArg(a, "empty")) {
             flags.nullable = { attr: a, value, empty: true };
             break;
           }
@@ -745,20 +1001,76 @@ class BodyLowerer {
   private lowerField(
     f: A.FieldDecl,
     frames: CondFrame[],
-    guards: Ctx["guards"]
-  ): IrField | undefined {
+    guards: Ctx["guards"],
+    lets: Map<string, LetBinding>
+  ): IrField[] {
     const { el } = this;
     const fs = this.symOf(f);
     this.cursor = fs.order + 1;
-    const ctx = this.fieldCtx(fs, frames, guards);
+    const ctx = this.fieldCtx(fs, frames, guards, lets);
     if (ctx.record && fs.name) el.recordRef(ctx, fs.nameSpan, fs, true);
-    if (f.virtual) return this.lowerVirtual(f, fs, ctx, frames, guards);
+    if (f.bitWidth && !f.pointer) {
+      el.report(
+        ctx,
+        f.bitWidth.span,
+        "syntax-error",
+        "Standalone C-style bitfields were removed; put bitfields inside a `bits` block."
+      );
+    }
+    if (f.virtual) {
+      const vf = this.lowerVirtual(f, fs, ctx, frames, guards, lets);
+      return vf ? [vf] : [];
+    }
     const { flags, layerAttrs } = this.collectFlags(ctx, f.attrs, f.pointer, !!f.clauses.at);
+    if (flags.fixed) {
+      if (flags.hidden) {
+        el.report(
+          ctx,
+          flags.fixed.span,
+          "invalid-attribute-target",
+          "`@fixed` and `@hidden` cannot be combined."
+        );
+      }
+      this.fixedFields.add(fs);
+    }
     const insideArray = f.arrays.length > 0;
-    const elemCtx: Ctx = { ...ctx, insideArray: insideArray || ctx.insideArray };
+    const insideCounted = f.arrays.some(a => a.mode === "count");
+    let selfPrefix: Ctx["selfPrefix"] | undefined;
+    if (!f.pointer && insideArray) {
+      const probeBase = el.lowerBaseType(
+        { ...ctx, report: false, record: false, insideArray: true },
+        f.type,
+        true
+      );
+      if (probeBase) {
+        let elemVal = probeBase.value;
+        for (let k = f.typeArrays.length - 1; k >= 0; k--) {
+          elemVal =
+            k === f.typeArrays.length - 1 && probeBase.byte
+              ? BYTES
+              : k === f.typeArrays.length - 1 && probeBase.char
+                ? elemVal
+                : { kind: "array", element: elemVal };
+        }
+        let arrVal = elemVal;
+        for (let k = f.arrays.length - 1; k >= 0; k--) {
+          arrVal =
+            k === f.arrays.length - 1 && !f.typeArrays.length && probeBase.byte
+              ? BYTES
+              : k === f.arrays.length - 1 && !f.typeArrays.length && probeBase.char
+                ? arrVal
+                : { kind: "array", element: arrVal };
+        }
+        selfPrefix = { sym: fs, value: arrVal, ir: probeBase.ir };
+      }
+    }
+    const elemCtx: Ctx = {
+      ...ctx,
+      insideArray: insideArray || ctx.insideArray,
+      ...(insideCounted ? { insideCountedArray: true } : {}),
+      ...(selfPrefix ? { selfPrefix } : {})
+    };
     let base = el.lowerBaseType(elemCtx, f.type, insideArray);
-    const endian =
-      base && (base.ir.kind === "prim" || base.ir.kind === "enum") ? base.ir.endian : undefined;
     // @encoding: char arrays and str
     if (flags.encoding && base && !base.char) {
       if (base.ir.kind === "string" && base.ir.unit === 1)
@@ -776,13 +1088,26 @@ class BodyLowerer {
       const ir = el.applyArrays(elemCtx, base, f.typeArrays, flags.encoding);
       base = { ir, value: valueTypeOf(ir, undefined, el.externValueType) };
     } else if (!base) this.lowerQuietly(ctx, f.typeArrays);
+
     if (f.pointer) {
-      const storage = this.pointerStorage(ctx, f);
-      if (base) base = this.lowerPointer(ctx, f, base, storage, flags);
+      return this.lowerUnifiedPointer(
+        ctx,
+        elemCtx,
+        f,
+        fs,
+        base,
+        flags,
+        layerAttrs,
+        frames,
+        guards,
+        lets
+      );
     }
+
+    const arrCtx: Ctx = selfPrefix ? { ...ctx, selfPrefix } : ctx;
     let type: IrType = base
       ? f.arrays.length
-        ? el.applyArrays(ctx, base, f.arrays, flags.encoding)
+        ? el.applyArrays(arrCtx, base, f.arrays, flags.encoding)
         : base.char && flags.encoding
           ? { ...(base.ir as IrStringType), encoding: flags.encoding }
           : base.ir
@@ -823,7 +1148,10 @@ class BodyLowerer {
     };
     if (fs.doc) irField.doc = fs.doc;
     if (f.bound && fs.name) irField.bind = fs.name;
-    if (f.clauses.at) this.lowerPlacement(ctx, f, irField, flags);
+    if (f.clauses.at) {
+      this.lowerPlacement(ctx, f, irField, flags, lets);
+      value = fieldValueTypeOf(irField, undefined, el.externValueType);
+    }
     if (f.clauses.from) {
       const stream = this.lowerStream(ctx, f.clauses.from);
       if (stream) {
@@ -845,18 +1173,273 @@ class BodyLowerer {
         "@split only applies to `from arr[*].field` streams."
       );
     }
-    if (f.bitWidth && f.pointer)
+    const fr = this.recordField(ctx, f, irField, type, value, frames, guards, lets, base);
+    const transform = coreTransform(type);
+    if (transform?.writeInferred && transform.write)
+      fr.inferredWrite = printIrExpr(transform.write);
+    return [irField];
+  }
+
+  private lowerUnifiedPointer(
+    ctx: Ctx,
+    elemCtx: Ctx,
+    f: A.FieldDecl,
+    fs: FieldSym,
+    targetBase: BaseType | undefined,
+    flags: Flags,
+    layerAttrs: A.Attribute[],
+    frames: CondFrame[],
+    guards: Ctx["guards"],
+    lets: Map<string, LetBinding>
+  ): IrField[] {
+    const { el } = this;
+    const storage = this.pointerStorage(ctx, f);
+    const storageBase: BaseType = storage ?? {
+      ir: { kind: "prim", prim: "u64", endian: "inherit" },
+      value: intType("u64")
+    };
+    const slotName = `_ptr_${fs.name}`;
+    const slotTypeRaw = f.arrays.length
+      ? el.applyArrays(ctx, storageBase, f.arrays)
+      : storageBase.ir;
+    const layerList = this.lowerLayerList(ctx, layerAttrs, "field");
+    let slotType: IrType = slotTypeRaw;
+    if (layerList.length) {
+      slotType = { kind: "layered", inner: slotTypeRaw, layers: layerList.map(x => x.layer) };
+      this.checkCodecSizes(ctx, layerList);
+    }
+    const slotValue = valueTypeOf(slotType, undefined, el.externValueType);
+    const ptrField: IrField = {
+      kind: "field",
+      name: slotName,
+      source: sourceRef(this.sym.module, f.span),
+      type: slotType,
+      checks: [],
+      hidden: true,
+      output: false,
+      input: "absent"
+    };
+    if (f.clauses.at) this.lowerPlacement(ctx, f, ptrField, {}, lets);
+    this.result.ptrSlots.push({ ir: ptrField, owner: fs, frames });
+
+    const isArray = f.arrays.length > 0;
+    let targetType: IrType = targetBase ? targetBase.ir : errorIrType();
+    let targetValue: IrValueType = targetBase ? targetBase.value : ERROR_TYPE;
+
+    if (isArray && targetBase) {
+      const slotArr = coreType(slotTypeRaw);
+      const len: IrLength =
+        (slotArr.kind === "array" || slotArr.kind === "bytes") && slotArr.length.kind === "count"
+          ? structuredClone(slotArr.length)
+          : {
+              kind: "count",
+              expr: {
+                kind: "call",
+                callee: { kind: "builtin", name: "len" },
+                args: [{ kind: "field", name: slotName, type: slotValue }],
+                type: BIGINT
+              }
+            };
+      const elemPtrExpr: IrExpr = {
+        kind: "index",
+        object: { kind: "field", name: slotName, type: slotValue },
+        index: { kind: "builtinValue", name: "index", type: BIGINT },
+        type: storageBase.value
+      };
+      const ep: NonNullable<Extract<IrType, { kind: "array" }>["elementPlacement"]> = {
+        offset: convertTo(elemPtrExpr, BIGINT),
+        ownership: flags.ref ? "ref" : "owned"
+      };
+      if (flags.nullable) {
+        const nv: IrExpr = {
+          kind: "literal",
+          value: { kind: "int", value: flags.nullable.value },
+          type: BIGINT
+        };
+        ep.nullWhen = {
+          kind: "binary",
+          op: "==",
+          left: convertTo(elemPtrExpr, BIGINT),
+          right: nv,
+          type: BOOL
+        };
+        if (flags.nullable.empty) {
+          if (isSequence(targetBase.ir)) ep.emptyIsNull = true;
+          else
+            el.report(
+              ctx,
+              flags.nullable.attr.span,
+              "invalid-attribute-argument",
+              "@nullable(empty) needs a pointer to an array (`T[n] *p : u64`)."
+            );
+        }
+      }
+      targetType = {
+        kind: "array",
+        element: targetBase.ir,
+        length: len,
+        elementPlacement: ep
+      };
+      targetValue = valueTypeOf(targetType, undefined, el.externValueType);
+    }
+
+    if (f.clauses.asRead) {
+      if (f.clauses.formula && !f.clauses.asWrite) {
+        el.report(
+          ctx,
+          f.clauses.spans.formula ?? f.span,
+          "syntax-error",
+          "With `as`, write the inverse after it: `as read = write`."
+        );
+      }
+      if (targetBase) {
+        const t = el.lowerTransform(elemCtx, targetType, targetValue, f.clauses.asRead, undefined);
+        targetType = t.ir;
+        targetValue = t.value;
+      } else lowerExpr(el, { ...ctx, report: false, it: ERROR_TYPE }, f.clauses.asRead);
+    }
+
+    const irField: IrField = {
+      kind: "field",
+      name: fs.name,
+      source: sourceRef(this.sym.module, f.span),
+      type: targetType,
+      checks: [],
+      hidden: !!flags.hidden,
+      output: !flags.hidden,
+      input: flags.hidden ? "absent" : "required"
+    };
+    if (fs.doc) irField.doc = fs.doc;
+    if (f.bound && fs.name) irField.bind = fs.name;
+
+    if (!isArray) {
+      const ptrExpr: IrExpr = convertTo({ kind: "field", name: slotName, type: slotValue }, BIGINT);
+      const pl: NonNullable<IrField["placement"]> = {
+        offset: ptrExpr,
+        ownership: flags.ref ? "ref" : "owned",
+        fixed: false
+      };
+      if (flags.nullable) {
+        const nv: IrExpr = {
+          kind: "literal",
+          value: { kind: "int", value: flags.nullable.value },
+          type: BIGINT
+        };
+        pl.nullWhen = { kind: "binary", op: "==", left: ptrExpr, right: nv, type: BOOL };
+        if (flags.nullable.empty) {
+          if (targetBase && isSequence(targetBase.ir)) pl.emptyIsNull = true;
+          else
+            el.report(
+              ctx,
+              flags.nullable.attr.span,
+              "invalid-attribute-argument",
+              "@nullable(empty) needs a pointer to an array (`T[n] *p : u64`)."
+            );
+        }
+      }
+      irField.placement = pl;
+      targetValue = fieldValueTypeOf(irField, undefined, el.externValueType);
+    }
+
+    const fe: IrExpr = { kind: "field", name: fs.name, type: targetValue };
+    if (isArray) {
+      const args: IrExpr[] = [fe];
+      if (flags.nullable) {
+        args.push({ kind: "literal", value: { kind: "int", value: "0" }, type: BIGINT });
+        args.push({
+          kind: "literal",
+          value: { kind: "int", value: flags.nullable.value },
+          type: BIGINT
+        });
+      }
+      ptrField.derive = {
+        kind: "call",
+        callee: { kind: "builtin", name: "offsets" },
+        args,
+        type: { kind: "array", element: BIGINT }
+      };
+    } else {
+      const off: IrExpr = {
+        kind: "call",
+        callee: { kind: "builtin", name: "offsetof" },
+        args: [fe],
+        type: BIGINT
+      };
+      if (flags.nullable) {
+        const nv: IrExpr = {
+          kind: "literal",
+          value: { kind: "int", value: flags.nullable.value },
+          type: BIGINT
+        };
+        const test: IrExpr = flags.nullable.empty
+          ? {
+              kind: "binary",
+              op: "==",
+              left: {
+                kind: "call",
+                callee: { kind: "builtin", name: "len" },
+                args: [fe],
+                type: BIGINT
+              },
+              right: { kind: "literal", value: { kind: "int", value: "0" }, type: BIGINT },
+              type: BOOL
+            }
+          : { kind: "call", callee: { kind: "builtin", name: "isNull" }, args: [fe], type: BOOL };
+        ptrField.derive = { kind: "cond", test, then: nv, else: off, type: BIGINT };
+      } else {
+        ptrField.derive = off;
+      }
+    }
+    ptrField.deriveKind = "auto";
+
+    if (flags.origin) {
+      this.origins.push({
+        attr: flags.origin,
+        decl: f,
+        sym: fs,
+        frames,
+        guards,
+        lets: new Map(lets),
+        target: irField,
+        ptrSlot: ptrField,
+        arrayTarget: isArray,
+        ...(flags.nullable
+          ? { nullValue: flags.nullable.value, emptyIsNull: flags.nullable.empty }
+          : {})
+      });
+    }
+
+    if (f.clauses.from) {
+      el.report(
+        ctx,
+        f.clauses.spans.from ?? f.span,
+        "syntax-error",
+        "A pointer field can't have a `from` stream."
+      );
+    }
+    if (f.bitWidth)
       el.report(
         ctx,
         f.bitWidth.span,
         "syntax-error",
         "Pointers take a storage type after ':', not a width."
       );
-    const fr = this.recordField(ctx, f, irField, type, value, frames, guards, base, endian);
-    const transform = coreTransform(type);
+    const fr = this.recordField(
+      ctx,
+      f,
+      irField,
+      targetType,
+      targetValue,
+      frames,
+      guards,
+      lets,
+      targetBase,
+      { name: slotName, ir: slotType, value: slotValue }
+    );
+    const transform = coreTransform(targetType);
     if (transform?.writeInferred && transform.write)
       fr.inferredWrite = printIrExpr(transform.write);
-    return irField;
+    return [ptrField, irField];
   }
 
   /** Lowers expressions of a field whose type failed, for references and nested diagnostics. */
@@ -873,58 +1456,32 @@ class BodyLowerer {
     value: IrValueType,
     frames: CondFrame[],
     guards: Ctx["guards"],
+    lets: Map<string, LetBinding>,
     base: BaseType | undefined,
-    endian: IrEndianSpec | undefined
+    ptrSlot?: { name: string; ir: IrType; value: IrValueType }
   ): FieldResult {
     const fs = this.symOf(f);
-    ctx.fieldTypes.set(fs, { ir: type, value });
+    ctx.fieldTypes.set(fs, { ir: type, value, ...(ptrSlot ? { ptrSlot } : {}) });
     if (this.checking) {
       fs.irType = type;
       fs.valueType = value;
     }
     const fr: FieldResult = { sym: fs, ir, type, value };
     this.result.fields.set(fs, fr);
-    const pending: PendingField = { sym: fs, decl: f, frames, guards, ir };
+    const pending: PendingField = { sym: fs, decl: f, frames, guards, lets: new Map(lets), ir };
     if (base) pending.base = base;
-    if (endian) pending.endian = endian;
     this.pending.push(pending);
     return fr;
   }
 
-  private lowerPointer(
+  /** `at offset`: a placement, or per-element placement when it uses `$index` of an array field. */
+  private lowerPlacement(
     ctx: Ctx,
     f: A.FieldDecl,
-    target: BaseType,
-    storage: { prim: IrPrimKind; endian: IrEndianSpec } | undefined,
-    flags: Flags
-  ): BaseType {
-    const p: IrPointerType = {
-      kind: "pointer",
-      storage: storage?.prim ?? "u64",
-      storageEndian: storage?.endian ?? "inherit",
-      target: target.ir,
-      relative: !!flags.relative,
-      ownership: flags.ref ? "ref" : "owned"
-    };
-    if (flags.nullable) p.nullValue = flags.nullable.value;
-    if (flags.nullable?.empty) {
-      if (isSequence(target.ir)) p.emptyIsNull = true;
-      else
-        this.el.report(
-          ctx,
-          flags.nullable.attr.span,
-          "invalid-attribute-argument",
-          "@nullable(empty) needs a pointer to an array (`T[n] *p : u64`)."
-        );
-    }
-    // @origin may read any field, like a computed field: it is lowered with the write side
-    if (flags.origin) this.origins.set(f, { attr: flags.origin, pointer: p });
-    const nullable = flags.nullable && !flags.nullable.empty;
-    return { ir: p, value: nullable ? { kind: "nullable", inner: target.value } : target.value };
-  }
-
-  /** `at offset`: a placement, or per-element placement when it uses `$index` of an array field. */
-  private lowerPlacement(ctx: Ctx, f: A.FieldDecl, irField: IrField, flags: Flags): void {
+    irField: IrField,
+    flags: Flags,
+    lets: Map<string, LetBinding>
+  ): void {
     const { el } = this;
     const at = f.clauses.at!;
     if (f.clauses.from)
@@ -944,45 +1501,133 @@ class BodyLowerer {
         "type-mismatch",
         `An offset must be an integer, but this is ${displayValueType(off.type, el.displayName)}.`
       );
-    } else if (!isError(off)) {
-      if (elementWise) {
-        const arr = coreType(irField.type);
-        if (arr.kind === "array") arr.elementPlacement = off;
-        else if (arr.kind === "bytes" || arr.kind === "string") {
-          // a byte string (or text) is one value: it has no elements to place one by one
-          const what = arr.kind === "bytes" ? "a byte string" : "a string";
-          const name = f.name?.name ?? "the field";
-          el.report(
-            ctx,
-            at.span,
-            "invalid-length",
-            `'${name}' is ${what}, read as one value: an \`at\` over $index can't place its elements one by one. Use struct elements (\`struct V { u8 v }  V ${name}[…] at …\`).`
-          );
-        }
-      } else irField.placement = { offset: off, fixed: true };
+      return;
     }
-    if (flags.nullable?.empty && !f.pointer && irField.placement) {
-      if (isSequence(irField.type)) irField.placement.emptyIsNull = true;
-      else
+    if (isError(off)) return;
+    if (elementWise) {
+      const arr = coreType(irField.type);
+      if (arr.kind === "array") {
+        const ep: NonNullable<Extract<IrType, { kind: "array" }>["elementPlacement"]> = {
+          offset: off,
+          ...(flags.ref ? { ownership: "ref" as const } : {})
+        };
+        if (flags.nullable) {
+          const nv: IrExpr = {
+            kind: "literal",
+            value: { kind: "int", value: flags.nullable.value },
+            type: BIGINT
+          };
+          ep.nullWhen = {
+            kind: "binary",
+            op: "==",
+            left: convertTo(off, BIGINT),
+            right: nv,
+            type: BOOL
+          };
+          if (flags.nullable.empty) {
+            if (isSequence(arr.element)) ep.emptyIsNull = true;
+            else
+              el.report(
+                ctx,
+                flags.nullable.attr.span,
+                "invalid-attribute-argument",
+                "@nullable(empty) on an `at` element needs an array element."
+              );
+          }
+        }
+        arr.elementPlacement = ep;
+        if (flags.origin) {
+          this.origins.push({
+            attr: flags.origin,
+            decl: f,
+            sym: this.symOf(f),
+            frames: ctx.frames,
+            guards: ctx.guards,
+            lets: new Map(lets),
+            target: irField,
+            arrayTarget: true,
+            rawOffset: off
+          });
+        }
+      } else if (arr.kind === "bytes" || arr.kind === "string") {
+        // a byte string (or text) is one value: it has no elements to place one by one
+        const what = arr.kind === "bytes" ? "a byte string" : "a string";
+        const name = f.name?.name ?? "the field";
         el.report(
           ctx,
-          flags.nullable.attr.span,
-          "invalid-attribute-argument",
-          "@nullable(empty) on an `at` field needs an array."
+          at.span,
+          "invalid-length",
+          `'${name}' is ${what}, read as one value: an \`at\` over $index can't place its elements one by one. Use struct elements (\`struct V { u8 v }  V ${name}[…] at …\`).`
         );
+      }
+      return;
+    }
+    const trailer = matchTrailer(off);
+    const pl: NonNullable<IrField["placement"]> = {
+      offset: off,
+      fixed: !trailer,
+      ...(trailer ? { trailer } : {}),
+      ...(flags.ref ? { ownership: "ref" as const } : {})
+    };
+    if (flags.nullable) {
+      const nv: IrExpr = {
+        kind: "literal",
+        value: { kind: "int", value: flags.nullable.value },
+        type: BIGINT
+      };
+      pl.nullWhen = {
+        kind: "binary",
+        op: "==",
+        left: convertTo(off, BIGINT),
+        right: nv,
+        type: BOOL
+      };
+      if (flags.nullable.empty) {
+        if (isSequence(irField.type)) pl.emptyIsNull = true;
+        else
+          el.report(
+            ctx,
+            flags.nullable.attr.span,
+            "invalid-attribute-argument",
+            "@nullable(empty) on an `at` field needs an array."
+          );
+      }
+    }
+    irField.placement = pl;
+    if (flags.origin) {
+      if (trailer) {
+        el.report(
+          ctx,
+          flags.origin.span,
+          "invalid-attribute-target",
+          "@origin cannot be combined with a `$end` trailer offset."
+        );
+      } else {
+        this.origins.push({
+          attr: flags.origin,
+          decl: f,
+          sym: this.symOf(f),
+          frames: ctx.frames,
+          guards: ctx.guards,
+          lets: new Map(lets),
+          target: irField,
+          arrayTarget: false,
+          rawOffset: off
+        });
+      }
     }
   }
 
   /**
-   * `virtual u40 size = (sizeHigh << 32) | sizeLow`: no bytes. The formula is the read side
-   * (earlier fields only); the parts are derived from the value in `deriveVirtualParts`.
+   * `virtual u40 size = (sizeHigh << 32) | sizeLow`: no bytes.
    */
   private lowerVirtual(
     f: A.FieldDecl,
     fs: FieldSym,
     ctx: Ctx,
     frames: CondFrame[],
-    guards: Ctx["guards"]
+    guards: Ctx["guards"],
+    lets: Map<string, LetBinding>
   ): IrField | undefined {
     const { el } = this;
     const file = ctx.module.file;
@@ -1042,7 +1687,7 @@ class BodyLowerer {
         else irField.virtual = { read: convertTo(read, BIGINT) };
       }
     }
-    this.recordField(ctx, f, irField, type, value, frames, guards, base, undefined);
+    this.recordField(ctx, f, irField, type, value, frames, guards, lets, base);
     return irField;
   }
 
@@ -1140,10 +1785,7 @@ class BodyLowerer {
     }
   }
 
-  private pointerStorage(
-    ctx: Ctx,
-    f: A.FieldDecl
-  ): { prim: IrPrimKind; endian: IrEndianSpec } | undefined {
+  private pointerStorage(ctx: Ctx, f: A.FieldDecl): BaseType | undefined {
     const { el } = this;
     if (!f.storage) {
       el.report(
@@ -1154,18 +1796,21 @@ class BodyLowerer {
       );
       return undefined;
     }
-    const name = typeRefName(f.storage);
-    const b = intPrim(name);
-    if (!b) {
+    const b = el.lowerBaseType(ctx, f.storage);
+    if (!b) return undefined;
+    const core = coreType(b.ir);
+    if (
+      !isIntType(b.value) ||
+      (core.kind !== "prim" && core.kind !== "dynInt" && core.kind !== "extern")
+    ) {
       el.report(
         ctx,
         f.storage.span,
         "pointer-storage",
-        `A pointer's storage must be an integer type (u32, u64, i32, …), not '${name}'.`
+        `A pointer's storage must be an integer type (u32, u64, i32, uint(n), …), not ${displayValueType(b.value, el.displayName)}.`
       );
       return undefined;
     }
-    el.recordRef(ctx, f.storage.span, { kind: "builtinType", name });
     return b;
   }
 
@@ -1290,35 +1935,21 @@ class BodyLowerer {
       }
       return { kind: "each", array: arrNode.name, field: u.name.name };
     }
-    if (u.kind === "Slice") {
-      const inner = this.lowerStream(ctx, u.object);
-      if (!inner) return undefined;
-      const start = u.start
-        ? lowerExpr(el, ctx, u.start, BIGINT)
-        : { kind: "literal" as const, value: { kind: "int" as const, value: "0" }, type: BIGINT };
-      const out: IrStreamExpr = { kind: "slice", stream: inner, start };
-      if (u.end) out.end = lowerExpr(el, ctx, u.end, BIGINT);
-      for (const x of [out.start, out.kind === "slice" ? out.end : undefined]) {
-        if (x && !isError(x) && !isIntType(x.type))
-          el.report(ctx, u.span, "type-mismatch", "Slice bounds must be integers.");
-      }
-      return out;
-    }
-    el.report(
-      ctx,
-      e.span,
-      "invalid-stream",
-      "A stream is a bytes field, `array[*].field`, or a slice `stream[a..b]`."
-    );
+    el.report(ctx, e.span, "invalid-stream", "A stream is a bytes field or `array[*].field`.");
     return undefined;
   }
 
   // ── bitfields ────────────────────────────────────────────────────────────
 
-  private lowerBitsBlock(m: A.BitsMember, frames: CondFrame[], guards: Ctx["guards"]): IrMember[] {
+  private lowerBitsBlock(
+    m: A.BitsMember,
+    frames: CondFrame[],
+    guards: Ctx["guards"],
+    lets: Map<string, LetBinding>
+  ): IrMember[] {
     const { el } = this;
     const position = this.nextOrder();
-    const bctx: Ctx = { ...this.ctx, position, frames, guards };
+    const bctx: Ctx = { ...this.ctx, position, frames, guards, lets };
     let order = this.bitOrder;
     const layerAttrs: A.Attribute[] = [];
     for (const a of m.attrs) {
@@ -1350,7 +1981,7 @@ class BodyLowerer {
         el.recordRef(bctx, m.storage.span, { kind: "builtinType", name });
       }
     }
-    const bits = this.packBits(m.fields, storage, endian, order, frames, guards, true);
+    const bits = this.packBits(m.fields, storage, endian, order, frames, guards, lets);
     const layers = this.containerLayers(
       bctx,
       layerAttrs.filter(
@@ -1363,47 +1994,7 @@ class BodyLowerer {
     return bits;
   }
 
-  private lowerCBitfields(
-    run: A.FieldDecl[],
-    frames: CondFrame[],
-    guards: Ctx["guards"]
-  ): IrMember[] {
-    // split the run into groups sharing a storage type
-    const out: IrMember[] = [];
-    let group: A.FieldDecl[] = [];
-    let groupKey = "";
-    const flush = () => {
-      if (!group.length) return;
-      const info = this.cStorage(group[0]!);
-      out.push(
-        ...this.packBits(group, info.prim, info.endian, this.bitOrder, frames, guards, false)
-      );
-      group = [];
-    };
-    for (const f of run) {
-      const key = typeRefName(f.type);
-      if (group.length && key !== groupKey) flush();
-      groupKey = key;
-      group.push(f);
-    }
-    flush();
-    return out;
-  }
-
-  private cStorage(f: A.FieldDecl): { prim: IrPrimKind; endian: IrEndianSpec } {
-    const name = typeRefName(f.type);
-    const int = intPrim(name);
-    if (int) return int;
-    if (lookupBuiltinType(name)?.kind === "bool") return { prim: "u8", endian: "inherit" };
-    const d = this.el.lookupDecl(this.ctx, name);
-    if (d && d.kind === "enum") {
-      const info = this.el.enumInfo(d);
-      return { prim: info.storage, endian: info.endian };
-    }
-    return { prim: "u32", endian: "inherit" };
-  }
-
-  /** Packs bitfields into storage units (a new unit starts when the next field doesn't fit). */
+  /** Packs bitfields into storage units. */
   private packBits(
     fields: A.FieldDecl[],
     storage: IrPrimKind,
@@ -1411,7 +2002,7 @@ class BodyLowerer {
     order: "lsb" | "msb",
     frames: CondFrame[],
     guards: Ctx["guards"],
-    explicitBlock: boolean
+    lets: Map<string, LetBinding>
   ): IrBits[] {
     const { el } = this;
     const unitBits = PRIMS[storage].bytes * 8;
@@ -1433,7 +2024,7 @@ class BodyLowerer {
     for (const f of fields) {
       const fs = this.symOf(f);
       this.cursor = fs.order + 1;
-      const ctx = this.fieldCtx(fs, frames, guards);
+      const ctx = this.fieldCtx(fs, frames, guards, lets);
       if (ctx.record && fs.name) el.recordRef(ctx, fs.nameSpan, fs, true);
       for (const a of f.attrs) {
         const spec = ATTRIBUTES[a.name.name];
@@ -1450,7 +2041,6 @@ class BodyLowerer {
       const bt = this.bitfieldType(ctx, f, storage, endian, width);
       const maxWidth = bt.maxWidth;
       let { type, value } = bt;
-      // `u8 w : 4 as it + 1`: the bits are the raw value
       if (f.clauses.asRead) {
         const t = el.lowerTransform(ctx, type, value, f.clauses.asRead, undefined);
         type = t.ir;
@@ -1467,8 +2057,8 @@ class BodyLowerer {
         );
         width = Math.max(0, Math.min(width, maxWidth));
       }
-      if (!cur || (width === 0 && !fs.name && !explicitBlock) || used + width > unitBits) {
-        if (cur && explicitBlock && used + width > unitBits) {
+      if (!cur || used + width > unitBits) {
+        if (cur && used + width > unitBits) {
           el.report(
             ctx,
             f.bitWidth?.span ?? f.span,
@@ -1476,7 +2066,7 @@ class BodyLowerer {
             `The bitfields need ${used + width} bits, but the storage unit ${storage} has ${unitBits}.`
           );
           width = Math.max(0, unitBits - used);
-        } else if (!cur || !explicitBlock) newUnit(f);
+        } else if (!cur) newUnit(f);
       }
       if (width === 0) continue;
       const shift = order === "lsb" ? used : unitBits - used - width;
@@ -1505,7 +2095,7 @@ class BodyLowerer {
           bits: { storage, shift, width, storageBits: unitBits, order, unit: cur! }
         };
         this.result.fields.set(fs, fr);
-        this.pending.push({ sym: fs, decl: f, frames, guards, ir: bf, endian });
+        this.pending.push({ sym: fs, decl: f, frames, guards, lets: new Map(lets), ir: bf });
       } else if (f.clauses.formula || f.clauses.where || f.clauses.inItems) {
         el.report(ctx, f.span, "syntax-error", "Reserved bits can't have clauses.");
       }
@@ -1604,13 +2194,18 @@ class BodyLowerer {
     const fr = this.result.fields.get(fs);
     if (!fr) return;
     const value = fr.value;
-    const rctx: Ctx = { ...this.fieldCtx(fs, p.frames, p.guards), it: value, selfIsIt: true };
+    const rctx: Ctx = {
+      ...this.fieldCtx(fs, p.frames, p.guards, p.lets),
+      it: value,
+      selfIsIt: true
+    };
     const wctx: Ctx = {
       ...this.ctx,
       side: "write",
       position: Number.MAX_SAFE_INTEGER,
       frames: p.frames,
       guards: p.guards,
+      lets: p.lets,
       self: fs,
       it: value,
       fieldName: fs.name
@@ -1687,15 +2282,6 @@ class BodyLowerer {
     const fctx: Ctx = f.clauses.formula
       ? wctx
       : { ...p.base!.extras!.ctx, side: "write", it: value, out: this.ctx.out };
-    if (isIrField(ir) && coreType(ir.type).kind === "pointer") {
-      el.report(
-        fctx,
-        formula.span,
-        "type-mismatch",
-        "Pointer values are computed by the writer from where the target is placed; remove the formula."
-      );
-      return;
-    }
     if (isIrField(ir) && (value.kind === "struct" || value.kind === "union")) {
       el.report(
         fctx,
@@ -1705,7 +2291,7 @@ class BodyLowerer {
       );
       return;
     }
-    let e = lowerExpr(el, fctx, formula, value, p.endian ? { endian: p.endian } : {});
+    let e = lowerExpr(el, fctx, formula, value);
     if (!isError(e)) e = coerce(el, fctx, e, value, formula, `'${p.sym.name}'`);
     if (isError(e)) return;
     ir.derive = e;
@@ -1780,15 +2366,12 @@ class BodyLowerer {
       );
       return;
     }
-    if (
-      isIrField(ir) &&
-      (coreType(ir.type).kind === "pointer" || value.kind === "struct" || value.kind === "union")
-    ) {
+    if (isIrField(ir) && (value.kind === "struct" || value.kind === "union")) {
       el.report(wctx, dflt.span, "type-mismatch", "Defaults need a scalar, string or bytes field.");
       return;
     }
     const { it: _it, ...dctx } = wctx;
-    let e = lowerExpr(el, dctx, dflt, value, p.endian ? { endian: p.endian } : {});
+    let e = lowerExpr(el, dctx, dflt, value);
     if (!isError(e)) e = coerce(el, dctx, e, value, dflt, `The default of '${p.sym.name}'`);
     if (isError(e)) return;
     ir.derive = e;
@@ -1897,20 +2480,11 @@ class BodyLowerer {
 
   // ── layout ───────────────────────────────────────────────────────────────
 
-  private lowerLayout(m: A.LayoutMember): IrLayoutItem[] | undefined {
-    return this.lowerLayoutItems(m.items, { sym: this.sym, fields: this.result.fields });
-  }
-
-  /**
-   * Lowers layout items relative to `scope`: the struct itself, or the element struct of a
-   * per-element group.
-   */
-  private lowerLayoutItems(list: A.LayoutItem[], scope: LayoutScope): IrLayoutItem[] {
+  private lowerLayout(m: A.LayoutMember): IrLayoutItem[] {
     const { el, ctx } = this;
     const items: IrLayoutItem[] = [];
     const seen = new Map<string, A.LayoutItem>();
-    for (const it of list) {
-      // item expressions see the struct's fields like computed fields
+    for (const it of m.items) {
       const lctx: Ctx = { ...ctx, side: "write", position: Number.MAX_SAFE_INTEGER };
       const layers: IrLayer[] = [];
       for (const a of it.attrs) {
@@ -1919,8 +2493,6 @@ class BodyLowerer {
         if (l) layers.push(l);
       }
       if (it.path === "this") {
-        if (it.group)
-          el.report(ctx, it.group.span, "unknown-layout-path", "`this` can't have a group.");
         if (seen.has("this"))
           el.report(ctx, it.span, "duplicate-layout-item", "`this` is placed twice.", {
             tags: ["unnecessary"]
@@ -1929,10 +2501,8 @@ class BodyLowerer {
         items.push({ path: "this", layers });
         continue;
       }
-      const key =
-        it.path.map(s => (s.kind === "each" ? "[*]" : "." + s.name.name)).join("") +
-        (it.group ? "{}" : "");
-      const display = key.replace(/^\./, "").replace(/\{\}$/, "");
+      const key = it.path.map(s => (s.kind === "each" ? "[*]" : "." + s.name.name)).join("");
+      const display = key.replace(/^\./, "");
       if (seen.has(key)) {
         el.report(
           ctx,
@@ -1948,60 +2518,13 @@ class BodyLowerer {
         );
       }
       seen.set(key, it);
-      const resolved = this.resolveLayoutPath(it.path, scope);
+      const resolved = this.resolveLayoutPath(it.path);
       if (!resolved) continue;
       const path: IrPathSegment[] = it.path.map(s =>
         s.kind === "each"
           ? { kind: "each" as const }
           : { kind: "field" as const, name: s.name.name }
       );
-      if (it.group) {
-        // the group's path names the array: `volumes[*] { … }` → path `volumes`
-        const last = it.path[it.path.length - 1]!;
-        let arrayType: IrType | undefined;
-        if (last.kind === "each") {
-          path.pop();
-          arrayType = resolved.parent;
-        } else {
-          arrayType = resolved.type;
-          el.report(
-            ctx,
-            last.span,
-            "unknown-layout-path",
-            `A layout group runs once per element: write '${display}[*] { … }'.`,
-            {
-              fixes: [
-                {
-                  title: "Add [*]",
-                  edits: [
-                    {
-                      file: this.sym.module.file,
-                      span: { start: last.span.end, end: last.span.end },
-                      newText: "[*]"
-                    }
-                  ],
-                  isPreferred: true
-                }
-              ]
-            }
-          );
-        }
-        const elemScope = arrayType && this.elementScope(arrayType);
-        if (!elemScope) {
-          el.report(
-            ctx,
-            it.span,
-            "unknown-layout-path",
-            `'${display}' must be an array of structs (or of pointers to structs) to group per element.`
-          );
-          continue;
-        }
-        const inner = this.lowerLayoutItems(it.group.items, elemScope);
-        if (!it.group.items.length)
-          el.report(ctx, it.group.span, "layout-not-placeable", "An empty group places nothing.");
-        items.push({ path, layers, group: { items: inner } });
-        continue;
-      }
       if (!resolved.placeable && !this.containsPlaceables(resolved.type, new Set())) {
         el.report(
           ctx,
@@ -2015,15 +2538,9 @@ class BodyLowerer {
     return items;
   }
 
-  /** The element struct of an array type (through pointers), as a scope for group items. */
-  private elementScope(t: IrType): LayoutScope | undefined {
-    const u = targetCore(t);
-    if (u.kind !== "array") return undefined;
-    const e = targetCore(u.element);
-    return e.kind === "struct" ? this.structScope(e.struct) : undefined;
-  }
-
-  private structScope(id: string): LayoutScope | undefined {
+  private structScope(
+    id: string
+  ): { sym: StructSym; fields: Map<FieldSym, FieldResult> } | undefined {
     const inst = this.el.instancesById.get(id);
     if (!inst) return undefined;
     const r = this.el.results.get(id) ?? this.el.instanceResult(inst.sym, inst.typeArgs);
@@ -2031,18 +2548,17 @@ class BodyLowerer {
   }
 
   private resolveLayoutPath(
-    path: A.LayoutSegment[],
-    scope: LayoutScope
+    path: A.LayoutSegment[]
   ): { type: IrType; placeable: boolean; parent?: IrType } | undefined {
     const { el, ctx } = this;
-    let structSym: StructSym | undefined = scope.sym;
-    let fields = scope.fields;
+    let structSym: StructSym | undefined = this.sym;
+    let fields = this.result.fields;
     let type: IrType | undefined;
     let parent: IrType | undefined;
     let placeable = false;
     for (const seg of path) {
       if (seg.kind === "each") {
-        const t = type && targetCore(type);
+        const t = type && coreType(type);
         if (!t || t.kind !== "array") {
           el.report(ctx, seg.span, "unknown-layout-path", "`[*]` needs an array.");
           return undefined;
@@ -2053,7 +2569,7 @@ class BodyLowerer {
         continue;
       }
       if (type) {
-        const t = targetCore(type);
+        const t = coreType(type);
         if (t.kind !== "struct") {
           el.report(
             ctx,
@@ -2095,20 +2611,16 @@ class BodyLowerer {
       type = fr.type;
       const ir = fr.ir as IrField;
       const core = coreType(fr.type);
-      // fixed placements too: the layout reaches them in the order it lists them (B13)
       placeable =
         (ir.kind === "field" && !!ir.placement) ||
-        (core.kind === "array" && !!core.elementPlacement) ||
-        core.kind === "pointer" ||
-        (core.kind === "array" && coreType(core.element).kind === "pointer");
+        (core.kind === "array" && !!core.elementPlacement);
     }
     return type ? { type, placeable, ...(parent ? { parent } : {}) } : undefined;
   }
 
   private containsPlaceables(t: IrType, seen: Set<string>): boolean {
     const u = coreType(t);
-    if (u.kind === "pointer") return true;
-    if (u.kind === "array") return this.containsPlaceables(u.element, seen);
+    if (u.kind === "array") return !!u.elementPlacement || this.containsPlaceables(u.element, seen);
     if (u.kind === "union") return u.variants.some(v => this.containsPlaceables(v.type, seen));
     if (u.kind !== "struct") return false;
     if (seen.has(u.struct)) return false;
@@ -2123,49 +2635,104 @@ class BodyLowerer {
     return false;
   }
 
-  // ── misc checks ──────────────────────────────────────────────────────────
+  // ── misc checks & rest tails ─────────────────────────────────────────────
 
-  private checkRestNotLast(members: A.Member[]): void {
+  private handleRestTails(members: readonly IrMember[]): void {
     const { el, ctx } = this;
-    const inline = (m: A.Member): boolean => {
-      if (m.kind === "FieldDecl") return !m.clauses.at && !m.clauses.from;
-      return (
-        m.kind === "BitsMember" ||
-        m.kind === "BlockMember" ||
-        m.kind === "IfMember" ||
-        m.kind === "SwitchMember"
-      );
+    const declByIr = new Map<object, A.FieldDecl>();
+    for (const f of this.result.fields.values()) declByIr.set(f.ir, f.sym.decl);
+
+    const staticListSize = (list: readonly IrMember[]): number | undefined => {
+      let total = 0;
+      for (const m of list) {
+        const s = staticMemberSize(m);
+        if (s === undefined) return undefined;
+        total += s;
+      }
+      return total;
     };
-    const visit = (list: A.Member[]) => {
+
+    const applyLayers = (
+      inner: number | undefined,
+      layers: readonly IrLayer[]
+    ): number | undefined => {
+      let s = inner;
+      for (const l of layers) {
+        if (s === undefined) return undefined;
+        if (l.kind === "size") s = constInt(l.size);
+        else if (l.kind === "padBefore" || l.kind === "padAfter") {
+          const n = constInt(l.count);
+          s = n === undefined ? undefined : s + n;
+        } else return undefined;
+      }
+      return s;
+    };
+
+    const staticMemberSize = (m: IrMember): number | undefined => {
+      switch (m.kind) {
+        case "field":
+          if (m.placement || m.from || m.virtual) return 0;
+          return el.staticSize(m.type);
+        case "bits":
+          return PRIMS[m.storage].bytes;
+        case "block": {
+          if (m.condition) {
+            const s1 = staticListSize(m.members);
+            if (!m.else) return s1 === 0 ? 0 : undefined;
+            const s2 = staticListSize(m.else);
+            if (s1 === undefined || s2 === undefined || s1 !== s2) return undefined;
+            return applyLayers(s1, m.layers);
+          }
+          return applyLayers(staticListSize(m.members), m.layers);
+        }
+        case "switch": {
+          if (!m.default) return undefined;
+          const d = staticListSize(m.default);
+          if (d === undefined) return undefined;
+          for (const c of m.cases) {
+            if (staticListSize(c.members) !== d) return undefined;
+          }
+          return d;
+        }
+      }
+    };
+
+    const visit = (list: readonly IrMember[]) => {
       list.forEach((m, i) => {
-        if (m.kind === "FieldDecl" && inline(m)) {
-          const fs = this.fieldOf.get(m);
-          const fr = fs && this.result.fields.get(fs);
-          if (fr && isIrField(fr.ir)) {
-            const t = fr.ir.type;
-            const hasSize =
-              t.kind === "layered" && t.layers.some(l => l.kind === "size" || l.kind === "via");
-            const core = coreType(t);
-            const rest =
-              (core.kind === "array" || core.kind === "bytes" || core.kind === "string") &&
-              core.length.kind === "rest" &&
-              !(core.kind === "array" && core.elementPlacement);
-            if (rest && !hasSize && list.slice(i + 1).some(inline)) {
+        if (m.kind === "field" && !m.placement && !m.from && !m.virtual) {
+          const hasSize =
+            m.type.kind === "layered" &&
+            m.type.layers.some(l => l.kind === "size" || l.kind === "via");
+          const core = coreType(m.type);
+          const rest =
+            (core.kind === "array" || core.kind === "bytes" || core.kind === "string") &&
+            core.length.kind === "rest" &&
+            !(core.kind === "array" && core.elementPlacement);
+          if (rest && !hasSize) {
+            const tail = list.slice(i + 1).map(staticMemberSize);
+            if (tail.some(s => s === undefined)) {
+              const decl = declByIr.get(m);
               el.report(
                 ctx,
-                m.name?.span ?? m.span,
+                decl?.name?.span ?? decl?.span ?? this.sym.nameSpan,
                 "rest-not-last",
-                `'${fs!.name}' reads to the end of the region, so the fields after it would be empty. Give it a length or an @size.`
+                `'${m.name}' reads to the end of the region, so the fields after it would be empty. Give it a length, fixed-size tail, or an @size.`
               );
+            } else {
+              const total = tail.reduce((a, b) => a! + b!, 0)!;
+              if (total > 0)
+                (core.length as Extract<IrLength, { kind: "rest" }>).reserveEnd = total;
             }
           }
         }
-        if (m.kind === "BlockMember") visit(m.members);
-        if (m.kind === "IfMember") {
-          visit(m.then);
+        if (m.kind === "block") {
+          visit(m.members);
           if (m.else) visit(m.else);
         }
-        if (m.kind === "SwitchMember") for (const c of m.cases) visit(c.members);
+        if (m.kind === "switch") {
+          for (const c of m.cases) visit(c.members);
+          if (m.default) visit(m.default);
+        }
       });
     };
     visit(members);
@@ -2178,10 +2745,22 @@ function errorIrType(): IrType {
   return { kind: "struct", struct: "<error>", args: [] };
 }
 
-/** Strips layers, transforms and one pointer level. */
-function targetCore(t: IrType): IrType {
-  const u = coreType(t);
-  return u.kind === "pointer" ? coreType(u.target) : u;
+function matchTrailer(e: IrExpr): IrExpr | undefined {
+  const unwrap = (x: IrExpr): IrExpr => {
+    while (x.kind === "convert" && isIntType(x.type) && isIntType(x.operand.type)) x = x.operand;
+    return x;
+  };
+  if (e.kind === "binary" && e.op === "-") {
+    const l = unwrap(e.left);
+    if (l.kind === "builtinValue" && l.name === "end") return e.right;
+  }
+  if (e.kind === "binary" && e.op === "+") {
+    const l = unwrap(e.left);
+    const r = unwrap(e.right);
+    if (l.kind === "builtinValue" && l.name === "end" && r.kind === "unary" && r.op === "-")
+      return r.operand;
+  }
+  return undefined;
 }
 
 /** An array, bytes or string (through layers and transforms). */

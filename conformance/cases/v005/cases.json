@@ -1,0 +1,468 @@
+{
+  "description": "Yaffle 0.0.5 features and edge cases.",
+  "generatedBy": "conformance/scripts/areas/v005.ts",
+  "cases": [
+    {
+      "name": "preEncode field small",
+      "root": "PreEncodeField",
+      "bytes": "02cafe09",
+      "json": { "len": "2", "data": "cafe", "tail": 9 }
+    },
+    {
+      "name": "preEncode field multi-byte uleb128",
+      "root": "PreEncodeField",
+      "bytes": "8201abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd07",
+      "json": {
+        "len": "130",
+        "data": "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd",
+        "tail": 7
+      }
+    },
+    {
+      "name": "preEncode field multi-byte uleb128 on write",
+      "root": "PreEncodeField",
+      "input": {
+        "data": "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd",
+        "tail": 7
+      },
+      "bytes": "8201abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd07"
+    },
+    {
+      "name": "preEncode block multi-byte uleb128",
+      "root": "PreEncodeBlock",
+      "bytes": "8201ac02cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc05",
+      "json": {
+        "len": "130",
+        "a": "300",
+        "rest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "tail": 5
+      }
+    },
+    {
+      "name": "preEncode block multi-byte uleb128 on write",
+      "root": "PreEncodeBlock",
+      "input": {
+        "a": "300",
+        "rest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "tail": 5
+      },
+      "bytes": "8201ac02cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc05"
+    },
+    {
+      "name": "while peek stops before sentinel",
+      "root": "WhilePeek",
+      "bytes": "010a 020b 00 ff",
+      "json": {
+        "items": [
+          { "tag": 1, "val": 10 },
+          { "tag": 2, "val": 11 }
+        ],
+        "endTag": 0,
+        "tail": 255
+      }
+    },
+    {
+      "name": "while peek empty",
+      "root": "WhilePeek",
+      "bytes": "00 42",
+      "json": { "items": [], "endTag": 0, "tail": 66 }
+    },
+    {
+      "name": "while peek on write",
+      "root": "WhilePeek",
+      "input": { "items": [{ "tag": 5, "val": 6 }], "endTag": 0, "tail": 1 },
+      "bytes": "0506 00 01"
+    },
+    {
+      "name": "while condition failed on write",
+      "root": "WhileWrite",
+      "input": {
+        "limit": 1,
+        "items": [
+          { "tag": 1, "val": 5 },
+          { "tag": 2, "val": 6 }
+        ],
+        "tail": 1
+      },
+      "error": { "phase": "serialize", "code": "CHECK", "path": ["items", 1] }
+    },
+    {
+      "name": "while peek with byteOffset",
+      "root": "WhilePeekOffset",
+      "bytes": "01aa 02bb 0100",
+      "json": {
+        "rows": [
+          { "tag": 1, "val": 170 },
+          { "tag": 2, "val": 187 }
+        ],
+        "endTag": 1,
+        "endZero": 0
+      }
+    },
+    {
+      "name": "char until custom delimiter",
+      "root": "UntilDelim",
+      "bytes": "68690a07",
+      "json": { "line": "hi", "after": 7 }
+    },
+    {
+      "name": "char until custom delimiter on write",
+      "root": "UntilDelim",
+      "input": { "line": "ok", "after": 1 },
+      "bytes": "6f6b0a01"
+    },
+    {
+      "name": "char16be until custom delimiter",
+      "root": "UntilUtf16Delim",
+      "bytes": "0041000a05",
+      "json": { "item": "A", "after": 5 }
+    },
+    {
+      "name": "char16be until custom delimiter on write",
+      "root": "UntilUtf16Delim",
+      "input": { "item": "B", "after": 9 },
+      "bytes": "0042000a09"
+    },
+    {
+      "name": "u8 until predicate inclusive",
+      "root": "UntilBytePred",
+      "bytes": "81 82 05 ff",
+      "json": { "chunk": "818205", "after": 255 }
+    },
+    {
+      "name": "u8 until predicate inclusive on write",
+      "root": "UntilBytePred",
+      "input": { "chunk": "8001", "after": 2 },
+      "bytes": "800102"
+    },
+    {
+      "name": "self-zeroing crc32(bytesof(this))",
+      "root": "SelfCrc",
+      "bytes": "22112fc61d344433",
+      "json": { "hdr": 4386, "crc": 874366511, "tail": 13124 }
+    },
+    {
+      "name": "self-zeroing crc32 on write",
+      "root": "SelfCrc",
+      "input": { "hdr": 1, "tail": 2 },
+      "bytes": "010075bdbe9b0200"
+    },
+    {
+      "name": "self-zeroing crc32 mismatch",
+      "root": "SelfCrc",
+      "bytes": "0100efbeadde0200",
+      "error": { "phase": "parse", "code": "CHECK", "path": ["crc"] }
+    },
+    {
+      "name": "two chained self-zeroing checksums",
+      "root": "SelfCrcChained",
+      "bytes": "1554fa1655062a4034",
+      "json": { "inner": 385504277, "mid": 85, "outer": 876620294 }
+    },
+    {
+      "name": "two chained self-zeroing checksums on write",
+      "root": "SelfCrcChained",
+      "input": { "mid": 85 },
+      "bytes": "1554fa1655062a4034"
+    },
+    {
+      "name": "self-zeroing encode(this)",
+      "root": "SelfEncode",
+      "bytes": "3412fa200934",
+      "json": { "hdr": 4660, "crc": 873013498 }
+    },
+    {
+      "name": "slicing and generalized sizeof/bytesof/encode",
+      "root": "ExprSlice",
+      "bytes": "112233440a0014001e0022330a00140002000000c935bb590100020004",
+      "json": {
+        "raw": "11223344",
+        "vals": [10, 20, 30],
+        "sub": "2233",
+        "firstTwo": [10, 20],
+        "partLen": 2,
+        "partCrc": 1505441225,
+        "p": { "x": 1, "y": 2 },
+        "pEncLen": 4
+      }
+    },
+    {
+      "name": "slicing and generalized measures on write",
+      "root": "ExprSlice",
+      "input": { "raw": "11223344", "vals": [10, 20, 30], "p": { "x": 1, "y": 2 } },
+      "bytes": "112233440a0014001e0022330a00140002000000c935bb590100020004"
+    },
+    {
+      "name": "rest bytes reserve tail",
+      "root": "ReserveTailBytes",
+      "bytes": "01aabbcc78563412",
+      "json": { "hdr": 1, "body": "aabbcc", "trailer": 305419896 }
+    },
+    {
+      "name": "rest bytes reserve tail empty body",
+      "root": "ReserveTailBytes",
+      "bytes": "0163000000",
+      "json": { "hdr": 1, "body": "", "trailer": 99 }
+    },
+    {
+      "name": "rest bytes reserve tail too short",
+      "root": "ReserveTailBytes",
+      "bytes": "01 aabb",
+      "error": { "phase": "parse", "code": "EOF", "path": ["body"] }
+    },
+    {
+      "name": "rest array reserve tail",
+      "root": "ReserveTailArray",
+      "bytes": "09010002002c0107",
+      "json": { "hdr": 9, "items": [1, 2], "a": 300, "b": 7 }
+    },
+    {
+      "name": "trailer simple",
+      "root": "TrailerSimple",
+      "bytes": "0142410500",
+      "json": { "hdr": 1, "footer": { "sig": 16706, "flags": 5 } }
+    },
+    {
+      "name": "trailer simple on write",
+      "root": "TrailerSimple",
+      "input": { "hdr": 1, "footer": { "sig": 2, "flags": 3 } },
+      "bytes": "0102000300"
+    },
+    {
+      "name": "trailer aligned",
+      "root": "TrailerAligned",
+      "bytes": "0100000042410500",
+      "json": { "hdr": 1, "footer": { "sig": 16706, "flags": 5 } }
+    },
+    {
+      "name": "trailer aligned on write",
+      "root": "TrailerAligned",
+      "input": { "hdr": 1, "footer": { "sig": 2, "flags": 3 } },
+      "bytes": "0100000002000300"
+    },
+    {
+      "name": "dynInt zero width",
+      "root": "DynInts",
+      "bytes": "00",
+      "json": { "w": 0, "uval": "0", "sval": "0", "uvalBe": "0", "svalBe": "0" }
+    },
+    {
+      "name": "dynInt 3-byte signed and unsigned",
+      "root": "DynInts",
+      "bytes": "03ffffffffffff000001fffffe",
+      "json": { "w": 3, "uval": "16777215", "sval": "-1", "uvalBe": "1", "svalBe": "-2" }
+    },
+    {
+      "name": "dynInt 3-byte on write",
+      "root": "DynInts",
+      "input": { "w": 3, "uval": "16777215", "sval": "-1", "uvalBe": "1", "svalBe": "-2" },
+      "bytes": "03ffffffffffff000001fffffe"
+    },
+    {
+      "name": "dynInt width > 8 rejected",
+      "root": "DynInts",
+      "bytes": "09",
+      "error": { "phase": "parse", "code": "RANGE", "path": ["uval"] }
+    },
+    {
+      "name": "dynInt value out of range",
+      "root": "DynInts",
+      "input": { "w": 1, "uval": "256", "sval": "0", "uvalBe": "0", "svalBe": "0" },
+      "error": { "phase": "serialize", "code": "RANGE", "path": ["uval"] }
+    },
+    {
+      "name": "switch range low match",
+      "root": "SwitchRange",
+      "bytes": "012a00",
+      "json": { "tag": 1, "shortVal": 42 }
+    },
+    {
+      "name": "switch range high match",
+      "root": "SwitchRange",
+      "bytes": "046300",
+      "json": { "tag": 4, "shortVal": 99 }
+    },
+    {
+      "name": "switch range single case match",
+      "root": "SwitchRange",
+      "bytes": "074d00",
+      "json": { "tag": 7, "shortVal": 77 }
+    },
+    {
+      "name": "switch range default",
+      "root": "SwitchRange",
+      "bytes": "05e8030000",
+      "json": { "tag": 5, "bigVal": 1000 }
+    },
+    {
+      "name": "union isVariant true",
+      "root": "UnionIs",
+      "bytes": "01 2a 01",
+      "json": { "u": { "type": "VSmall", "value": { "tag": 1, "v": 42 } }, "small": true }
+    },
+    {
+      "name": "union isVariant false",
+      "root": "UnionIs",
+      "bytes": "02 0500 00",
+      "json": { "u": { "type": "VBig", "value": { "tag": 2, "v": 5 } }, "small": false }
+    },
+    {
+      "name": "fixed count requires exact match",
+      "root": "FixedCount",
+      "bytes": "02 aabb",
+      "json": { "n": 2, "data": "aabb" }
+    },
+    {
+      "name": "fixed count given matching",
+      "root": "FixedCount",
+      "input": { "n": 2, "data": "aabb" },
+      "bytes": "02 aabb"
+    },
+    {
+      "name": "fixed count omitted rejected",
+      "root": "FixedCount",
+      "input": { "data": "aabb" },
+      "error": { "phase": "serialize", "code": "INPUT", "path": ["n"] }
+    },
+    {
+      "name": "fixed count mismatch rejected",
+      "root": "FixedCount",
+      "input": { "n": 3, "data": "aabb" },
+      "error": { "phase": "serialize", "code": "DERIVE", "path": ["data"] }
+    },
+    {
+      "name": "optional offset read",
+      "root": "OptOffset",
+      "bytes": "09 02 aabb",
+      "json": { "hdr": 9, "ofs": 2, "data": "aabb" }
+    },
+    {
+      "name": "optional offset omitted derives packed",
+      "root": "OptOffset",
+      "input": { "hdr": 9, "data": "aabb" },
+      "bytes": "09 02 aabb"
+    },
+    {
+      "name": "optional offset given places at given offset",
+      "root": "OptOffset",
+      "input": { "hdr": 9, "ofs": 4, "data": "aabb" },
+      "bytes": "09 04 0000 aabb"
+    },
+    {
+      "name": "fn and let",
+      "root": "FnAndLet",
+      "bytes": "020101020304050600",
+      "json": { "a": 2, "b": 1, "items": "0102030405", "out": 6 }
+    },
+    {
+      "name": "fn and let on write",
+      "root": "FnAndLet",
+      "input": { "a": 2, "b": 1, "items": "0102030405" },
+      "bytes": "020101020304050600"
+    },
+    {
+      "name": "collections builtins found",
+      "root": "Collections",
+      "bytes": "03 010509 01 01 02 010a 020b",
+      "json": {
+        "n": 3,
+        "nums": "010509",
+        "has5": true,
+        "idx5": 1,
+        "m": 2,
+        "recs": [
+          { "k": 1, "v": 10 },
+          { "k": 2, "v": 11 }
+        ]
+      }
+    },
+    {
+      "name": "collections builtins missing",
+      "root": "Collections",
+      "bytes": "02 0109 00 ff 00",
+      "json": { "n": 2, "nums": "0109", "has5": false, "idx5": -1, "m": 0, "recs": [] }
+    },
+    {
+      "name": "isSorted fails unsorted nums",
+      "root": "Collections",
+      "bytes": "02 0901 00 ff 00",
+      "error": { "phase": "parse", "code": "CHECK", "path": ["nums"] }
+    },
+    {
+      "name": "flatten bytes",
+      "root": "FlattenBytes",
+      "bytes": "02 0201 aabb cc 03 aabbcc",
+      "json": {
+        "c": 2,
+        "lens": "0201",
+        "chunks": [{ "d": "aabb" }, { "d": "cc" }],
+        "tot": 3,
+        "flat": "aabbcc"
+      }
+    },
+    {
+      "name": "flatten bytes on write",
+      "root": "FlattenBytes",
+      "input": { "chunks": [{ "d": "aabb" }, { "d": "cc" }] },
+      "bytes": "02 0201 aabb cc 03 aabbcc"
+    },
+    {
+      "name": "flatten arrays",
+      "root": "FlattenArrays",
+      "bytes": "02010a000214001e00030a0014001e00",
+      "json": {
+        "r": 2,
+        "rows": [
+          { "k": 1, "vals": [10] },
+          { "k": 2, "vals": [20, 30] }
+        ],
+        "tot": 3,
+        "all": [10, 20, 30]
+      }
+    },
+    {
+      "name": "at $offset + ofs",
+      "root": "RelAt",
+      "bytes": "070200003412",
+      "json": { "pad": 7, "ofs": 2, "target": 4660 }
+    },
+    {
+      "name": "at $offset + ofs on write",
+      "root": "RelAt",
+      "input": { "pad": 7, "ofs": 3, "target": 4660 },
+      "bytes": "07030000003412"
+    },
+    {
+      "name": "array prefix and $count",
+      "root": "ArrayPrefixAndCount",
+      "bytes": "010307 02 02 01",
+      "json": {
+        "vals": [{ "v": 1 }, { "v": 3 }, { "v": 7 }],
+        "n": 2,
+        "steps": [{ "v": 2 }, { "v": 1 }]
+      }
+    },
+    {
+      "name": "array prefix violation",
+      "root": "ArrayPrefixAndCount",
+      "bytes": "020302 00",
+      "error": { "phase": "parse", "code": "CHECK", "path": ["vals", 2, "v"] }
+    },
+    {
+      "name": "base ref escalation",
+      "root": "BaseEscalate",
+      "bytes": "09 aa 02 77",
+      "json": {
+        "hdr": 9,
+        "sub": { "tag": 170, "ptr": { "v": 119 } },
+        "target": { "$ref": "/sub/ptr" }
+      }
+    },
+    {
+      "name": "base ref escalation on write",
+      "root": "BaseEscalate",
+      "input": { "hdr": 9, "sub": { "tag": 170, "ptr": { "v": 119 } }, "target": { "v": 119 } },
+      "bytes": "09 aa 02 77"
+    }
+  ]
+}

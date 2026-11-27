@@ -101,45 +101,15 @@
     {
       "name": "byte literals",
       "root": "ByteLiterals",
-      "bytes": "5f2a91c3 010203",
-      "json": { "hex": "5f2a91c3", "b64": "010203", "empty": "" }
+      "bytes": "5f2a91c3",
+      "json": { "hex": "5f2a91c3", "empty": "" }
     },
+    { "name": "byte literals on write", "root": "ByteLiterals", "input": {}, "bytes": "5f2a91c3" },
     {
-      "name": "byte literals on write",
+      "name": "hex literal checked",
       "root": "ByteLiterals",
-      "input": {},
-      "bytes": "5f2a91c3 010203"
-    },
-    {
-      "name": "base64 literal checked",
-      "root": "ByteLiterals",
-      "bytes": "5f2a91c3 010204",
-      "error": { "phase": "parse", "code": "CHECK", "path": ["b64"] }
-    },
-    {
-      "name": "fourcc is written order in every endianness",
-      "root": "FourCC",
-      "bytes": "415243564152435641524356",
-      "json": { "inherited": 1447252545, "big": 1095910230, "fixedBe": 1095910230 }
-    },
-    {
-      "name": "fourcc on write",
-      "root": "FourCC",
-      "input": {},
-      "bytes": "415243564152435641524356"
-    },
-    {
-      "name": "fourcc under root be",
-      "root": "FourCC",
-      "args": { "endian": "be" },
-      "input": {},
-      "bytes": "415243564152435641524356"
-    },
-    {
-      "name": "fourcc checked",
-      "root": "FourCC",
-      "bytes": "564352414152435641524356",
-      "error": { "phase": "parse", "code": "CHECK", "path": ["inherited"] }
+      "bytes": "5f2a91c4",
+      "error": { "phase": "parse", "code": "CHECK", "path": ["hex"] }
     },
     {
       "name": "string literals",

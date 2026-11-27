@@ -61,6 +61,8 @@ export function generateTs(input: IrProgram, options: BackendOptions): Generated
     const views = new ViewEmitter(model, ctx, writer);
     reader.elementEncoder = (s, t, field) =>
       field && views.derivedFrom(s).has(field) ? undefined : writer.elementEncoder(s, t);
+    reader.exprEncoder = (s, t, valCode, endian, le, plain) =>
+      writer.exprEncoder(s, t, valCode, endian, le, plain);
     const api = new ApiEmitter(model, types, ctx, reader, writer, json);
     const body = new Code();
     const inModule = (m: string): boolean => owner(m) === path;

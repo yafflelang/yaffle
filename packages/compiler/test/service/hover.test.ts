@@ -151,7 +151,7 @@ describe("hover", () => {
 
   it("builtin functions", () => {
     const src = "struct S { u8 b[4]  u32 s = sizeof(b) }";
-    expect(hoverAt("sizeof", 1, 0, src)).toContain("sizeof(field | Type) -> int");
+    expect(hoverAt("sizeof", 1, 0, src)).toContain("sizeof(expr | Type) -> int");
   });
 
   it("returns a range for the hovered word", () => {

@@ -14,10 +14,30 @@ describe("pointers and targets", () => {
   it("places targets after the root in creation order and fixes up offsets", () => {
     const out = rt.serializeWith(undefined, w => {
       w.u8(1);
-      const a = w.target({}, "A", "a", () => w.bytes(new Uint8Array([0xaa, 0xaa])));
-      w.pointer("u8", true, a, false, undefined);
-      const b = w.target({}, "B", "b", () => w.u8(0xbb));
-      w.pointer("u16", true, b, false, undefined);
+      const a = w.place(
+        "a",
+        {},
+        () => {
+          w.bytes(new Uint8Array([0xaa, 0xaa]));
+          return null;
+        },
+        undefined,
+        undefined,
+        "A"
+      );
+      w.deferPrim("u8", true, () => a.pos, 0, "a");
+      const b = w.place(
+        "b",
+        {},
+        () => {
+          w.u8(0xbb);
+          return null;
+        },
+        undefined,
+        undefined,
+        "B"
+      );
+      w.deferPrim("u16", true, () => b.pos, 0, "b");
     });
     expect(hex(out)).toBe("01" + "04" + "0600" + "aaaa" + "bb");
   });
@@ -26,12 +46,32 @@ describe("pointers and targets", () => {
     const shared = { v: 1 };
     const out = rt.serializeWith(undefined, w => {
       for (let i = 0; i < 2; i++) {
-        const p = w.target(shared, "S", "s", () => w.u8(9));
-        w.pointer("u8", true, p, false, undefined);
+        const p = w.place(
+          "s",
+          shared,
+          () => {
+            w.u8(9);
+            return null;
+          },
+          undefined,
+          undefined,
+          "S"
+        );
+        w.deferPrim("u8", true, () => p.pos, 0, "s");
       }
       // another type key at the same object is a separate target
-      const q = w.target(shared, "T", "t", () => w.u8(8));
-      w.pointer("u8", true, q, false, undefined);
+      const q = w.place(
+        "t",
+        shared,
+        () => {
+          w.u8(8);
+          return null;
+        },
+        undefined,
+        undefined,
+        "T"
+      );
+      w.deferPrim("u8", true, () => q.pos, 0, "t");
     });
     expect(hex(out)).toBe("030304" + "09" + "08");
   });
@@ -39,46 +79,71 @@ describe("pointers and targets", () => {
   it("relative pointers count from the pointer; origins shift the stored value", () => {
     const out = rt.serializeWith(undefined, w => {
       w.u8(0);
-      const t = w.target({}, "T", "t", () => w.u8(5));
-      w.pointer("u8", true, t, true, undefined);
-      w.pointer("u8", true, t, false, undefined, () => 2);
+      const t = w.place("t", {}, () => {
+        w.u8(5);
+        return null;
+      });
+      w.deferPrim("u8", true, () => t.pos - 1, 0, "tRel");
+      w.deferPrim("u8", true, () => t.pos - 2, 0, "tOrig");
     });
     // t at 3: relative from 1 → 2; absolute 3 minus origin 2 → 1
     expect(hex(out)).toBe("00" + "02" + "01" + "05");
   });
 
-  it("null pointers write the null value; a non-nullable null is INPUT", () => {
-    expect(
-      hex(rt.serializeWith(undefined, w => w.pointer("u16", false, null, false, 0xffffn)))
-    ).toBe("ffff");
-    expect(
-      err(() => rt.serializeWith(undefined, w => w.pointer("u8", true, null, false, undefined)))
-        .code
-    ).toBe("INPUT");
-  });
-
-  it("an offset equal to the null value is DERIVE; a negative offset for an unsigned kind is RANGE", () => {
+  it("deferCheck handles nullable offset collisions and deferPrim enforces range", () => {
     const e = err(() =>
       rt.serializeWith(undefined, w => {
-        const t = w.target({}, "T", "t", () => w.u8(1));
-        w.pointer("u8", true, t, false, 1n);
+        w.u8(0);
+        const t = w.place("t", {}, () => {
+          w.u8(1);
+          return null;
+        });
+        w.deferCheck(() => {
+          if (t.pos === 1) rt.fail("DERIVE", "offset collides with null sentinel");
+        });
       })
     );
     expect(e.code).toBe("DERIVE");
     const r = err(() =>
       rt.serializeWith(undefined, w => {
-        const t = w.target({}, "T", "t", () => w.u8(1));
-        w.pointer("u8", true, t, false, undefined, () => 10);
+        const t = w.place("t", {}, () => {
+          w.u8(1);
+          return null;
+        });
+        w.deferPrim("u8", true, () => t.pos - 10, 0, "t");
       })
     );
     expect(r.code).toBe("RANGE");
+  });
+
+  it("supports dynInt, deferDynInt, sizeWindow fill, trailers, and zeroRanges", () => {
+    const out = rt.serializeWith(undefined, w => {
+      const s = w.offset;
+      const win = w.openWindow();
+      w.u8(1);
+      w.deferDynInt(2, false, true, () => 0x0504n, 0, "len");
+      w.sizeWindow(s, 4, win, false, 0xaa);
+      w.place(
+        "trailer",
+        {},
+        () => {
+          w.prim("u16", 0xcafe, true);
+          return null;
+        },
+        { trailer: 2 }
+      );
+    });
+    // sizeWindow [0..4): 01 | 04 05 | aa; trailer at $end-2: fe ca
+    expect(hex(out)).toBe("010405aa" + "feca");
+    expect(hex(rt.zeroRanges(new Uint8Array([1, 2, 3, 4]), [[1, 3]]))).toBe("01000004");
   });
 });
 
 describe("@ref pointers", () => {
   it("resolve to the first placed equal encoding", () => {
     const out = rt.serializeWith(undefined, w => {
-      w.refPointer("u8", true, "str", "ab", () => enc("ab\0"), false, undefined);
+      const t = w.refTarget("str", "ab", "name", () => enc("ab\0"));
+      w.deferPrim("u8", true, () => t.pos, 1, "name");
       for (const s of ["xy", "ab", "ab"]) {
         const start = w.b.size;
         w.bytes(enc(s + "\0"));
@@ -92,7 +157,8 @@ describe("@ref pointers", () => {
     const a = { n: 1 };
     const b = { n: 1 };
     const out = rt.serializeWith(undefined, w => {
-      w.refPointer("u8", true, "S", b, () => new Uint8Array([1]), false, undefined);
+      const t = w.refTarget("S", b, "b", () => new Uint8Array([1]));
+      w.deferPrim("u8", true, () => t.pos, 1, "b");
       for (const o of [a, b]) {
         const start = w.b.size;
         w.u8(o.n);
@@ -108,12 +174,21 @@ describe("@ref pointers", () => {
       const start = w.b.size;
       w.bytes(enc("ab\0"));
       w.refSite("str", start);
-      w.base(undefined, () => {
-        w.u8(7);
-        w.base(undefined, () => {
-          w.refPointer("i8", true, "str", "ab", () => enc("ab\0"), false, undefined);
-        });
-      });
+      w.base(
+        undefined,
+        () => {
+          w.u8(7);
+          w.base(
+            undefined,
+            () => {
+              const t = w.refTarget("str", "ab", "name", () => enc("ab\0"));
+              w.deferPrim("i8", true, () => t.pos, 1, "name");
+            },
+            {}
+          );
+        },
+        {}
+      );
     });
     // "ab" at 1; the inner base starts at 5 → 1 - 5 = -4
     expect(hex(out)).toBe("00" + "616200" + "07" + "fc");
@@ -127,7 +202,8 @@ describe("@ref pointers", () => {
           w.base(undefined, () => {
             w.enter(() => ["name"]);
             try {
-              w.refPointer("u8", true, "str", "zz", () => enc("zz\0"), false, undefined);
+              const t = w.refTarget("str", "zz", "name", () => enc("zz\0"));
+              w.deferPrim("u8", true, () => t.pos, 1, "name");
             } finally {
               w.leave();
             }
@@ -149,8 +225,11 @@ describe("alignment and placement", () => {
     const out = rt.serializeWith(undefined, w => {
       w.region.alignEnd = 8;
       w.u8(1);
-      const t = w.target({}, "T", "t", () => w.u8(2));
-      w.pointer("u8", true, t, false, undefined);
+      const t = w.place("t", {}, () => {
+        w.u8(2);
+        return null;
+      });
+      w.deferPrim("u8", true, () => t.pos, 0, "t");
     });
     expect(hex(out)).toBe("010202" + "0000000000");
   });
@@ -158,12 +237,13 @@ describe("alignment and placement", () => {
   it("a target with inner alignment starts aligned", () => {
     const out = rt.serializeWith(undefined, w => {
       w.u8(1);
-      const t = w.target({}, "T", "t", () => {
+      const t = w.place("t", {}, () => {
         w.u8(2);
         w.align(4, 0);
         w.u8(3);
+        return null;
       });
-      w.pointer("u8", true, t, false, undefined);
+      w.deferPrim("u8", true, () => t.pos, 0, "t");
     });
     expect(hex(out)).toBe("0104" + "0000" + "02000000" + "03");
   });
@@ -178,6 +258,7 @@ describe("alignment and placement", () => {
           w.u8(1);
           w.align(4, 0);
           w.u8(2);
+          return null;
         },
         { fixed: 3 }
       );
@@ -189,8 +270,24 @@ describe("alignment and placement", () => {
     const e = err(() =>
       rt.serializeWith(undefined, w => {
         w.u8(0);
-        w.place("a", undefined, () => w.bytes(new Uint8Array(4)), { fixed: 2 });
-        w.place("b", undefined, () => w.bytes(new Uint8Array(4)), { fixed: 4 });
+        w.place(
+          "a",
+          undefined,
+          () => {
+            w.bytes(new Uint8Array(4));
+            return null;
+          },
+          { fixed: 2 }
+        );
+        w.place(
+          "b",
+          undefined,
+          () => {
+            w.bytes(new Uint8Array(4));
+            return null;
+          },
+          { fixed: 4 }
+        );
       })
     );
     expect(e.code).toBe("OVERLAP");
@@ -199,8 +296,16 @@ describe("alignment and placement", () => {
   it("constraints pick the next position with the right remainder", () => {
     const out = rt.serializeWith(undefined, w => {
       w.u8(9);
-      const t = w.target({}, "T", "t", () => w.u8(7), { constraint: { modulus: 4, remainder: 3 } });
-      w.pointer("u8", true, t, false, undefined);
+      const t = w.place(
+        "t",
+        {},
+        () => {
+          w.u8(7);
+          return null;
+        },
+        { constraint: { modulus: 4, remainder: 3 } }
+      );
+      w.deferPrim("u8", true, () => t.pos, 0, "t");
     });
     expect(out[1]).toBe(3);
     expect(out[3]).toBe(7);
@@ -211,8 +316,11 @@ describe("alignment and placement", () => {
       rt.serializeWith([{ path: ["t"], layers: [{ kind: "align", to: 2 }] }], w => {
         const l = new rt.LStruct();
         w.u8(1);
-        const t = w.target({}, "T", "t", () => w.u8(7));
-        w.pointer("u8", true, t, false, undefined);
+        const t = w.place("t", {}, () => {
+          w.u8(7);
+          return null;
+        });
+        w.deferPrim("u8", true, () => t.pos, 0, "t");
         l.set("t", t);
         l.layout = [{ path: ["t"], layers: [{ kind: "align", to }] }];
         return l;

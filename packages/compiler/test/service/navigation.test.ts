@@ -191,13 +191,10 @@ describe("symbols", () => {
     expect(t.range.start).toEqual(posOf(MAIN, "export struct Table"));
   });
 
-  it("nested declarations appear under their struct", () => {
-    const { ls, path } = open("struct O {\n  struct I { u8 x }\n  I i\n}");
+  it("bits declarations appear under their struct", () => {
+    const { ls, path } = open("struct O {\n  bits u8 { u8 x : 4 }\n  u8 y\n}");
     const s = ls.getDocumentSymbols(path);
-    expect(s[0]!.children!.map(c => [c.name, c.kind])).toEqual([
-      ["I", "struct"],
-      ["i", "field"]
-    ]);
+    expect(s[0]!.children!.map(c => c.name)).toEqual(["x", "y"]);
   });
 
   it("workspace symbols: fuzzy, with containers", () => {
@@ -205,17 +202,16 @@ describe("symbols", () => {
     const all = ls.getWorkspaceSymbols("");
     expect(all.map(s => s.name).sort()).toEqual(["Entry", "K", "Rec", "SECTOR", "Table"]);
     expect(ls.getWorkspaceSymbols("tbl").map(s => s.name)).toEqual(["Table"]);
-    const nested = createLanguageService(host());
-    nested.updateFile("/w/a.yfl", "struct O { struct Inner { u8 x } }");
-    expect(nested.getWorkspaceSymbols("inner")).toEqual([
+    const multi = createLanguageService(host());
+    multi.updateFile("/w/a.yfl", "struct O { u8 x }\nconst u8 HELPER = 1");
+    expect(multi.getWorkspaceSymbols("help")).toEqual([
       {
-        name: "Inner",
-        kind: "struct",
+        name: "HELPER",
+        kind: "const",
         location: {
           path: "/w/a.yfl",
-          range: { start: { line: 0, character: 18 }, end: { line: 0, character: 23 } }
-        },
-        containerName: "O"
+          range: { start: { line: 1, character: 9 }, end: { line: 1, character: 15 } }
+        }
       }
     ]);
   });

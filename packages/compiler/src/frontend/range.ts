@@ -75,12 +75,6 @@ export function rangeOf(e: IrExpr): Interval | undefined {
         const hi = rs.map(r => r![1]);
         return n === "min" ? [minmax(lo)[0], minmax(hi)[0]] : [minmax(lo)[1], minmax(hi)[1]];
       }
-      if (n === "abs") {
-        const r = e.args[0] && rangeOf(e.args[0]);
-        if (!r) return undefined;
-        const [lo, hi] = minmax([r[0] < 0n ? -r[0] : r[0], r[1] < 0n ? -r[1] : r[1]]);
-        return [r[0] <= 0n && r[1] >= 0n ? 0n : lo, hi];
-      }
       return undefined;
     }
     case "binary": {

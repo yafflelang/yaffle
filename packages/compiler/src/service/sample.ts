@@ -214,12 +214,12 @@ export async function loadSample(
   const syms = new Map<string, StructSym>();
   const byKey = new Map<string, StructSym>();
   for (const m of result.modules) {
-    const visit = (s: StructSym) => {
-      const p = m.file.positionAt(s.decl.span.start);
-      byKey.set(`${normalizePath(m.path)}:${p.line}:${p.character}`, s);
-      for (const d of s.nested.values()) if (d.kind === "struct") visit(d);
-    };
-    for (const d of m.decls.values()) if (d.kind === "struct") visit(d);
+    for (const d of m.decls.values()) {
+      if (d.kind === "struct") {
+        const p = m.file.positionAt(d.decl.span.start);
+        byKey.set(`${normalizePath(m.path)}:${p.line}:${p.character}`, d);
+      }
+    }
   }
   for (const s of program.structs) {
     const k = `${normalizePath(modulePath(s.module))}:${s.source.start.line}:${s.source.start.character}`;
@@ -234,9 +234,7 @@ export async function loadSample(
  * user-facing error for arguments the generated code rejects or doesn't know.
  */
 export function sampleOptions(sp: SampleProgram, args: Record<string, unknown> = {}): object {
-  const known = new Set(
-    sp.root.params.filter(p => p.origin !== "outer").map(p => p.boundName ?? p.name)
-  );
+  const known = new Set(sp.root.params.map(p => p.boundName ?? p.name));
   for (const k of Object.keys(args))
     if (!known.has(k))
       throw new Error(
@@ -332,7 +330,7 @@ export function bareType(t: IrType): IrType {
   return t;
 }
 
-/** Struct ids a type contains (inline, elements, pointer targets, union variants). */
+/** Struct ids a type contains (inline, elements, union variants). */
 function typeStructs(t: IrType, out: Set<string>): void {
   const b = bareType(t);
   switch (b.kind) {
@@ -341,9 +339,6 @@ function typeStructs(t: IrType, out: Set<string>): void {
       break;
     case "array":
       typeStructs(b.element, out);
-      break;
-    case "pointer":
-      typeStructs(b.target, out);
       break;
     case "union":
       for (const v of b.variants) typeStructs(v.type, out);
@@ -638,7 +633,7 @@ export async function decodeWithSample(
       if (!keys.includes(name)) continue;
       const placement = "placement" in f ? f.placement : undefined;
       const raw = node.peek(name);
-      const pointer = type && bareType(type).kind === "pointer";
+      const isRef = placement?.ownership !== undefined;
       const target = runtime.isLazy(raw) ? raw.target : undefined;
       if (annotate) {
         const fr = fieldRange(s, name);
@@ -648,12 +643,10 @@ export async function decodeWithSample(
           let space = node.space;
           try {
             const v = await access(() => node.get(name));
-            if (pointer && target) {
+            if (isRef && target) {
               const tv = runtime.nodeOf(v);
               const what =
-                tv instanceof runtime.StructNode
-                  ? tv.info.name
-                  : renderValue(v, (bareType(type) as { target: IrType }).target, false);
+                tv instanceof runtime.StructNode ? tv.info.name : renderValue(v, type!, false);
               value = `→ ${what} @${hex(target.addr)}`;
             } else value = renderValue(v, type, addr.has(name));
             if (placement && target) {

@@ -281,13 +281,6 @@
       "roundtrip": "value",
       "bytes": "04 0161 0261 ff",
       "json": { "n": 4, "raw": "01610261", "s": "aaa", "after": 255 }
-    },
-    {
-      "name": "codec reuse for a from slice",
-      "root": "ReuseSlices",
-      "roundtrip": "value",
-      "bytes": "0161 0261 0102 ff",
-      "json": { "s": "aaa", "p": { "a": 1, "b": 2 }, "after": 255 }
     }
   ]
 }

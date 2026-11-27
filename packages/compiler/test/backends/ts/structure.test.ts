@@ -157,7 +157,7 @@ describe("conditionals", () => {
               )
             ]
           }),
-          block([f("x", u8)], { layers: [L.padUntil(8, ir.fillByte(0xcc))] })
+          block([f("x", u8)], { layers: [L.size(8, ir.fillByte(0xcc))] })
         ]),
         S("Inner", [f("v", u16)])
       ],
@@ -375,7 +375,7 @@ describe("layers", () => {
         S("Stages", [
           derived("inner", u16, encodedSize("s", 0)),
           derived("outer", u16, encodedSize("s", 1)),
-          f("s", layered(cstr, L.padUntil(8)))
+          f("s", layered(cstr, L.size(8)))
         ])
       ],
       roots: ["Stages"]

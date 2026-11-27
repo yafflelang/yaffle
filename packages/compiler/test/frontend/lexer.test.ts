@@ -68,19 +68,36 @@ describe("lexer", () => {
     expect(lexSource('x"zz"').diagnostics).toEqual(["invalid-hex-bytes"]);
   });
 
-  it("lexes base64 byte literals", () => {
-    const t = lexSource('b64"AQID"').tokens[0]!;
-    expect(t.kind).toBe("b64bytes");
-    expect(t.value).toBe("010203");
-    expect(lexSource('b64"!!"').diagnostics).toEqual(["invalid-base64"]);
+  it("reports removed b64 and single-quote literals cleanly", () => {
+    expect(lexSource('b64"AQID"').tokens[0]!.kind).toBe("ident");
+    expect(lexSource("'ARCV'").diagnostics).toEqual(["invalid-character"]);
+    expect(lexSource("''").diagnostics).toEqual(["invalid-character"]);
   });
 
-  it("lexes four-character codes", () => {
-    const t = lexSource("'ARCV'").tokens[0]!;
-    expect(t.kind).toBe("fourcc");
-    expect(t.value).toBe("ARCV");
-    expect(lexSource("''").diagnostics).toEqual(["invalid-fourcc"]);
-    expect(lexSource("'TOOLONGXX'").diagnostics).toEqual(["invalid-fourcc"]);
+  it("lexes fn, let, is, ?=, and [while] keywords and operators", () => {
+    expect(kinds("fn f(x) => let y = x ? 1 : 0; a is Tag ?= x")).toEqual([
+      "ident",
+      "ident",
+      "(",
+      "ident",
+      ")",
+      "=>",
+      "ident",
+      "ident",
+      "=",
+      "ident",
+      "?",
+      "int",
+      ":",
+      "int",
+      ";",
+      "ident",
+      "ident",
+      "ident",
+      "?=",
+      "ident",
+      "eof"
+    ]);
   });
 
   it("lexes a regex only directly after `in`", () => {
@@ -100,10 +117,10 @@ describe("lexer", () => {
   });
 
   it("lexes $names and @attributes", () => {
-    const toks = lexSource("$version @padUntil @").tokens;
+    const toks = lexSource("$version @size @").tokens;
     expect(toks.map(t => [t.kind, t.value])).toEqual([
       ["dollar", "version"],
-      ["attr", "padUntil"],
+      ["attr", "size"],
       ["attr", ""],
       ["eof", ""]
     ]);
@@ -185,7 +202,7 @@ describe("lexer", () => {
     expect(toks[1]).toMatchObject({ start: 7, end: 9 });
   });
 
-  it("does not treat x or b64 prefixes as byte strings unless a quote follows", () => {
-    expect(kinds("x b64 xs")).toEqual(["ident", "ident", "ident", "eof"]);
+  it("does not treat x prefix as byte strings unless a quote follows", () => {
+    expect(kinds("x xs")).toEqual(["ident", "ident", "eof"]);
   });
 });

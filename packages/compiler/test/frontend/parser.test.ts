@@ -63,10 +63,21 @@ describe("parser: declarations", () => {
     expect((s.members[2] as A.FieldDecl).type.name[0]!.name).toBe("Bar");
   });
 
-  it("parses multiple declarators sharing a type", () => {
-    const fs = fields("u8 r, g, b");
-    expect(fs.map(f => f.name?.name)).toEqual(["r", "g", "b"]);
+  it("rejects multiple declarators sharing a type while allowing typed comma separators", () => {
+    expect(parseSource("struct S { u8 r, g, b }").diagnostics[0]).toContain(
+      "Multi-field declarations (`T a, b`) were removed"
+    );
     expect(fields("u8 a, u16 b").map(f => f.name?.name)).toEqual(["a", "b"]);
+  });
+
+  it("parses fn declarations and switch range cases", () => {
+    const f = only("fn double(u32 x) -> u32 = x + x", "FnDecl");
+    expect(f.name.name).toBe("double");
+    const s = only(
+      "struct S { u8 k  switch (k) { case 0..3: u8 a  default: u8 b } }",
+      "StructDecl"
+    );
+    expect((s.members[1] as A.SwitchMember).cases[0]!.values[0]!.kind).toBe("CaseRange");
   });
 
   it("parses struct parameters, bound parameters and defaults", () => {
@@ -223,13 +234,25 @@ describe("parser: field declarators and clauses", () => {
     expect(printExpr(f!.clauses.from!)).toBe("raw[0x10..0x800]");
   });
 
-  it("parses C bitfields and unnamed reserved bits", () => {
-    const fs = fields("u16 sizeHigh : 12\nu16 level : 4\nu8 : 3");
-    expect(fs.map(f => [f.name?.name, printExpr(f.bitWidth!)])).toEqual([
+  it("parses bits blocks with bitfields and unnamed reserved bits", () => {
+    const ms = members("bits u32 { u16 sizeHigh : 12  u16 level : 4  u8 : 3 }");
+    expect(ms[0]!.kind).toBe("BitsMember");
+    const unit = ms[0] as A.BitsMember;
+    expect(unit.fields.map(f => [f.name?.name, printExpr(f.bitWidth!)])).toEqual([
       ["sizeHigh", "12"],
       ["level", "4"],
       [undefined, "3"]
     ]);
+  });
+
+  it("parses v0.0.5 field forms (dynInt, while, peek, @fixed, ?=)", () => {
+    const [a, b, c] = fields(
+      "uint(n) v\nu8 xs[while peek<u8>() != 0]\nu32 ofs ?= $offset + 4 @fixed"
+    );
+    expect(a!.type.args).toHaveLength(1);
+    expect(b!.arrays[0]!.mode).toBe("while");
+    expect(c!.clauses.defaultValue).toBeDefined();
+    expect(c!.attrs[0]!.name.name).toBe("fixed");
   });
 
   it("parses struct types with positional and named arguments", () => {
@@ -351,13 +374,14 @@ describe("parser: members", () => {
     expect((ms[0] as A.LayoutMember).items).toHaveLength(5);
   });
 
-  it("parses nested structs", () => {
-    const ms = members("u32 r\nstruct Inner { u8 data[r] }\nInner inner");
-    expect(ms.map(m => m.kind)).toEqual(["FieldDecl", "StructDecl", "FieldDecl"]);
+  it("rejects nested structs", () => {
+    expect(parseSource("struct S { u32 r\nstruct Inner { u8 data[r] } }").diagnostics).toContain(
+      "2:1 syntax-error: Nested 'struct' declarations inside structs were removed; move 'Inner' to the top level."
+    );
   });
 
   it("parses blocks", () => {
-    const ms = members("@padUntil(0x80) {\n  u32 a\n}");
+    const ms = members("@size(0x80) {\n  u32 a\n}");
     expect(ms[0]!.kind).toBe("BlockMember");
   });
 });
@@ -379,10 +403,10 @@ describe("parser: expressions", () => {
     expect(expr("f(a, b)")).toBe("f(a, b)");
   });
 
-  it("parses literals", () => {
+  it("parses literals and slices", () => {
     expect(expr('"s"')).toBe('"s"');
-    expect(expr("'ARCV'")).toBe("'ARCV'");
     expect(expr('x"0102"')).toBe('x"0102"');
+    expect(expr("raw[0..4]")).toBe("raw[0..4]");
     expect(expr("true")).toBe("true");
     expect(expr("be")).toBe("be");
     expect(expr("$offset")).toBe("$offset");

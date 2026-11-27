@@ -78,22 +78,6 @@ add(
 );
 
 add(
-  parse("lexical outer field", "Lexical", "02 03 aabb ccdd eeff", {
-    n: 2,
-    count: 3,
-    items: [{ vals: "aabb" }, { vals: "ccdd" }, { vals: "eeff" }]
-  }),
-  ser(
-    "lexical outer field on write",
-    "Lexical",
-    { n: 1, items: [{ vals: "01" }, { vals: "02" }] },
-    "01 02 01 02"
-  ),
-  serr("lexical outer field disagrees", "Lexical", { n: 2, items: [{ vals: "01" }] }, "DERIVE", [
-    "items",
-    0,
-    "vals"
-  ]),
   parse("offset and end", "Offsets", "05 aa bbcc 07", { a: 5, b: "aa", rest: "bbcc", last: 7 }),
   parse("offset and end with nothing in between", "Offsets", "05 aa 07", {
     a: 5,
@@ -253,10 +237,8 @@ add(
   ser("argument derived from a size", "ArgSize", { b: { d: "aabbcc" } }, "03 aabbcc")
 );
 
-// E3: a field read by a nested struct, and an argument of a struct declared later
+// E3: an argument of a struct declared later
 add(
-  parse("field read by a nested struct", "LexicalArg", "02 aabb", { n: 2, i: { d: "aabb" } }),
-  ser("field derived through a nested struct", "LexicalArg", { i: { d: "aabbcc" } }, "03 aabbcc"),
   parse("argument of a struct declared later", "ArgForward", "02 aabb", { n: 2, b: { d: "aabb" } }),
   ser(
     "argument derived through a struct declared later",
@@ -283,6 +265,6 @@ add(
 
 export default area(
   "params",
-  "Positional/named/struct parameters, root parameters, lexical nesting, $bound values and shadowing, $offset/$end/$index.",
+  "Positional/named/struct parameters, root parameters, $bound values and shadowing, $offset/$end/$index.",
   cases
 );

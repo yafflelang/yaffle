@@ -22,9 +22,9 @@ export interface AttrSpec {
   layer: boolean;
   /** May appear more than once on the same target. */
   repeatable: boolean;
-  /** Only meaningful on pointer fields. */
-  pointerOnly?: boolean;
-  /** Named-only arguments: `from:` and `offset:` on @align/@alignEnd. */
+  /** Only meaningful on pointers or `at` placed fields. */
+  placementOnly?: boolean;
+  /** Named-only arguments: `from:` on @align/@alignEnd. */
   named?: AttrArgSpec[];
   /** Padding that takes the `strict` word last: its fill is checked on read. */
   strictWord?: boolean;
@@ -33,13 +33,12 @@ export interface AttrSpec {
 
 const fill: AttrArgSpec = { name: "fill", kind: "fill", optional: true };
 const origin: AttrArgSpec[] = [
-  { name: "from", kind: "word", optional: true, words: ["file", "base"] },
-  { name: "offset", kind: "int", optional: true }
+  { name: "from", kind: "word", optional: true, words: ["file", "base"] }
 ];
 const STRICT_DOC =
-  " `strict` as the last argument checks this padding's fill on read (`@padUntil(0x80, strict)`).";
+  " `strict` as the last argument checks this padding's fill on read (`@size(0x80, strict)`).";
 const ORIGIN_DOC =
-  " `from: file` measures from the start of the file (or decoded region, or stream) instead of the nearest `@base`; `offset: k` aligns the position k bytes ahead (`@align(4, offset: 0x19)` pads until (pos + 0x19) % 4 == 0).";
+  " `from: file` measures from the start of the file (or decoded region, or stream) instead of the nearest `@base`.";
 
 /** An attribute as written in the registry below (`name` is its key; flags default to false). */
 type AttrDefinition = Omit<AttrSpec, "name" | "layer" | "repeatable"> &
@@ -48,10 +47,13 @@ type AttrDefinition = Omit<AttrSpec, "name" | "layer" | "repeatable"> &
 const DEFINITIONS: Record<string, AttrDefinition> = {
   size: {
     targets: ["field", "block", "struct", "alias", "externType"],
-    args: [{ name: "n", kind: "int" }],
+    args: [{ name: "n", kind: "int" }, fill],
+    strictWord: true,
     layer: true,
     repeatable: true,
-    doc: "Exactly `n` bytes. Measures whatever it wraps: inside `@via` it is the decoded size, outside it the size on disk. A size field used here is derived. On an `extern type`, declares a fixed size."
+    doc:
+      "Exactly `n` bytes (padding short content with `fill`, default 0). Measures whatever it wraps: inside `@via` it is the decoded size, outside it the size on disk. A size field used here is derived. On an `extern type`, declares a fixed size." +
+      STRICT_DOC
   },
   via: {
     targets: ["field", "block", "struct", "alias"],
@@ -87,16 +89,6 @@ const DEFINITIONS: Record<string, AttrDefinition> = {
     layer: true,
     repeatable: true,
     doc: "`n` padding bytes after the content." + STRICT_DOC
-  },
-  padUntil: {
-    targets: ["field", "block", "struct", "alias"],
-    args: [{ name: "size", kind: "int" }, fill],
-    strictWord: true,
-    layer: true,
-    repeatable: true,
-    doc:
-      "Pad after the content until it occupies exactly `size` bytes. Content larger than `size` is an error." +
-      STRICT_DOC
   },
   alignEnd: {
     targets: ["field", "block", "struct", "alias"],
@@ -137,29 +129,28 @@ const DEFINITIONS: Record<string, AttrDefinition> = {
     args: [],
     doc: "Not in the input or output types. The field must be derived or computed (`= …`)."
   },
-  relative: {
+  fixed: {
     targets: ["field"],
     args: [],
-    pointerOnly: true,
-    doc: "The pointer's target is at the address of this field plus the (signed) stored value."
+    doc: "Keeps an offset/length field as an explicit input instead of auto-deriving it, or fixes an `at` placement at its offset expression."
   },
   nullable: {
     targets: ["field"],
     args: [{ name: "value", kind: "int", optional: true }],
-    pointerOnly: true,
-    doc: "A stored value of 0 (or the given value) means null. `@nullable(empty)` on a pointer to an array or an `at` array: an empty array is written as 0, and 0 reads as an empty array."
+    placementOnly: true,
+    doc: "A stored offset of 0 (or the given value) means null. `@nullable(empty)` on a pointer to an array or an `at` array: an empty array is written as 0, and 0 reads as an empty array."
   },
   origin: {
     targets: ["field"],
     args: [{ name: "offset", kind: "int" }],
-    pointerOnly: true,
+    placementOnly: true,
     doc: "The stored offset counts from `offset` (from the base) instead of the base: target = base + offset + value. It may use `offsetof` of any field of the struct, and `offsetof(this)` for the struct's start."
   },
   ref: {
     targets: ["field"],
     args: [],
-    pointerOnly: true,
-    doc: "The pointer doesn't own its target: on write it points at the input object itself if it was placed, otherwise at the first placed value with an equal encoding, in this base or an enclosing one."
+    placementOnly: true,
+    doc: "The field doesn't own its target: on write it points at the input object itself if it was placed, otherwise at the first placed value with an equal encoding, in this base or an enclosing one."
   },
   encoding: {
     targets: ["field", "alias"],

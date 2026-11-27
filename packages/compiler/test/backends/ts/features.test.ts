@@ -28,12 +28,12 @@ const {
   len,
   vt,
   cstr,
-  ptr,
+  ptrFields,
+  ptrArrayFields,
   placed,
   offsetof,
   call,
   int,
-  strLit,
   L,
   layered,
   codecDecl,
@@ -47,12 +47,15 @@ const thisE = (id: string): IrExpr => ({ kind: "this", type: vt.struct(id) });
 const sizeofThis = (id: string): IrExpr => call("sizeof", [thisE(id)]);
 const offsetofThis = (id: string): IrExpr => call("offsetof", [thisE(id)]);
 
-describe("lengths: before and until <predicate>", () => {
-  it('str pool[before ""] leaves the terminator unread; until it.next == 0 includes the last', async () => {
-    const before: IrType = {
+describe("lengths: while (peek) and until <predicate>", () => {
+  it("str pool[while peek<u8>() != 0] leaves the sentinel unread; until it.next == 0 includes the last", async () => {
+    const beforeZero: IrType = {
       kind: "array",
       element: cstr,
-      length: { kind: "before", terminator: strLit("") }
+      length: {
+        kind: "while",
+        condition: bin("!=", { kind: "peek", targetType: u8, offset: int(0), type: vt.int(8) }, 0)
+      }
     };
     const bank = ref("Bank");
     const banks: IrType = {
@@ -66,7 +69,7 @@ describe("lengths: before and until <predicate>", () => {
     const P = program({
       structs: [
         S("Bank", [f("next", u8), f("v", u8)]),
-        S("P", [f("pool", before), f("zero", u8), f("banks", banks), f("tail", u8)])
+        S("P", [f("pool", beforeZero), f("zero", u8), f("banks", banks), f("tail", u8)])
       ],
       roots: ["P"]
     });
@@ -93,18 +96,21 @@ describe("lengths: before and until <predicate>", () => {
     };
     expect(errorOf(() => m.P.serialize(stopsEarly)).code).toBe("CHECK");
     expect(() => m.P.serialize({ ...v, banks: [] })).toThrow(/needs an element/);
-    expect(() => m.P.serialize({ ...v, pool: ["a", ""] })).toThrow(/terminator/);
   });
 });
 
 describe("pointers: @nullable(empty) and @origin", () => {
   it("an empty array pointer is 0; 0 reads as empty", async () => {
-    const list = ptr(array(u16, count(fr("n", vt.int(8)))), "u8", { nullable: true }) as IrType & {
-      emptyIsNull?: true;
-    };
-    list.emptyIsNull = true;
     const P = program({
-      structs: [S("E", [derived("n", u8, len(fr("list", vt.array(vt.int(16))))), f("list", list)])],
+      structs: [
+        S("E", [
+          derived("n", u8, len(fr("list", vt.array(vt.int(16))))),
+          ...ptrFields("list", array(u16, count(fr("n", vt.int(8)))), "u8", {
+            nullable: true,
+            emptyIsNull: true
+          })
+        ])
+      ],
       roots: ["E"]
     });
     const m = await build("f-emptynull", P);
@@ -134,10 +140,18 @@ describe("pointers: @nullable(empty) and @origin", () => {
   });
 
   it("@origin(offsetof(values)): offsets count from a later table", async () => {
-    const name = ptr(cstr, "u8", { ref: true }) as IrType & { origin?: IrExpr };
-    name.origin = offsetof("values");
     const P = program({
-      structs: [S("T", [f("name", name), f("pad", u8), f("values", array(cstr, count(2)))])],
+      structs: [
+        S("T", [
+          ...ptrFields("name", cstr, "u8", {
+            ref: true,
+            origin: offsetof("values"),
+            deferred: true
+          }),
+          f("pad", u8),
+          f("values", array(cstr, count(2)))
+        ])
+      ],
       roots: ["T"]
     });
     const m = await build("f-origin", P);
@@ -148,11 +162,13 @@ describe("pointers: @nullable(empty) and @origin", () => {
   });
 
   it("@origin on the elements of an array of pointers (earlier table)", async () => {
-    const name = ptr(cstr, "u8", { ref: true }) as IrType & { origin?: IrExpr };
-    name.origin = offsetof("pool");
     const P = program({
       structs: [
-        S("N", [f("pre", u8), f("pool", array(cstr, count(2))), f("names", array(name, count(2)))])
+        S("N", [
+          f("pre", u8),
+          f("pool", array(cstr, count(2))),
+          ...ptrArrayFields("names", cstr, "u8", count(2), { ref: true, origin: offsetof("pool") })
+        ])
       ],
       roots: ["N"]
     });
@@ -169,7 +185,7 @@ describe("this, aggregates, base @alignEnd", () => {
       structs: [
         S(
           "Region",
-          [derived("size", u32, sizeofThis("Region")), f("p", ptr(bytes(count(3)), "u8"))],
+          [derived("size", u32, sizeofThis("Region")), ...ptrFields("p", bytes(count(3)), "u8")],
           {
             base: true,
             layers: [L.alignEnd(8)]
@@ -206,14 +222,6 @@ describe("this, aggregates, base @alignEnd", () => {
   });
 
   it("sum, min, max over arrays and element-wise lengths", async () => {
-    const lists: IrType = {
-      kind: "array",
-      element: ptr(
-        array(u8, count(ir.index(fr("lens", vt.array(vt.int(8))), ir.$index, vt.int(8)))),
-        "u8"
-      ),
-      length: count(2)
-    };
     const P = program({
       structs: [
         S("Agg", [
@@ -222,7 +230,12 @@ describe("this, aggregates, base @alignEnd", () => {
             array(u8, count(2)),
             call("lengths", [fr("lists", vt.array(vt.array(vt.int(8))))], vt.array(vt.int(8)))
           ),
-          f("lists", lists),
+          ...ptrArrayFields(
+            "lists",
+            array(u8, count(ir.index(fr("lens", vt.array(vt.int(8))), ir.$index, vt.int(8)))),
+            "u8",
+            count(2)
+          ),
           derived("total", u16, call("sum", [fr("nums", vt.array(vt.int(8)))], vt.big)),
           derived("lo", u8, call("min", [fr("nums", vt.array(vt.int(8)))], vt.big)),
           derived("hi", u8, call("max", [fr("nums", vt.array(vt.int(8)))], vt.big)),
@@ -249,8 +262,8 @@ describe("identity and cycles", () => {
   it("a self-referencing list reads as one object graph and writes back", async () => {
     const P = program({
       structs: [
-        S("Node", [f("v", u8), f("next", ptr(ref("Node"), "u8", { nullable: true }))]),
-        S("List", [f("first", ptr(ref("Node"), "u8"))])
+        S("Node", [f("v", u8), ...ptrFields("next", ref("Node"), "u8", { nullable: true })]),
+        S("List", [...ptrFields("first", ref("Node"), "u8")])
       ],
       roots: ["List"]
     });
@@ -271,7 +284,7 @@ describe("identity and cycles", () => {
         S("Rec", [f("v", u8)]),
         S("R", [
           f("recs", array(ref("Rec"), count(2))),
-          f("pick", ptr(ref("Rec"), "u8", { ref: true }))
+          ...ptrFields("pick", ref("Rec"), "u8", { ref: true })
         ])
       ],
       roots: ["R"]

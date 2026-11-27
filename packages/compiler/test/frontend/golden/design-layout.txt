@@ -1,17 +1,18 @@
 module main.yfl (main)
 root Chunk = Chunk
 struct Chunk [Chunk] (endian endian: endian = le) @alignEnd(16)  {base usesEndian}
-  block @padUntil(128) {
+  block @size(128) {
     r: u8  = records.length [auto]  input absent
     s: u8  = index.length [auto]  input absent
     recordsOfs: u64  = offsetof(records) [auto]  input absent
     indexOfs: u64  = offsetof(index) [auto]  input absent
-    recPtrsOfs: u64  = offsetof(recPtrs) [auto]  input absent
+    recPtrsOfs: u64  = offsetof(_ptr_recPtrs) [auto]  input absent
   }
   pool: string<utf8>[until 0][until ""]
   records: Record($endian)[r]  at recordsOfs
   index: bytes[s]  at indexOfs
-  recPtrs: *Record($endian) : u64 ref[r]  at recPtrsOfs
+  _ptr_recPtrs: u64[r]  at recPtrsOfs  = offsets(recPtrs) [auto]  input absent  hidden
+  recPtrs: Record($endian)[r] at(_ptr_recPtrs[$index]) ref
   layout {
     records[*].model @align(128)
     records[*].bank @align(128)
@@ -21,10 +22,14 @@ struct Chunk [Chunk] (endian endian: endian = le) @alignEnd(16)  {base usesEndia
     index
   }
 struct Record [Record] (endian endian: endian = le)  {usesEndian}
-  model: *Model($endian) : u64
-  bank: *Bank($endian) : u64
-  curves: *Curves($endian) : u64
-  motions: *Motion($endian) : u64
+  _ptr_model: u64  = offsetof(model) [auto]  input absent  hidden
+  model: Model($endian)  at _ptr_model
+  _ptr_bank: u64  = offsetof(bank) [auto]  input absent  hidden
+  bank: Bank($endian)  at _ptr_bank
+  _ptr_curves: u64  = offsetof(curves) [auto]  input absent  hidden
+  curves: Curves($endian)  at _ptr_curves
+  _ptr_motions: u64  = offsetof(motions) [auto]  input absent  hidden
+  motions: Motion($endian)  at _ptr_motions
   layout {
     curves
     motions
@@ -34,8 +39,10 @@ struct Model [Model] (endian endian: endian = le)  {usesEndian}
 struct Bank [Bank] (endian endian: endian = le)  {usesEndian}
   e: u32
 struct Curves [Curves] (endian endian: endian = le)  {usesEndian}
-  x: *Curve($endian) : u64
-  y: *Curve($endian) : u64
+  _ptr_x: u64  = offsetof(x) [auto]  input absent  hidden
+  x: Curve($endian)  at _ptr_x
+  _ptr_y: u64  = offsetof(y) [auto]  input absent  hidden
+  y: Curve($endian)  at _ptr_y
   layout {
     x.points
     y.points
@@ -44,7 +51,8 @@ struct Curves [Curves] (endian endian: endian = le)  {usesEndian}
     this
   }
 struct Motion [Motion] (endian endian: endian = le)  {usesEndian}
-  name: *string<utf8>[until 0] : u64 ref
+  _ptr_name: u64  = offsetof(name) [auto]  input absent  hidden
+  name: string<utf8>[until 0]  at _ptr_name ref
 struct Curve [Curve] (endian endian: endian = le)  {usesEndian}
   n: u64  = points.length [auto]  input absent
   ofs: u64  = offsetof(points) [auto]  input absent

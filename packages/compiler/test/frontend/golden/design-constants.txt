@@ -13,7 +13,5 @@ struct C [C] (endian endian: endian = le)  {usesEndian}
     check it in /v\d\.\d{1,2}/  "ver in /v\d\.\d{1,2}/"
   size: u32
     check it % 4 == 0  "size % 4 == 0"
-  tagLe: u32  = $endian == be ? 0x41524356 : 0x56435241 [constant]  input absent
-    check it == ($endian == be ? 0x41524356 : 0x56435241)  "tagLe == 'ARCV'"
   fixedTag: u32le  = 0x56435241 [constant]  input absent
-    check it == 0x56435241  "fixedTag == 'ARCV'"
+    check it == 0x56435241  "fixedTag == 0x56435241"

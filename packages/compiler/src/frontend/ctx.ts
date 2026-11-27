@@ -60,24 +60,19 @@ interface BoundRead {
   expr: IrExpr & { kind: "param" };
 }
 
-interface OuterRead {
-  owner: StructSym;
-  member: string;
-  memberKind: "field" | "param";
-  sym: FieldSym | ParamSym;
-  file: SourceFile;
-  span: Span;
-  expr: IrExpr & { kind: "param" };
-}
-
 interface IndexRead {
   file: SourceFile;
   span: Span;
 }
 
+export interface LetBinding {
+  ir: IrExpr;
+  irType?: IrType;
+  span: Span;
+}
+
 export interface LowerOutputs {
   boundReads: BoundRead[];
-  outerReads: OuterRead[];
   indexReads: IndexRead[];
   uses: UseSite[];
   /** Codecs referenced (for async). */
@@ -86,17 +81,16 @@ export interface LowerOutputs {
 
 /** Provisional names of implicit parameters before the requirements analysis assigns final ones. */
 export const BOUND_PREFIX = "\u0000b:";
-export const OUTER_PREFIX = "\u0000o:";
 
 export function newOutputs(): LowerOutputs {
-  return { boundReads: [], outerReads: [], indexReads: [], uses: [], codecs: new Set() };
+  return { boundReads: [], indexReads: [], uses: [], codecs: new Set() };
 }
 
 export interface Ctx {
   module: ModuleInfo;
   /** The struct whose fields are in scope (undefined at module level: consts, aliases). */
   struct?: StructSym | undefined;
-  /** Lexical owner for type lookup when there is no struct (unions, aliases). */
+  /** Lexical owner for type lookup when there is no struct (unions, aliases, fns). */
   owner?: StructSym | UnionSym | AliasSym;
   /** Emit diagnostics. */
   report: boolean;
@@ -104,9 +98,13 @@ export interface Ctx {
   record: boolean;
   /** Generic substitution. Missing entries mean "opaque" (checking a generic declaration). */
   typeArgs: Map<TypeParamSym, TypeArgBinding>;
-  /** Alias / union parameters being inlined. */
+  /** Alias / union / fn parameters being inlined. */
   paramArgs?: Map<ParamSym, IrExpr>;
   lambdas: Map<string, IrValueType>;
+  /** Element IR types of lambda parameters in scope, for generalized sizeof/bytesof/encode. */
+  lambdaIrTypes?: Map<string, IrType>;
+  /** Local `let name = expr` bindings currently in scope. */
+  lets?: Map<string, LetBinding>;
   /** Declarations of lambda parameters in scope (for references and hovers). */
   lambdaSyms?: Map<string, LambdaParamSym>;
   /** "read": earlier fields only. "write": every field. "const": no fields at all. */
@@ -121,11 +119,18 @@ export interface Ctx {
   self?: FieldSym;
   /** In a check of `self`: references to self mean `it`. */
   selfIsIt?: boolean;
-  /** Inside an array element type (for $index). */
+  /** Inside an array element type or prefix-aware clause (for `$index`, and prefix access `arr[0..$index]`). */
   insideArray: boolean;
+  /** Inside an array with `count` length (for `$count`). */
+  insideCountedArray?: boolean;
+  /** Prefix access to the array field currently being declared (for `arr[0..$index]` / `arr[$index - 1]`). */
+  selfPrefix?: { sym: FieldSym; value: IrValueType; ir?: IrType } | undefined;
   out: LowerOutputs;
-  /** Field IR types computed so far in the current struct. */
-  fieldTypes: Map<FieldSym, { ir: IrType; value: IrValueType }>;
+  /** Field IR types computed so far in the current struct (`ptrSlot` stores `_ptr_<name>` for `*name : S`). */
+  fieldTypes: Map<
+    FieldSym,
+    { ir: IrType; value: IrValueType; ptrSlot?: { name: string; ir: IrType; value: IrValueType } }
+  >;
   /**
    * The struct position where struct-type uses are recorded. Differs from `struct`/`position`
    * while lowering inside an alias, union or generic argument (their names resolve elsewhere,

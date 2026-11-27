@@ -27,12 +27,12 @@ import { Code, group, ident, prop, slotKey, str, ungroup } from "./code.ts";
 import { ExprCompiler, formatInt, type CExpr, type ExprCtx } from "./expr.ts";
 import {
   Model,
-  decodedSizeLayer,
   allMembers,
+  decodedSizeLayer,
+  fieldValueTypeOf,
   forEachDerive,
   forEachExtentRef,
   forEachLayoutArg,
-  forEachOrigin,
   forEachReadExpr,
   isOneWay,
   layoutUsesIndex,
@@ -40,11 +40,12 @@ import {
   primIsBig,
   someExpr,
   stripLayers,
+  usesCount,
   usesIndex,
   valueTypeOf,
   walkExpr,
-  type Frame,
   type FieldRef,
+  type Frame,
   type LayoutArgKind
 } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
@@ -56,6 +57,7 @@ interface WCtx {
   le: string;
   async: boolean;
   index: string;
+  count: string;
   depth: number;
   it?: { code: string; type: IrValueType } | undefined;
   lambdas?: Map<string, string> | undefined;
@@ -74,13 +76,22 @@ interface WCtx {
   offsetCode?: string | undefined;
   /** Code of `$end` (deferred checks: the end of the finished region). */
   endCode?: string | undefined;
+  /** Array local being written (for self-prefix references). */
+  selfArray?: { name: string; local: string } | undefined;
   /** The conditional branches being written (which declaration a field name means). */
   scope?: readonly Frame[] | undefined;
   /** Inside a codec's decoded region (finished before the layers around the codec). */
   inCodec?: boolean | undefined;
 }
 
-type DeriveClass = "value" | "size" | "position" | "content";
+type DeriveClass = "value" | "size" | "position" | "ref" | "content";
+
+interface PreEncodedInfo {
+  data: string;
+  outerSizes: IrLayer[];
+  cond?: string | undefined;
+  innerExtents?: string[] | undefined;
+}
 
 interface StructState {
   /** Fields (or "this") whose extent the struct's expressions use. */
@@ -91,8 +102,10 @@ interface StructState {
   maxDepth: number;
   /** Derived fields being inlined (cycle detection). */
   inlining: string[];
-  /** Fields whose value is a local computed earlier (stream pieces, slice carriers). */
+  /** Fields whose value is a local computed earlier (stream pieces). */
   overrides: Map<string, string>;
+  /** Pre-encoded fields/blocks (measured by earlier variable-width fields). */
+  preEncoded: Map<IrMember, PreEncodedInfo>;
 }
 
 /** A value type holding struct values (a struct, or arrays or nullables of them). */
@@ -118,7 +131,8 @@ function freshState(): StructState {
     offsetLists: new Set(),
     maxDepth: 0,
     inlining: [],
-    overrides: new Map()
+    overrides: new Map(),
+    preEncoded: new Map()
   };
 }
 
@@ -129,6 +143,7 @@ function rootCtx(s: IrStruct, async: boolean, slot: string, fieldName: string): 
     le: "$le",
     async,
     index: "-1",
+    count: "-1",
     depth: 0,
     deferred: false,
     slot,
@@ -188,11 +203,40 @@ export class WriteEmitter {
     if (!s.layout || !s.layout.length || layoutIsConstant(s.layout)) return undefined;
     return layoutLiteral(s.layout, (e, what) => {
       const v = literalInt(e);
-      if (v !== undefined && (what === "offset" || v >= (what === "align" ? 1 : 0))) return `${v}`;
+      if (v !== undefined && v >= (what === "align" ? 1 : 0)) return `${v}`;
       const c = this.expr(e, ctx);
-      if (what === "offset") return this.x.asOffset(c);
       return what === "align" ? `$rt.layoutAlign(${c.code})` : `$rt.len(${c.code}, "padding")`;
     });
+  }
+
+  /**
+   * Encodes an arbitrary expression's value as bytes for generalized `sizeof`/`bytesof`/`encode`.
+   */
+  exprEncoder(
+    s: IrStruct,
+    t: IrType,
+    valCode: string,
+    endian: string,
+    le: string,
+    plain: boolean
+  ): string {
+    const saved = { code: this.code, st: this.st };
+    this.st = freshState();
+    const inner = new Code();
+    this.code = inner;
+    const target = plain ? stripLayers(t) : t;
+    const ctx: WCtx = { ...rootCtx(s, false, "", ""), endian, le };
+    try {
+      this.write(target, "$val", ctx);
+    } finally {
+      this.code = saved.code;
+      this.st = saved.st;
+    }
+    const body = new Code();
+    body.line(`(($val: ${this.types.type(target, "in")}) => $rt.encodeWith(($w) => {`);
+    body.indent(() => body.append(inner));
+    body.line(`}))(${valCode})`);
+    return body.toString();
   }
 
   emitStruct(out: Code, s: IrStruct, async: boolean): void {
@@ -203,7 +247,7 @@ export class WriteEmitter {
     const hasL = this.model.membersHavePlaceables(s.members);
     const body = new Code();
     this.code = body;
-    const ctx = { ...rootCtx(s, async, name, ""), index: "$index", owner: "$v" };
+    const ctx = { ...rootCtx(s, async, name, ""), index: "$index", count: "$count", owner: "$v" };
     this.emitStreamPrepass(s, ctx);
     this.emitMembers(s.members, ctx, hasL ? "$L" : undefined);
     const dynLayout = hasL ? this.dynamicLayout(s, ctx) : undefined;
@@ -227,6 +271,7 @@ export class WriteEmitter {
         for (const l of fills) out.line(l);
         if (usesIndex(s) || (dynLayout && layoutUsesIndex(s.layout!)))
           out.line(`const $index = $w.index;`);
+        if (usesCount(s)) out.line(`const $count = $w.count;`);
         const emitBody = (): void => {
           if (s.base) {
             // A base's `@alignEnd` pads its whole region, after its targets.
@@ -421,14 +466,27 @@ export class WriteEmitter {
   ): DeriveClass {
     let cls: DeriveClass = "value";
     const bump = (c: DeriveClass): void => {
-      const rank = { value: 0, size: 1, position: 2, content: 3 };
+      const rank = { value: 0, size: 1, position: 2, ref: 3, content: 4 };
       if (rank[c] > rank[cls]) cls = c;
+    };
+    const isRefField = (name: string): boolean => {
+      for (const f of this.model.fieldsNamed(s, name, scope)) {
+        if (f.field?.placement?.ownership === "ref") return true;
+        const arr = f.field && stripLayers(f.field.type);
+        if (arr?.kind === "array" && arr.elementPlacement?.ownership === "ref") return true;
+      }
+      return false;
     };
     walkExpr(e, x => {
       if (x.kind === "call" && x.callee.kind === "builtin") {
+        if (x.argType) return;
         const n = x.callee.name;
         if (n === "sizeof" || n === "encodedSize") bump("size");
-        else if (n === "offsetof" || n === "offsets") bump("position");
+        else if (n === "offsetof" || n === "offsets") {
+          const a = x.args[0];
+          if (a?.kind === "field" && isRefField(a.name)) bump("ref");
+          else bump("position");
+        }
         // `written(p.d)`: known once that value is written (it may come later)
         else if (n === "bytesof" || n === "encode" || n === "written") bump("content");
       } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end"))
@@ -462,7 +520,10 @@ export class WriteEmitter {
     const s = ctx.s;
     return {
       mode: "write",
-      field: (name, type) => this.fieldRef(name, type, ctx),
+      field: (name, type) => {
+        if (ctx.selfArray?.name === name) return this.x.typed(ctx.selfArray.local, type);
+        return this.fieldRef(name, type, ctx);
+      },
       given: name => `(${prop("$v", name)} !== undefined)`,
       param: (name, type) => {
         const p = s.params.find(q => q.name === name);
@@ -478,14 +539,17 @@ export class WriteEmitter {
         if (name === "offset") return ctx.offsetCode ?? "$w.position";
         if (name === "end")
           return ctx.endCode ?? '$rt.fail("DERIVE", "$end is not available on write")';
+        if (name === "count") return ctx.count;
         return ctx.index;
       },
+      encodeExpr: (valCode, t, plain) =>
+        this.exprEncoder(ctx.s, t, valCode, ctx.endian, ctx.le, plain),
       sizeof: f => `${this.extentVar(f)}.size`,
       offsetof: f => `${this.extentVar(f)}.pos`,
       encodedSize: (f, k) => `${this.extentVar(f)}.stage(${k})`,
       bytesof: f => `${this.extentVar(f)}.bytes()`,
       encode: f => `${this.extentVar(f)}.plainBytes()`,
-      offsets: f => `${offsetsVar(f)}.map(p => p.pos)`,
+      offsets: f => offsetsVar(f),
       externFn: id => this.mod.extern(id),
       hoist: (code, hint) => this.mod.hoist(code, hint),
       fieldType: name => this.model.field(s, name, ctx.scope)?.field?.type
@@ -594,6 +658,7 @@ export class WriteEmitter {
 
   emitMembers(ms: readonly IrMember[], ctx: WCtx, L: string | undefined): void {
     const c = this.code;
+    this.preEncodeMembers(ms, ctx, L);
     for (const m of ms) {
       switch (m.kind) {
         case "field":
@@ -603,6 +668,48 @@ export class WriteEmitter {
           this.emitBits(m, ctx);
           break;
         case "block": {
+          const pe = this.st.preEncoded.get(m);
+          if (pe) {
+            const emitPre = (bctx: WCtx): void => {
+              const runInner = (_ictx: WCtx): string | null => {
+                const ps = c.fresh("$ps");
+                c.line(`const ${ps} = $w.offset;`);
+                c.line(`$w.raw(${pe.data});`);
+                for (const ex of pe.innerExtents ?? [])
+                  c.line(
+                    `if (${ex}) $w.rebindExtent(${ex}, ${ps} + ${ex}.start, ${ps} + ${ex}.end);`
+                  );
+                return null;
+              };
+              if (pe.outerSizes.length) {
+                this.emitLayers(
+                  pe.outerSizes,
+                  pe.outerSizes.length - 1,
+                  bctx,
+                  runInner,
+                  "",
+                  undefined
+                );
+              } else runInner(bctx);
+            };
+            if (m.condition) {
+              const parts: [string, () => void][] = [
+                [
+                  `if (${pe.cond})`,
+                  () => {
+                    this.needBranchFields(m.members);
+                    emitPre(inBranch(ctx, m, 0));
+                  }
+                ]
+              ];
+              const els = m.else;
+              if (els) parts.push(["else", () => this.emitBranch(els, inBranch(ctx, m, 1), L)]);
+              c.chain(parts);
+            } else {
+              c.block("", () => emitPre(ctx));
+            }
+            break;
+          }
           const body = (bctx: WCtx = ctx): void => {
             this.emitLayers(
               m.layers,
@@ -616,33 +723,8 @@ export class WriteEmitter {
               undefined
             );
           };
-          if (
-            m.condition &&
-            someExpr(m.condition, e => e.kind === "builtinValue" && e.name === "end")
-          ) {
-            // `$end` is only known once the region is written: the input's fields choose the
-            // branch, and the condition must agree once it is known.
-            const taken = c.fresh("$taken");
-            c.line(`const ${taken} = ${this.branchPresence(m)};`);
-            const dctx = this.deferredCtx(ctx);
-            const cond = this.expr(m.condition, dctx).code;
-            c.line(
-              `$w.deferCheck(() => { if (${group(cond)} !== ${taken}) $rt.fail("DERIVE", ${str("a condition on $end disagrees with the fields given")}); });`
-            );
-            const parts: [string, () => void][] = [
-              [
-                `if (${taken})`,
-                () => {
-                  this.needBranchFields(m.members);
-                  body(inBranch(ctx, m, 0));
-                }
-              ]
-            ];
-            const els = m.else;
-            if (els) parts.push(["else", () => this.emitBranch(els, inBranch(ctx, m, 1), L)]);
-            c.chain(parts);
-          } else if (m.condition) {
-            const cond = this.expr(m.condition, ctx).code;
+          if (m.condition) {
+            const cond = this.blockCondExpr(m, ctx);
             const parts: [string, () => void][] = [
               [
                 `if (${ungroup(cond)})`,
@@ -668,11 +750,7 @@ export class WriteEmitter {
           const parts: [string, () => void][] = [];
           for (const [i, cs] of m.cases.entries()) {
             const conds = cs.values.map(v =>
-              this.x.equality(
-                "==",
-                dExpr,
-                this.x.literal(v, m.discriminant.type, this.exprCtx(ctx))
-              )
+              this.x.switchCaseCond(dExpr, v, m.discriminant.type, this.exprCtx(ctx))
             );
             parts.push([
               `${parts.length ? "else if" : "if"} (${conds.join(" || ")})`,
@@ -692,6 +770,138 @@ export class WriteEmitter {
     }
   }
 
+  private blockCondExpr(m: Extract<IrMember, { kind: "block" }>, ctx: WCtx): string {
+    const c = this.code;
+    if (someExpr(m.condition!, e => e.kind === "builtinValue" && e.name === "end")) {
+      const taken = c.fresh("$taken");
+      c.line(`const ${taken} = ${this.branchPresence(m)};`);
+      const dctx = this.deferredCtx(ctx);
+      const cond = this.expr(m.condition!, dctx).code;
+      c.line(
+        `$w.deferCheck(() => { if (${group(cond)} !== ${taken}) $rt.fail("DERIVE", ${str("a condition on $end disagrees with the fields given")}); });`
+      );
+      return taken;
+    }
+    return this.expr(m.condition!, ctx).code;
+  }
+
+  /**
+   * Pre-encodes any fields or blocks marked `preEncode` (measured by earlier variable-width
+   * fields, such as a `uleb128` `@size` length) before those earlier fields are evaluated.
+   */
+  private preEncodeMembers(ms: readonly IrMember[], ctx: WCtx, L: string | undefined): void {
+    const c = this.code;
+    const splitTrailingSizes = (layers: readonly IrLayer[]) => {
+      let cut = layers.length;
+      while (cut > 0) {
+        const l = layers[cut - 1]!;
+        if (l.kind === "size" && this.deriveClass(ctx.s, l.size, [], ctx.scope) !== "value") {
+          cut--;
+        } else break;
+      }
+      return {
+        innerLayers: layers.slice(0, cut),
+        outerSizes: layers.slice(cut)
+      };
+    };
+    for (const m of ms) {
+      if (m.kind === "field" && m.preEncode && !m.from && !m.virtual) {
+        const fctx: WCtx = { ...ctx, slot: `${ctx.s.id}.${m.name}`, fieldName: m.name };
+        const ext = this.st.extents.has(m.name) ? `$x_${ident(m.name)}` : undefined;
+        const vt = valueTypeOf(this.model, m.type);
+        const redeclared = this.model.fieldsNamed(ctx.s, m.name).length > 1;
+        const inType = redeclared ? this.types.fieldType(m, "in") : undefined;
+        const own = inType ? `(${prop("$v", m.name)} as ${inType})` : prop("$v", m.name);
+        let value = own;
+        const override = this.st.overrides.get(m.name);
+        if (override) value = override;
+        else if (m.input === "required" && !m.hidden) {
+          value =
+            m.derive && usesIt(m.derive) ? this.x.to(this.fieldRef(m.name, vt, fctx), vt) : own;
+          if (isOneWay(m.type) && value === own) {
+            const raw = prop("$v", m.name);
+            value = `($rt.rawInput($v, ${str(m.name)}, ${raw}) as ${inType ?? `typeof ${raw}`})`;
+          }
+        } else if (m.derive) {
+          value = this.x.to(this.fieldRef(m.name, vt, fctx), vt);
+        }
+        const checks = m.deriveKind === "constant" ? [] : m.checks.filter(ch => !ch.strictOnly);
+        if (checks.length || /[^A-Za-z0-9_$.]/.test(value)) {
+          const tmp = c.fresh("$val");
+          c.line(`const ${tmp} = ${value};`);
+          value = tmp;
+          this.emitWriteChecks(checks, value, vt, fctx, m.input !== "absent" ? "CHECK" : "DERIVE");
+        }
+        let innerType = m.type;
+        let outerSizes: IrLayer[] = [];
+        if (m.type.kind === "layered") {
+          const split = splitTrailingSizes(m.type.layers);
+          outerSizes = split.outerSizes;
+          innerType = split.innerLayers.length
+            ? { kind: "layered", inner: m.type.inner, layers: split.innerLayers }
+            : m.type.inner;
+        }
+        if (ext) c.line(`${ext} = $w.pendingExtent();`);
+        const body = this.inClosure(() => this.write(innerType, value, { ...fctx, extent: ext }));
+        const pre = c.fresh("$pre");
+        c.line(`$f = ${str(m.name)};`);
+        c.line(
+          `const ${pre} = ${ctx.async ? "await $w.subRegionAsync" : "$w.subRegion"}(undefined, ${ctx.async ? "async " : ""}() => ${body});`
+        );
+        if (ext) c.line(`$w.setPreEncoded(${ext}, ${pre});`);
+        this.st.preEncoded.set(m, { data: pre, outerSizes });
+      } else if (m.kind === "block" && m.preEncode) {
+        const split = splitTrailingSizes(m.layers);
+        const innerLayers = split.innerLayers;
+        const outerSizes = split.outerSizes;
+        const pre = c.fresh("$pre");
+        const cond = m.condition ? this.blockCondExpr(m, ctx) : undefined;
+        const bctx = m.condition ? inBranch(ctx, m, 0) : ctx;
+        const innerExts = new Set<string>();
+        for (const sub of allMembers(m.members)) {
+          if (sub.kind === "field" && this.st.extents.has(sub.name))
+            innerExts.add(`$x_${ident(sub.name)}`);
+        }
+        const subCall = (): string => {
+          const body = this.inClosure(() => {
+            this.emitLayers(
+              innerLayers,
+              innerLayers.length - 1,
+              bctx,
+              inner => {
+                this.emitMembers(m.members, inner, L);
+                return null;
+              },
+              "",
+              undefined
+            );
+            return null;
+          });
+          return `${ctx.async ? "await $w.subRegionAsync" : "$w.subRegion"}(undefined, ${ctx.async ? "async " : ""}() => ${body})`;
+        };
+        let condCode = cond;
+        if (condCode) {
+          const cv = c.fresh("$c");
+          c.line(`const ${cv} = ${group(condCode)};`);
+          condCode = cv;
+          c.line(`let ${pre}: Uint8Array | undefined;`);
+          c.block(`if (${cv})`, () => {
+            this.needBranchFields(m.members);
+            c.line(`${pre} = ${subCall()};`);
+          });
+        } else {
+          c.line(`const ${pre} = ${subCall()};`);
+        }
+        this.st.preEncoded.set(m, {
+          data: pre,
+          outerSizes,
+          cond: condCode,
+          innerExtents: [...innerExts]
+        });
+      }
+    }
+  }
+
   /** The value written for a field: input, or derive (immediately or as a fixup). */
   emitField(f: IrField, ctx: WCtx, L: string | undefined): void {
     const c = this.code;
@@ -699,14 +909,40 @@ export class WriteEmitter {
       // Encoded by the stream prepass into its source fields; takes no space here.
       return;
     }
-    c.line(`$f = ${str(f.name)};`);
+    const fname = f.name.startsWith("_ptr_") ? f.name.slice(5) : f.name;
+    const pe = this.st.preEncoded.get(f);
+    if (pe) {
+      c.line(`$f = ${str(fname)};`);
+      const fctx: WCtx = { ...ctx, slot: `${ctx.s.id}.${f.name}`, fieldName: f.name };
+      const ext = this.st.extents.has(f.name) ? `$x_${ident(f.name)}` : undefined;
+      const rs = ext ? c.fresh("$ps") : undefined;
+      if (rs) c.line(`const ${rs} = $w.offset;`);
+      if (pe.outerSizes.length) {
+        this.emitLayers(
+          pe.outerSizes,
+          pe.outerSizes.length - 1,
+          fctx,
+          () => {
+            c.line(`$w.raw(${pe.data});`);
+            return null;
+          },
+          fctx.slot,
+          ext
+        );
+      } else {
+        c.line(`$w.raw(${pe.data});`);
+      }
+      if (ext && rs) c.line(`$w.rebindExtent(${ext}, ${rs}, $w.offset);`);
+      return;
+    }
+    c.line(`$f = ${str(fname)};`);
     const fctx: WCtx = { ...ctx, slot: `${ctx.s.id}.${f.name}`, fieldName: f.name };
     if (f.virtual) {
       this.emitVirtual(f, fctx);
       return;
     }
     const ext = this.st.extents.has(f.name) ? `$x_${ident(f.name)}` : undefined;
-    const vt = valueTypeOf(this.model, f.type);
+    const vt = fieldValueTypeOf(this.model, f);
     let value: string;
     let deferredClass: DeriveClass = "value";
     const override = this.st.overrides.get(f.name);
@@ -720,7 +956,7 @@ export class WriteEmitter {
       value = f.derive && usesIt(f.derive) ? this.x.to(this.fieldRef(f.name, vt, fctx), vt) : own;
       // A normalizing formula that measures sizes, positions or content is computed after layout.
       // (A value of variable size can't wait for layout: it is computed where it is written.)
-      if (f.derive && usesIt(f.derive) && this.deferrable(f.type))
+      if (f.derive && usesIt(f.derive) && this.deferrable(f.type, f.derive))
         deferredClass = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
       // One-way transforms take the raw value: a parse result or a view holds the transformed
       // one and remembers the raw value it was read from.
@@ -729,7 +965,8 @@ export class WriteEmitter {
         value = `($rt.rawInput($v, ${str(f.name)}, ${raw}) as ${inType ?? `typeof ${raw}`})`;
       }
     } else if (f.derive) {
-      deferredClass = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
+      const cls = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
+      deferredClass = this.deferrable(f.type, f.derive) ? cls : "value";
       if (f.input === "optional" && deferredClass !== "value") {
         // Use the input when given, else compute after layout.
         const present = `${prop("$v", f.name)} !== undefined`;
@@ -765,7 +1002,7 @@ export class WriteEmitter {
           this.emitVirtualChecks(f, vt, { ...this.deferredCtx(ctx), deferred: true }, true);
           return "undefined";
         });
-        c.line(`$w.deferCheck(() => ${body}, ${cls === "content" ? 2 : 0});`);
+        c.line(`$w.deferCheck(() => ${body}, ${cls === "content" ? 2 : cls === "ref" ? 1 : 0});`);
         return;
       }
     }
@@ -799,65 +1036,121 @@ export class WriteEmitter {
     // Checks: derived values are checked when computed (DERIVE), inputs before writing (CHECK).
     // Constants are correct by construction; their checks only matter on read.
     const checks = f.deriveKind === "constant" ? [] : f.checks.filter(ch => !ch.strictOnly);
-    const vt = valueTypeOf(this.model, f.type);
+    const vt = fieldValueTypeOf(this.model, f);
+    const phase =
+      f.zeroSelf !== undefined ? 2 + f.zeroSelf : cls === "content" ? 2 : cls === "ref" ? 1 : 0;
     let v = value;
-    if (!deferred && (checks.length || /[^A-Za-z0-9_$.]/.test(value))) {
+    if (!deferred && (checks.length || f.placement?.nullWhen || /[^A-Za-z0-9_$.]/.test(value))) {
       const tmp = c.fresh("$val");
       c.line(`const ${tmp} = ${value};`);
       v = tmp;
       this.emitWriteChecks(checks, v, vt, ctx, f.input !== "absent" ? "CHECK" : "DERIVE");
     }
     if (f.placement) {
+      const pl = f.placement;
       const P = c.fresh("$P");
-      const opts: string[] = [];
-      if (f.placement.fixed) opts.push(`fixed: ${this.num(f.placement.offset, ctx)}`);
-      else if (f.placement.givenBy) {
-        // optional offset fields: exactly at the offset when the input gives them
-        const given = f.placement.givenBy.map(n => `${prop("$v", n)} !== undefined`).join(" && ");
-        opts.push(`fixed: ${given} ? ${this.num(f.placement.offset, ctx)} : undefined`);
-      }
-      if (f.placement.min) opts.push(`min: ${this.num(f.placement.min, ctx)}`);
-      if (f.placement.constraint) {
-        opts.push(
-          `constraint: { modulus: ${f.placement.constraint.modulus}, remainder: ${f.placement.constraint.remainder} }`
-        );
-      }
-      // The extent exists before the content is written: its layers record stage sizes into it.
-      if (ext) c.line(`${ext} = $w.pendingExtent();`);
-      // A value computed after layout (`u8 h[16] = md5(bytesof(t)) at pos`) is reserved in the
-      // target and filled in then.
-      const inner = this.inClosure(() =>
-        deferred
-          ? this.writeDeferred(f.type, value, { ...ctx, extent: ext }, cls, checks)
-          : this.write(f.type, v, { ...ctx, extent: ext })
-      );
-      // the extent starts in the placeable's block (its own size layers measure it while written)
-      const body = ext ? `{ $w.anchorExtent(${ext}); return (() => ${inner})(); }` : inner;
-      // The same object placed twice (shared identity on read) is one target.
       const key = str(this.model.typeKey(f.type));
-      const optText = `, ${opts.length ? `{ ${opts.join(", ")} }` : "undefined"}, $in, ${key}`;
-      // (a deferred value isn't known yet: no sharing by value)
-      const pv = deferred ? "undefined" : v;
-      if (ctx.async)
-        c.line(
-          `const ${P} = await $w.placeAsync(${str(f.name)}, ${pv}, async () => ${body}${optText});`
-        );
-      else c.line(`const ${P} = $w.place(${str(f.name)}, ${pv}, () => ${body}${optText});`);
-      if (ext) c.line(`$w.bindExtent(${ext}, ${P}${f.placement.emptyIsNull ? ", true" : ""});`);
-      if (L) c.line(`${L}.set(${str(f.name)}, ${P});`);
-      if (!f.placement.fixed) {
-        const off = this.expr(f.placement.offset, { ...ctx, deferred: true });
-        if (!isTrivialOffset(off.code, f.name)) {
-          c.line(
-            `$w.deferCheck(() => $rt.checkPlacement(${this.x.asNum(off)}, ${P}, ${str(f.name)}));`
+      const nonNullType = this.types.type(f.type, "in");
+      const typedV = pl.nullWhen ? `(${v} as ${nonNullType})` : v;
+      const nullExpr = pl.nullWhen
+        ? pl.emptyIsNull
+          ? `$rt.isEmpty(${v})`
+          : `${v} === null`
+        : undefined;
+      const emitPlaceTarget = (): string => {
+        if (pl.ownership === "ref") {
+          const inner = this.inClosure(() => this.write(f.type, typedV, { ...ctx, extent: ext }));
+          return `$w.refTarget(${key}, ${typedV}, ${str(f.name)}, () => $w.encodeAlone(() => ${inner}))`;
+        }
+        const opts: string[] = [];
+        if (pl.trailer) {
+          opts.push(`trailer: ${this.len(pl.trailer, ctx)}`);
+        } else if (pl.fixed) {
+          opts.push(`fixed: ${this.num(pl.offset, ctx)}`);
+        } else if (pl.givenBy) {
+          // optional offset fields: exactly at the offset when the input gives them
+          const given = pl.givenBy.map(n => `${prop("$v", n)} !== undefined`).join(" && ");
+          opts.push(`fixed: ${given} ? ${this.num(pl.offset, ctx)} : undefined`);
+        }
+        if (pl.min) opts.push(`min: ${this.num(pl.min, ctx)}`);
+        if (pl.constraint) {
+          opts.push(
+            `constraint: { modulus: ${pl.constraint.modulus}, remainder: ${pl.constraint.remainder} }`
           );
+        }
+        const inner = this.inClosure(() =>
+          deferred
+            ? this.writeDeferred(f.type, typedV, { ...ctx, extent: ext }, phase, checks)
+            : this.write(f.type, typedV, { ...ctx, extent: ext })
+        );
+        const body = ext ? `{ $w.anchorExtent(${ext}); return (() => ${inner})(); }` : inner;
+        const optText = `, ${opts.length ? `{ ${opts.join(", ")} }` : "undefined"}, $in, ${key}`;
+        const pv = deferred ? "undefined" : typedV;
+        return ctx.async
+          ? `await $w.placeAsync(${str(f.name)}, ${pv}, async () => ${body}${optText})`
+          : `$w.place(${str(f.name)}, ${pv}, () => ${body}${optText})`;
+      };
+      const layoutKey = (() => {
+        if (!f.name.startsWith("_ptr_")) return f.name;
+        const baseName = f.name.slice(5);
+        const bf = this.model.field(ctx.s, baseName, ctx.scope)?.field;
+        const bt = bf ? stripLayers(bf.type) : undefined;
+        return bf?.placement?.ownership === "ref" ||
+          (bt?.kind === "array" && bt.elementPlacement?.ownership === "ref")
+          ? baseName
+          : f.name;
+      })();
+      if (ext) c.line(`${ext} = $w.pendingExtent();`);
+      if (nullExpr) {
+        c.line(`let ${P}: $rt.Placeable | null = null;`);
+        c.chain([
+          [
+            `if (${nullExpr})`,
+            () => {
+              if (ext) c.line(`$w.close(${ext});`);
+            }
+          ],
+          [
+            "else",
+            () => {
+              c.line(`${P} = ${emitPlaceTarget()};`);
+              if (ext) c.line(`$w.bindExtent(${ext}, ${P}${pl.emptyIsNull ? ", true" : ""});`);
+              if (L && pl.ownership !== "ref") c.line(`${L}.set(${str(layoutKey)}, ${P});`);
+              if (!pl.fixed && !pl.trailer && pl.ownership !== "ref") {
+                const off = this.expr(pl.offset, { ...ctx, deferred: true });
+                if (!isTrivialOffset(off.code, f.name)) {
+                  c.line(
+                    `$w.deferCheck(() => $rt.checkPlacement(${this.x.asNum(off)}, ${P}!, ${str(f.name)}));`
+                  );
+                }
+              }
+            }
+          ]
+        ]);
+        const dctx = this.deferredCtx(ctx);
+        const nullCond = this.expr(pl.nullWhen!, dctx).code;
+        const nPhase = pl.ownership === "ref" ? 1 : 0;
+        c.line(
+          `$w.deferCheck(() => { if (${group(nullCond)} !== ${group(nullExpr)}) $rt.fail("DERIVE", "nullable offset disagrees with target value"); }, ${nPhase});`
+        );
+      } else {
+        c.line(`const ${P} = ${emitPlaceTarget()};`);
+        if (ext) c.line(`$w.bindExtent(${ext}, ${P}${pl.emptyIsNull ? ", true" : ""});`);
+        if (L && pl.ownership !== "ref") c.line(`${L}.set(${str(layoutKey)}, ${P});`);
+        if (!pl.fixed && !pl.trailer && pl.ownership !== "ref") {
+          const off = this.expr(pl.offset, { ...ctx, deferred: true });
+          if (!isTrivialOffset(off.code, f.name)) {
+            c.line(
+              `$w.deferCheck(() => $rt.checkPlacement(${this.x.asNum(off)}, ${P}, ${str(f.name)}));`
+            );
+          }
         }
       }
       return;
     }
     if (ext) c.line(`${ext} = $w.extent();`);
     const entry = deferred
-      ? this.writeDeferred(f.type, value, { ...ctx, extent: ext }, cls, checks)
+      ? this.writeDeferred(f.type, value, { ...ctx, extent: ext }, phase, checks)
       : this.write(f.type, v, { ...ctx, extent: ext });
     if (ext) c.line(`$w.close(${ext});`);
     if (entry && L) c.line(`${L}.set(${str(f.name)}, ${entry});`);
@@ -882,24 +1175,42 @@ export class WriteEmitter {
     }
   }
 
-  /** Writes a derived value whose computation needs sizes/positions/content (a fixup). */
   /** Whether a value of type `t` can be written as a fixup (its size known without its value). */
-  private deferrable(t: IrType): boolean {
+  private deferrable(t: IrType, derive?: IrExpr): boolean {
     const x = stripLayers(t);
-    if (x.kind === "transform") return this.deferrable(x.inner);
-    if (x.kind === "prim" || x.kind === "bool" || x.kind === "enum" || x.kind === "pointer")
-      return true;
-    return (x.kind === "bytes" || x.kind === "string") && this.model.staticSize(x) !== undefined;
+    if (x.kind === "transform") return this.deferrable(x.inner, derive);
+    if (x.kind === "prim" || x.kind === "bool" || x.kind === "enum") return true;
+    if (x.kind === "dynInt") return literalInt(x.width) !== undefined;
+    if (x.kind === "extern") {
+      const ex = this.model.extern(x.extern);
+      return ex.kind === "type" && ex.fixedSize !== undefined;
+    }
+    const isOffsets =
+      derive?.kind === "call" &&
+      derive.callee.kind === "builtin" &&
+      derive.callee.name === "offsets" &&
+      derive.args[0]?.kind === "field";
+    if (x.kind === "array") {
+      if (!this.deferrable(x.element)) return false;
+      if (x.length.kind === "count") return true;
+      if ((x.length.kind === "rest" || x.length.kind === "until") && isOffsets) return true;
+      return false;
+    }
+    if (x.kind === "bytes") {
+      if (x.length.kind === "count") return true;
+      if ((x.length.kind === "rest" || x.length.kind === "until") && isOffsets) return true;
+      return false;
+    }
+    return x.kind === "string" && this.model.staticSize(x) !== undefined;
   }
 
   private writeDeferred(
     t: IrType,
     value: string,
     ctx: WCtx,
-    cls: DeriveClass,
+    phase: number,
     checks: readonly IrCheck[]
   ): string | null {
-    const phase = cls === "content" ? 2 : 0;
     const vt = valueTypeOf(this.model, t);
     const compute = (raw: string): string => {
       // `@verify` holds: the writer stores the formula
@@ -932,6 +1243,11 @@ export class WriteEmitter {
             `$w.deferPrim(${str(tt.prim)}, ${this.leOf(tt.endian, lctx)}, ${compute(raw)}, ${phase});`
           );
           return null;
+        case "dynInt":
+          c.line(
+            `$w.deferDynInt(${this.len(tt.width, lctx)}, ${tt.signed}, ${this.leOf(tt.endian, lctx)}, ${compute(raw)}, ${phase});`
+          );
+          return null;
         case "bool":
           c.line(`$w.deferPrim("u8", true, ${compute(`(${raw} ? 1 : 0)`)}, ${phase});`);
           return null;
@@ -942,9 +1258,17 @@ export class WriteEmitter {
           );
           return null;
         }
-        case "pointer":
+        case "extern": {
+          const ex = this.model.extern(tt.extern);
+          if (ex.kind !== "type" || ex.fixedSize === undefined) break;
+          const args = this.x.args(tt.args, ex.params, this.exprCtx(lctx));
+          c.line(
+            `$w.deferExtern(${this.mod.extern(tt.extern)}, [${args.join(", ")}], ${ex.fixedSize}, ${compute(raw)}, ${phase});`
+          );
+          return null;
+        }
         case "transform": {
-          if (tt.kind === "transform" && tt.write) {
+          if (tt.write) {
             const it = `(${raw})`;
             const w = this.expr(tt.write, {
               ...lctx,
@@ -953,8 +1277,7 @@ export class WriteEmitter {
             });
             return leaf(tt.inner, this.x.to(w, valueTypeOf(this.model, tt.inner)), lctx);
           }
-          if (tt.kind === "transform") return leaf(tt.inner, raw, lctx);
-          break;
+          return leaf(tt.inner, raw, lctx);
         }
         case "layered":
           return this.emitLayers(
@@ -968,26 +1291,75 @@ export class WriteEmitter {
         case "array": {
           // `u32 offsets[n] = offsets(items)`: n known now, the elements after layout
           const el = stripLayers(tt.element);
-          if (tt.length.kind !== "count" || el.kind !== "prim") break;
+          if (
+            tt.length.kind !== "count" &&
+            tt.length.kind !== "rest" &&
+            tt.length.kind !== "until"
+          ) {
+            break;
+          }
           const n = c.fresh("$n");
+          if (tt.length.kind === "count") {
+            c.line(`const ${n} = ${this.len(tt.length.expr, lctx)};`);
+          } else {
+            const m = raw.match(/^\$rt\.offsets\(\$o_([A-Za-z0-9_$]+)/);
+            if (m) c.line(`const ${n} = $rt.arrayValue(${prop("$v", m[1]!)}).length;`);
+            else c.line(`const ${n} = ${raw}.length;`);
+          }
           const v = c.fresh("$dv");
-          c.line(`const ${n} = ${this.len(tt.length.expr, lctx)};`);
           c.line(`let ${v}: unknown[] | undefined;`);
           const get = `(${v} ??= (${compute(raw)})() as unknown[])`;
           const i = c.fresh("$k");
-          c.line(
-            `for (let ${i} = 0; ${i} < ${n}; ${i}++) $w.deferPrim(${str(el.prim)}, ${this.leOf(el.endian, lctx)}, () => ${get}[${i}], ${phase});`
-          );
+          c.block(`for (let ${i} = 0; ${i} < ${n}; ${i}++)`, () => {
+            if (el.kind === "prim") {
+              c.line(
+                `$w.deferPrim(${str(el.prim)}, ${this.leOf(el.endian, lctx)}, () => ${get}[${i}], ${phase});`
+              );
+            } else if (el.kind === "dynInt") {
+              c.line(
+                `$w.deferDynInt(${this.len(el.width, lctx)}, ${el.signed}, ${this.leOf(el.endian, lctx)}, () => ${get}[${i}], ${phase});`
+              );
+            } else if (el.kind === "extern") {
+              const ex = this.model.extern(el.extern);
+              if (ex.kind !== "type" || ex.fixedSize === undefined)
+                throw new Error(`cannot write a deferred array element of extern ${ex.name}`);
+              const args = this.x.args(el.args, ex.params, this.exprCtx(lctx));
+              c.line(
+                `$w.deferExtern(${this.mod.extern(el.extern)}, [${args.join(", ")}], ${ex.fixedSize}, () => ${get}[${i}], ${phase});`
+              );
+            } else {
+              throw new Error(`cannot write a deferred array element of type ${el.kind}`);
+            }
+          });
+          if (tt.length.kind === "until") {
+            const term = this.x.to(
+              this.expr(tt.length.terminator, lctx),
+              valueTypeOf(this.model, tt.element)
+            );
+            this.write(tt.element, term, lctx);
+          }
           return null;
         }
         case "bytes":
         case "string": {
           if (
             tt.kind === "bytes" &&
-            tt.length.kind === "count" &&
+            (tt.length.kind === "count" ||
+              tt.length.kind === "rest" ||
+              tt.length.kind === "until") &&
             this.model.staticSize(tt) === undefined
           ) {
-            c.line(`$w.deferBytes(${this.len(tt.length.expr, lctx)}, ${compute(raw)}, ${phase});`);
+            let nExpr: string;
+            if (tt.length.kind === "count") {
+              nExpr = this.len(tt.length.expr, lctx);
+            } else {
+              const m = raw.match(/^\$rt\.toBytes\(\$rt\.offsets\(\$o_([A-Za-z0-9_$]+)/);
+              nExpr = m ? `$rt.arrayValue(${prop("$v", m[1]!)}).length` : `${raw}.length`;
+            }
+            c.line(`$w.deferBytes(${nExpr}, ${compute(raw)}, ${phase});`);
+            if (tt.length.kind === "until") {
+              c.line(`$w.u8(${this.x.asNum(this.expr(tt.length.terminator, lctx))});`);
+            }
             return null;
           }
           const n = this.model.staticSize(tt);
@@ -1062,12 +1434,24 @@ export class WriteEmitter {
       case "prim":
         c.line(this.primWrite(t.prim, value, this.leOf(t.endian, ctx)));
         return null;
+      case "dynInt":
+        c.line(
+          `$w.dynInt(${this.len(t.width, ctx)}, ${t.signed}, ${value}, ${this.leOf(t.endian, ctx)});`
+        );
+        return null;
       case "bool":
         c.line(`$w.bool(${value});`);
         return null;
       case "string": {
         const le = t.unit === 1 ? "true" : this.leOf(t.endian, ctx);
         const mode = t.length.kind;
+        if (t.length.kind === "until") {
+          const term = this.x.asNum(this.expr(t.length.terminator, ctx));
+          c.line(
+            `$w.str(${value}, ${t.unit}, ${str(t.encoding)}, ${le}, "until", 0, ${Boolean(t.exact)}${term === "0" ? "" : `, ${term}`});`
+          );
+          return null;
+        }
         const n =
           t.length.kind === "count" ? `, ${this.len(t.length.expr, ctx)}` : t.exact ? ", 0" : "";
         const exact = t.exact ? ", true" : "";
@@ -1081,6 +1465,24 @@ export class WriteEmitter {
           else c.line(`$w.bytesN(${value}, ${n});`);
         } else if (t.length.kind === "until") {
           c.line(`$w.bytesUntil(${value}, ${this.x.asNum(this.expr(t.length.terminator, ctx))});`);
+        } else if (t.length.kind === "untilPredicate") {
+          const len = t.length;
+          const b = c.fresh("$b");
+          const k = c.fresh("$k");
+          c.line(`const ${b} = $rt.toBytes(${value});`);
+          c.line(
+            `if (${b}.length === 0) $rt.fail("CHECK", "until: the byte array needs an element that ends it");`
+          );
+          c.block(`for (let ${k} = 0; ${k} < ${b}.length; ${k}++)`, () => {
+            const cond = this.expr(len.predicate, {
+              ...ctx,
+              it: { code: `${b}[${k}]!`, type: { kind: "int", bits: 8, signed: false } }
+            }).code;
+            c.line(
+              `if (${group(cond)} !== (${k} === ${b}.length - 1)) $rt.fail("CHECK", "until: only the last byte may (and must) end the array");`
+            );
+          });
+          c.line(`$w.bytes(${b});`);
         } else c.line(`$w.bytes(${value});`);
         return null;
       }
@@ -1099,8 +1501,6 @@ export class WriteEmitter {
         );
         return null;
       }
-      case "pointer":
-        return this.pointer(t, value, ctx);
       case "extern": {
         const x = this.model.extern(t.extern);
         const args = this.x.args(t.args, x.params, this.exprCtx(ctx));
@@ -1272,20 +1672,50 @@ export class WriteEmitter {
     }
     const la = hasL ? c.fresh("$la") : undefined;
     if (la) c.line(`const ${la} = new $rt.LArray();`);
-    const setIndex = this.model.elementUsesIndex(t.element);
+    const setIndex =
+      this.model.elementUsesIndex(t.element) ||
+      (t.elementPlacement !== undefined &&
+        someExpr(t.elementPlacement.offset, x => x.kind === "builtinValue" && x.name === "index"));
+    const setCount = this.model.elementUsesCount(t.element);
     const saved = setIndex ? c.fresh("$ix") : undefined;
     if (saved) c.line(`const ${saved} = $w.index;`);
-    const ectx: WCtx = { ...ctx, index: i, depth: depth + 1, extent: undefined };
-    const elemT = this.types.type(t.element, "in");
+    const savedCount = setCount ? c.fresh("$cx") : undefined;
+    if (savedCount) {
+      c.line(`const ${savedCount} = $w.count;`);
+      c.line(`$w.count = ${a}.length;`);
+    }
+    const ectx: WCtx = {
+      ...ctx,
+      index: i,
+      count: `${a}.length`,
+      depth: depth + 1,
+      extent: undefined,
+      ...(ctx.fieldName && !ctx.selfArray ? { selfArray: { name: ctx.fieldName, local: a } } : {})
+    };
+    const ep = t.elementPlacement;
+    const nullable = ep?.nullWhen && !ep.emptyIsNull;
+    const nonNullElemT = this.types.type(t.element, "in");
+    const elemT = nonNullElemT + (nullable ? " | null" : "");
     let term: CExpr | undefined;
-    if (t.length.kind === "until" || t.length.kind === "before")
-      term = this.expr(t.length.terminator, ctx);
+    if (t.length.kind === "until") term = this.expr(t.length.terminator, ctx);
     const pred = t.length.kind === "untilPredicate" ? t.length.predicate : undefined;
+    const whileCond =
+      t.length.kind === "while" &&
+      !someExpr(
+        t.length.condition,
+        x => x.kind === "peek" || (x.kind === "builtinValue" && x.name === "end")
+      )
+        ? t.length.condition
+        : undefined;
     c.block(`for (let ${i} = 0; ${i} < ${a}.length; ${i}++)`, () => {
       c.line(`$i${depth} = ${i};`);
       if (saved) c.line(`$w.index = ${i};`);
       const el = c.fresh("$el");
-      c.line(`const ${el} = ${a}[${i}] as ${/[|&]/.test(elemT) ? `(${elemT})` : elemT};`);
+      c.line(`const ${el} = ${a}[${i}] as ${/[|& ]/.test(elemT) ? `(${elemT})` : elemT};`);
+      if (whileCond) {
+        const wcond = this.expr(whileCond, ectx).code;
+        c.line(`if (!${group(wcond)}) $rt.fail("CHECK", "while condition failed on write");`);
+      }
       if (term) {
         const eq = this.x.equality(
           "==",
@@ -1294,26 +1724,66 @@ export class WriteEmitter {
         );
         c.line(`if (${eq}) $rt.fail("INPUT", "an element equals the terminator");`);
       }
-      if (t.elementPlacement) {
-        let fixed = this.num(t.elementPlacement, ectx);
-        // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
-        if (t.elementGivenBy) {
-          const given = t.elementGivenBy.map(n => `${prop("$v", n)} !== undefined`).join(" && ");
-          fixed = `${given} ? ${fixed} : undefined`;
+      if (ep) {
+        const typedEl = nullable
+          ? `(${el} as ${/[|&]/.test(nonNullElemT) ? `(${nonNullElemT})` : nonNullElemT})`
+          : el;
+        const offCls =
+          ep.ownership === "ref" ? "ref" : this.deriveClass(ctx.s, ep.offset, [], ctx.scope);
+        const key = str(this.model.typeKey(t.element));
+        const emitPlaceElem = (): string => {
+          const body = this.inClosure(() => this.write(t.element, typedEl, ectx));
+          if (ep.ownership === "ref") {
+            return `$w.refTarget(${key}, ${typedEl}, ${str(`${ctx.fieldName}[]`)}, () => $w.encodeAlone(() => ${body}))`;
+          }
+          let opts = "undefined";
+          if (ep.givenBy?.length) {
+            const given = ep.givenBy.map(n => `${prop("$v", n)} !== undefined`).join(" && ");
+            opts = `{ fixed: ${given} ? ${this.num(ep.offset, ectx)} : undefined }`;
+          } else if (offCls === "value") {
+            opts = `{ fixed: ${this.num(ep.offset, ectx)} }`;
+          }
+          const shareKey = offCls !== "value" && !ep.givenBy?.length ? `, $in, ${key}` : "";
+          return ctx.async
+            ? `await $w.placeAsync(${str(`${ctx.fieldName}[]`)}, ${typedEl}, async () => ${body}, ${opts}${shareKey})`
+            : `$w.place(${str(`${ctx.fieldName}[]`)}, ${typedEl}, () => ${body}, ${opts}${shareKey})`;
+        };
+        if (ep.nullWhen) {
+          const isNull = ep.emptyIsNull ? `$rt.isEmpty(${el})` : `${el} === null`;
+          c.chain([
+            [
+              `if (${isNull})`,
+              () => {
+                if (la) c.line(`${la}.push(undefined);`);
+                if (ctx.fieldName && this.st.offsetLists.has(ctx.fieldName))
+                  c.line(`${offsetsVar(ctx.fieldName)}.push(null);`);
+              }
+            ],
+            [
+              "else",
+              () => {
+                const P = c.fresh("$P");
+                c.line(`const ${P} = ${emitPlaceElem()};`);
+                if (la && ep.ownership !== "ref") c.line(`${la}.push(${P});`);
+                if (ctx.fieldName && this.st.offsetLists.has(ctx.fieldName))
+                  c.line(`${offsetsVar(ctx.fieldName)}.push(${P});`);
+              }
+            ]
+          ]);
+          const kVar = c.fresh("$k");
+          const dctx = this.deferredCtx(ectx);
+          const nullCond = this.expr(ep.nullWhen, { ...dctx, index: kVar }).code;
+          const nPhase = ep.ownership === "ref" ? 1 : 0;
+          c.line(
+            `((${kVar}: number, $isN: boolean) => $w.deferCheck(() => { if (${group(nullCond)} !== $isN) $rt.fail("DERIVE", "nullable element offset disagrees with value"); }, ${nPhase}))(${i}, ${isNull});`
+          );
+        } else {
+          const P = c.fresh("$P");
+          c.line(`const ${P} = ${emitPlaceElem()};`);
+          if (la && ep.ownership !== "ref") c.line(`${la}.push(${P});`);
+          if (ctx.fieldName && this.st.offsetLists.has(ctx.fieldName))
+            c.line(`${offsetsVar(ctx.fieldName)}.push(${P});`);
         }
-        const body = this.inClosure(() => this.write(t.element, el, ectx));
-        const P = c.fresh("$P");
-        if (ctx.async)
-          c.line(
-            `const ${P} = await $w.placeAsync(${str(`${ctx.fieldName}[]`)}, ${el}, async () => ${body}, { fixed: ${fixed} });`
-          );
-        else
-          c.line(
-            `const ${P} = $w.place(${str(`${ctx.fieldName}[]`)}, ${el}, () => ${body}, { fixed: ${fixed} });`
-          );
-        if (la) c.line(`${la}.push(${P});`);
-        if (ctx.fieldName && this.st.offsetLists.has(ctx.fieldName))
-          c.line(`${offsetsVar(ctx.fieldName)}.push(${P});`);
       } else {
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}.push(${e ?? "undefined"});`);
@@ -1334,58 +1804,16 @@ export class WriteEmitter {
       c.line(
         `if (${a}.length === 0) $rt.fail("CHECK", "until: the array needs an element that ends it");`
       );
-    if (term && t.length.kind === "until") {
+    if (term) {
       c.line(`$i${depth} = ${a}.length;`);
       if (saved) c.line(`$w.index = ${a}.length;`);
       const e = this.write(t.element, this.x.to(term, valueTypeOf(this.model, t.element)), ectx);
       if (la && e) c.line(`${la}.push(${e});`);
     }
+    if (savedCount) c.line(`$w.count = ${savedCount};`);
     if (saved) c.line(`$w.index = ${saved};`);
     c.line(`$i${depth} = -1;`);
     return la ?? null;
-  }
-
-  private pointer(
-    t: Extract<IrType, { kind: "pointer" }>,
-    value: string,
-    ctx: WCtx
-  ): string | null {
-    const c = this.code;
-    const tv = c.fresh("$tv");
-    c.line(`const ${tv} = ${value};`);
-    const nv = t.nullValue !== undefined ? `${BigInt(t.nullValue)}n` : "undefined";
-    const le = this.leOf(t.storageEndian, ctx);
-    const tctx: WCtx = { ...ctx, extent: undefined };
-    const tType = this.types.type(t.target, "in");
-    const typedTv = `(${tv} as ${/[|&]/.test(tType) ? `(${tType})` : tType})`;
-    // `@nullable(empty)`: an empty array is written as the null value (no target).
-    const isNull = t.emptyIsNull ? `$rt.isEmpty(${tv})` : `${tv} === null`;
-    // `@origin(expr)`: the stored value is relative to base + origin (computed after layout).
-    const origin = t.origin
-      ? `, () => ${this.x.asNum(this.expr(t.origin, { ...ctx, deferred: true }))}`
-      : "";
-    if (t.ownership === "ref") {
-      const body = this.inClosure(() => this.write(t.target, typedTv, tctx));
-      const enc = `$w.encodeAlone(() => ${body})`;
-      c.line(
-        `$w.refPointer(${str(t.storage)}, ${le}, ${str(this.model.typeKey(t.target))}, ${isNull} ? null : ${tv}, () => ${enc}, ${t.relative}, ${nv}${origin});`
-      );
-      return null;
-    }
-    const P = c.fresh("$P");
-    const body = this.inClosure(() => this.write(t.target, typedTv, tctx));
-    const key = str(this.model.typeKey(t.target));
-    if (ctx.async) {
-      c.line(
-        `const ${P} = ${isNull} ? null : await $w.targetAsync(${tv}, ${key}, ${str(ctx.fieldName)}, async () => ${body}${ctx.depth === 0 ? ", undefined, $in" : ""});`
-      );
-    } else {
-      c.line(
-        `const ${P} = ${isNull} ? null : $w.target(${tv}, ${key}, ${str(ctx.fieldName)}, () => ${body}${ctx.depth === 0 ? ", undefined, $in" : ""});`
-      );
-    }
-    c.line(`$w.pointer(${str(t.storage)}, ${le}, ${P}, ${t.relative}, ${nv}${origin});`);
-    return `(${P} ?? undefined)`;
   }
 
   // ── bits ──────────────────────────────────────────────────────────────────
@@ -1395,7 +1823,13 @@ export class WriteEmitter {
     // A bit field derived from a size, position or content (`u8 n:4` with `B body @size(n)`):
     // the whole unit is computed after layout.
     let cls: DeriveClass = "value";
-    const rank = { value: 0, size: 1, position: 2, content: 3 };
+    const rank: Record<DeriveClass, number> = {
+      value: 0,
+      size: 1,
+      position: 2,
+      ref: 3,
+      content: 4
+    };
     for (const f of b.fields) {
       if (f.name === null || !f.derive || (f.input === "required" && !usesIt(f.derive))) continue;
       const fr = this.model.fields(ctx.s).find(x => x.bit === f);
@@ -1427,7 +1861,7 @@ export class WriteEmitter {
       return u;
     });
     this.code.line(
-      `$w.deferPrim(${str(b.storage)}, ${le}, () => ${body}, ${cls === "content" ? 2 : 0});`
+      `$w.deferPrim(${str(b.storage)}, ${le}, () => ${body}, ${cls === "content" ? 2 : cls === "ref" ? 1 : 0});`
     );
   }
 
@@ -1513,13 +1947,6 @@ export class WriteEmitter {
         c.line(`$w.pad(${this.len(l.count, ctx)}, ${this.fill(l.fill, ctx)});`);
         return e;
       }
-      case "padUntil": {
-        const s = c.fresh("$s");
-        c.line(`const ${s} = $w.offset;`);
-        const e = next(ctx);
-        c.line(`$w.padUntil(${s}, ${this.len(l.size, ctx)}, ${this.fill(l.fill, ctx)});`);
-        return e;
-      }
       case "alignEnd": {
         const e = next(ctx);
         c.line(`${this.alignCall(l, ctx)};`);
@@ -1533,7 +1960,9 @@ export class WriteEmitter {
         c.line(`const ${win} = $w.openWindow();`);
         const e = next(ctx);
         // content that reads to the window's end can't be padded (it would read back longer)
-        c.line(`$w.sizeWindow(${s}, ${this.len(l.size, ctx)}, ${win}${l.fills ? ", true" : ""});`);
+        c.line(
+          `$w.sizeWindow(${s}, ${this.len(l.size, ctx)}, ${win}, ${Boolean(l.fills)}${l.fill ? `, ${this.fill(l.fill, ctx)}` : ""});`
+        );
         return e;
       }
       case "via": {
@@ -1578,19 +2007,17 @@ export class WriteEmitter {
     }
   }
 
-  /** `align`/`alignEnd` padding; with an origin or offset through `alignAt`. */
+  /** `align`/`alignEnd` padding; with `from: file` through `alignAt`. */
   alignCall(l: Extract<IrLayer, { kind: "align" | "alignEnd" }>, ctx: WCtx): string {
     const to = this.num(l.to, ctx);
     const fill = this.fill(l.fill, ctx);
-    if (l.from !== "file" && !l.offset) return `$w.align(${to}, ${fill})`;
-    const off = l.offset ? this.num(l.offset, ctx) : "0";
-    return `$w.alignAt(${to}, ${fill}, ${l.from === "file"}, ${off})`;
+    if (l.from !== "file") return `$w.align(${to}, ${fill})`;
+    return `$w.alignAt(${to}, ${fill}, true)`;
   }
 
   /** A base's (or the root's) `@alignEnd`: pads its whole region, after its targets. */
   regionAlignEnd(l: Extract<IrLayer, { kind: "alignEnd" }>, ctx: WCtx): string {
-    const off = l.offset ? this.num(l.offset, ctx) : "0";
-    return `$w.regionAlignEnd(${this.num(l.to, ctx)}, ${l.from === "file"}, ${off})`;
+    return `$w.regionAlignEnd(${this.num(l.to, ctx)}, ${l.from === "file"})`;
   }
 
   fill(f: IrFill, ctx: WCtx): string {
@@ -1617,17 +2044,13 @@ export class WriteEmitter {
       refs.map(f => [f.field!, this.branchCondition(f.frames, ctx)])
     );
     const blocksOf = new Map(refs.map(f => [f.field!, f.blocks]));
-    // Later `from` fields first: a stream's source may itself be a `from` field (or a slice
-    // carrier) whose value is only known once its own readers are encoded.
+    // Later `from` fields first: a stream's source may itself be a `from` field
+    // whose value is only known once its own readers are encoded.
     const done = new Set<string>();
     for (let k = froms.length - 1; k >= 0; k--) {
       const fld = froms[k]!;
       if (done.has(fld.name)) continue;
-      const root = streamRoot(fld.from!.stream);
-      const group = froms.filter(
-        g => !done.has(g.name) && rootKey(streamRoot(g.from!.stream).root) === rootKey(root.root)
-      );
-      for (const g of group) done.add(g.name);
+      done.add(fld.name);
       const encode = (g: IrField): string => {
         const enc = c.fresh("$stream");
         const value = this.st.overrides.get(g.name) ?? prop("$v", g.name);
@@ -1643,41 +2066,16 @@ export class WriteEmitter {
         return enc;
       };
       // where no consumer is taken, the stream's source is the input's value
-      const conditional = group.some(g => taken.get(g) !== undefined);
-      const policy = group.find(g => g.from!.split)?.from!.split;
-      if (group.length === 1 && fld.from!.stream.kind !== "slice") {
-        const bytes = encode(fld);
-        const src = fld.from!.stream;
-        const v =
-          conditional && src.kind === "field" ? `(${bytes} ?? ${prop("$v", src.field)})` : bytes;
-        // `arr[*].piece` of a consumer in a branch not taken: the pieces are the input's
-        this.streamTargets(src, v, s, ctx, policy, conditional && src.kind === "each");
-        continue;
-      }
-      // Slices of a field that stays an input (it is also read directly): written as given.
-      if (root.root.kind === "field") {
-        const carrier = this.model.field(s, root.root.field)?.field;
-        if (carrier && carrier.input === "required") continue;
-      }
-      // Slices: the stream is assembled from every slice field's encoding.
-      const parts: string[] = [];
-      for (const g of [...group].reverse()) {
-        const r = streamRoot(g.from!.stream);
-        const enc = encode(g);
-        const start = r.start ? this.num(r.start, ctx) : "0";
-        const end = r.end ? this.num(r.end, ctx) : "undefined";
-        const part = `{ name: ${str(g.name)}, start: ${start}, end: ${end}, bytes: ${enc} }`;
-        parts.push(taken.get(g) !== undefined ? `...(${enc} ? [${part}] : [])` : part);
-      }
-      const length = this.carrierLength(s, root.root, ctx);
-      const assembled = c.fresh("$slices");
-      const list = c.fresh("$parts");
-      c.line(`const ${list} = [${parts.join(", ")}];`);
-      const assemble = `$rt.assembleSlices(${length}, ${list})`;
-      c.line(
-        `const ${assembled} = ${conditional && root.root.kind === "field" ? `${list}.length ? ${assemble} : ${prop("$v", root.root.field)}` : assemble};`
-      );
-      this.streamTargets(root.root, assembled, s, ctx, policy);
+      const conditional = taken.get(fld) !== undefined;
+      const policy = fld.from!.split;
+      const bytes = encode(fld);
+      const src = fld.from!.stream;
+      const v =
+        conditional && src.kind === "field"
+          ? `(${bytes} ?? ${this.st.overrides.get(src.field) ?? prop("$v", src.field)})`
+          : bytes;
+      // `arr[*].piece` of a consumer in a branch not taken: the pieces are the input's
+      this.streamTargets(src, v, s, ctx, policy, conditional && src.kind === "each");
     }
   }
 
@@ -1719,47 +2117,13 @@ export class WriteEmitter {
         const d = this.expr(m.discriminant, ctx);
         const eq = (vals: readonly { kind: string }[]): string =>
           (vals as (typeof m.cases)[number]["values"])
-            .map(v =>
-              this.x.equality("==", d, this.x.literal(v, m.discriminant.type, this.exprCtx(ctx)))
-            )
+            .map(v => this.x.switchCaseCond(d, v, m.discriminant.type, this.exprCtx(ctx)))
             .join(" || ");
         if (fr.branch < m.cases.length) return group(eq(m.cases[fr.branch]!.values) || "false");
         const all = eq(m.cases.flatMap(c => c.values));
         return all ? `!(${all})` : "true";
       })
       .join(" && ");
-  }
-
-  /**
-   * Length of a sliced field: its own `count` length when that doesn't depend on the field
-   * itself, else undefined (the largest slice end).
-   */
-  private carrierLength(s: IrStruct, root: IrStreamExpr, ctx: WCtx): string {
-    if (root.kind !== "field") return "undefined";
-    const f = this.model.field(s, root.field)?.field;
-    if (!f) return "undefined";
-    const t = stripLayers(f.type);
-    if (t.kind !== "bytes" || t.length.kind !== "count") return "undefined";
-    if (this.refersTo(s, t.length.expr, root.field, [])) return "undefined";
-    return this.len(t.length.expr, ctx);
-  }
-
-  /** True if `e` (with derived fields inlined) references field `name`. */
-  private refersTo(s: IrStruct, e: IrExpr, name: string, seen: string[]): boolean {
-    let found = false;
-    walkExpr(e, x => {
-      if (found || x.kind !== "field") return;
-      if (x.name === name) {
-        found = true;
-        return;
-      }
-      const fr = this.model.field(s, x.name);
-      const d = fr?.field?.derive ?? fr?.bit?.derive;
-      const input = fr?.field?.input ?? fr?.bit?.input;
-      if (d && input !== "required" && !seen.includes(x.name))
-        found = this.refersTo(s, d, name, [...seen, x.name]);
-    });
-    return found;
   }
 
   private streamTargets(
@@ -1780,10 +2144,6 @@ export class WriteEmitter {
       c.line(`$w.record($v, ${str(st.field)}, ${local});`);
       return;
     }
-    if (st.kind === "slice") {
-      // Slices are assembled by the prepass and never reach here.
-      throw new Error("internal: a stream slice reached streamTargets");
-    }
     // each: split into the elements' bytes fields, by the pieces' size fields from the input,
     // else by the @split policy (fit: the longest piece whose element fits before the next one;
     // every: pieces of a fixed size).
@@ -1802,7 +2162,7 @@ export class WriteEmitter {
     let fit = "undefined";
     if (policy?.policy === "every") fit = `{ every: ${policy.every} }`;
     if (policy?.policy === "fit" && el.elementPlacement) {
-      const off = this.num(el.elementPlacement, { ...ctx, index: "$k" });
+      const off = this.num(el.elementPlacement.offset, { ...ctx, index: "$k" });
       const elemT = this.types.type(el.element, "in");
       const call = this.closureOf(() => {
         const e = this.write(el.element, `($e as ${elemT})`, {
@@ -1815,14 +2175,15 @@ export class WriteEmitter {
       fit = `{ offset: ($k: number) => ${off}, size: ($e: unknown) => $w.encodeAlone(() => ${call}).length }`;
     }
     const split = `$rt.splitStream(${prop("$v", st.array)}, ${str(st.field)}, ${bytes}, ${sizeField ? str(sizeField) : "undefined"}, ${fit})`;
+    const fallback = this.st.overrides.get(st.array) ?? prop("$v", st.array);
     c.line(
-      `const ${local} = ${maybe ? `${bytes} !== undefined ? ${split} : ${prop("$v", st.array)}` : split};`
+      `const ${local} = ${maybe ? `${bytes} !== undefined ? ${split} : ${fallback}` : split};`
     );
     this.st.overrides.set(st.array, local);
   }
 }
 
-/** `offsets(items)`: the list of `items`' element placeables. */
+/** `offsets(items)`: the list of `items`' element placeables (null when an element is null). */
 function offsetsVar(field: string): string {
   return `$o_${ident(field)}`;
 }
@@ -1842,34 +2203,8 @@ function collectOffsetLists(s: IrStruct, out: Set<string>): void {
 function collectExtents(s: IrStruct, extents: Set<string>): void {
   const scan = (e: IrExpr): void => forEachExtentRef(e, name => extents.add(name));
   forEachReadExpr(s, scan);
-  forEachOrigin(s, scan);
   if (s.layout) forEachLayoutArg(s.layout, scan);
   forEachDerive(s.members, scan);
-}
-
-/** The field or `each` stream under any slices, and the composed slice bounds. */
-function streamRoot(st: IrStreamExpr): {
-  root: IrStreamExpr;
-  start: IrExpr | undefined;
-  end: IrExpr | undefined;
-} {
-  if (st.kind !== "slice") return { root: st, start: undefined, end: undefined };
-  const inner = streamRoot(st.stream);
-  const plus = (a: IrExpr | undefined, b: IrExpr): IrExpr =>
-    a ? { kind: "binary", op: "+", left: a, right: b, type: { kind: "bigint" } } : b;
-  return {
-    root: inner.root,
-    start: plus(inner.start, st.start),
-    end: st.end ? plus(inner.start, st.end) : inner.end
-  };
-}
-
-function rootKey(st: IrStreamExpr): string {
-  return st.kind === "field"
-    ? `f:${st.field}`
-    : st.kind === "each"
-      ? `e:${st.array}.${st.field}`
-      : "";
 }
 
 /** The field a piece's length reads (`u8 data[n]` or `@size(n)` outside any codec), if any. */
@@ -1905,8 +2240,7 @@ function patchableType(t: IrType): boolean {
           l =>
             l.kind === "endian" ||
             l.kind === "strict" ||
-            (l.kind === "size" && literalInt(l.size) !== undefined) ||
-            (l.kind === "padUntil" && literalInt(l.size) !== undefined)
+            (l.kind === "size" && literalInt(l.size) !== undefined)
         ) && patchableType(t.inner)
       );
     default:
@@ -1952,10 +2286,7 @@ function layoutLiteral(
       .map(l => {
         switch (l.kind) {
           case "align": {
-            // An origin or offset makes the item's alignment a residue.
-            const extra =
-              (l.offset ? `, offset: ${arg(l.offset, "offset")}` : "") +
-              (l.from === "file" ? ", file: true" : "");
+            const extra = l.from === "file" ? ", file: true" : "";
             return `{ kind: "align", to: ${arg(l.to, "align")}${extra} }`;
           }
           case "alignEnd":
@@ -1969,8 +2300,7 @@ function layoutLiteral(
         }
       })
       .filter(Boolean);
-    const group = it.group ? `, group: ${layoutLiteral(it.group.items, arg)}` : "";
-    return `{ path: ${path}, layers: [${layers.join(", ")}]${group} }`;
+    return `{ path: ${path}, layers: [${layers.join(", ")}] }`;
   });
   return `[${parts.join(", ")}]`;
 }

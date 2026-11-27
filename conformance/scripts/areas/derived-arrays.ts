@@ -94,31 +94,26 @@ add(
 );
 
 // Derived: items (id, kind) = (5, 1), (20, 0), (12, 1).
-//   ids = [5, 20, 12]; kinds = unique([1, 0, 1]) = [1, 0]; big = filter(ids, > 10) = [20, 12];
-//   all = ids ++ kinds = [5, 20, 12, 1, 0]; byKind = ids sorted (stably) by kind = [20, 5, 12].
+//   ids = [5, 20, 12]; big = filter(ids, > 10) = [20, 12]; all = ids ++ big = [5, 20, 12, 20, 12].
 const items = [
   { id: 5, kind: 1 },
   { id: 20, kind: 0 },
   { id: 12, kind: 1 }
 ];
-const derived = "03 0501 1400 0c01  03 05140c  02 0100  02 140c  05 05140c0100  03 14050c";
+const derived = "03 0501 1400 0c01  03 05140c  02 140c  05 05140c140c";
 add(
-  parse("map, unique, filter, concat and sortedBy", "Derived", derived, {
+  parse("map, filter and concat", "Derived", derived, {
     n: 3,
     items,
     nIds: 3,
     ids: "05140c",
-    nKinds: 2,
-    kinds: "0100",
     nBig: 2,
     big: "140c",
     nAll: 5,
-    all: "05140c0100",
-    nByKind: 3,
-    byKind: "14050c"
+    all: "05140c140c"
   }),
   ser("derived arrays on write", "Derived", { items }, derived),
-  ser("derived arrays of nothing", "Derived", { items: [] }, "00 00 00 00 00 00")
+  ser("derived arrays of nothing", "Derived", { items: [] }, "00 00 00 00")
 );
 
 // Structs: items (1, 0), (2, 0), (3, 1): odd = items with an odd id; positions = kind == 0 (u16).
@@ -291,6 +286,6 @@ add(
 
 export default area(
   "derived-arrays",
-  "Derived arrays: indicesWhere (a set index), map, filter, unique, concat and sortedBy in formulas (counts derived from them), a check stating the rule, sorted keys by code point, bytes and computed keys, arrays of structs and u16, x == null, and range errors.",
+  "Derived arrays: indicesWhere (a set index), map, filter, concat and isSorted in formulas and checks, sorted keys by code point, bytes and computed keys, arrays of structs and u16, x == null, and range errors.",
   cases
 );

@@ -79,9 +79,3 @@ export struct ReuseHiddenCarrier {
   u8   after
 }
 export struct ReuseFromVia { u8 n  u8 raw[n]  char s[] from raw @via(rle)  u8 after }
-export struct ReuseSlices {
-  u8      raw[6] @hidden
-  char    s[] from raw[0..4] @via(rle)
-  CrcPair p from raw[4..6]
-  u8      after
-}

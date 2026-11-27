@@ -1,7 +1,6 @@
 /**
- * Derived arrays: the built-ins `map`, `filter`, `indicesWhere`, `sortedBy`, `unique` and
- * `concat` used in computed fields and checks. Inputs are any array-like (plain arrays, array
- * views, byte arrays); results are plain arrays.
+ * Derived arrays: the built-ins `map`, `filter`, `indicesWhere`, `isSorted`, `flatten`,
+ * `findIndex`, `contains`, `sliceArr`, `sliceBytes`, and `concat` used in expressions and checks.
  */
 import { fail } from "./errors.ts";
 import { describe } from "./prim.ts";
@@ -74,28 +73,94 @@ export function compareKeys(a: unknown, b: unknown): number {
   return fail("INPUT", `cannot compare sort keys ${describe(a)} and ${describe(b)}`);
 }
 
-/** `sortedBy(arr, x => key)`: a stable sort by key. */
-export function sortedBy<T>(arr: ArrayLike<T>, key: (x: T) => unknown): T[] {
+/** `isSorted(arr, x => key)`: true if every consecutive pair satisfies key(a[i]) <= key(a[i+1]). */
+export function isSorted<T>(arr: ArrayLike<T>, key: (x: T) => unknown): boolean {
   const a = items(arr);
-  const keyed: { k: unknown; i: number; v: T }[] = [];
-  for (let i = 0; i < a.length; i++) keyed.push({ k: key(a[i]!), i, v: a[i]! });
-  keyed.sort((x, y) => compareKeys(x.k, y.k) || x.i - y.i);
-  return keyed.map(x => x.v);
+  if (a.length < 2) return true;
+  let prev = key(a[0]!);
+  for (let i = 1; i < a.length; i++) {
+    const cur = key(a[i]!);
+    if (compareKeys(prev, cur) > 0) return false;
+    prev = cur;
+  }
+  return true;
 }
 
-/** `unique(arr)`: without later duplicates (value equality; the first occurrence is kept). */
-export function unique<T>(arr: ArrayLike<T>): T[] {
+/** `flatten(arr)`: flattens an array of arrays by one level. */
+export function flatten<T>(arr: ArrayLike<ArrayLike<T>>): T[] {
   const a = items(arr);
   const out: T[] = [];
-  const prims = new Set<unknown>();
   for (let i = 0; i < a.length; i++) {
-    const v = a[i]!;
-    if (typeof v === "string" || typeof v === "boolean") {
-      if (prims.has(v)) continue;
-      prims.add(v);
-      out.push(v);
-    } else if (!out.some(x => equals(x, v))) out.push(v);
+    const sub = items(a[i]);
+    for (let j = 0; j < sub.length; j++) out.push(sub[j]!);
   }
+  return out;
+}
+
+/** `flatten(arr)` on `array<bytes>`: concatenates byte chunks into one `Uint8Array`. */
+export function flattenBytes(arr: ArrayLike<Uint8Array>): Uint8Array {
+  const a = items(arr);
+  let total = 0;
+  const chunks: Uint8Array[] = [];
+  for (let i = 0; i < a.length; i++) {
+    const b = toBytes(a[i]);
+    chunks.push(b);
+    total += b.length;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const b of chunks) {
+    out.set(b, off);
+    off += b.length;
+  }
+  return out;
+}
+
+/** `findIndex(arr, x => pred)`: first index where pred holds, or -1 if none. */
+export function findIndex<T>(arr: ArrayLike<T>, pred: (x: T) => boolean): number {
+  const a = items(arr);
+  for (let i = 0; i < a.length; i++) if (pred(a[i]!)) return i;
+  return -1;
+}
+
+/** `contains(arr, value)`: true if any element equals `value`. */
+export function contains<T>(arr: ArrayLike<T>, value: unknown): boolean {
+  const a = items(arr);
+  for (let i = 0; i < a.length; i++) if (equals(a[i], value)) return true;
+  return false;
+}
+
+/** `bytes[start..end]`: slice of a `Uint8Array` (`RANGE` if bounds are invalid). */
+export function sliceBytes(b: unknown, start: number, end?: number): Uint8Array {
+  if (!(b instanceof Uint8Array)) fail("INPUT", `expected Uint8Array, got ${describe(b)}`);
+  const e = end ?? b.length;
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(e) ||
+    start < 0 ||
+    start > e ||
+    e > b.length
+  ) {
+    fail("RANGE", `slice [${start}, ${e}) out of bounds for ${b.length} bytes`);
+  }
+  return b.subarray(start, e);
+}
+
+/** `arr[start..end]`: slice of an array (`RANGE` if bounds are invalid). */
+export function sliceArr<T>(arr: ArrayLike<T>, start: number, end?: number): T[] {
+  const a = items(arr);
+  const e = end ?? a.length;
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(e) ||
+    start < 0 ||
+    start > e ||
+    e > a.length
+  ) {
+    fail("RANGE", `slice [${start}, ${e}) out of bounds for length ${a.length}`);
+  }
+  const out: T[] = [];
+  for (let i = start; i < e; i++) out.push(a[i]!);
   return out;
 }
 

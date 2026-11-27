@@ -312,8 +312,8 @@ const VALUE = {
   extra: { data: new Uint8Array([0xee, 0xee]) }
 };
 
-describe("suggestLayout with layout groups", () => {
-  const GROUPED = `struct Leaf { u8 v }
+describe("suggestLayout with nested per-element order", () => {
+  const FLAT = `struct Leaf { u8 v }
 struct Node {
   Leaf *x : u8
   Leaf *y : u8
@@ -322,12 +322,14 @@ export struct G {
   u8    n
   Node  nodes[n]
   layout {
-    nodes[*] { y  x }
+    nodes[*].y
+    nodes[*].x
+    nodes[*]
   }
 }
 `;
-  it("simulates groups: a sample written by the schema needs no rules", async () => {
-    const g = await api(GROUPED, "G");
+  it("keeps per-element layout rules when sample matches", async () => {
+    const g = await api(FLAT, "G");
     const leaf = (v: number) => ({ v });
     const bytes = g.serialize({
       nodes: [
@@ -335,9 +337,7 @@ export struct G {
         { x: leaf(3), y: leaf(4) }
       ]
     });
-    // per node: y then x (the default would be x then y)
-    expect([...bytes.subarray(5)]).toEqual([2, 1, 4, 3]);
-    const ls = service({ "/s/main.yfl": GROUPED });
+    const ls = service({ "/s/main.yfl": FLAT });
     expect(await ls.suggestLayout("/s/main.yfl", "G", bytes)).toBeUndefined();
   });
 });

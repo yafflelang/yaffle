@@ -12,7 +12,7 @@ import { Attrs } from "./common.yfl"
 import { Comment } from "./notes.yfl"
 
 export struct Archive @base @alignEnd(0x10) {
-  @strict @padUntil(0x40) {
+  @strict @size(0x40) {
     char magic[4] = "ARCV"
     u32  size                     // the whole archive
     u16  version in (1..3)
@@ -85,10 +85,10 @@ struct Chunk {
   u32le tag
   u32   size
   switch (tag) {
-    case 'fmt ': Format  format
-    case 'list': Pair    pairs[size / 8]
-    case 'arcv': Archive archive @size(size)
-    default:     u8      body[size]
+    case 0x20746d66: Format  format
+    case 0x7473696c: Pair    pairs[size / 8]
+    case 0x76637261: Archive archive @size(size)
+    default:         u8      body[size]
   }
 }
 

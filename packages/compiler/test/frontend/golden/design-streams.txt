@@ -7,9 +7,8 @@ struct Fragmented [Fragmented] (endian endian: endian = le)  {usesEndian}
   frags: Frag($endian)[] at(max($index * 0x10000, 32))
   file: Archive($endian)  from frags[*].data split fit
 struct Slices [Slices] (endian endian: endian = le)  {usesEndian}
-  raw: bytes[0x1000]
-  h: FragHeader($endian)  from raw[16..32]
-  t: FragHeader($endian)  from raw[0x800..]
+  raw: bytes[32]  input absent
+  h: FragHeader($endian)  from raw
 struct FragHeader [FragHeader] (endian endian: endian = le)  {usesEndian}
   magic: u32
   size: u32

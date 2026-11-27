@@ -67,6 +67,10 @@ export function signatureOf(sym: Sym, an: Analysis): string {
       const body = d.body ? ` = ${specText(d.body)}` : "";
       return `type ${sym.name}${tps}${params}${body}`;
     }
+    case "fn": {
+      const d = sym.decl;
+      return `fn ${sym.name}(${d.params.map(paramDeclText).join(", ")})${d.returns ? ` -> ${printTypeRef(d.returns)}${d.returnArrays.map(printArraySuffix).join("")}` : ""}${d.body ? ` = ${printExpr(d.body)}` : ""}`;
+    }
     case "externFn": {
       const d = sym.decl;
       return `extern fn ${sym.name}(${d.params.map(paramDeclText).join(", ")})${d.returns ? ` -> ${printTypeRef(d.returns)}${d.returnArrays.map(printArraySuffix).join("")}` : ""}`;
@@ -148,6 +152,10 @@ export function builtinTypeDoc(name: string): string {
         : `NUL-terminated UTF-${b.unit * 8} string (follows \`$endian\`).`;
     case "leb":
       return b.signed ? "Signed LEB128 varint (built in)." : "Unsigned LEB128 varint (built in).";
+    case "dynInt":
+      return b.signed
+        ? "Dynamic-width signed integer `int(n)` (0..8 bytes; value as `bigint`)."
+        : "Dynamic-width unsigned integer `uint(n)` (0..8 bytes; value as `bigint`).";
   }
 }
 
@@ -244,10 +252,16 @@ function fieldOffsets(an: Analysis, r: StructResult): Map<string, string> {
           break;
         }
         case "switch": {
+          const lit = (
+            l: Extract<(typeof m.cases)[number]["values"][number], { kind: string }>
+          ): string =>
+            l.kind === "range"
+              ? `${printIrExpr({ kind: "literal", value: l.low, type: { kind: "bool" } })}..${printIrExpr({ kind: "literal", value: l.high, type: { kind: "bool" } })}`
+              : printIrExpr({ kind: "literal", value: l, type: { kind: "bool" } });
           for (const c of m.cases)
             walk(c.members, {
               ...cur,
-              note: `case ${c.values.map(v => printIrExpr({ kind: "literal", value: v, type: { kind: "bool" } })).join(", ")}`
+              note: `case ${c.values.map(lit).join(", ")}`
             });
           if (m.default) walk(m.default, { ...cur, note: "default case" });
           const st = el.membersStaticSize([m]);
@@ -276,21 +290,26 @@ function sizeText(an: Analysis, t: IrType): string {
         : `${printIrExpr(core.length.expr)} elements of variable size`;
     if (core.length.kind === "until")
       return `elements until ${printIrExpr(core.length.terminator)} (terminator included)`;
-    if (core.length.kind === "before")
-      return `elements up to ${printIrExpr(core.length.terminator)} (the terminator is not consumed)`;
     if (core.length.kind === "untilPredicate")
       return `elements until one has ${printIrExpr(core.length.predicate)} (that one included)`;
+    if (core.length.kind === "while") return `elements while ${printIrExpr(core.length.condition)}`;
     return "elements to the end of the region";
   }
+  if (core.kind === "dynInt")
+    return `${printIrExpr(core.width)}-byte ${core.signed ? "signed" : "unsigned"} integer`;
   if (core.kind === "bytes") {
     if (core.length.kind === "count") return `${printIrExpr(core.length.expr)} bytes`;
     if (core.length.kind === "until") return `bytes until ${printIrExpr(core.length.terminator)}`;
+    if (core.length.kind === "untilPredicate")
+      return `bytes until ${printIrExpr(core.length.predicate)}`;
+    if (core.length.kind === "while") return `bytes while ${printIrExpr(core.length.condition)}`;
     return "to the end of the region";
   }
   if (core.kind === "string") {
     if (core.length.kind === "count")
       return `${printIrExpr(core.length.expr)}${core.unit > 1 ? ` × ${core.unit}` : ""} bytes`;
-    if (core.length.kind === "until") return "until the \\0 terminator";
+    if (core.length.kind === "until") return `until ${printIrExpr(core.length.terminator)}`;
+    if (core.length.kind === "while") return `while ${printIrExpr(core.length.condition)}`;
     return "to the end of the region";
   }
   return "variable";
@@ -302,8 +321,7 @@ function primOf(t: IrType): { prim: string; endian: string; bytes: number } | un
   const c = coreType(t);
   if (c.kind === "array") return primOf(c.element);
   if (c.kind === "prim") return { prim: c.prim, endian: c.endian, bytes: PRIMS[c.prim].bytes };
-  if (c.kind === "pointer")
-    return { prim: c.storage, endian: c.storageEndian, bytes: PRIMS[c.storage].bytes };
+  if (c.kind === "dynInt") return { prim: c.signed ? "int" : "uint", endian: c.endian, bytes: 4 };
   if (c.kind === "string" && c.unit > 1)
     return { prim: `char${c.unit * 8}`, endian: c.endian, bytes: c.unit };
   if (c.kind === "enum") return { prim: "enum", endian: c.endian, bytes: 2 };
@@ -440,10 +458,6 @@ function fieldHover(an: Analysis, f: FieldSym, path: readonly Node[]): string {
       }.`
     );
   }
-  if ("carrier" in ir && ir.carrier === "slices")
-    lines.push(
-      `**Assembled on write** from the fields read from its slices (${fr.deriveSource?.replace(/^assembled from its slices \(|\)$/g, "") ?? "its slices"}), zeros elsewhere. Not in the input type.`
-    );
   if (ir.derive) {
     const how =
       ir.deriveKind === "auto"
@@ -552,7 +566,10 @@ const KEYWORD_DOCS: Record<string, [string, string]> = {
     "Implemented by the host: functions, codecs (`@via`) or custom primitives."
   ],
   codec: ["extern codec name(params)", "A codec used with `@via(name(…))`."],
-  fn: ["extern fn name(params) -> T", "A host function callable in expressions."],
+  fn: [
+    "fn name(params) = expr  /  extern fn name(params) -> T",
+    "Pure reusable expression function inlined by the compiler, or a host function callable in expressions."
+  ],
   import: ['import { A, B as C } from "./file.yfl"', "Brings declarations of another file in."],
   export: ["export …", "Visible to importers; exported structs become roots of the generated API."],
   from: ["T x from stream", 'Parses the field from a stream (in imports: `from "./file.yfl"`).'],
@@ -564,10 +581,16 @@ const KEYWORD_DOCS: Record<string, [string, string]> = {
     "T x[until value]",
     "Repeats until an element equals the value (consumed, not in the result) or a condition on `it` holds."
   ],
-  before: ["T x[before value]", "Repeats until the next element would equal the value."],
+  while: ["T x[while cond]", "Repeats while the condition holds (use `peek<T>()` to look ahead)."],
+  let: ["let name = expr", "Lexically scoped expression alias inside a struct."],
+  peek: [
+    "peek<T>(offset = 0)",
+    "Reads a value of type `T` at `$offset + offset` without advancing the cursor."
+  ],
+  is: ["x is Variant", "True when union value `x` holds the named variant."],
   layout: [
     "layout { path @attrs, … }",
-    "Where this struct's pointer targets go on write, and in which order."
+    "Where this struct's placed targets go on write, and in which order."
   ],
   bits: ["bits storage { T name : width … }", "Bit fields packed into one storage integer."],
   if: ["if (condition) { … } else { … }", "Fields present only when the condition holds."],
@@ -582,7 +605,7 @@ const KEYWORD_DOCS: Record<string, [string, string]> = {
   ],
   null: [
     "x == null  /  x != null",
-    "Compares a `@nullable` pointer with null, e.g. `indicesWhere(records, r => r.model != null)`."
+    "Compares a `@nullable` field or pointer with null, e.g. `indicesWhere(records, r => r.model != null)`."
   ]
 };
 
@@ -592,12 +615,8 @@ const ATTR_ARG_DOCS: Record<string, [string, string]> = {
     "@align(n, from: file | base)",
     "Where the alignment is measured from: `base` (the nearest @base, the default) or `file` (the start of the file, of a codec's decoded region, or of a stream)."
   ],
-  offset: [
-    "@align(n, offset: k)",
-    "Aligns the position k bytes ahead: pad until (position + k) % n == 0. `@align(4, offset: 0x19)` makes a 0x19-byte block end on a multiple of 4."
-  ],
   strict: [
-    "@padUntil(n, strict)",
+    "@size(n, strict)",
     "Checks this padding's fill on read (a mismatch is a CHECK error), without `@strict` on the whole field or block."
   ],
   file: [
@@ -664,6 +683,7 @@ export function symbolHover(an: Analysis, sym: Sym, path: readonly Node[]): stri
     case "enum":
     case "enumMember":
     case "union":
+    case "fn":
     case "externFn":
     case "externType":
     case "const":

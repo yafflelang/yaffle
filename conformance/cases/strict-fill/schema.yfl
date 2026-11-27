@@ -1,14 +1,14 @@
-// The strict fill shorthand: `@padUntil(n, strict)` (also on @align, @padBefore,
+// The strict fill shorthand: `@size(n, strict)` (also on @align, @padBefore,
 // @padAfter and @alignEnd) checks that padding's fill on read, without `@strict` on the whole
 // field, block or struct. Other padding stays unchecked.
 
 export struct PadStrict {
-  u8 a @padUntil(4, strict)
+  u8 a @size(4, strict)
   u8 b
 }
 
 export struct FillStrict {
-  u8 a @padUntil(4, 0xff, strict)
+  u8 a @size(4, 0xff, strict)
   u8 b
 }
 
@@ -23,7 +23,7 @@ export struct BeforeAfter {
 
 // Only the strict padding is checked: the @padAfter(2) after it accepts anything.
 export struct OnlyThisPadding {
-  u8 a @padUntil(2, strict) @padAfter(2)
+  u8 a @size(2, strict) @padAfter(2)
   u8 b
 }
 
@@ -38,7 +38,7 @@ export struct UsesEndStrict {
 }
 
 export struct BlockStrict {
-  @padUntil(4, strict) {
+  @size(4, strict) {
     u8 a
     u8 b
   }

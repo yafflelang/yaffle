@@ -54,19 +54,32 @@ add(
   serr("dangling $ref", "TwoPtrs", { a: pt(1, 2), b: { $ref: "/nope" } }, "INPUT", ["b"])
 );
 
-// Relative: the field is at 1, the target at 3, so the stored value is 2.
+// Relative via @origin: the field is at 1, the target at 3, so the stored value is 2.
 add(
-  parse("relative pointer", "Rel", w().u8(0).int(16, 2).raw(ptb(1, 2)), { pad: 0, p: pt(1, 2) }),
+  parse("origin(offsetof(p)) pointer", "Rel", w().u8(0).int(16, 2).raw(ptb(1, 2)), {
+    pad: 0,
+    p: pt(1, 2)
+  }),
   ser(
-    "relative pointer on write",
+    "origin(offsetof(p)) pointer on write",
     "Rel",
     { pad: 9, p: pt(1, 2) },
     w().u8(9).int(16, 2).raw(ptb(1, 2))
   ),
-  parseOnly("relative pointer backwards", "Rel", w().u8(5).int(16, -1).u8(7), {
+  parseOnly("origin(offsetof(p)) backwards", "Rel", w().u8(5).int(16, -1).u8(7), {
     pad: 5,
     p: pt(0xff05, 0x07ff)
-  })
+  }),
+  parse("origin($offset) pointer", "RelOff", w().u8(0).int(16, 2).raw(ptb(1, 2)), {
+    pad: 0,
+    p: pt(1, 2)
+  }),
+  ser(
+    "origin($offset) pointer on write",
+    "RelOff",
+    { pad: 9, p: pt(1, 2) },
+    w().u8(9).int(16, 2).raw(ptb(1, 2))
+  )
 );
 
 add(
@@ -442,26 +455,6 @@ add(
     "ParamOffset",
     { b: 1, n: { start: 4, data: "ccdd" } },
     "01 04 02 0000 ccdd"
-  ),
-  parse("offset with an outer-field addend", "OuterOffset", "08 02 00 01 01 02 0000 aa bbcc", {
-    base: 8,
-    n: 2,
-    es: [
-      { start: 0, len: 1, data: "aa" },
-      { start: 1, len: 2, data: "bbcc" }
-    ]
-  }),
-  ser(
-    "offset with an outer-field addend laid out from the base",
-    "OuterOffset",
-    { base: 8, es: [{ data: "aa" }, { data: "bbcc" }] },
-    "08 02 00 01 01 02 0000 aa bbcc"
-  ),
-  ser(
-    "offset with an outer-field addend below the inline data",
-    "OuterOffset",
-    { base: 0, es: [{ data: "aa" }] },
-    "00 01 04 01 aa"
   )
 );
 
@@ -693,6 +686,6 @@ add(
 
 export default area(
   "pointers",
-  "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",
+  "Owned/@origin/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",
   cases
 );

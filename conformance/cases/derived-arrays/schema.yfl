@@ -1,6 +1,6 @@
-// Derived arrays: `map`, `filter`, `indicesWhere`, `sortedBy` (with lambdas
-// `x => expr`), `unique` and `concat`, in computed fields (the array leaves the input and its count
-// is derived from its length as usual) and in checks (`where it == sortedBy(it, k => k.name)`).
+// Derived arrays: `map`, `filter`, `indicesWhere`, `concat` and `flatten` in computed fields
+// (the array leaves the input and its count is derived from its length as usual) and checks
+// (`where isSorted(it, k => k.name)`, `isSorted(it)`, `contains`, `findIndex`).
 // Arrays, strings and bytes compare by value; `x != null` tests a @nullable pointer.
 
 struct M { u8 x }
@@ -34,7 +34,7 @@ struct Key {
 // A sorted key table: the keys in name order, stated as a check.
 export struct Sorted {
   u8  n
-  Key keys[n] where it == sortedBy(it, k => k.name)
+  Key keys[n] where isSorted(it, k => k.name)
 }
 
 struct Item {
@@ -47,14 +47,10 @@ export struct Derived {
   Item items[n]
   u8   nIds
   u8   ids[nIds] = map(items, x => x.id)
-  u8   nKinds
-  u8   kinds[nKinds] = unique(map(items, x => x.kind))
   u8   nBig
   u8   big[nBig] = filter(ids, v => v > 10)
   u8   nAll
-  u8   all[nAll] = concat(ids, kinds)
-  u8   nByKind
-  u8   byKind[nByKind] = map(sortedBy(items, x => x.kind), x => x.id)
+  u8   all[nAll] = concat(ids, big)
 }
 
 // Arrays of structs, wider elements, and `== null`.
@@ -82,9 +78,9 @@ struct Blob {
 
 export struct Sorts {
   u8   n
-  Blob blobs[n] where it == sortedBy(it, b => b.data)
+  Blob blobs[n] where isSorted(it, b => b.data)
   u8   m
-  u8   desc[m] where it == sortedBy(it, v => 0 - v)
+  u8   desc[m] where isSorted(it, v => 0 - v)
 }
 
 // A derived element that doesn't fit its type.

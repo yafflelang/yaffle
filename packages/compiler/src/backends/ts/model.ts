@@ -3,6 +3,7 @@
  * (placeables, static sizes, async-ness, field tables, type keys).
  */
 import type {
+  IrArrayType,
   IrBitField,
   IrEnum,
   IrExpr,
@@ -82,19 +83,23 @@ export class Model {
       if (x.kind === "struct") this.identityStructs.add(x.struct);
       else if (x.kind === "array") noteTarget(x.element);
     };
+    const notePlacement = (t: IrType, ownership?: "owned" | "ref"): void => {
+      if (ownership === "ref") this.refTargetKeys.add(this.typeKey(t));
+      noteTarget(t);
+    };
     for (const s of program.structs) {
       this.walkTypes(s.members, t => {
-        if (t.kind === "pointer") {
-          if (t.ownership === "ref") this.refTargetKeys.add(this.typeKey(t.target));
-          noteTarget(t.target);
+        if (t.kind === "array" && t.elementPlacement) {
+          notePlacement(t.element, t.elementPlacement.ownership);
         }
       });
       for (const m of allMembers(s.members)) {
-        if (m.kind === "field" && m.placement) noteTarget(m.type);
+        if (m.kind === "field" && m.placement) {
+          notePlacement(m.type, m.placement.ownership);
+        }
       }
       for (const f of this.fields(s)) {
-        let st = f.field?.from?.stream;
-        while (st && st.kind === "slice") st = st.stream;
+        const st = f.field?.from?.stream;
         if (st && st.kind === "each") {
           const piece = st.field;
           const arr = this.field(s, st.array)?.field;
@@ -150,6 +155,8 @@ export class Model {
         if (t.prim[0] === "f")
           return { kind: "float", bits: Number(t.prim.slice(1)) as 16 | 32 | 64 };
         return { kind: "int", bits: Number(t.prim.slice(1)) as 8, signed: t.prim[0] === "i" };
+      case "dynInt":
+        return { kind: "int", bits: 64, signed: t.signed };
       case "enum":
         return { kind: "enum", enum: t.enum };
       case "bool":
@@ -211,9 +218,6 @@ export class Model {
       switch (t.kind) {
         case "array":
           visit(t.element);
-          break;
-        case "pointer":
-          visit(t.target);
           break;
         case "union":
           for (const v of t.variants) visit(v.type);
@@ -301,11 +305,10 @@ export class Model {
   /** True if writing a value of this type can create placeables in the enclosing base region. */
   hasPlaceables(t: IrType): boolean {
     switch (t.kind) {
-      case "pointer":
-        return t.ownership === "owned";
       case "struct":
         return this.structHasPlaceables(t.struct);
       case "array":
+        if (t.elementPlacement?.ownership === "ref") return false;
         return t.elementPlacement !== undefined || this.hasPlaceables(t.element);
       case "union":
         return t.variants.some(v => this.hasPlaceables(v.type));
@@ -336,7 +339,11 @@ export class Model {
   membersHavePlaceables(ms: readonly IrMember[]): boolean {
     for (const m of allMembers(ms)) {
       if (m.kind !== "field") continue;
-      if (m.placement || (!m.from && this.hasPlaceables(m.type))) return true;
+      if (
+        (m.placement && m.placement.ownership !== "ref") ||
+        (!m.from && this.hasPlaceables(m.type))
+      )
+        return true;
     }
     return false;
   }
@@ -346,13 +353,30 @@ export class Model {
     switch (t.kind) {
       case "struct":
         return usesIndex(this.struct(t.struct));
+      case "dynInt":
+        return someExpr(t.width, isIndex);
       case "layered":
       case "transform":
         return this.elementUsesIndex(t.inner);
-      case "pointer":
-        return this.elementUsesIndex(t.target);
       case "union":
         return t.variants.some(v => this.elementUsesIndex(v.type));
+      default:
+        return false;
+    }
+  }
+
+  /** True if an element of type `t` reads `$count` (its enclosing counted array's length). */
+  elementUsesCount(t: IrType): boolean {
+    switch (t.kind) {
+      case "struct":
+        return usesCount(this.struct(t.struct));
+      case "dynInt":
+        return someExpr(t.width, isCount);
+      case "layered":
+      case "transform":
+        return this.elementUsesCount(t.inner);
+      case "union":
+        return t.variants.some(v => this.elementUsesCount(v.type));
       default:
         return false;
     }
@@ -366,8 +390,6 @@ export class Model {
         return this.struct(t.struct).async;
       case "array":
         return this.isAsyncType(t.element);
-      case "pointer":
-        return this.isAsyncType(t.target);
       case "union":
         return t.variants.some(v => this.isAsyncType(v.type));
       case "transform":
@@ -389,12 +411,14 @@ export class Model {
     switch (t.kind) {
       case "prim":
         return primSize(t.prim);
+      case "dynInt": {
+        const w = literalInt(t.width);
+        return w !== undefined && w >= 0 && w <= 8 ? w : undefined;
+      }
       case "bool":
         return 1;
       case "enum":
         return primSize(this.enum(t.enum).storage);
-      case "pointer":
-        return primSize(t.storage);
       case "string": {
         const n = t.length.kind === "count" ? literalInt(t.length.expr) : undefined;
         return n === undefined ? undefined : n * t.unit;
@@ -460,10 +484,7 @@ export class Model {
     for (const l of layers) {
       if (size === undefined) return undefined;
       if (l.kind === "size") size = literalInt(l.size);
-      else if (l.kind === "padUntil") {
-        const n = literalInt(l.size);
-        size = n === undefined ? undefined : Math.max(n, size);
-      } else if (l.kind === "padBefore" || l.kind === "padAfter") {
+      else if (l.kind === "padBefore" || l.kind === "padAfter") {
         const n = literalInt(l.count);
         size = n === undefined ? undefined : size + n;
       } else if (l.kind !== "endian" && l.kind !== "strict") return undefined;
@@ -478,6 +499,8 @@ export class Model {
     switch (t.kind) {
       case "prim":
         return t.prim + (t.endian === "inherit" ? "" : t.endian);
+      case "dynInt":
+        return `dynInt:${t.signed ? "i" : "u"}`;
       case "bool":
         return "bool";
       case "string":
@@ -490,8 +513,6 @@ export class Model {
         return this.struct(t.struct).name;
       case "enum":
         return `enum:${t.enum}`;
-      case "pointer":
-        return `*${this.typeKey(t.target)}`;
       case "extern":
         return `extern:${t.extern}`;
       case "union":
@@ -603,12 +624,12 @@ export function forEachDerive(ms: readonly IrMember[], f: (e: IrExpr) => void): 
 const EXTENT_BUILTINS = new Set(["sizeof", "offsetof", "encodedSize", "bytesof", "encode"]);
 
 /**
- * Calls `f` with the field (or "this") of every sizeof/offsetof/encodedSize/bytesof/encode in
- * `e`, and the builtin's name.
+ * Calls `f` with the field (or "this") of every field-targeted sizeof/offsetof/encodedSize/bytesof/encode in
+ * `e`, and the builtin's name. Generalized calls (`argType !== undefined`) are skipped.
  */
 export function forEachExtentRef(e: IrExpr, f: (field: string, builtin: string) => void): void {
   walkExpr(e, x => {
-    if (x.kind !== "call" || x.callee.kind !== "builtin") return;
+    if (x.kind !== "call" || x.callee.kind !== "builtin" || x.argType) return;
     if (!EXTENT_BUILTINS.has(x.callee.name)) return;
     const a = x.args[0];
     if (a?.kind === "field") f(a.name, x.callee.name);
@@ -621,34 +642,43 @@ export function readSideExtents(s: IrStruct): Set<string> {
   const out = new Set<string>();
   const scan = (e: IrExpr): void => forEachExtentRef(e, name => out.add(name));
   forEachReadExpr(s, scan);
-  forEachOrigin(s, scan);
+  for (const m of allMembers(s.members)) {
+    if (m.kind === "field" && m.zeroSelf !== undefined) {
+      out.add(m.name);
+      out.add("this");
+    }
+  }
   return out;
 }
 
 function forEachLengthExpr(l: IrLength, f: (e: IrExpr) => void): void {
   if (l.kind === "count") f(l.expr);
-  else if (l.kind === "until" || l.kind === "before") f(l.terminator);
+  else if (l.kind === "until") f(l.terminator);
   else if (l.kind === "untilPredicate") f(l.predicate);
+  else if (l.kind === "while") f(l.condition);
 }
 
 /** Calls `f` for every read-side expression of a type (lengths, arguments, transforms, layers). */
-function forEachTypeReadExpr(t: IrType, f: (e: IrExpr) => void): void {
+export function forEachTypeReadExpr(t: IrType, f: (e: IrExpr) => void): void {
   switch (t.kind) {
+    case "dynInt":
+      f(t.width);
+      break;
     case "string":
     case "bytes":
       forEachLengthExpr(t.length, f);
       break;
     case "array":
       forEachLengthExpr(t.length, f);
-      if (t.elementPlacement) f(t.elementPlacement);
+      if (t.elementPlacement) {
+        f(t.elementPlacement.offset);
+        if (t.elementPlacement.nullWhen) f(t.elementPlacement.nullWhen);
+      }
       forEachTypeReadExpr(t.element, f);
       break;
     case "struct":
     case "extern":
       t.args.forEach(f);
-      break;
-    case "pointer":
-      forEachTypeReadExpr(t.target, f);
       break;
     case "union":
       t.variants.forEach(v => forEachTypeReadExpr(v.type, f));
@@ -668,54 +698,64 @@ function forEachLayerExpr(ls: readonly IrLayer[], f: (e: IrExpr) => void): void 
   for (const l of ls) {
     if (l.kind === "size") f(l.size);
     else if (l.kind === "via") l.args.forEach(f);
-    else if (l.kind === "align" || l.kind === "alignEnd") {
-      f(l.to);
-      if (l.offset) f(l.offset);
-    } else if (l.kind === "padBefore" || l.kind === "padAfter") f(l.count);
-    else if (l.kind === "padUntil") f(l.size);
+    else if (l.kind === "align" || l.kind === "alignEnd") f(l.to);
+    else if (l.kind === "padBefore" || l.kind === "padAfter") f(l.count);
     else if (l.kind === "endian") f(l.value);
-    if ("fill" in l && l.fill.kind === "fn") f(l.fill.expr);
+    if ("fill" in l && l.fill?.kind === "fn") f(l.fill.expr);
   }
 }
 
 /** Calls `f` for every read-side expression of a struct (everything but derives). */
 export function forEachReadExpr(s: IrStruct, f: (e: IrExpr) => void): void {
+  const visit = (e: IrExpr): void => {
+    f(e);
+    walkExpr(e, x => {
+      if (x.kind === "call" && x.argType) forEachTypeReadExpr(x.argType, visit);
+      else if (x.kind === "peek") forEachTypeReadExpr(x.targetType, visit);
+    });
+  };
   for (const m of allMembers(s.members)) {
     if (m.kind === "field") {
-      forEachTypeReadExpr(m.type, f);
-      if (m.placement) f(m.placement.offset);
-      if (m.virtual) f(m.virtual.read);
-      for (let st = m.from?.stream; st?.kind === "slice"; st = st.stream) {
-        f(st.start);
-        if (st.end) f(st.end);
+      forEachTypeReadExpr(m.type, visit);
+      if (m.placement) {
+        visit(m.placement.offset);
+        if (m.placement.nullWhen) visit(m.placement.nullWhen);
+        if (m.placement.trailer) visit(m.placement.trailer);
+        if (m.placement.min) visit(m.placement.min);
       }
-      m.checks.forEach(c => f(c.expr));
+      if (m.virtual) visit(m.virtual.read);
+      m.checks.forEach(c => visit(c.expr));
     } else if (m.kind === "bits") {
       for (const b of m.fields) {
-        b.checks.forEach(c => f(c.expr));
-        forEachTypeReadExpr(b.type, f);
+        b.checks.forEach(c => visit(c.expr));
+        forEachTypeReadExpr(b.type, visit);
       }
     } else if (m.kind === "block") {
-      if (m.condition) f(m.condition);
-      forEachLayerExpr(m.layers, f);
-    } else f(m.discriminant);
+      if (m.condition) visit(m.condition);
+      forEachLayerExpr(m.layers, visit);
+    } else visit(m.discriminant);
   }
-  forEachLayerExpr(s.layers, f);
-}
-
-/** Calls `f` for every pointer `@origin` expression of a struct. */
-export function forEachOrigin(s: IrStruct, f: (e: IrExpr) => void): void {
-  const visit = (t: IrType): void => {
-    if (t.kind === "pointer") {
-      if (t.origin) f(t.origin);
-      visit(t.target);
-    } else if (t.kind === "array") visit(t.element);
-    else if (t.kind === "layered" || t.kind === "transform") visit(t.inner);
-  };
-  for (const m of allMembers(s.members)) if (m.kind === "field") visit(m.type);
+  forEachLayerExpr(s.layers, visit);
 }
 
 const isIndex = (x: IrExpr): boolean => x.kind === "builtinValue" && x.name === "index";
+const isCount = (x: IrExpr): boolean => x.kind === "builtinValue" && x.name === "count";
+
+/** True if the array references itself (`arr[0..$index]`, `arr[$index - 1]`) inside its length or elements. */
+export function arraySelfRefs(t: IrArrayType, fieldName: string | undefined): boolean {
+  if (!fieldName) return false;
+  let found = false;
+  const check = (e: IrExpr): void => {
+    if (!found && someExpr(e, x => x.kind === "field" && x.name === fieldName)) found = true;
+  };
+  forEachLengthExpr(t.length, check);
+  if (t.elementPlacement) {
+    check(t.elementPlacement.offset);
+    if (t.elementPlacement.nullWhen) check(t.elementPlacement.nullWhen);
+  }
+  forEachTypeReadExpr(t.element, check);
+  return found;
+}
 
 /** True if the struct reads `$index` outside element placements (its own index in an array). */
 export function usesIndex(s: IrStruct): boolean {
@@ -732,7 +772,10 @@ export function usesIndex(s: IrStruct): boolean {
   };
   for (const m of allMembers(s.members)) {
     if (m.kind === "field") {
-      if (m.placement) scan(m.placement.offset);
+      if (m.placement) {
+        scan(m.placement.offset);
+        if (m.placement.nullWhen) scan(m.placement.nullWhen);
+      }
       if (m.virtual) scan(m.virtual.read);
       m.checks.forEach(c => scan(c.expr));
       if (m.derive) scan(m.derive);
@@ -745,6 +788,17 @@ export function usesIndex(s: IrStruct): boolean {
   return found;
 }
 
+/** True if the struct reads `$count` directly (bound by an enclosing counted array). */
+export function usesCount(s: IrStruct): boolean {
+  let found = false;
+  const scan = (e: IrExpr): void => {
+    if (!found && someExpr(e, isCount)) found = true;
+  };
+  forEachReadExpr(s, scan);
+  forEachDerive(s.members, scan);
+  return found;
+}
+
 /** True if any expression of the layout items reads `$index`. */
 export function layoutUsesIndex(items: readonly IrLayoutItem[]): boolean {
   let found = false;
@@ -754,24 +808,27 @@ export function layoutUsesIndex(items: readonly IrLayoutItem[]): boolean {
   return found;
 }
 
-/** What a layout layer argument is: an alignment (≥ 1), a residue offset, or a padding count. */
-export type LayoutArgKind = "align" | "offset" | "count";
+/** What a layout layer argument is: an alignment (≥ 1) or a padding count. */
+export type LayoutArgKind = "align" | "count";
 
-/** Calls `fn` on every argument of the layers the layout items (and their groups) use. */
+/** Calls `fn` on every argument of the layers the layout items use. */
 export function forEachLayoutArg(
   items: readonly IrLayoutItem[],
   fn: (e: IrExpr, what: LayoutArgKind) => void
 ): void {
   for (const it of items) {
     for (const l of it.layers) {
-      if (l.kind === "align") {
-        fn(l.to, "align");
-        if (l.offset) fn(l.offset, "offset");
-      } else if (l.kind === "alignEnd") fn(l.to, "align");
+      if (l.kind === "align") fn(l.to, "align");
+      else if (l.kind === "alignEnd") fn(l.to, "align");
       else if (l.kind === "padBefore" || l.kind === "padAfter") fn(l.count, "count");
     }
-    if (it.group) forEachLayoutArg(it.group.items, fn);
   }
+}
+
+/** The value type a field produces (nullable when `placement.nullWhen` is set). */
+export function fieldValueTypeOf(model: Model, f: IrField): IrValueType {
+  const inner = valueTypeOf(model, f.type);
+  return f.placement?.nullWhen && !f.placement.emptyIsNull ? { kind: "nullable", inner } : inner;
 }
 
 /** The value type a read of `t` produces (for `it` and comparisons). */
@@ -785,22 +842,26 @@ export function valueTypeOf(model: Model, t: IrType): IrValueType {
         bits: Number(t.prim.slice(1)) as 8 | 16 | 24 | 32 | 40 | 48 | 56 | 64,
         signed: t.prim[0] === "i"
       };
+    case "dynInt":
+      return { kind: "int", bits: 64, signed: t.signed };
     case "bool":
       return { kind: "bool" };
     case "string":
       return { kind: "string" };
     case "bytes":
       return { kind: "bytes" };
-    case "array":
-      return { kind: "array", element: valueTypeOf(model, t.element) };
+    case "array": {
+      const inner = valueTypeOf(model, t.element);
+      const element =
+        t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull
+          ? ({ kind: "nullable", inner } as const)
+          : inner;
+      return { kind: "array", element };
+    }
     case "struct":
       return { kind: "struct", struct: t.struct };
     case "enum":
       return { kind: "enum", enum: t.enum };
-    case "pointer": {
-      const inner = valueTypeOf(model, t.target);
-      return t.nullValue !== undefined && !t.emptyIsNull ? { kind: "nullable", inner } : inner;
-    }
     case "extern": {
       const x = model.extern(t.extern);
       return x.kind === "type" ? x.valueType : { kind: "bytes" };

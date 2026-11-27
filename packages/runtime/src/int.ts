@@ -146,10 +146,6 @@ export function round(x: number): number {
   return r === 0 ? 0 : r;
 }
 
-export function absBig(x: bigint): bigint {
-  return x < 0n ? -x : x;
-}
-
 export function min<T extends Int>(a: T, b: T): T {
   return a < b ? a : b;
 }

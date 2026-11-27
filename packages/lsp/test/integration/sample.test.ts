@@ -138,8 +138,8 @@ describe("yaffle/decodeSample", () => {
       ["8", 0x38, 2]
     ]);
     expect(at("u8[size] *payload")).toEqual([
-      ["→ [3 bytes] 01 02 03 @0x10", 0x34, 4],
-      ["→ [5 bytes] 04 05 06 07 08 @0x20", 0x3c, 4]
+      ["→ [3 bytes] 01 02 03 @0x10", 0x10, 3],
+      ["→ [5 bytes] 04 05 06 07 08 @0x20", 0x20, 5]
     ]);
     expect(at("Item items[count]")).toEqual([["[2 items]", 0x30, 16]]);
     expect(result.annotations.every(a => a.uri === uri)).toBe(true);

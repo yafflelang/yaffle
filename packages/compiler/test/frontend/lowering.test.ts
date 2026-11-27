@@ -21,11 +21,9 @@ function bare(e: unknown): unknown {
   return JSON.parse(JSON.stringify(e), (k, v) => (k === "type" ? undefined : v));
 }
 
-describe("per-element layout groups", () => {
-  it("lowers the group's path without [*] and its items relative to the element", async () => {
-    const p = await golden(
-      "groups",
-      `struct Leaf { u8 v }
+describe("flat nested layout paths", () => {
+  it("lowers [*] paths flatly without layout groups", () => {
+    const p = ok(`struct Leaf { u8 v }
 struct Portal { u8 n  u8 ofs  Leaf points[n] at ofs }
 struct Volume {
   u8     np
@@ -37,104 +35,49 @@ export struct Cop {
   u8     n
   Volume volumes[n]
   layout {
-    volumes[*] @align(4) { pieces[*]  portals[*].points @align(2)  this }
+    volumes[*].pieces[*]
+    volumes[*].portals[*].points @align(2)
+    volumes[*] @align(4)
   }
-}`
-    );
-    expect(struct(p, "Cop").layout).toEqual([
-      {
-        path: [{ kind: "field", name: "volumes" }],
-        layers: [
-          {
-            kind: "align",
-            to: { kind: "literal", value: { kind: "int", value: "4" }, type: { kind: "bigint" } },
-            fill: { kind: "byte", value: 0 }
-          }
-        ],
-        group: {
-          items: [
-            { path: [{ kind: "field", name: "pieces" }, { kind: "each" }], layers: [] },
-            {
-              path: [
-                { kind: "field", name: "portals" },
-                { kind: "each" },
-                { kind: "field", name: "points" }
-              ],
-              layers: [
-                {
-                  kind: "align",
-                  to: {
-                    kind: "literal",
-                    value: { kind: "int", value: "2" },
-                    type: { kind: "bigint" }
-                  },
-                  fill: { kind: "byte", value: 0 }
-                }
-              ]
-            },
-            { path: "this", layers: [] }
-          ]
-        }
-      }
+}`);
+    expect(struct(p, "Cop").layout?.map(i => i.path)).toEqual([
+      [
+        { kind: "field", name: "volumes" },
+        { kind: "each" },
+        { kind: "field", name: "pieces" },
+        { kind: "each" }
+      ],
+      [
+        { kind: "field", name: "volumes" },
+        { kind: "each" },
+        { kind: "field", name: "portals" },
+        { kind: "each" },
+        { kind: "field", name: "points" }
+      ],
+      [{ kind: "field", name: "volumes" }, { kind: "each" }]
     ]);
   });
-  it("nested groups and groups over pointer elements", async () => {
-    const p = await golden(
-      "groups-nested",
-      `struct Leaf { u8 v }
-struct Node { Leaf *x : u8  Leaf *y : u8 }
-struct Outer { u8 m  Node inner[m] }
-export struct S {
-  u8     n
-  Outer  outers[n]
-  Node  *nodes[n] : u8
-  layout {
-    outers[*] { inner[*] { y  x } }
-    nodes[*] { this  y }
-  }
-}`
-    );
-    const l = struct(p, "S").layout!;
-    expect(l[0]!.group!.items[0]).toMatchObject({
-      path: [{ kind: "field", name: "inner" }],
-      group: {
-        items: [{ path: [{ kind: "field", name: "y" }] }, { path: [{ kind: "field", name: "x" }] }]
-      }
-    });
-    expect(l[1]).toMatchObject({ path: [{ kind: "field", name: "nodes" }] });
-  });
-  it("diagnoses groups that aren't over arrays of structs", () => {
+  it("rejects removed layout group syntax", () => {
     expectDiag(
-      "struct S { u8 n  u16 xs[n]  layout { xs[*] { a } } }",
-      "unknown-layout-path",
-      /array of structs/
-    );
-    expectDiag(
-      "struct L { u8 v }\nstruct E { L *p : u8 }\nstruct S { E es[2]  layout { es { p } } }",
-      "unknown-layout-path",
-      /write 'es\[\*\] \{ … \}'/
-    );
-    expectDiag(
-      "struct L { u8 v }\nstruct E { L *p : u8 }\nstruct S { E es[2]  layout { es[*] { q } } }",
-      "unknown-layout-path",
-      /'E' has no field 'q'/
+      "struct L { u8 v }\nstruct E { L *p : u8 }\nstruct S { E es[2]  layout { es[*] { p } } }",
+      "syntax-error",
+      /Layout groups were removed/
     );
   });
 });
 
-describe("alignment origin and offset; strict fill", () => {
-  it("emits from only for file, offset only when not 0, strict on every padding kind", async () => {
+describe("alignment origin and strict fill", () => {
+  it("emits from only for file and strict on every padding kind", async () => {
     const p = await golden(
       "align-strict",
       `struct E @alignEnd(8, from: file, strict) { u8 a }
 export struct S {
-  u8 a @align(4, offset: 3)
-  u8 b @align(4, from: base, offset: 0)
+  u8 a @align(4)
+  u8 b @align(4, from: base)
   u8 c @align(16, 0xff, from: file)
-  u8 d @padUntil(4, strict) @padBefore(1, strict) @padAfter(1, 0xcc, strict)
-  u8 k
-  u8 e @alignEnd(8, offset: k)
-  @padUntil(8, strict) { u8 f }
+  u8 d @size(4, strict) @padBefore(1, strict) @padAfter(1, 0xcc, strict)
+  u8 e @alignEnd(8)
+  @size(8, strict) { u8 f }
   E  g
 }`
     );
@@ -143,27 +86,23 @@ export struct S {
       {
         kind: "align",
         to: { kind: "literal", value: { kind: "int", value: "4" } },
-        fill: { kind: "byte", value: 0 },
-        offset: { kind: "literal", value: { kind: "int", value: "3" } }
+        fill: { kind: "byte", value: 0 }
       }
     ]);
     expect(layers(field(s, "b").type)[0]).not.toHaveProperty("from");
-    expect(layers(field(s, "b").type)[0]).not.toHaveProperty("offset");
     expect(layers(field(s, "c").type)[0]).toMatchObject({
       from: "file",
       fill: { kind: "byte", value: 0xff }
     });
     expect(layers(field(s, "d").type).map(l => [l.kind, "strict" in l && l.strict])).toEqual([
-      ["padUntil", true],
+      ["size", true],
       ["padBefore", true],
       ["padAfter", true]
     ]);
-    expect(bare(layers(field(s, "e").type)[0])).toMatchObject({
-      offset: { kind: "field", name: "k" }
-    });
-    expect(s.members[6]).toMatchObject({
+    expect(bare(layers(field(s, "e").type)[0])).toMatchObject({ kind: "alignEnd" });
+    expect(s.members[5]).toMatchObject({
       kind: "block",
-      layers: [{ kind: "padUntil", strict: true }]
+      layers: [{ kind: "size", strict: true }]
     });
     expect(struct(p, "E").layers).toEqual([
       expect.objectContaining({ kind: "alignEnd", from: "file", strict: true })
@@ -171,9 +110,9 @@ export struct S {
   });
   it("diagnoses misuse", () => {
     expectDiag(
-      "struct S { u8 a @padUntil(4, from: file) }",
+      "struct S { u8 a @align(4, offset: 3) }",
       "invalid-attribute-argument",
-      /no argument named 'from'/
+      /no argument named 'offset'/
     );
     expectDiag(
       "struct S { u8 a @align(4, from: files) }",
@@ -196,7 +135,7 @@ export struct S {
       /no effect in a layout item/
     );
     // a field named `strict` is an expression, not the word
-    expect(codes("struct S { u8 strict  u8 a @padUntil(4, strict) }")).toContain("not-constant");
+    expect(codes("struct S { u8 strict  u8 a @padAfter(4, strict) }")).toContain("not-constant");
   });
 });
 
@@ -303,9 +242,9 @@ export struct S {
   R  records[r]
   u8 index[s] = indicesWhere(records, r => r.model != null)
   u8 n
-  K  keys[n] where it == sortedBy(it, k => k.name)
+  K  keys[n] where isSorted(it, k => k.name)
   u8 m
-  u8 ids[m] = concat(map(records, x => x.flags), unique(index))
+  u8 ids[m] = concat(map(records, x => x.flags), contains(index, 0) ? index : filter(index, x => x > 0))
 }`
     );
     const s = struct(p, "S");
@@ -347,12 +286,11 @@ export struct S {
       type: { kind: "array", element: { kind: "bigint" } }
     });
     expect(field(s, "s")).toMatchObject({ deriveKind: "auto", input: "absent" });
-    const check = field(s, "keys").checks[0]!.expr as IrExpr & { kind: "binary" };
-    expect(check).toMatchObject({ kind: "binary", op: "==", left: { kind: "it" } });
-    expect(check.right).toMatchObject({
+    const check = field(s, "keys").checks[0]!.expr as IrExpr & { kind: "call" };
+    expect(check).toMatchObject({
       kind: "call",
-      callee: { name: "sortedBy" },
-      type: { kind: "array", element: { kind: "struct", struct: "K" } }
+      callee: { name: "isSorted" },
+      args: [{ kind: "it" }, { kind: "lambda", param: "k" }]
     });
     expect(field(s, "ids").derive).toMatchObject({
       kind: "call",
@@ -378,34 +316,35 @@ export struct S {
       /never null/
     );
     expectDiag(
-      "struct K { u8 a }\nstruct S { u8 n  K ks[n] where it == sortedBy(it, k => k) }",
+      "struct K { u8 a }\nstruct S { u8 n  K ks[n] where isSorted(it, k => k) }",
       "type-mismatch",
       /keys are numbers, strings or bytes/
     );
   });
 });
 
-describe("slice carriers", () => {
-  it("marks a fully covered or hidden field as assembled from its slices", async () => {
-    const p = await golden(
-      "slices",
-      `struct H { u16 a  u16 b }
+describe("bytes slices and v0.0.5 lowering", () => {
+  it("lowers bytes and array slicing, fn, let, zeroSelf, and reserveEnd", () => {
+    const p = ok(`fn add1(u8 x) -> u8 = x + 1
 export struct S {
-  u8 raw[8] @hidden
-  H  hdr  from raw[0..4]
-  H  more from raw[4..]
-  u8 n
-  u8 sized[] @size(n)
-  H  first from sized[0..4]
-  u8 kept[8]
-  H  part from kept[0..4]
-}`
-    );
+  u8 raw[8]
+  u8 head[4] = raw[0..4]
+  u8 tail[] = raw[4..]
+  u8 rest[]
+  u16 endTag
+  u32 c = crc32(bytesof(this)) @verify
+  let tmp = add1(raw[0])
+  u8 v = tmp + 1
+}`);
     const s = struct(p, "S");
-    expect(field(s, "raw")).toMatchObject({ carrier: "slices", input: "absent", hidden: true });
-    expect(field(s, "sized")).toMatchObject({ carrier: "slices", input: "absent", output: true });
-    expect(field(s, "n")).toMatchObject({ deriveKind: "auto", input: "absent" });
-    expect(field(s, "kept")).toMatchObject({ input: "required" });
-    expect(field(s, "kept")).not.toHaveProperty("carrier");
+    expect(field(s, "head").derive).toMatchObject({ kind: "slice" });
+    expect(field(s, "tail").derive).toMatchObject({ kind: "slice" });
+    expect(field(s, "tail").derive).not.toHaveProperty("end");
+    expect(field(s, "rest").type).toMatchObject({
+      kind: "bytes",
+      length: { kind: "rest", reserveEnd: 7 }
+    });
+    expect(field(s, "c").zeroSelf).toBe(0);
+    expect(field(s, "v").derive).toMatchObject({ kind: "binary", op: "+" });
   });
 });

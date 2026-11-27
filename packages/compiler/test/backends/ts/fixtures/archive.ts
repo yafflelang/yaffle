@@ -68,7 +68,7 @@ export function archiveIr(): IrProgram {
             derived("count", u32, len(fr("entries", vt.array(vt.struct("Entry")))))
           ],
           {
-            layers: [L.padUntil(0x80)]
+            layers: [L.size(0x80)]
           }
         ),
         f("entries", array(ref("Entry"), count(fr("count"))))

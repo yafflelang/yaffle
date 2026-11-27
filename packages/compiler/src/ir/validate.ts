@@ -18,7 +18,7 @@ import type {
   IrValueType
 } from "./ir.ts";
 import { IR_VERSION } from "./ir.ts";
-import { containsIt, flatFields, visitExpr, visitLayer, visitType, type Visitor } from "./walk.ts";
+import { containsIt, flatFields } from "./walk.ts";
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const INT = /^-?\d+$/;
@@ -54,19 +54,20 @@ const BUILTIN_ARITY: Record<string, [number, number]> = {
   adler32: [1, 1],
   min: [1, 99],
   max: [1, 99],
-  abs: [1, 1],
   round: [1, 1],
   indexOf: [2, 2],
+  findIndex: [2, 2],
+  contains: [2, 2],
   len: [1, 1],
   encodedLength: [3, 3],
   sum: [1, 1],
   lengths: [1, 1],
-  offsets: [1, 1],
+  offsets: [1, 3],
   map: [2, 2],
   filter: [2, 2],
   indicesWhere: [2, 2],
-  sortedBy: [2, 2],
-  unique: [1, 1],
+  isSorted: [2, 2],
+  flatten: [1, 1],
   concat: [1, 99],
   isNull: [1, 1],
   given: [1, 1],
@@ -74,10 +75,11 @@ const BUILTIN_ARITY: Record<string, [number, number]> = {
 };
 
 /** Builtins whose second argument is a lambda (and the only places a lambda may appear). */
-const LAMBDA_BUILTINS = new Set(["map", "filter", "indicesWhere", "sortedBy"]);
+const LAMBDA_BUILTINS = new Set(["map", "filter", "indicesWhere", "isSorted", "findIndex"]);
 
-/** Builtins whose first argument names a field (or `this`). */
-const FIELD_BUILTINS = ["sizeof", "offsetof", "bytesof", "encode", "encodedSize", "offsets"];
+/** Builtins whose first argument strictly names a field (or `this`). */
+const FIELD_BUILTINS = ["offsetof", "encodedSize", "offsets"];
+const EXPR_OR_FIELD_BUILTINS = ["sizeof", "bytesof", "encode"];
 
 const ARITH_OPS = ["+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^"];
 
@@ -99,15 +101,13 @@ interface StructScope {
   /** Fields declared so far (read-side visibility). */
   visible: Set<string>;
   allFields: Set<string>;
-  carriers: string[];
 }
 
 /** Fields that `from` streams of the struct read (the root field of each stream). */
 function streamSources(s: IrStruct): Set<string> {
   const out = new Set<string>();
   for (const f of flatFields(s.members)) {
-    let st = f.kind === "field" ? f.from?.stream : undefined;
-    while (st && st.kind === "slice") st = st.stream;
+    const st = f.kind === "field" ? f.from?.stream : undefined;
     if (st?.kind === "field") out.add(st.field);
   }
   return out;
@@ -256,7 +256,7 @@ class Validator {
           this.err(where, `lambda parameter '${e.name}' outside its lambda`);
         break;
       case "lambda":
-        this.err(where, "a lambda outside the second argument of map/filter/indicesWhere/sortedBy");
+        this.err(where, "a lambda outside map/filter/indicesWhere/isSorted/findIndex");
         break;
       case "builtinValue":
         break;
@@ -266,6 +266,21 @@ class Validator {
       case "index":
         this.checkExpr(e.object, c);
         this.checkExpr(e.index, c);
+        break;
+      case "slice":
+        this.checkExpr(e.object, c);
+        if (e.start) this.checkExpr(e.start, c);
+        if (e.end) this.checkExpr(e.end, c);
+        break;
+      case "peek":
+        this.checkType(e.targetType, c);
+        this.checkExpr(e.offset, c);
+        break;
+      case "isVariant":
+        this.checkExpr(e.value, c);
+        if (e.value.type.kind !== "union") this.err(where, "`is` requires a union operand");
+        else if (!e.value.type.variants.some(v => v.name === e.variant))
+          this.err(where, `union has no variant '${e.variant}'`);
         break;
       case "map":
         this.checkExpr(e.array, c);
@@ -339,7 +354,12 @@ class Validator {
     if (takesLambda) {
       if (e.args[1]?.kind !== "lambda")
         this.err(where, `${builtin} needs a lambda as its second argument`);
-      if (e.type.kind !== "array" && e.type.kind !== "bytes")
+      if (builtin === "isSorted") {
+        if (e.type.kind !== "bool") this.err(where, "isSorted must have type bool");
+      } else if (builtin === "findIndex") {
+        if (e.type.kind !== "int" && e.type.kind !== "bigint")
+          this.err(where, "findIndex must have integer type");
+      } else if (e.type.kind !== "array" && e.type.kind !== "bytes")
         this.err(where, `${builtin} must have an array type`);
     }
     if (builtin === "isNull" && e.args[0] && e.args[0].type.kind !== "nullable")
@@ -359,6 +379,11 @@ class Validator {
       ) {
         this.err(where, `${name} needs a field argument`);
       }
+      if (EXPR_OR_FIELD_BUILTINS.includes(name)) {
+        const isFieldOrThis = e.args[0]?.kind === "field" || e.args[0]?.kind === "this";
+        if (e.argType) this.checkType(e.argType, c);
+        else if (!isFieldOrThis) this.err(where, `${name} on an expression needs argType`);
+      }
     } else {
       const x = this.externs.get(e.callee.extern);
       if (!x || x.kind !== "fn") this.err(where, `call to unknown extern fn ${e.callee.extern}`);
@@ -367,10 +392,18 @@ class Validator {
     }
   }
 
-  private checkLength(l: IrLength, c: ExprCtx): void {
+  private checkLength(l: IrLength, c: ExprCtx, prefixCtx?: ExprCtx): void {
+    const ec = prefixCtx ?? c;
     if (l.kind === "count") this.checkExpr(l.expr, c);
-    else if (l.kind === "until" || l.kind === "before") this.checkExpr(l.terminator, c);
-    else if (l.kind === "untilPredicate") this.checkExpr(l.predicate, { ...c, it: true });
+    else if (l.kind === "until") this.checkExpr(l.terminator, c);
+    else if (l.kind === "untilPredicate") this.checkExpr(l.predicate, { ...ec, it: true });
+    else if (l.kind === "while") this.checkExpr(l.condition, ec);
+    else if (
+      l.kind === "rest" &&
+      l.reserveEnd !== undefined &&
+      (!Number.isInteger(l.reserveEnd) || l.reserveEnd < 0)
+    )
+      this.err(`${c.struct.id} (${c.where})`, `rest reserveEnd must be a non-negative integer`);
   }
 
   private checkLayer(l: IrLayer, c: ExprCtx): void {
@@ -378,6 +411,7 @@ class Validator {
     switch (l.kind) {
       case "size":
         this.checkExpr(l.size, c);
+        if (l.fill?.kind === "fn") this.checkExpr(l.fill.expr, { ...c, lambdas: [l.fill.param] });
         break;
       case "via": {
         const x = this.externs.get(l.codec);
@@ -393,15 +427,10 @@ class Validator {
         if (l.fill.kind === "fn") this.checkExpr(l.fill.expr, { ...c, lambdas: [l.fill.param] });
         if (l.from !== undefined && l.from !== "base" && l.from !== "file")
           this.err(where, `${l.kind} from must be "base" or "file"`);
-        if (l.offset) this.checkExpr(l.offset, c);
         break;
       case "padBefore":
       case "padAfter":
         this.checkExpr(l.count, c);
-        if (l.fill.kind === "fn") this.checkExpr(l.fill.expr, { ...c, lambdas: [l.fill.param] });
-        break;
-      case "padUntil":
-        this.checkExpr(l.size, c);
         if (l.fill.kind === "fn") this.checkExpr(l.fill.expr, { ...c, lambdas: [l.fill.param] });
         break;
       case "endian":
@@ -415,24 +444,34 @@ class Validator {
       this.err(where, `${l.kind} strict must be true when present`);
   }
 
-  private checkType(t: IrType, c: ExprCtx): void {
+  private checkType(t: IrType, c: ExprCtx, prefixName?: string): void {
     const where = `${c.struct.id} (${c.where})`;
+    const pc: ExprCtx =
+      prefixName !== undefined
+        ? { ...c, visible: c.visible ? new Set([...c.visible, prefixName]) : undefined }
+        : c;
     switch (t.kind) {
       case "prim":
         if (!PRIM_BITS[t.prim]) this.err(where, `unknown prim ${t.prim}`);
         break;
+      case "dynInt":
+        this.checkExpr(t.width, c);
+        break;
       case "string":
         if ((t.unit === 1) !== ["utf8", "ascii", "latin1"].includes(t.encoding))
           this.err(where, `string unit ${t.unit} doesn't match encoding ${t.encoding}`);
-        this.checkLength(t.length, c);
+        this.checkLength(t.length, c, pc);
         break;
       case "bytes":
-        this.checkLength(t.length, c);
+        this.checkLength(t.length, c, pc);
         break;
       case "array":
-        this.checkType(t.element, c);
-        this.checkLength(t.length, c);
-        if (t.elementPlacement) this.checkExpr(t.elementPlacement, c);
+        this.checkLength(t.length, c, pc);
+        this.checkType(t.element, pc);
+        if (t.elementPlacement) {
+          this.checkExpr(t.elementPlacement.offset, pc);
+          if (t.elementPlacement.nullWhen) this.checkExpr(t.elementPlacement.nullWhen, pc);
+        }
         break;
       case "struct": {
         const s = this.structs.get(t.struct);
@@ -448,16 +487,6 @@ class Validator {
       case "enum":
         if (!this.enums.has(t.enum)) this.err(where, `unknown enum ${t.enum}`);
         break;
-      case "pointer":
-        if (!isIntPrim(t.storage))
-          this.err(where, `pointer storage ${t.storage} is not an integer`);
-        if (t.nullValue !== undefined && !INT.test(t.nullValue))
-          this.err(where, `pointer nullValue '${t.nullValue}' is not a decimal string`);
-        if (t.emptyIsNull && t.nullValue === undefined)
-          this.err(where, "emptyIsNull needs a nullValue");
-        if (t.origin) this.checkExpr(t.origin, { ...c, visible: undefined });
-        this.checkType(t.target, c);
-        break;
       case "extern": {
         const x = this.externs.get(t.extern);
         if (!x || x.kind !== "type") this.err(where, `unknown extern type ${t.extern}`);
@@ -471,13 +500,13 @@ class Validator {
         for (const v of t.variants) this.checkType(v.type, c);
         break;
       case "transform":
-        this.checkType(t.inner, c);
+        this.checkType(t.inner, c, prefixName);
         this.checkExpr(t.read, { ...c, it: true });
         if (t.write) this.checkExpr(t.write, { ...c, it: true, visible: undefined });
         break;
       case "layered":
         if (!t.layers.length) this.err(where, "layered type without layers");
-        this.checkType(t.inner, c);
+        this.checkType(t.inner, c, prefixName);
         for (const l of t.layers) this.checkLayer(l, c);
         break;
       case "bool":
@@ -493,9 +522,8 @@ class Validator {
     const visible = new Set<string>();
     const base: ExprCtx = { struct: s, visible, allFields, it: false, where: "struct" };
     for (const l of s.layers) this.checkLayer(l, { ...base, visible: new Set() });
-    const scope: StructScope = { s, base, visible, allFields, carriers: [] };
+    const scope: StructScope = { s, base, visible, allFields };
     this.checkMembers(s.members, scope);
-    for (const name of scope.carriers) this.checkCarrierReads(s, name);
     this.checkLayoutItems(s.layout ?? [], s, `${s.id} layout`, base);
   }
 
@@ -574,7 +602,15 @@ class Validator {
           const dk = m.discriminant.type.kind === "bigint" ? "int" : m.discriminant.type.kind;
           for (const cs of m.cases) {
             for (const v of cs.values) {
-              if (v.kind !== dk && dk !== "extern")
+              if ("kind" in v && v.kind === "range") {
+                if (dk !== "int" && dk !== "enum")
+                  this.err(`${s.id} switch`, `range case needs an int or enum discriminant`);
+                if (v.low.kind !== dk || v.high.kind !== dk)
+                  this.err(
+                    `${s.id} switch`,
+                    `range bounds don't match discriminant ${m.discriminant.type.kind}`
+                  );
+              } else if (v.kind !== dk && dk !== "extern")
                 this.err(
                   `${s.id} switch`,
                   `case value kind ${v.kind} doesn't match discriminant ${m.discriminant.type.kind}`
@@ -593,9 +629,12 @@ class Validator {
     const { s, base, visible } = sc;
     const fw = `${s.id} field ${m.name}`;
     const c: ExprCtx = { ...base, visible: new Set(visible), where: `field ${m.name}` };
-    this.checkType(m.type, c);
+    this.checkType(m.type, c, m.name);
     if (m.placement) {
-      this.checkExpr(m.placement.offset, c);
+      const pc = m.placement.deferred ? { ...c, visible: undefined } : c;
+      this.checkExpr(m.placement.offset, pc);
+      if (m.placement.nullWhen) this.checkExpr(m.placement.nullWhen, pc);
+      if (m.placement.trailer) this.checkExpr(m.placement.trailer, c);
       if (m.placement.min) this.checkExpr(m.placement.min, c);
       if ((m.placement.givenBy || m.placement.min) && m.placement.fixed)
         this.err(fw, "a fixed placement has no givenBy or min");
@@ -605,12 +644,7 @@ class Validator {
     }
     if (m.placement && m.from) this.err(fw, "both placement and from");
     if (m.from) {
-      let st = m.from.stream;
-      while (st.kind === "slice") {
-        this.checkExpr(st.start, c);
-        if (st.end) this.checkExpr(st.end, c);
-        st = st.stream;
-      }
+      const st = m.from.stream;
       const n = st.kind === "field" ? st.field : st.array;
       if (!visible.has(n)) this.err(fw, `stream source '${n}' is not an earlier field`);
     }
@@ -621,15 +655,7 @@ class Validator {
       if (m.hidden) this.err(fw, "a virtual field can't be hidden");
       if (m.input === "absent" && !m.derive)
         this.err(fw, "a virtual field's value comes from the input or is derived");
-      if (m.carrier) this.err(fw, "a virtual field can't be a carrier");
       this.checkExpr(m.virtual.read, { ...c, where: `virtual ${m.name}` });
-    }
-    if (m.carrier !== undefined) {
-      if (m.carrier !== "slices") this.err(fw, `unknown carrier ${String(m.carrier)}`);
-      if (coreType(m.type).kind !== "bytes") this.err(fw, "a slices carrier must be a bytes field");
-      if (m.input !== "absent") this.err(fw, "a slices carrier has input absent");
-      if (m.derive) this.err(fw, "a slices carrier has no derive");
-      sc.carriers.push(m.name);
     }
     visible.add(m.name);
     for (const ch of m.checks)
@@ -653,59 +679,7 @@ class Validator {
       this.err(fw, "optional input needs a derive (or a stream consuming it)");
   }
 
-  /** A slices carrier is read only through `from` slices (derives may measure it). */
-  private checkCarrierReads(s: IrStruct, name: string): void {
-    let sliced = false;
-    let direct = false;
-    const v: Visitor = {
-      expr: x => {
-        if (x.kind === "field" && x.name === name) direct = true;
-      }
-    };
-    const readSide = (ms: IrMember[]) => {
-      for (const m of ms) {
-        if (m.kind === "field") {
-          visitType(m.type, v);
-          if (m.placement) visitExpr(m.placement.offset, v);
-          if (m.virtual) visitExpr(m.virtual.read, v);
-          for (const c of m.checks) visitExpr(c.expr, v);
-          let st = m.from?.stream;
-          while (st && st.kind === "slice") {
-            visitExpr(st.start, v);
-            if (st.end) visitExpr(st.end, v);
-            st = st.stream;
-          }
-        } else if (m.kind === "bits") {
-          for (const f of m.fields) for (const c of f.checks) visitExpr(c.expr, v);
-        } else if (m.kind === "block") {
-          if (m.condition) visitExpr(m.condition, v);
-          for (const l of m.layers) visitLayer(l, v);
-          readSide(m.members);
-          if (m.else) readSide(m.else);
-        } else {
-          visitExpr(m.discriminant, v);
-          for (const c of m.cases) readSide(c.members);
-          if (m.default) readSide(m.default);
-        }
-      }
-    };
-    readSide(s.members);
-    for (const f of flatFields(s.members)) {
-      if (f.kind !== "field" || !f.from) continue;
-      let st = f.from.stream;
-      const isSlice = st.kind === "slice";
-      while (st.kind === "slice") st = st.stream;
-      const src = st.kind === "field" ? st.field : st.array;
-      if (src !== name) continue;
-      if (isSlice) sliced = true;
-      else direct = true;
-    }
-    if (!sliced) this.err(`${s.id} field ${name}`, "a slices carrier needs `from` slices of it");
-    if (direct)
-      this.err(`${s.id} field ${name}`, "a slices carrier is read only through its slices");
-  }
-
-  /** Layout items; per-element groups resolve against the element struct. */
+  /** Layout items. */
   private checkLayoutItems(list: IrLayoutItem[], owner: IrStruct, where: string, base: ExprCtx) {
     const ownerFields = new Set(flatFields(owner.members).map(f => f.name));
     for (const item of list) {
@@ -716,19 +690,8 @@ class Validator {
         else {
           const t = resolvePath(owner, item.path, this.structs);
           if (typeof t === "string") this.err(where, t);
-          else if (item.group) {
-            const elem = groupElement(t, this.structs);
-            if (typeof elem === "string") this.err(where, elem);
-            else
-              this.checkLayoutItems(
-                item.group.items,
-                elem,
-                `${where} group ${pathText(item.path)}`,
-                base
-              );
-          }
         }
-      } else if (item.group) this.err(where, "`this` can't have a group");
+      }
       for (const l of item.layers) this.checkLayer(l, { ...base, visible: undefined });
     }
   }
@@ -747,12 +710,6 @@ function coreType(t: IrType): IrType {
   return t;
 }
 
-/** Strips layers, transforms and one pointer level. */
-function targetCore(t: IrType): IrType {
-  const u = coreType(t);
-  return u.kind === "pointer" ? coreType(u.target) : u;
-}
-
 /** The type a layout path names inside `s`, or a problem. */
 function resolvePath(
   s: IrStruct,
@@ -763,13 +720,13 @@ function resolvePath(
   let t: IrType | undefined;
   for (const seg of path) {
     if (seg.kind === "each") {
-      const u = t && targetCore(t);
+      const u = t && coreType(t);
       if (!u || u.kind !== "array") return `[*] in ${pathText(path)} needs an array`;
       t = u.element;
       continue;
     }
     if (t) {
-      const u = targetCore(t);
+      const u = coreType(t);
       if (u.kind !== "struct") return `${pathText(path)}: '${seg.name}' is not inside a struct`;
       owner = structs.get(u.struct);
       if (!owner) return `${pathText(path)}: unknown struct ${u.struct}`;
@@ -779,13 +736,4 @@ function resolvePath(
     t = f.type;
   }
   return t ?? `empty layout path`;
-}
-
-/** A group's path names an array; its elements (through pointers) must be structs. */
-function groupElement(t: IrType, structs: Map<string, IrStruct>): IrStruct | string {
-  const u = targetCore(t);
-  if (u.kind !== "array") return "a layout group's path must name an array";
-  const e = targetCore(u.element);
-  if (e.kind !== "struct") return "a layout group needs struct elements";
-  return structs.get(e.struct) ?? `unknown struct ${e.struct}`;
 }

@@ -3,11 +3,16 @@ root Chunk = Chunk
 struct Chunk [Chunk] (endian endian: endian = le)  {base usesEndian}
   count: u32  = recs.length [auto]  input absent
   size: u32  = data.length [auto]  input absent
-  model: *Model($endian) : u64
-  graph: *Graph($endian) : i32 relative
-  extra: *Extra($endian) : u64 nullable(0)
-  other: *Extra($endian) : u32 nullable(4294967295)
-  recs: *Record($endian) : u64[count]
+  _ptr_model: u64  = offsetof(model) [auto]  input absent  hidden
+  model: Model($endian)  at _ptr_model
+  _ptr_graph: i32  = offsetof(graph) - offsetof(_ptr_graph) [auto]  input absent  hidden
+  graph: Graph($endian)  at _ptr_graph + offsetof(_ptr_graph)
+  _ptr_extra: u64  = extra == null ? 0 : offsetof(extra) [auto]  input absent  hidden
+  extra: Extra($endian)  at _ptr_extra nullable(_ptr_extra == 0)
+  _ptr_other: u32  = other == null ? 0xffffffff : offsetof(other) [auto]  input absent  hidden
+  other: Extra($endian)  at _ptr_other nullable(_ptr_other == 0xffffffff)
+  _ptr_recs: u64[count]  = offsets(recs) [auto]  input absent  hidden
+  recs: Record($endian)[count] at(_ptr_recs[$index])
   tableOfs: u64  = offsetof(table) [auto]  input absent
   table: Record($endian)[count]  at tableOfs
   sector: u32  = offsetof(data) / 0x800 [auto]  input absent

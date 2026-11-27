@@ -1,5 +1,5 @@
 {
-  "description": "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",
+  "description": "Owned/@origin/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",
   "generatedBy": "conformance/scripts/areas/pointers.ts",
   "cases": [
     {
@@ -72,23 +72,35 @@
       "error": { "phase": "serialize", "code": "INPUT", "path": ["b"] }
     },
     {
-      "name": "relative pointer",
+      "name": "origin(offsetof(p)) pointer",
       "root": "Rel",
       "bytes": "00020001000200",
       "json": { "pad": 0, "p": { "x": 1, "y": 2 } }
     },
     {
-      "name": "relative pointer on write",
+      "name": "origin(offsetof(p)) pointer on write",
       "root": "Rel",
       "input": { "pad": 9, "p": { "x": 1, "y": 2 } },
       "bytes": "09020001000200"
     },
     {
-      "name": "relative pointer backwards",
+      "name": "origin(offsetof(p)) backwards",
       "root": "Rel",
       "roundtrip": false,
       "bytes": "05ffff07",
       "json": { "pad": 5, "p": { "x": 65285, "y": 2047 } }
+    },
+    {
+      "name": "origin($offset) pointer",
+      "root": "RelOff",
+      "bytes": "00020001000200",
+      "json": { "pad": 0, "p": { "x": 1, "y": 2 } }
+    },
+    {
+      "name": "origin($offset) pointer on write",
+      "root": "RelOff",
+      "input": { "pad": 9, "p": { "x": 1, "y": 2 } },
+      "bytes": "09020001000200"
     },
     { "name": "nullable null", "root": "Nullable", "bytes": "00000000", "json": { "p": null } },
     {
@@ -583,31 +595,6 @@
       "root": "ParamOffset",
       "input": { "b": 1, "n": { "start": 4, "data": "ccdd" } },
       "bytes": "01 04 02 0000 ccdd"
-    },
-    {
-      "name": "offset with an outer-field addend",
-      "root": "OuterOffset",
-      "bytes": "08 02 00 01 01 02 0000 aa bbcc",
-      "json": {
-        "base": 8,
-        "n": 2,
-        "es": [
-          { "start": 0, "len": 1, "data": "aa" },
-          { "start": 1, "len": 2, "data": "bbcc" }
-        ]
-      }
-    },
-    {
-      "name": "offset with an outer-field addend laid out from the base",
-      "root": "OuterOffset",
-      "input": { "base": 8, "es": [{ "data": "aa" }, { "data": "bbcc" }] },
-      "bytes": "08 02 00 01 01 02 0000 aa bbcc"
-    },
-    {
-      "name": "offset with an outer-field addend below the inline data",
-      "root": "OuterOffset",
-      "input": { "base": 0, "es": [{ "data": "aa" }] },
-      "bytes": "00 01 04 01 aa"
     },
     {
       "name": "a failed @base union variant restores the base",

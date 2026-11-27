@@ -52,6 +52,7 @@ export const PRIMS: Record<IrPrimKind, PrimInfo> = Object.fromEntries(
 /** Built-in scalar and string type names (besides the primitives with optional le/be suffix). */
 type BuiltinTypeName =
   | { kind: "prim"; prim: IrPrimKind; endian: IrEndianSpec }
+  | { kind: "dynInt"; signed: boolean; endian: IrEndianSpec }
   | { kind: "bool" }
   | { kind: "char"; unit: 1 | 2 | 4 }
   | { kind: "str"; unit: 1 | 2 | 4 }
@@ -59,6 +60,18 @@ type BuiltinTypeName =
 
 export function lookupBuiltinType(name: string): BuiltinTypeName | undefined {
   if (name === "bool") return { kind: "bool" };
+  if (name === "uint" || name === "uintle" || name === "uintbe")
+    return {
+      kind: "dynInt",
+      signed: false,
+      endian: name === "uintle" ? "le" : name === "uintbe" ? "be" : "inherit"
+    };
+  if (name === "int" || name === "intle" || name === "intbe")
+    return {
+      kind: "dynInt",
+      signed: true,
+      endian: name === "intle" ? "le" : name === "intbe" ? "be" : "inherit"
+    };
   if (name === "char") return { kind: "char", unit: 1 };
   if (name === "char16") return { kind: "char", unit: 2 };
   if (name === "char32") return { kind: "char", unit: 4 };
@@ -89,6 +102,12 @@ export const BUILTIN_TYPE_NAMES: string[] = [
   ...Object.keys(PRIMS).flatMap(p =>
     PRIMS[p as IrPrimKind].bytes > 1 ? [p, p + "le", p + "be"] : [p]
   ),
+  "uint",
+  "uintle",
+  "uintbe",
+  "int",
+  "intle",
+  "intbe",
   "bool",
   "char",
   "char16",
@@ -168,23 +187,27 @@ export function valueTypeOf(
   switch (t.kind) {
     case "prim":
       return intType(t.prim);
+    case "dynInt":
+      return { kind: "int", bits: 64, signed: t.signed };
     case "bool":
       return BOOL;
     case "string":
       return STRING;
     case "bytes":
       return BYTES;
-    case "array":
-      return { kind: "array", element: valueTypeOf(t.element, structValue, externValue) };
+    case "array": {
+      const el = valueTypeOf(t.element, structValue, externValue);
+      const element =
+        t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull
+          ? ({ kind: "nullable", inner: el } as const)
+          : el;
+      return { kind: "array", element };
+    }
     case "struct":
       if (t.struct.startsWith("<T:")) return { kind: "struct", struct: t.struct };
       return structValue ? structValue(t.struct) : { kind: "struct", struct: t.struct };
     case "enum":
       return { kind: "enum", enum: t.enum };
-    case "pointer": {
-      const inner = valueTypeOf(t.target, structValue, externValue);
-      return t.nullValue !== undefined ? { kind: "nullable", inner } : inner;
-    }
     case "extern":
       // An extern type's value is its declared value type (the host returns a plain value).
       return externValue ? externValue(t.extern) : BIGINT;
@@ -201,6 +224,16 @@ export function valueTypeOf(
     case "layered":
       return valueTypeOf(t.inner, structValue, externValue);
   }
+}
+
+/** Value type held by an IrField, wrapping in `nullable` when `placement.nullWhen` is set (and not `emptyIsNull`). */
+export function fieldValueTypeOf(
+  f: Pick<IrField, "type" | "placement">,
+  structValue?: (id: string) => IrValueType,
+  externValue?: (id: string) => IrValueType
+): IrValueType {
+  const inner = valueTypeOf(f.type, structValue, externValue);
+  return f.placement?.nullWhen && !f.placement.emptyIsNull ? { kind: "nullable", inner } : inner;
 }
 
 /** Strips layers and transforms. */

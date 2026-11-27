@@ -99,9 +99,29 @@ describe("Reader", () => {
     r2.pos = 6;
     r2.pad(2, 0xcc, true);
     r2.pos = 4;
-    expect(code(() => r2.padUntil(4, 1, 0, false))).toBe("none");
-    expect(code(() => r2.padUntil(0, 2, 0, false))).toBe("CHECK");
+    r2.window(2, true, 0xcc);
+    expect(r2.pos).toBe(4);
+    expect(r2.end).toBe(6);
     expect(code(() => r2.window(100))).toBe("EOF");
+    r2.pos = 4;
+    expect(r2.dynInt(0, false, true)).toBe(0n);
+    expect(r2.dynInt(2, false, true)).toBe(0x0201n);
+    expect(r2.bytesRest(0)).toEqual(new Uint8Array(0));
+    expect(code(() => r2.bytesRest(1))).toBe("EOF");
+    const r3 = new rt.Reader(new Uint8Array([0x61, 0x62, 0x3a, 0x63, 0x00, 0x11, 0x22]));
+    expect(r3.strUntil(1, "ascii", true, 0x3a)).toBe("ab");
+    expect(r3.peek(1, () => r3.u8())).toBe(0x00);
+    expect(r3.pos).toBe(3);
+    const r4 = new rt.Reader(new Uint8Array([0x01, 0x02, 0x77]));
+    const savedMax = r4.maxEnd;
+    expect(
+      r4.targetStruct(2, "P", () => Object.assign(r4.into as { v?: number }, { v: r4.u8() }), true)
+    ).toEqual({ v: 0x77 });
+    expect(r4.maxEnd).toBe(savedMax);
+    expect(
+      r4.targetStruct(2, "P", () => Object.assign(r4.into as { v?: number }, { v: r4.u8() }), false)
+    ).toEqual({ v: 0x77 });
+    expect(r4.maxEnd).toBe(3);
     const fn: rt.Fill = i => i + 1;
     expect(rt.fillByte(fn, 3)).toBe(4);
     expect(rt.fillByte(0x1ff, 0)).toBe(0xff);

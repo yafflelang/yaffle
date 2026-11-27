@@ -16,9 +16,9 @@ import {
   wrapHostError,
   type PathSegment
 } from "./errors.ts";
-import { PRIMS, checkPrim, writePrim, type PrimKind } from "./prim.ts";
+import { PRIMS, checkDynInt, checkPrim, writeDynInt, writePrim, type PrimKind } from "./prim.ts";
 import { encodeString, type StringEncoding, type StringUnit } from "./strings.ts";
-import { fillByte, type Fill } from "./reader.ts";
+import { fillByte, type ExternTypeHost, type Fill } from "./reader.ts";
 import { toHex } from "./json.ts";
 import { layoutRegion, type LayoutItem, type StickyPolicy } from "./layout.ts";
 
@@ -62,6 +62,8 @@ export interface PlaceOptions {
   fixed?: number | undefined;
   /** Laid out no lower than this base-relative offset (`at base + start`, `start` unsigned). */
   min?: number | undefined;
+  /** Trailer placement (`at $end - K`): placed K bytes before the finished region's end. */
+  trailer?: number | undefined;
 }
 
 /** A pointer or `at` target: its block plus the structure of its content. */
@@ -73,6 +75,8 @@ export class Placeable {
   fixed: number | undefined;
   /** Smallest base-relative position the layout may pick. */
   min: number | undefined;
+  /** Trailer placement (`at $end - K`): bytes before the finished region's end. */
+  trailer: number | undefined;
   /** Commit mode: original position and size (from a view). */
   orig: number | undefined;
   origSize: number | undefined;
@@ -86,6 +90,7 @@ export class Placeable {
     this.constraint = opts.constraint;
     this.fixed = opts.fixed;
     this.min = opts.min;
+    this.trailer = opts.trailer;
     // A fixed placement's position is known before its content is written: inner alignment is
     // computed from it instead of constraining the block's start.
     if (opts.fixed !== undefined) block.fixedAt = opts.fixed;
@@ -190,6 +195,15 @@ export class Block {
     this.size += n;
   }
 
+  /** Writes a validated dynamic-width integer (0..8 bytes). */
+  dynInt(width: number, signed: boolean, v: bigint, le: boolean): void {
+    if (width === 0) return;
+    this.ensure(width);
+    writeDynInt(this.cur, this.curLen, width, signed, v, le);
+    this.curLen += width;
+    this.size += width;
+  }
+
   /** Appends bytes. Large arrays are referenced, not copied. */
   bytes(b: Uint8Array, prov?: Provenance): void {
     if (b.length >= 512 || prov) {
@@ -265,12 +279,36 @@ export interface Fixup {
   at: number;
   /** Bytes reserved at `at` that `run` fills in (0 for a deferred check). */
   width: number;
-  phase: 0 | 1 | 2;
+  /** 0 = layout/owned offsets; 1 = `@ref` pointers; 2+ = content/self-zeroing fixups (ascending phase). */
+  phase: number;
   depth: number;
   /** Path of the field that registered it (for errors). */
   path: PathSegment[];
   /** Computes and writes the value into the assembled region bytes at `abs`. */
   run(out: Uint8Array, abs: number): void;
+}
+
+/** Thrown internally when a `@ref` target must escalate to an enclosing `@base` region. */
+class UnresolvedRefError extends Error {}
+
+/** Pseudo-placeable representing a `@ref` pointer resolved after layout and block assembly. */
+export class RefTarget extends Placeable {
+  resolved = false;
+  resolvedPos = 0;
+  resolvedSize = 0;
+  escalate: boolean;
+  constructor(region: Region, name: string, escalate: boolean) {
+    super(new Block(region), name);
+    this.escalate = escalate;
+  }
+  override get placed(): boolean {
+    return this.resolved;
+  }
+  override get pos(): number {
+    if (this.resolved) return this.resolvedPos;
+    if (this.escalate) throw new UnresolvedRefError();
+    return fail("REF", `target ${this.name} was not resolved`);
+  }
 }
 
 /** A position inside a block (absolute = block.pos + at once laid out). */
@@ -300,11 +338,15 @@ export class Extent {
   emptyIsNull = false;
   /** The plain encoding (before any codec), if a `via` layer recorded it. */
   plain: Uint8Array | undefined;
+  /** Pre-encoded bytes before emission (for variable-width `@size` lengths). */
+  preEncoded: Uint8Array | undefined;
   constructor(block: Block, start: number) {
     this.block = block;
     this.start = start;
   }
   get size(): number {
+    if (this.preEncoded) return this.preEncoded.length;
+    if (this.placeable instanceof RefTarget) return this.placeable.resolvedSize;
     if (this.placeable) return this.placeable.block.size;
     // While the field is still being written (its own size layer asks), the bytes so far.
     if (this.end < 0) return this.block.size - this.start;
@@ -321,13 +363,14 @@ export class Extent {
   stage(k: number): number {
     const v = this.stages[k];
     if (v === undefined) {
-      if (k >= this.stages.length && this.end >= 0) return this.size;
+      if (k >= this.stages.length && (this.end >= 0 || this.preEncoded)) return this.size;
       fail("DERIVE", `encoded size at layer ${k} is not available yet`);
     }
     return v;
   }
   /** The field's bytes in the finished region (content-dependent fixups only). */
   bytes(): Uint8Array {
+    if (this.preEncoded) return this.preEncoded;
     const b = this.placeable ? this.placeable.block : this.block;
     const out = b.region.output;
     if (!out) {
@@ -367,7 +410,8 @@ interface RefSite {
   value: object | undefined;
 }
 
-interface RefUse {
+interface RefResolve {
+  target: RefTarget;
   key: string;
   path: PathSegment[];
   /** Object targets: matched by identity first. */
@@ -375,15 +419,8 @@ interface RefUse {
   /** Lazily computed encoding (objects), or the encoding itself (primitives). */
   encode: (() => Uint8Array) | undefined;
   encoding: Uint8Array | undefined;
-  origin: (() => number) | undefined;
-  /** Where the pointer is written. */
-  mark: Mark;
   /** Start of the pointer's own base (undefined: this region's start). */
   base: Mark | undefined;
-  kind: PrimKind;
-  le: boolean;
-  relative: boolean;
-  nullValue: bigint | undefined;
 }
 
 /** A base region: the base's own block at offset 0, plus everything placed in it. */
@@ -394,17 +431,18 @@ export class Region {
   readonly fixups: Fixup[] = [];
   readonly identity = new Map<object, Map<string, Placeable>>();
   readonly refSites: RefSite[] = [];
-  readonly refUses: RefUse[] = [];
+  readonly refResolves: RefResolve[] = [];
   lroot: LStruct | undefined;
   layout: readonly LayoutItem[] | undefined;
+  /** Minimum total region size (set by trailer layout). */
+  minSize = 0;
   /** The region's total size is padded to a multiple of this (a base's `@alignEnd`). */
   alignEnd = 1;
   /**
-   * A base's `@alignEnd` with an origin or offset: the total size is padded until
-   * `(start + size + offset) % to == 0`, where start is 0 (`base`) or the region's start in its
-   * byte space (`file`).
+   * A base's `@alignEnd` with `from: file`: total size is padded until
+   * `(start + size) % to == 0`.
    */
-  readonly alignEnds: { to: number; file: boolean; offset: number }[] = [];
+  readonly alignEnds: { to: number; file: boolean }[] = [];
   /**
    * Where this region's bytes go in the enclosing region, when it is a nested `@base` written
    * inline (`Writer.base`): `at` bytes into `block`. Undefined for a region that starts its own
@@ -412,11 +450,12 @@ export class Region {
    */
   anchor: { block: Block; at: number } | undefined;
   /**
-   * A nested `@base` struct's region: `@ref` pointers without a target here are left in
-   * `unresolved` for the enclosing base to resolve.
+   * A nested `@base` struct's region: `@ref` targets and dependent fixups without a match here
+   * escalate to the enclosing base.
    */
   escalate = false;
-  readonly unresolved: RefUse[] = [];
+  readonly unresolvedRefs: RefResolve[] = [];
+  readonly unresolvedFixups: Fixup[] = [];
   /** Commit mode (views): keep unchanged placeables where they were. */
   sticky: StickyPolicy | undefined;
   /** After finish: the assembled bytes and part provenance (for patches). */
@@ -438,37 +477,19 @@ export class Region {
   pending(block: Block, start: number, end: number): boolean {
     const hits = (b: Block, at: number, width: number) =>
       b === block && at < end && at + width > start;
-    return (
-      this.fixups.some(f => hits(f.block, f.at, f.width)) ||
-      this.refUses.some(u => hits(u.mark.block, u.mark.at, PRIMS[u.kind].size))
-    );
+    return this.fixups.some(f => hits(f.block, f.at, f.width));
   }
 
   /** Lays out, assembles and runs the fixups. Returns the region's bytes. */
   finish(): Uint8Array {
     layoutRegion(this);
-    let size = 0;
+    let size = this.minSize;
     for (const b of this.blocks) {
       // an empty target kept at its stored offset (view commits) doesn't extend the region
       if (b.pos < 0 || (b.size === 0 && b.kept)) continue;
       size = Math.max(size, b.pos + b.size);
     }
-    if (this.alignEnd > 1) size = Math.ceil(size / this.alignEnd) * this.alignEnd;
-    for (let changed = this.alignEnds.length > 0, guard = 0; changed && guard < 64; guard++) {
-      changed = false;
-      for (const a of this.alignEnds) {
-        const start = a.file ? fileStart(this.root, a.to) : 0;
-        const pad = modulo(-(start + size + a.offset), a.to);
-        if (pad) {
-          size += pad;
-          changed = true;
-        }
-      }
-      if (this.alignEnd > 1 && size % this.alignEnd) {
-        size = Math.ceil(size / this.alignEnd) * this.alignEnd;
-        changed = true;
-      }
-    }
+    size = alignRegionEndSize(this, size);
     const out = new Uint8Array(size);
     for (const b of this.blocks) {
       if (b.pos < 0) continue;
@@ -478,62 +499,72 @@ export class Region {
       }
     }
     this.output = out;
-    const run = (f: Fixup): void => {
+    const run = (f: Fixup, allowEscalate = false): void => {
       try {
         f.run(out, f.block.pos + f.at);
       } catch (e) {
+        if (e instanceof UnresolvedRefError && allowEscalate) {
+          this.unresolvedFixups.push(f);
+          return;
+        }
         rethrowWithPath(e, f.path);
       }
     };
     for (const f of this.fixups) if (f.phase === 0) run(f);
     this.resolveRefs(out);
-    for (const f of this.fixups.filter(x => x.phase === 2).sort((a, b) => b.depth - a.depth))
-      run(f);
+    for (const f of this.fixups) if (f.phase === 1) run(f, this.escalate);
+    for (const f of this.fixups
+      .filter(x => x.phase >= 2)
+      .sort((a, b) => a.phase - b.phase || b.depth - a.depth)) {
+      run(f, this.escalate);
+    }
     return out;
   }
 
   private resolveRefs(out: Uint8Array): void {
-    if (!this.refUses.length) return;
-    let byEncoding: Map<string, number> | undefined;
-    const byIdentity = new Map<object, Map<string, number>>();
+    if (!this.refResolves.length) return;
+    let byEncoding: Map<string, { abs: number; len: number }> | undefined;
+    const byIdentity = new Map<object, Map<string, { abs: number; len: number }>>();
     for (const s of this.refSites) {
       if (s.block.pos < 0 || !s.value) continue;
       const abs = s.block.pos + s.start;
+      const len = s.end - s.start;
       let m = byIdentity.get(s.value);
       if (!m) byIdentity.set(s.value, (m = new Map()));
       const prev = m.get(s.key);
-      if (prev === undefined || abs < prev) m.set(s.key, abs);
+      if (prev === undefined || abs < prev.abs) m.set(s.key, { abs, len });
     }
-    const encodingIndex = (): Map<string, number> => {
+    const encodingIndex = (): Map<string, { abs: number; len: number }> => {
       if (byEncoding) return byEncoding;
       byEncoding = new Map();
       for (const s of this.refSites) {
         if (s.block.pos < 0) continue;
         const abs = s.block.pos + s.start;
+        const len = s.end - s.start;
         const key = `${s.key}|${toHex(out.subarray(abs, s.block.pos + s.end))}`;
         const prev = byEncoding.get(key);
-        if (prev === undefined || abs < prev) byEncoding.set(key, abs);
+        if (prev === undefined || abs < prev.abs) byEncoding.set(key, { abs, len });
       }
       return byEncoding;
     };
-    for (const u of this.refUses) {
+    for (const u of this.refResolves) {
       try {
-        let target = u.value ? byIdentity.get(u.value)?.get(u.key) : undefined;
-        if (target === undefined) {
+        let hit = u.value ? byIdentity.get(u.value)?.get(u.key) : undefined;
+        if (hit === undefined) {
           const enc = u.encoding ?? u.encode!();
-          target = encodingIndex().get(`${u.key}|${toHex(enc)}`);
+          hit = encodingIndex().get(`${u.key}|${toHex(enc)}`);
         }
-        if (target === undefined) {
+        if (hit === undefined) {
           if (this.escalate) {
-            this.unresolved.push(u);
+            this.unresolvedRefs.push(u);
             continue;
           }
           throw new YaffleError("REF", "no equal value is placed in this base for a @ref pointer");
         }
-        const abs = u.mark.block.pos + u.mark.at;
         const base = u.base ? u.base.block.pos + u.base.at : 0;
-        const value = (u.relative ? target - abs : target - base) - (u.origin ? u.origin() : 0);
-        writeOffset(out, abs, u.kind, u.le, value, u.nullValue);
+        u.target.resolved = true;
+        u.target.resolvedPos = hit.abs - base;
+        u.target.resolvedSize = hit.len;
       } catch (e) {
         rethrowWithPath(e, u.path);
       }
@@ -541,20 +572,50 @@ export class Region {
   }
 }
 
-function writeOffset(
-  out: Uint8Array,
-  abs: number,
-  kind: PrimKind,
-  le: boolean,
-  value: number,
-  nullValue: bigint | undefined
-): void {
-  if (nullValue !== undefined && BigInt(value) === nullValue) {
-    fail("DERIVE", `pointer offset ${value} equals the null value`);
+/** Rounds `size` up to satisfy the region's `@alignEnd` rules. */
+export function alignRegionEndSize(region: Region, size: number): number {
+  if (region.alignEnd > 1) size = Math.ceil(size / region.alignEnd) * region.alignEnd;
+  for (let changed = region.alignEnds.length > 0, guard = 0; changed && guard < 64; guard++) {
+    changed = false;
+    for (const a of region.alignEnds) {
+      const start = a.file ? fileStart(region.root, a.to) : 0;
+      const pad = modulo(-(start + size), a.to);
+      if (pad) {
+        size += pad;
+        changed = true;
+      }
+    }
+    if (region.alignEnd > 1 && size % region.alignEnd) {
+      size = Math.ceil(size / region.alignEnd) * region.alignEnd;
+      changed = true;
+    }
   }
-  const p = PRIMS[kind];
-  if (!p.signed && value < 0) fail("RANGE", `negative offset ${value} for ${kind}`);
-  writePrimAt(out, abs, kind, checkPrim(p.big ? BigInt(value) : value, kind, "pointer"), le);
+  return size;
+}
+
+/** Checks that a derived pointer offset does not equal its `@nullable` sentinel. */
+export function checkNotNullSentinel(v: number | bigint, nullVal: number | bigint): void {
+  if (BigInt(v) === BigInt(nullVal)) {
+    fail("DERIVE", `pointer offset ${v} equals the null value`);
+  }
+}
+
+/** `offsets(items[, origin[, nullVal]])` on write: offsets of placed elements. */
+export function offsets(
+  ps: readonly (Placeable | null)[],
+  origin: number | bigint | ((i: number) => number | bigint) = 0,
+  nullVal?: number | bigint
+): bigint[] {
+  const nv = nullVal !== undefined ? BigInt(nullVal) : undefined;
+  return ps.map((p, i) => {
+    if (p === null) return nv ?? 0n;
+    const orig = BigInt(typeof origin === "function" ? origin(i) : origin);
+    const v = BigInt(p.pos) - orig;
+    if (nv !== undefined && v === nv) {
+      fail("DERIVE", `pointer offset ${v} equals the null value`);
+    }
+    return v;
+  });
 }
 
 /** Writes a validated primitive into assembled region bytes. */
@@ -580,6 +641,7 @@ export class Writer {
   /** Struct nesting depth (orders content-dependent fixups). */
   depth = 0;
   index = -1;
+  count = -1;
   private readonly frames: (() => PathSegment[])[] = [];
   private readonly rootRegion: Region;
   /** The innermost open `@size` window of the current region. */
@@ -674,6 +736,11 @@ export class Writer {
   prim(kind: PrimKind, v: unknown, le: boolean, what?: string): void {
     this.b.prim(kind, checkPrim(v, kind, what), le);
   }
+  /** Writes a dynamic-width integer (`uint(n)` / `int(n)`, 0..8 bytes). */
+  dynInt(width: number, signed: boolean, v: unknown, le: boolean, what = "integer"): void {
+    const val = checkDynInt(v, width, signed, what);
+    this.b.dynInt(width, signed, val, le);
+  }
   u8(v: unknown): void {
     this.b.prim("u8", checkPrim(v, "u8"), true);
   }
@@ -707,23 +774,21 @@ export class Writer {
   }
 
   /** Writes an extern type through its host `write`. */
-  extern(
-    host: { write(value: unknown, ...args: unknown[]): unknown },
-    value: unknown,
-    args: unknown[],
-    fixedSize: number
-  ): void {
-    let out: unknown;
-    try {
-      out = host.write(value, ...args);
-    } catch (e) {
-      wrapHostError(e, "CODEC", "extern type write() failed");
-    }
-    if (!(out instanceof Uint8Array)) fail("INPUT", "extern type write() must return a Uint8Array");
-    if (fixedSize >= 0 && out.length !== fixedSize) {
-      fail("DERIVE", `extern type wrote ${out.length} bytes, its fixed size is ${fixedSize}`);
-    }
-    this.b.bytes(out);
+  extern(host: ExternTypeHost<unknown>, value: unknown, args: unknown[], fixedSize: number): void {
+    this.b.bytes(callExternWrite(host, value, args, fixedSize));
+  }
+
+  /** Marks an extent with pre-encoded bytes (before its bytes are emitted). */
+  setPreEncoded(e: Extent, bytes: Uint8Array): void {
+    e.preEncoded = bytes;
+  }
+
+  /** Rebinds a pre-encoded extent to where its bytes sit in the current block. */
+  rebindExtent(e: Extent, start: number, end = this.b.size): void {
+    e.block = this.b;
+    e.start = start;
+    e.end = end;
+    e.preEncoded = undefined;
   }
 
   /** `this` of a base struct: its whole region (size known once the region is finished). */
@@ -757,7 +822,7 @@ export class Writer {
     e.emptyIsNull = emptyIsNull;
   }
 
-  /** Text: `count` pads with NUL units up to `n` (longer is INPUT), `until` appends one NUL unit. */
+  /** Text: `count` pads with NUL units up to `n`, `until` appends the delimiter code unit. */
   str(
     v: unknown,
     unit: StringUnit,
@@ -765,18 +830,39 @@ export class Writer {
     le: boolean,
     mode: "count" | "until" | "rest",
     n = 0,
-    exact = false
+    exact = false,
+    term = 0
   ): void {
-    const bytes = encodeString(v, enc, le, exact);
+    const bytes = encodeString(v, enc, le, exact || (mode === "until" && term !== 0));
     if (mode === "count") {
       if (bytes.length > n * unit) {
         fail("INPUT", `string of ${bytes.length / unit} units exceeds the length ${n}`);
       }
       this.b.bytes(bytes);
       this.b.fill(n * unit - bytes.length, 0);
+    } else if (mode === "until") {
+      if (term !== 0) {
+        const units = bytes.length / unit;
+        for (let i = 0; i < units; i++) {
+          const p = i * unit;
+          let u = 0;
+          if (unit === 1) u = bytes[p]!;
+          else if (le) for (let k = unit - 1; k >= 0; k--) u = u * 256 + bytes[p + k]!;
+          else for (let k = 0; k < unit; k++) u = u * 256 + bytes[p + k]!;
+          if (u === term) {
+            fail("INPUT", `string contains delimiter 0x${term.toString(16)}`);
+          }
+        }
+        this.b.bytes(bytes);
+        if (unit === 1) this.b.u8(term & 0xff);
+        else if (unit === 2) this.b.prim("u16", term & 0xffff, le);
+        else this.b.prim("u32", term >>> 0, le);
+      } else {
+        this.b.bytes(bytes);
+        this.b.fill(unit, 0);
+      }
     } else {
       this.b.bytes(bytes);
-      if (mode === "until") this.b.fill(unit, 0);
     }
   }
 
@@ -789,36 +875,29 @@ export class Writer {
 
   /** Pads until the base-relative position is a multiple of `to`. */
   align(to: number, fill: Fill): void {
-    this.alignAt(to, fill, false, 0);
+    this.alignAt(to, fill, false);
   }
 
   /**
-   * `align(to, from: …, offset: …)`: pads until `(position + offset) % to == 0`, where the
+   * `align(to, from: …)`: pads until `position % to == 0`, where the
    * position counts from the nearest base (`file` false) or from the start of the current byte
    * space (`file` true: the root, a codec's decoded side or a stream; nested `@base`
-   * regions count from where they are written). Block starts that are not known yet are required
-   * to be multiples of `to`, and the padding is computed from the known part.
+   * regions count from where they are written).
    */
-  alignAt(to: number, fill: Fill, file: boolean, offset: number): void {
-    checkAlignment(to, offset);
+  alignAt(to: number, fill: Fill, file: boolean): void {
+    checkAlignment(to);
     const start = file ? fileStart(this.b, to) : blockStart(this.b, to);
-    this.b.fill(modulo(-(start + this.b.size + offset), to), fill);
+    this.b.fill(modulo(-(start + this.b.size), to), fill);
   }
 
-  /** A base's `@alignEnd(to, from: …, offset: …)`: pads the whole region. */
-  regionAlignEnd(to: number, file: boolean, offset: number): void {
-    if (!file && offset === 0) {
+  /** A base's `@alignEnd(to, from: …)`: pads the whole region. */
+  regionAlignEnd(to: number, file: boolean): void {
+    if (!file) {
       this.region.alignEnd = lcm(this.region.alignEnd, to);
       return;
     }
-    checkAlignment(to, offset);
-    this.region.alignEnds.push({ to, file, offset });
-  }
-
-  padUntil(start: number, size: number, fill: Fill): void {
-    const used = this.b.size - start;
-    if (used > size) fail("INPUT", `content of ${used} bytes exceeds padUntil(${size})`);
-    this.b.fill(size - used, fill);
+    checkAlignment(to);
+    this.region.alignEnds.push({ to, file });
   }
 
   /** Opens a `size(n)` window at the current offset (`$end` inside it is its end). */
@@ -842,10 +921,10 @@ export class Writer {
 
   /**
    * Closes a `size(n)` window opened at `start` (and `win`, if it was opened with
-   * `openWindow`): content longer than n is DERIVE, shorter is padded, unless it `fills` the
-   * window (reads to its end: padding would read back as content), then it is DERIVE too.
+   * `openWindow`): content longer than n is DERIVE, shorter is padded (default fill 0), unless
+   * it `fills` the window (reads to its end), then shorter is DERIVE too.
    */
-  sizeWindow(start: number, n: number, win?: SizeWindow, fills = false): void {
+  sizeWindow(start: number, n: number, win?: SizeWindow, fills = false, fill: Fill = 0): void {
     if (win) {
       win.size = n;
       this.window = win.outer;
@@ -858,13 +937,13 @@ export class Writer {
         "DERIVE",
         `content of ${used} bytes reads to the end of its window: shorter than size ${n}`
       );
-    this.b.fill(n - used, 0);
+    this.b.fill(n - used, fill);
   }
 
   // ── fixups ───────────────────────────────────────────────────────────────
 
   /** Reserves `n` zero bytes in the current block, filled in by `run` after layout. */
-  private fixup(n: number, phase: 0 | 2, run: (out: Uint8Array, abs: number) => void): void {
+  private fixup(n: number, phase: number, run: (out: Uint8Array, abs: number) => void): void {
     const block = this.b;
     const at = block.size;
     block.fill(n, 0);
@@ -880,20 +959,46 @@ export class Writer {
   }
 
   /** Reserves a primitive whose value is computed after layout. */
-  deferPrim(
-    kind: PrimKind,
-    le: boolean,
-    compute: () => unknown,
-    phase: 0 | 2 = 0,
-    what?: string
-  ): void {
+  deferPrim(kind: PrimKind, le: boolean, compute: () => unknown, phase = 0, what?: string): void {
     this.fixup(PRIMS[kind].size, phase, (out, abs) =>
       writePrimAt(out, abs, kind, checkPrim(compute(), kind, what), le)
     );
   }
 
+  /** Reserves a dynamic-width integer whose value is computed after layout. */
+  deferDynInt(
+    width: number,
+    signed: boolean,
+    le: boolean,
+    compute: () => unknown,
+    phase = 0,
+    what = "integer"
+  ): void {
+    if (!Number.isSafeInteger(width) || width < 0 || width > 8) {
+      fail("RANGE", `dynamic integer width ${width} must be in 0..8`);
+    }
+    this.fixup(width, phase, (out, abs) => {
+      const v = checkDynInt(compute(), width, signed, what);
+      if (width > 0) writeDynInt(out, abs, width, signed, v, le);
+    });
+  }
+
+  /** Reserves a fixed-size extern type whose value is computed after layout. */
+  deferExtern(
+    host: ExternTypeHost<unknown>,
+    args: unknown[],
+    fixedSize: number,
+    compute: () => unknown,
+    phase = 0
+  ): void {
+    this.fixup(fixedSize, phase, (out, abs) => {
+      const res = callExternWrite(host, compute(), args, fixedSize);
+      out.set(res, abs);
+    });
+  }
+
   /** Reserves `n` bytes whose content is computed after layout. */
-  deferBytes(n: number, compute: () => Uint8Array, phase: 0 | 2 = 0): void {
+  deferBytes(n: number, compute: () => Uint8Array, phase = 0): void {
     this.fixup(n, phase, (out, abs) => {
       const v = compute();
       if (v.length !== n) fail("DERIVE", `derived bytes have length ${v.length}, expected ${n}`);
@@ -918,7 +1023,7 @@ export class Writer {
   }
 
   /** A check evaluated after layout (e.g. read-side placement offsets must match). */
-  deferCheck(run: () => void, phase: 0 | 2 = 0): void {
+  deferCheck(run: () => void, phase = 0): void {
     this.region.fixups.push({
       block: this.b,
       at: 0,
@@ -1113,79 +1218,38 @@ export class Writer {
     return p;
   }
 
-  /** Writes into `block` (index reset) until the returned function restores the current block. */
+  /** Writes into `block` (index and count reset) until the returned function restores them. */
   private enterBlock(block: Block): () => void {
     const saveB = this.b;
     const saveIndex = this.index;
+    const saveCount = this.count;
     this.b = block;
     this.index = -1;
+    this.count = -1;
     return () => {
       this.b = saveB;
       this.index = saveIndex;
+      this.count = saveCount;
     };
   }
 
-  /** Writes an owned pointer: the offset of `p` (null → `nullValue`). */
-  pointer(
-    kind: PrimKind,
-    le: boolean,
-    p: Placeable | null,
-    relative: boolean,
-    nullValue: bigint | undefined,
-    origin?: () => number
-  ): void {
-    if (p === null) {
-      if (nullValue === undefined) fail("INPUT", "null for a pointer that is not nullable");
-      const v = PRIMS[kind].big ? nullValue : Number(nullValue);
-      this.fixup(PRIMS[kind].size, 0, (out, abs) =>
-        writePrimAt(out, abs, kind, checkPrim(v, kind), le)
-      );
-      return;
-    }
-    this.fixup(PRIMS[kind].size, 0, (out, abs) => {
-      if (p.pos < 0) fail("DERIVE", `target ${p.name} was not placed`);
-      const value = (relative ? p.pos - abs : p.pos) - (origin ? origin() : 0);
-      writeOffset(out, abs, kind, le, value, nullValue);
-    });
-  }
-
   /**
-   * Writes a `@ref` pointer: resolved after layout to the first placed value in this base whose
-   * encoding (type `key`) equals `encoding`.
+   * Creates a `@ref` placement target resolved after layout to the first placed value in this base
+   * (or an enclosing base) matching identity or encoded bytes.
    */
-  refPointer(
-    kind: PrimKind,
-    le: boolean,
-    key: string,
-    value: unknown,
-    encode: () => Uint8Array,
-    relative: boolean,
-    nullValue: bigint | undefined,
-    origin?: () => number
-  ): void {
-    if (value === null) {
-      this.pointer(kind, le, null, relative, nullValue);
-      return;
-    }
-    const mark = this.mark();
-    this.b.fill(PRIMS[kind].size, 0);
-    // Objects resolve by identity first (the same object placed elsewhere); the encoding is
-    // computed only when that fails. Primitives (strings) match by encoding.
-    const isObj = typeof value === "object";
-    this.region.refUses.push({
+  refTarget(key: string, value: unknown, name: string, encode: () => Uint8Array): RefTarget {
+    const target = new RefTarget(this.region, name, this.region.escalate);
+    const isObj = typeof value === "object" && value !== null;
+    this.region.refResolves.push({
+      target,
       key,
       path: this.path(),
       value: isObj ? value : undefined,
       encode: isObj ? encode : undefined,
       encoding: isObj ? undefined : encode(),
-      origin,
-      mark,
-      base: undefined,
-      kind,
-      le,
-      relative,
-      nullValue
+      base: undefined
     });
+    return target;
   }
 
   /** Registers an encoded value as a possible `@ref` target. */
@@ -1290,10 +1354,13 @@ export class Writer {
       region: this.region,
       b: this.b,
       index: this.index,
+      count: this.count,
       base: this.originBase,
       window: this.window
     };
     this.window = undefined;
+    this.index = -1;
+    this.count = -1;
     const sticky = this.region.sticky;
     if (sticky) {
       const o = value !== undefined ? this.regionOrigin?.(value) : undefined;
@@ -1310,28 +1377,56 @@ export class Writer {
       this.region = saved.region;
       this.b = saved.b;
       this.index = saved.index;
+      this.count = saved.count;
       this.originBase = saved.base;
       this.window = saved.window;
     };
   }
 
   /**
-   * Appends a finished nested base region's bytes here and hands its unresolved `@ref` pointers
-   * to this region. Their offsets stay relative to the nested base.
+   * Appends a finished nested base region's bytes here and escalates its unresolved `@ref` targets
+   * and dependent fixups to this region.
    */
   private appendRegion(nested: Region, out: Uint8Array): void {
     const block = this.b;
     const at = block.size;
     this.raw(out);
-    for (const u of nested.unresolved) {
+    for (const u of nested.unresolvedRefs) {
       const inner = u.base ? u.base.block.pos + u.base.at : 0;
-      this.region.refUses.push({
+      u.target.escalate = this.region.escalate;
+      this.region.refResolves.push({
         ...u,
-        mark: { block, at: at + u.mark.block.pos + u.mark.at },
         base: { block, at: at + inner }
       });
     }
+    for (const f of nested.unresolvedFixups) {
+      this.region.fixups.push({
+        ...f,
+        block,
+        at: at + f.block.pos + f.at,
+        phase: f.phase < 2 ? 1 : f.phase
+      });
+    }
   }
+}
+
+function callExternWrite(
+  host: { write(value: unknown, ...args: unknown[]): unknown },
+  value: unknown,
+  args: unknown[],
+  fixedSize: number
+): Uint8Array {
+  let out: unknown;
+  try {
+    out = host.write(value, ...args);
+  } catch (e) {
+    wrapHostError(e, "CODEC", "extern type write() failed");
+  }
+  if (!(out instanceof Uint8Array)) fail("INPUT", "extern type write() must return a Uint8Array");
+  if (fixedSize >= 0 && out.length !== fixedSize) {
+    fail("DERIVE", `extern type wrote ${out.length} bytes, its fixed size is ${fixedSize}`);
+  }
+  return out;
 }
 
 /** Sets a finished region's layout structure and finishes it. */
@@ -1345,9 +1440,8 @@ export function finishRegion(region: Region, l: WriteEntry): Uint8Array {
   return region.finish();
 }
 
-function checkAlignment(to: number, offset: number): void {
+function checkAlignment(to: number): void {
   if (!Number.isSafeInteger(to) || to <= 0) fail("RANGE", `invalid alignment ${to}`);
-  if (!Number.isSafeInteger(offset)) fail("RANGE", `invalid alignment offset ${offset}`);
 }
 
 /** Euclidean remainder: `a mod m` in `[0, m)`. */

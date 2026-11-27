@@ -44,7 +44,27 @@ describe("integer semantics (IR.md §6)", () => {
     expect(code(() => rt.len(-1))).toBe("RANGE");
     expect(rt.min(3n, 2n)).toBe(2n);
     expect(rt.max(3, 7)).toBe(7);
-    expect(rt.absBig(-4n)).toBe(4n);
+  });
+
+  it("dynamic width integers, arrays helpers, and slices", () => {
+    expect(rt.isSorted([1, 2, 2, 3], x => x)).toBe(true);
+    expect(rt.isSorted([1, 3, 2], x => x)).toBe(false);
+    expect(rt.flatten([[1, 2], [], [3]])).toEqual([1, 2, 3]);
+    expect(
+      rt.flattenBytes([new Uint8Array([1, 2]), new Uint8Array(0), new Uint8Array([3])])
+    ).toEqual(new Uint8Array([1, 2, 3]));
+    expect(rt.findIndex([10, 20, 30], x => x === 20)).toBe(1);
+    expect(rt.findIndex([10, 20], x => x === 99)).toBe(-1);
+    expect(rt.contains([10, 20, 30], 20)).toBe(true);
+    expect(rt.contains([10, 20, 30], 99)).toBe(false);
+    expect(rt.sliceBytes(new Uint8Array([1, 2, 3, 4]), 1, 3)).toEqual(new Uint8Array([2, 3]));
+    expect(rt.sliceArr([10, 20, 30, 40], 1, 3)).toEqual([20, 30]);
+    try {
+      rt.sliceArr([10, 20], 1, 5);
+      expect.unreachable();
+    } catch (e) {
+      expect((e as rt.YaffleError).code).toBe("RANGE");
+    }
   });
 
   it("structural equality and table lookups", () => {

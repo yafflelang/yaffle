@@ -116,30 +116,6 @@ add(
 
 add(
   parse(
-    "c-style run",
-    "CStyle",
-    w()
-      .u16(Number(lsb([0xabc, 12], [0xd, 4])))
-      .u8(1),
-    { sizeHigh: 0xabc, level: 0xd, after: 1 }
-  ),
-  ser(
-    "c-style run on write",
-    "CStyle",
-    { sizeHigh: 1, level: 2, after: 3 },
-    w()
-      .u16(Number(lsb([1, 12], [2, 4])))
-      .u8(3)
-  ),
-  parse(
-    "c-style type change starts a new unit",
-    "CStyleBreak",
-    w()
-      .u8(Number(lsb([5, 3], [0x1f, 5])))
-      .u16(Number(lsb([0x1ff, 9], [0x7f, 7]))),
-    { a: 5, b: 0x1f, c: 0x1ff, d: 0x7f }
-  ),
-  parse(
     "bits in a u64 unit",
     "Bits64",
     w().u64(lsb([0x123456789an, 40], [0xfedcb, 20], [0xe, 4])),
@@ -197,6 +173,6 @@ add(
 
 export default area(
   "bitfields",
-  "bits blocks (lsb/msb, bool/enum/signed members, reserved, constants, derived counts), C-style runs.",
+  "bits blocks (lsb/msb, bool/enum/signed members, reserved, constants, derived counts).",
   cases
 );

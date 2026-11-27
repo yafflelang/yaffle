@@ -11,7 +11,7 @@ struct Chunk [Chunk] (endian endian: endian = le)  {usesEndian}
   version: u32  bind $version
   r: u32  = records.length [auto]  input absent
   records: Record($endian, version)[r]
-  inner: Chunk.Inner($endian, r)
+  inner: Inner($endian, r)
   node: Node($endian, x"00000000000000000000000000000000000000000000000000000000000000ff")
 struct Strict [Strict] (endian endian: endian = le, bound version: u32)
   if (version > 2) {
@@ -25,7 +25,7 @@ struct Body [Body] (endian endian: endian = le, hdr: Header)  {usesEndian}
   items: u32[hdr.count]
 struct Record [Record] (endian endian: endian = le, bound version: u32)  {usesEndian}
   m: MotionTable($endian, version)
-struct Chunk.Inner [Chunk_Inner] (endian endian: endian = le, outer r: u32)
+struct Inner [Inner] (endian endian: endian = le, r: u32)
   data: bytes[r]
 struct Node [Node] (endian endian: endian = le, bound key: bytes)
   tag: bytes[4]

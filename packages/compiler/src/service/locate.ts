@@ -1,7 +1,7 @@
 /** AST navigation for the language service: the chain of nodes enclosing a position. */
 import type * as A from "../frontend/ast.ts";
 
-export type Node = A.AnyNode | A.InItem | A.LayoutSegment;
+export type Node = A.AnyNode | A.InItem | A.LayoutSegment | A.SwitchCaseValue;
 
 export function children(n: Node): Node[] {
   switch (n.kind) {
@@ -25,6 +25,14 @@ export function children(n: Node): Node[] {
       return [n.name, ...n.typeParams, ...(n.params ?? []), ...n.attrs, ...n.variants];
     case "TypeAliasDecl":
       return [n.name, ...n.typeParams, ...(n.params ?? []), ...(n.body ? [n.body] : [])];
+    case "FnDecl":
+      return [
+        n.name,
+        ...n.params,
+        ...(n.returns ? [n.returns] : []),
+        ...n.returnArrays,
+        ...(n.body ? [n.body] : [])
+      ];
     case "TypeSpec":
       return [n.type, ...n.arrays, ...clauseNodes(n.clauses), ...n.attrs];
     case "ExternFnDecl":
@@ -37,6 +45,8 @@ export function children(n: Node): Node[] {
       return [...(n.type ? [n.type] : []), n.name, ...n.arrays, ...(n.value ? [n.value] : [])];
     case "ParamDecl":
       return [...(n.type ? [n.type] : []), n.name, ...n.arrays, ...(n.default ? [n.default] : [])];
+    case "LetMember":
+      return [n.name, ...(n.value ? [n.value] : [])];
     case "FieldDecl":
       return [
         n.type,
@@ -56,12 +66,16 @@ export function children(n: Node): Node[] {
       return [...n.attrs, ...(n.discriminant ? [n.discriminant] : []), ...n.cases];
     case "SwitchCase":
       return [...n.values, ...n.members];
+    case "CaseValue":
+      return [n.value];
+    case "CaseRange":
+      return [n.low, n.high];
     case "BitsMember":
       return [...n.attrs, ...(n.storage ? [n.storage] : []), ...n.fields];
     case "LayoutMember":
       return n.items;
     case "LayoutItem":
-      return [...(n.path === "this" ? [] : n.path), ...n.attrs, ...(n.group?.items ?? [])];
+      return [...(n.path === "this" ? [] : n.path), ...n.attrs];
     case "TypeRef":
       return [...n.name, ...(n.typeArgs ?? []), ...(n.args ?? [])];
     case "TypeArg":
@@ -76,6 +90,10 @@ export function children(n: Node): Node[] {
       return [n.value];
     case "InRange":
       return [n.low, n.high];
+    case "Peek":
+      return [n.targetType, ...n.targetArrays, ...(n.offset ? [n.offset] : [])];
+    case "IsVariant":
+      return [n.value, n.variant];
     case "field":
       return [n.name];
     case "each":

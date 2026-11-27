@@ -78,7 +78,7 @@ describe("hover", () => {
 
   it("attributes, $values, builtins, keywords", async () => {
     expect(await hover("archive.yfl", "entries[*].data @ali|gn(0x40)")).toContain(
-      "@align(to, fill?, strict?, from: file | base, offset: n)"
+      "@align(to, fill?, strict?, from: file | base)"
     );
     expect(await hover("archive.yfl", "@padAf|ter(4) @strict")).toContain(
       "@padAfter(n, fill?, strict?)"
@@ -141,7 +141,7 @@ describe("completion contexts", () => {
     const structAttrs = labels(
       await complete("archive.yfl", text, find(text, "@base @alignEnd", 0, 1))
     );
-    expect(structAttrs).toEqual(expect.arrayContaining(["base", "alignEnd", "padUntil"]));
+    expect(structAttrs).toEqual(expect.arrayContaining(["base", "alignEnd", "size"]));
   });
 
   it("inside expressions: fields and builtins, not types", async () => {
@@ -252,8 +252,8 @@ describe("signature help", () => {
     expect((await sig("archive.yfl", "offsetof(|data)"))?.signatures[0]!.label).toBe(
       "offsetof(field) -> int"
     );
-    const pad = await sig("archive.yfl", "@strict @padUntil(|0x40)");
-    expect(pad?.signatures[0]!.label).toBe("@padUntil(size, fill?, strict?)");
+    const pad = await sig("archive.yfl", "@strict @size(|0x40)");
+    expect(pad?.signatures[0]!.label).toBe("@size(n, fill?, strict?)");
     expect(pad?.activeParameter).toBe(0);
     const table = await sig("chunks.yfl", "Toc(count, |tocOfs)");
     expect(table?.signatures[0]!.label).toBe("Toc(u16 n, u32 t)");

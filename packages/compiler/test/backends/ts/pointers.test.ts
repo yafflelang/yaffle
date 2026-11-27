@@ -22,7 +22,8 @@ const {
   fr,
   len,
   vt,
-  ptr,
+  ptrFields,
+  ptrArrayFields,
   cstr,
   placed,
   offsetof,
@@ -42,10 +43,10 @@ describe("pointers", () => {
       structs: [
         S("Node", [f("v", u16)]),
         S("Root", [
-          f("a", ptr(ref("Node"), "u32")),
-          f("b", ptr(ref("Node"), "u32", { nullable: true })),
-          f("c", ptr(ref("Node"), "i32", { relative: true })),
-          f("s", ptr(cstr, "u16"))
+          ...ptrFields("a", ref("Node"), "u32"),
+          ...ptrFields("b", ref("Node"), "u32", { nullable: true }),
+          ...ptrFields("c", ref("Node"), "i32", { relative: true }),
+          ...ptrFields("s", cstr, "u16")
         ])
       ],
       roots: ["Root"]
@@ -60,8 +61,8 @@ describe("pointers", () => {
     expect(m.Root.parse(out)).toEqual(value);
     const withB = m.Root.serialize({ ...value, b: { v: 2 } });
     expect(m.Root.parse(withB)).toEqual({ ...value, b: { v: 2 } });
-    expect(() => m.Root.serialize({ ...value, a: null })).toThrow(/not nullable/);
-    const bad = m.Root.safeParse(hex("ff000000"));
+    expect(() => m.Root.serialize({ ...value, a: null })).toThrow(/INPUT at a/);
+    const bad = m.Root.safeParse(hex("ff000000" + "00000000" + "08000000" + "1200"));
     expect(bad.error.code).toBe("EOF");
     expect(bad.error.path).toEqual(["a"]);
   });
@@ -70,7 +71,7 @@ describe("pointers", () => {
     const P = program({
       structs: [
         S("Model", [f("id", u32)]),
-        S("Rec", [f("m", ptr(ref("Model"), "u32"))]),
+        S("Rec", [...ptrFields("m", ref("Model"), "u32")]),
         S("Root", [
           derived("n", u8, len(fr("recs", vt.array(vt.struct("Rec"))))),
           f("recs", array(ref("Rec"), count(fr("n", vt.int(8)))))
@@ -100,7 +101,7 @@ describe("pointers", () => {
   it("nested @base: offsets count from the base struct", async () => {
     const P = program({
       structs: [
-        S("Inner", [f("p", ptr(u32, "u8")), f("q", ptr(u32, "u8"))], { base: true }),
+        S("Inner", [...ptrFields("p", u32, "u8"), ...ptrFields("q", u32, "u8")], { base: true }),
         S("Outer", [f("pre", u16), f("inner", ref("Inner")), f("post", u8)])
       ],
       roots: ["Outer"]
@@ -117,9 +118,9 @@ describe("pointers", () => {
       structs: [
         S("Pts", [
           derived("n", u32, len(fr("points", vt.array(vt.float(32))))),
-          f("points", ptr(array(f32, count(fr("n"))), "u32"))
+          ...ptrFields("points", array(f32, count(fr("n"))), "u32")
         ]),
-        S("Root", [f("list", array(ptr(u16, "u8"), count(3))), f("pts", ref("Pts"))])
+        S("Root", [...ptrArrayFields("list", u16, "u8", count(3)), f("pts", ref("Pts"))])
       ],
       roots: ["Root"]
     });
@@ -168,7 +169,7 @@ describe("placements", () => {
           f("ofsB", u16),
           f("a", bytes(count(4)), { placement: placed(fr("ofsA"), { fixed: true }) }),
           f("b", bytes(count(4)), { placement: placed(fr("ofsB"), { fixed: true }) }),
-          f("c", ptr(u8, "u8"))
+          ...ptrFields("c", u8, "u8")
         ])
       ],
       roots: ["Fixed"]
@@ -223,11 +224,16 @@ function chunkIr() {
       S("Pair", [f("x", f32), f("y", f32)]),
       S("Curve", [
         derived("n", u64, len(fr("points", vt.array(vt.struct("Pair"))))),
-        f("points", ptr(array(ref("Pair"), count(fr("n", vt.int(64)))), "u64"))
+        ...ptrFields("points", array(ref("Pair"), count(fr("n", vt.int(64)))), "u64")
       ]),
       S(
         "Curves",
-        [f("x", ptr(ref("Curve"))), f("y", ptr(ref("Curve"))), f("a", f32), f("b", f32)],
+        [
+          ...ptrFields("x", ref("Curve")),
+          ...ptrFields("y", ref("Curve")),
+          f("a", f32),
+          f("b", f32)
+        ],
         {
           layout: [
             layoutItem("x.points"),
@@ -239,17 +245,17 @@ function chunkIr() {
         }
       ),
       S("Motion", [
-        f("name", ptr(cstr, "u64", { ref: true })),
+        ...ptrFields("name", cstr, "u64", { ref: true }),
         f("steps", u16),
         constant("pad", bytes(count(6)), new Uint8Array(6))
       ]),
       S(
         "Record",
         [
-          f("model", ptr(bytes(count(16)), "u64", { nullable: true })),
+          ...ptrFields("model", bytes(count(16)), "u64", { nullable: true }),
           derived("nMotions", u16, len(fr("motions", vt.array(vt.struct("Motion"))))),
-          f("motions", ptr(array(ref("Motion"), count(fr("nMotions", vt.int(16)))), "u64")),
-          f("curves", ptr(ref("Curves"), "u64", { nullable: true })),
+          ...ptrFields("motions", array(ref("Motion"), count(fr("nMotions", vt.int(16)))), "u64"),
+          ...ptrFields("curves", ref("Curves"), "u64", { nullable: true }),
           f("flags", u16),
           constant("zero", u16, 0)
         ],
@@ -264,16 +270,17 @@ function chunkIr() {
               derived("size", u32, int(0)),
               derived("r", u8, len(fr("records", vt.array(vt.struct("Record"))))),
               derived("recordsOfs", u64, offsetof("records")),
-              derived("recPtrsOfs", u64, offsetof("recPtrs"))
+              derived("recPtrsOfs", u64, offsetof("_ptr_recPtrs"))
             ],
-            { layers: [L.padUntil(0x20)] }
+            { layers: [L.size(0x20)] }
           ),
           f("pool", array(cstr, until(strLit(""))), {}),
           f("records", array(ref("Record"), count(fr("r", vt.int(8)))), {
             placement: placed(fr("recordsOfs", vt.int(64)))
           }),
-          f("recPtrs", array(ptr(ref("Record"), "u64", { ref: true }), count(fr("r", vt.int(8)))), {
-            placement: placed(fr("recPtrsOfs", vt.int(64)))
+          ...ptrArrayFields("recPtrs", ref("Record"), "u64", count(fr("r", vt.int(8))), {
+            ref: true,
+            ptrPlacement: placed(fr("recPtrsOfs", vt.int(64)))
           })
         ],
         {
@@ -382,7 +389,7 @@ describe("layout (container with target groups)", () => {
       structs: [
         S("R", [
           f("pool", array(cstr, until(strLit("")))),
-          f("name", ptr(cstr, "u32", { ref: true }))
+          ...ptrFields("name", cstr, "u32", { ref: true })
         ])
       ],
       roots: ["R"]

@@ -1,5 +1,5 @@
 {
-  "description": "bits blocks (lsb/msb, bool/enum/signed members, reserved, constants, derived counts), C-style runs.",
+  "description": "bits blocks (lsb/msb, bool/enum/signed members, reserved, constants, derived counts).",
   "generatedBy": "conformance/scripts/areas/bitfields.ts",
   "cases": [
     {
@@ -164,24 +164,6 @@
       "root": "BitCount",
       "input": { "tag": 1, "data": "00000000000000000000000000000000" },
       "error": { "phase": "serialize", "code": "RANGE", "path": ["n"] }
-    },
-    {
-      "name": "c-style run",
-      "root": "CStyle",
-      "bytes": "bcda01",
-      "json": { "sizeHigh": 2748, "level": 13, "after": 1 }
-    },
-    {
-      "name": "c-style run on write",
-      "root": "CStyle",
-      "input": { "sizeHigh": 1, "level": 2, "after": 3 },
-      "bytes": "012003"
-    },
-    {
-      "name": "c-style type change starts a new unit",
-      "root": "CStyleBreak",
-      "bytes": "fdffff",
-      "json": { "a": 5, "b": 31, "c": 511, "d": 127 }
     },
     {
       "name": "bits in a u64 unit",

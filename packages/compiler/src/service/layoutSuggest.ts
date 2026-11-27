@@ -64,8 +64,6 @@ type Seg = string;
 interface Item {
   path: Seg[] | "this";
   align?: number;
-  /** A per-element group: `path` names the array, items are per element. */
-  group?: Item[];
 }
 
 /** A base region: its frame, where it starts and where its inline bytes end. */
@@ -100,14 +98,14 @@ class TreeBuilder {
     let yes = false;
     for (const f of structFields(s.members)) {
       if (!("type" in f)) continue;
-      if ("placement" in f && f.placement && !f.placement.fixed) yes = true;
+      if ("placement" in f && f.placement && !f.placement.fixed && f.placement.ownership !== "ref")
+        yes = true;
       const t = bareType(f.type);
-      if (t.kind === "pointer" && t.ownership === "owned") yes = true;
       const inner = this.inlineStruct(t);
       if (inner && !inner.base && this.placeables(inner, seen)) yes = true;
       if (t.kind === "array") {
+        if (t.elementPlacement && t.elementPlacement.ownership !== "ref") yes = true;
         const e = bareType(t.element);
-        if (e.kind === "pointer" && e.ownership === "owned") yes = true;
         const es = this.inlineStruct(e);
         if (es && !es.base && this.placeables(es, seen)) yes = true;
       }
@@ -148,8 +146,7 @@ class TreeBuilder {
     const members = (ms: IrMember[]) => {
       for (const m of ms) {
         if (m.kind === "field") {
-          if (!m.placement && !m.from && bareType(m.type).kind !== "pointer")
-            a = lcm(a, this.typeAlign(m.type));
+          if (!m.placement && !m.from) a = lcm(a, this.typeAlign(m.type));
         } else if (m.kind === "block") {
           for (const l of m.layers)
             if (l.kind === "align" && l.to.kind === "literal" && l.to.value.kind === "int")
@@ -199,15 +196,14 @@ class TreeBuilder {
     for (const f of structFields(s.members)) {
       if (!("type" in f) || !keys.includes(f.name)) continue;
       const t = bareType(f.type);
-      const placed = "placement" in f && f.placement && !f.placement.fixed;
-      const owned = t.kind === "pointer" && t.ownership === "owned";
-      if (placed || owned) {
+      const placed =
+        "placement" in f && f.placement && !f.placement.fixed && f.placement.ownership !== "ref";
+      if (placed) {
         const raw = node.peek(f.name);
         const v = await access(() => node.get(f.name));
         if (v === null || v === undefined) continue;
         const info = runtime.isLazy(raw) ? raw.target : undefined;
-        const targetType = owned ? (t as { target: IrType }).target : f.type;
-        const obj = await this.object(v, targetType, info, node, `${s.name}.${f.name}`);
+        const obj = await this.object(v, f.type, info, node, `${s.name}.${f.name}`);
         if (obj) frame.slots.push({ kind: "target", field: f.name, obj });
         continue;
       }
@@ -220,20 +216,20 @@ class TreeBuilder {
         continue;
       }
       if (t.kind === "array") {
-        const e = bareType(t.element);
         const arr = runtime.nodeOf(await access(() => node.get(f.name)));
         if (!(arr instanceof runtime.ArrayNode)) continue;
-        if (e.kind === "pointer" && e.ownership === "owned") {
+        if (t.elementPlacement && t.elementPlacement.ownership !== "ref") {
           const objs: Obj[] = [];
           for (let i = 0; i < arr.length; i++) {
             const v = await access(() => arr.get(i));
             if (v === null || v === undefined) continue;
-            const o = await this.object(v, e.target, undefined, node, `${s.name}.${f.name}[${i}]`);
+            const o = await this.object(v, t.element, undefined, node, `${s.name}.${f.name}[${i}]`);
             if (o) objs.push(o);
           }
           if (objs.length) frame.slots.push({ kind: "targets", field: f.name, objs });
           continue;
         }
+        const e = bareType(t.element);
         const es = this.inlineStruct(e);
         if (!es || es.base || !this.placeables(es)) continue;
         const frames: Frame[] = [];
@@ -308,12 +304,12 @@ class TreeBuilder {
     } else if (node instanceof runtime.ArrayNode && b.kind === "array") {
       obj.kind = "array";
       const e = bareType(b.element);
-      if (e.kind === "pointer" && e.ownership === "owned") {
+      if (b.elementPlacement && b.elementPlacement.ownership !== "ref") {
         obj.elemTargets = [];
         for (let i = 0; i < node.length; i++) {
           const x = await access(() => node.get(i));
           if (x === null || x === undefined) continue;
-          const o = await this.object(x, e.target, undefined, owner, `${label}[${i}]`);
+          const o = await this.object(x, b.element, undefined, owner, `${label}[${i}]`);
           if (o) obj.elemTargets.push(o);
         }
       } else {
@@ -452,7 +448,7 @@ class Simulation {
     if (!this.claimed.has(o)) this.unit(o);
   }
 
-  /** Everything an item names, claimed before anything is placed (groups: per element). */
+  /** Everything an item names, claimed before anything is placed. */
   private claim(f: Frame, items: Item[], mine: Obj[]): void {
     const take = (o: Obj) => {
       if (!this.claimed.has(o) && !this.placed.has(o)) {
@@ -462,20 +458,11 @@ class Simulation {
     };
     for (const item of items) {
       if (item.path === "this") continue;
-      if (item.group) {
-        for (const el of resolve(f, [...item.path, "*"])) {
-          const obj = "obj" in el ? el.obj : undefined;
-          if (obj && item.group.some(i => i.path === "this")) take(obj);
-          const inner = obj ? obj.frame : "frame" in el ? el.frame : undefined;
-          if (inner) this.claim(inner, item.group, mine);
-        }
-        continue;
-      }
       for (const m of resolve(f, item.path)) if ("obj" in m) take(m.obj);
     }
   }
 
-  /** Places what one item names (a group: for each element, its own bytes first unless `this` is named). */
+  /** Places what one item names. */
   private placeItem(f: Frame, self: Obj | undefined, item: Item, mine: Obj[]): void {
     const unitOf = (o: Obj) => {
       if (mine.includes(o)) {
@@ -487,16 +474,6 @@ class Simulation {
       if (self) {
         this.claimed.delete(self);
         this.place(self);
-      }
-      return;
-    }
-    if (item.group) {
-      for (const el of resolve(f, [...item.path, "*"])) {
-        const obj = "obj" in el ? el.obj : undefined;
-        const inner = obj ? obj.frame : "frame" in el ? el.frame : undefined;
-        if (obj && !item.group.some(i => i.path === "this")) this.place(obj);
-        if (!inner) continue;
-        for (const gi of item.group) this.placeItem(inner, obj, gi, mine);
       }
       return;
     }
@@ -855,7 +832,6 @@ function schemaLayouts(sp: SampleProgram): Layouts {
         if (l.kind === "align" && l.to.kind === "literal" && l.to.value.kind === "int")
           it.align = Number(l.to.value.value);
       }
-      if (item.group) it.group = item.group.items.map(convert);
       return it;
     };
     out.set(s.id, s.layout.map(convert));
@@ -866,16 +842,9 @@ function schemaLayouts(sp: SampleProgram): Layouts {
 // ── edits ──────────────────────────────────────────────────────────────────────
 
 function itemText(i: Item): string {
-  const path =
-    i.path === "this"
-      ? "this"
-      : i.path.reduce((s, seg) => (seg === "*" ? `${s}[*]` : s ? `${s}.${seg}` : seg), "");
-  if (!i.group) return path;
-  // a per-element group: `volumes[*] @align(16) { pieces[*]  portals[*].points }`
-  const inner = i.group
-    .map(g => itemText(g) + (g.align ? ` @align(${alignText(g.align)})` : ""))
-    .join("  ");
-  return `${path}[*]${i.align ? ` @align(${alignText(i.align)})` : ""} { ${inner} }`;
+  return i.path === "this"
+    ? "this"
+    : i.path.reduce((s, seg) => (seg === "*" ? `${s}[*]` : s ? `${s}.${seg}` : seg), "");
 }
 
 function alignText(n: number): string {
@@ -884,15 +853,13 @@ function alignText(n: number): string {
 
 function layoutText(items: Item[], indent: string, unit: string): string {
   const paths = items.map(itemText);
-  // a group's own alignment is part of its text
-  const alignOf = (it: Item) => (it.align && !it.group ? it.align : undefined);
-  const one = `layout { ${items.map((it, k) => paths[k] + (alignOf(it) ? ` @align(${alignText(alignOf(it)!)})` : "")).join(", ")} }`;
-  if (items.length <= 6 && one.length + indent.length <= 80 && !items.some(i => i.align || i.group))
+  const one = `layout { ${items.map((it, k) => paths[k] + (it.align ? ` @align(${alignText(it.align)})` : "")).join(", ")} }`;
+  if (items.length <= 6 && one.length + indent.length <= 80 && !items.some(i => i.align))
     return one;
-  const width = Math.max(...paths.map((p, k) => (items[k]!.group ? 0 : p.length)));
+  const width = Math.max(...paths.map(p => p.length));
   const lines = items.map(
     (it, k) =>
-      `${indent}${unit}${alignOf(it) ? `${paths[k]!.padEnd(width)} @align(${alignText(alignOf(it)!)})` : paths[k]}`
+      `${indent}${unit}${it.align ? `${paths[k]!.padEnd(width)} @align(${alignText(it.align)})` : paths[k]}`
   );
   return `layout {\n${lines.join("\n")}\n${indent}}`;
 }
@@ -1017,7 +984,7 @@ async function analyzeLayout(
     if (!inf.explainFrame(r.frame, false, r.objects)) explained = false;
   }
   if (!explained) {
-    // nothing to suggest when the schema's own layout (groups included) already reproduces it
+    // nothing to suggest when the schema's own layout already reproduces it
     if (schemaReproduces)
       return {
         layouts: schemaLayouts(sp),
@@ -1027,7 +994,7 @@ async function analyzeLayout(
         schemaReproduces
       };
     throw new Error(
-      "The sample's target order can't be expressed with layout rules (instances of a struct are ordered differently; per-element groups `arr[*] { … }` aren't inferred yet)."
+      "The sample's target order can't be expressed with layout rules (instances of a struct are ordered differently)."
     );
   }
   const layouts = inf.layouts;

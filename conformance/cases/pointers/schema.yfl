@@ -1,4 +1,4 @@
-// Pointers and placements: owned pointers, @relative, @nullable, arrays of pointers, shared targets
+// Pointers and placements: owned pointers, @origin, @nullable, arrays of pointers, shared targets
 // (JSON $ref), recursion and cycles, `at` with derived offsets, linear `at` with placement
 // constraints, fixed (not derivable) placements and overlaps, and @base.
 
@@ -9,7 +9,8 @@ struct Pt {
 
 export struct Owned { Pt *p : u32 }
 export struct TwoPtrs { Pt *a : u32  Pt *b : u32 }
-export struct Rel { u8 pad  Pt *p : i16 @relative }
+export struct Rel { u8 pad  Pt *p : i16 @origin(offsetof(p)) }
+export struct RelOff { u8 pad  Pt *p : i16 @origin($offset) }
 export struct Nullable { Pt *p : u32 @nullable }
 export struct NullableFF { Pt *p : u32 @nullable(0xffffffff) }
 export struct PtrArray { u8 n  Pt *pts[n] : u32 }
@@ -72,7 +73,7 @@ struct Box { Pt *inner : u8 }
 export struct NestedTarget { Box *b : u8 }
 
 // A relative pointer inside a target.
-struct RelBox { u8 pad  Pt *p : i8 @relative }
+struct RelBox { u8 pad  Pt *p : i8 @origin(offsetof(p)) }
 export struct RelInside { RelBox *r : u8 }
 
 // A target past what a u8 pointer can reach.
@@ -112,12 +113,6 @@ export struct SelfPointer { SelfPtr n }
 // Laid out, the target goes no lower than the base (the field is unsigned).
 struct BasedNode(u8 base) { u8 start  u8 len  u8 data[len] at base + start }
 export struct ParamOffset { u8 b  BasedNode(b) n }
-export struct OuterOffset {
-  u8 base
-  u8 n
-  struct Entry { u8 start  u8 len  u8 data[len] at base + start }
-  Entry es[n]
-}
 
 // A @base union variant that fails restores the enclosing base: later offsets count from it.
 struct Cell { u8 x  u8 y }

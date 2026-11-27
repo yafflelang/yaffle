@@ -138,7 +138,8 @@ export class ViewEmitter {
 
 /** Expressions that look into values: member access, indexing, checksums, encodings, externs. */
 function readsContent(x: IrExpr): boolean {
-  if (x.kind === "member" || x.kind === "index" || x.kind === "map") return true;
+  if (x.kind === "member" || x.kind === "index" || x.kind === "map" || x.kind === "slice")
+    return true;
   if (x.kind !== "call") return false;
   return (
     x.callee.kind === "extern" || ["bytesof", "encode", "crc32", "adler32"].includes(x.callee.name)

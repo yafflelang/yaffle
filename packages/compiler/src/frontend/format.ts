@@ -346,6 +346,15 @@ class Formatter {
         const s = `${exp}extern fn ${d.name.name}(${d.params.map(paramText).join(", ")})${d.returns ? ` -> ${printTypeRef(d.returns)}${d.returnArrays.map(printArraySuffix).join("")}` : ""}`;
         return this.emitLine(indent, s, d.span.end, limit);
       }
+      case "FnDecl": {
+        if (inner.length) return this.emitVerbatim(d.span, indent, limit);
+        const ret = d.returns
+          ? ` -> ${printTypeRef(d.returns)}${d.returnArrays.map(printArraySuffix).join("")}`
+          : "";
+        const body = d.body ? ` = ${printExpr(d.body)}` : "";
+        const s = `${exp}fn ${d.name.name}(${d.params.map(paramText).join(", ")})${ret}${body}`;
+        return this.emitLine(indent, s, d.span.end, limit);
+      }
       case "ExternCodecDecl": {
         if (inner.length) return this.emitVerbatim(d.span, indent, limit);
         const params = d.params.length ? `(${d.params.map(paramText).join(", ")})` : "";
@@ -655,6 +664,8 @@ class Formatter {
     switch (m.kind) {
       case "FieldDecl":
         return formatFieldHead(m);
+      case "LetMember":
+        return `let ${m.name.name} = ${m.value ? printExpr(m.value) : ""}`;
       case "LayoutMember":
         return layoutText(m, this.text);
       case "BlockMember": {
@@ -791,12 +802,13 @@ class Formatter {
     switch (m.kind) {
       case "FieldDecl":
         return this.emitField(m, indent, limit);
-      case "StructDecl":
-        return this.emitStruct(m, indent, "", limit);
-      case "EnumDecl":
-        return this.emitEnum(m, indent, "", limit);
-      case "UnionDecl":
-        return this.emitUnion(m, indent, "", limit);
+      case "LetMember":
+        return this.emitLine(
+          indent,
+          `let ${m.name.name} = ${m.value ? printExpr(m.value) : ""}`,
+          m.span.end,
+          limit
+        );
       case "BlockMember": {
         const inline = this.inlineMember(m);
         if (inline !== undefined && indent.length + inline.length <= MAX_INLINE)
@@ -836,7 +848,7 @@ class Formatter {
           for (const lc of leading) this.emitComment(lc, indent + this.indent);
           const label = c.isDefault
             ? "default:"
-            : `case ${c.values.map(v => printExpr(v)).join(", ")}:`;
+            : `case ${c.values.map(v => (v.kind === "CaseValue" ? printExpr(v.value) : `${printExpr(v.low)}..${printExpr(v.high)}`)).join(", ")}:`;
           const only = c.members.length === 1 ? c.members[0]! : undefined;
           const lim = this.nextCodeStart(c.span.end, m.bodySpan.end);
           let cells: Cell[] | undefined;
@@ -907,7 +919,7 @@ class Formatter {
     }
   }
 
-  /** Layout items, one per line (aligned); per-element groups nest. */
+  /** Layout items, one per line (aligned). */
   private emitLayoutItems(
     items: A.LayoutItem[],
     indent: string,
@@ -926,34 +938,15 @@ class Formatter {
       if (leading.length) flush();
       this.emitLeading(leading, indent);
       const lim = this.nextCodeStart(it.span.end, bodyEnd);
-      const g = it.group;
-      if (g && (isMultiline(this.text, g.span) || this.commentsInside(g.span).length)) {
-        flush();
-        let p = this.open(
-          indent,
-          `${layoutPath(it)}${attrsText(it.attrs)} {`,
-          g.span.start,
-          g.span.end
-        );
-        p = this.emitLayoutItems(g.items, indent + this.indent, p, g.span.end);
-        this.emitInnerTail(g.span, p, indent + this.indent);
-        prevEnd = this.emitLine(indent, "}", it.span.end, lim);
-        continue;
-      }
       const attrs = it.attrs.map(printAttribute).join(" ");
-      const group = g ? groupText(g, this.text) : "";
       const rows: Row[] = [
         {
           cells: [
             { text: layoutPath(it), hang: 0, src: it.span.start },
             {
-              text: attrs && group ? `${attrs} ${group}` : attrs || group,
+              text: attrs,
               hang: 0,
-              ...(it.attrs.length
-                ? { src: it.attrs[0]!.span.start }
-                : g
-                  ? { src: g.span.start }
-                  : {})
+              ...(it.attrs.length ? { src: it.attrs[0]!.span.start } : {})
             }
           ],
           base: this.col(it.span.start),
@@ -1009,8 +1002,8 @@ function layoutPath(i: A.LayoutItem): string {
     : i.path.map((s, k) => (s.kind === "each" ? "[*]" : (k ? "." : "") + s.name.name)).join("");
 }
 
-function layoutItemText(i: A.LayoutItem, text: string): string {
-  return layoutPath(i) + attrsText(i.attrs) + (i.group ? " " + groupText(i.group, text) : "");
+function layoutItemText(i: A.LayoutItem): string {
+  return layoutPath(i) + attrsText(i.attrs);
 }
 
 /** Items separated the way the author wrote them: with commas, or with two spaces. */
@@ -1019,12 +1012,7 @@ function itemsText(items: A.LayoutItem[], text: string): string {
     const next = items[k + 1];
     return !!next && text.slice(it.span.end, next.span.start).includes(",");
   });
-  return items.map(i => layoutItemText(i, text)).join(commas || items.length < 2 ? ", " : "  ");
-}
-
-/** A one-line group: `{ pieces[*]  portals[*].points }`. */
-function groupText(g: NonNullable<A.LayoutItem["group"]>, text: string): string {
-  return g.items.length ? `{ ${itemsText(g.items, text)} }` : "{}";
+  return items.map(i => layoutItemText(i)).join(commas || items.length < 2 ? ", " : "  ");
 }
 
 function layoutText(m: A.LayoutMember, text: string): string {

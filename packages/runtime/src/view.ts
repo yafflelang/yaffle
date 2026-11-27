@@ -1024,10 +1024,19 @@ export function lazyBytes(r: Reader, n: number): Uint8Array {
 }
 
 /**
- * Bytes to the end of the region, read on access. Over a stream whose size is not known yet,
- * the size stays unknown until the bytes are read (a store over them stays lazy).
+ * Bytes to the end of the region, read on access (leaving `reserveEnd` trailing bytes untouched).
  */
-export function lazyRest(r: Reader): Uint8Array {
+export function lazyRest(r: Reader, reserveEnd = 0): Uint8Array {
+  if (reserveEnd > 0) {
+    const avail = r.end - r.pos;
+    if (avail < reserveEnd) {
+      r.fail(
+        "EOF",
+        `need ${reserveEnd} trailing bytes at 0x${r.pos.toString(16)}, only ${avail} left`
+      );
+    }
+    return lazyBytes(r, avail - reserveEnd);
+  }
   if (r.rawEnd !== UNKNOWN_END) return lazyBytes(r, r.rawEnd - r.pos);
   const c = current();
   const start = r.pos;
@@ -1270,19 +1279,6 @@ export function lazyStream<T>(
 /** The stream of a field (`T x from raw`): a store over the field's bytes. */
 export function streamOf(v: unknown): ByteStore {
   return storeOfValue(v, "the stream field");
-}
-
-/** `s[start..end]` of a stream (end omitted: to the stream's end). */
-export function streamSlice(s: ByteStore, start: number, end?: number): ByteStore {
-  if (
-    !Number.isSafeInteger(start) ||
-    start < 0 ||
-    (end !== undefined && end < start) ||
-    !storeCovers(s, end ?? start)
-  ) {
-    fail("EOF", `stream slice [${start}, ${end ?? "end"}) is outside the stream`);
-  }
-  return new SliceStore(s, start, end === undefined ? undefined : end - start);
 }
 
 /**

@@ -445,11 +445,7 @@ cases("literals", [
   ['u8 a[4] = x"5f2a 91c3"', "x", "storage.type.string.yaffle"],
   ['u8 a[4] = x"5f2a 91c3"', "5f2a 91c3", "string.quoted.double.hex.yaffle"],
   ['u8 a[4] = x"5f2z"', "z", "invalid.illegal.hex.yaffle"],
-  ['u8 a[3] = b64"AAEC+/=="', "b64", "storage.type.string.yaffle"],
-  ['u8 a[3] = b64"AAEC+/=="', "AAEC+/==", "string.quoted.double.base64.yaffle"],
-  ['u8 a[3] = b64"AA!C"', "!", "invalid.illegal.base64.yaffle"],
-  ["u32 tag = 'ARCV'", "ARCV", "string.quoted.single.fourcc.yaffle"],
-  ["u32 tag = 'ARCV'", "'", "punctuation.definition.string.begin.yaffle"],
+  ["u32 tag = 0x5643_5241", "0x5643_5241", "constant.numeric.hex.yaffle"],
   ['char t[4] = "ARCV"', "ARCV", "string.quoted.double.yaffle"],
   ['char t[8] = "a\\n\\x41\\u{1F426}"', "\\n", "constant.character.escape.yaffle"],
   ['char t[8] = "a\\n\\x41\\u{1F426}"', "\\x41", "constant.character.escape.yaffle"],
@@ -537,59 +533,52 @@ cases("lambdas, null and derived-array builtins", [
     "constant.language.null.yaffle"
   ],
   [
-    "struct S { Key keys[n] where it == sortedBy(it, k => k.name) }",
-    "sortedBy",
+    "struct S { Key keys[n] where isSorted(it, k => k.name) }",
+    "isSorted",
     "support.function.builtin.yaffle"
   ],
   [
-    "struct S { Key keys[n] where it == sortedBy(it, k => k.name) }",
+    "struct S { Key keys[n] where isSorted(it, k => k.name) }",
     "k",
     "variable.parameter.lambda.yaffle"
   ],
-  ...["map", "filter", "unique", "concat", "sum", "round"].map((f): Case => [
-    `struct S { u8 x[n] = ${f}(a) }`,
-    f,
-    "support.function.builtin.yaffle"
-  ])
+  ...["map", "filter", "findIndex", "contains", "flatten", "concat", "sum", "round"].map(
+    (f): Case => [`struct S { u8 x[n] = ${f}(a) }`, f, "support.function.builtin.yaffle"]
+  )
 ]);
 
-cases("attribute arguments", [
-  ["struct S { u8 a @padUntil(0x80, strict) }", "strict", "keyword.other.strict.yaffle"],
+cases("attribute arguments and v0.0.5 keywords", [
+  ["struct S { u8 a @size(0x80, strict) }", "strict", "keyword.other.strict.yaffle"],
   ["struct S { u8 a @align(4, 0xff, strict) }", "strict", "keyword.other.strict.yaffle"],
   ["struct S { u8 a @align(0x100, from: file) }", "from", "variable.parameter.named.yaffle"],
   ["struct S { u8 a @align(0x100, from: file) }", "file", "constant.language.origin.yaffle"],
   ["struct S { u8 a @alignEnd(8, from: base) }", "base", "constant.language.origin.yaffle"],
-  ["struct S { u8 a @align(4, offset: 0x19) }", "offset", "variable.parameter.named.yaffle"],
-  ["struct S { u8 a @align(4, offset: 0x19) }", "0x19", "constant.numeric.hex.yaffle"],
+  ["struct S { u8 a[while peek<u8>() != 0] }", "while", "keyword.control.yaffle"],
+  ["struct S { u8 a[while peek<u8>() != 0] }", "peek", "keyword.control.yaffle"],
+  ["struct S { bool b = u is Foo }", "is", "keyword.control.yaffle"],
   // `strict` as a field read in an expression stays a variable
   ["struct S { u8 strict  u8 a[strict] }", "strict", "variable.other.readwrite.yaffle", 1]
 ]);
 
-cases("layout groups", [
+cases("flat layout paths", [
   [
-    "struct S {\n  layout {\n    vols[*] { pieces[*]  portals[*].points }\n  }\n}",
+    "struct S {\n  layout {\n    vols[*].pieces[*] @align(16)\n    vols[*].portals[*].points\n  }\n}",
     "pieces",
-    "meta.layout.group.yaffle"
+    "variable.other.property.yaffle"
   ],
   [
-    "struct S {\n  layout {\n    vols[*] { pieces[*]  portals[*].points }\n  }\n}",
+    "struct S {\n  layout {\n    vols[*].pieces[*] @align(16)\n    vols[*].portals[*].points\n  }\n}",
     "points",
     "variable.other.property.yaffle"
   ],
   [
-    "struct S {\n  layout {\n    vols[*] { pieces }\n    tail\n  }\n}",
-    "tail",
-    "meta.layout.yaffle"
-  ],
-  [
-    "struct S {\n  layout {\n    vols[*] @align(16) {\n      pieces\n    }\n    tail\n  }\n  u8 after\n}",
+    "struct S {\n  layout {\n    vols[*]\n    tail\n  }\n}",
     "tail",
     "variable.other.property.yaffle"
   ],
   [
-    "struct S {\n  layout {\n    vols[*] @align(16) {\n      pieces\n    }\n  }\n  u8 after\n}",
+    "struct S {\n  layout {\n    vols[*] @align(16)\n  }\n  u8 after\n}",
     "after",
     "variable.other.member.yaffle"
-  ],
-  ["struct S {\n  layout { a[*] { this  b } }\n}", "this", "variable.language.this.yaffle"]
+  ]
 ]);

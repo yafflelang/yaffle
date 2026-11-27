@@ -1,21 +1,21 @@
 {
-  "description": "The strict fill shorthand: `@padUntil(n, strict)`, with a fill byte or function, on @align, @padBefore/@padAfter, a struct-level @alignEnd and a block, checked on read without @strict; other padding stays unchecked.",
+  "description": "The strict fill shorthand: `@size(n, strict)`, with a fill byte or function, on @align, @padBefore/@padAfter, a struct-level @alignEnd and a block, checked on read without @strict; other padding stays unchecked.",
   "generatedBy": "conformance/scripts/areas/strict-fill.ts",
   "cases": [
     {
-      "name": "strict padUntil: zeros",
+      "name": "strict size: zeros",
       "root": "PadStrict",
       "bytes": "01 000000 02",
       "json": { "a": 1, "b": 2 }
     },
     {
-      "name": "strict padUntil: a nonzero byte",
+      "name": "strict size: a nonzero byte",
       "root": "PadStrict",
       "bytes": "01 000100 02",
       "error": { "phase": "parse", "code": "CHECK", "path": ["a"] }
     },
     {
-      "name": "strict padUntil on write",
+      "name": "strict size on write",
       "root": "PadStrict",
       "input": { "a": 1, "b": 2 },
       "bytes": "01 000000 02"

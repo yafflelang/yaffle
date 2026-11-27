@@ -303,12 +303,6 @@ export function evalIr(e: IrExpr, env: EvalEnv): EvalValue {
           const x = Number(v);
           return BigInt(x < 0 ? -Math.round(-x) : Math.round(x));
         }
-        if (n === "abs") {
-          const v = evalIr(e.args[0]!, env);
-          if (typeof v === "bigint") return v < 0n ? -v : v;
-          if (typeof v === "number") return Math.abs(v);
-          return undefined;
-        }
       }
       return env.call?.(e);
     }

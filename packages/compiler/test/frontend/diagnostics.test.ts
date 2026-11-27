@@ -24,8 +24,6 @@ const CASES: Record<string, { bad: string; good: string; message?: string | RegE
   "invalid-escape": { bad: 'struct S { str v = "a⟦\\q⟧" }', good: 'struct S { str v = "a\\n" }' },
   "invalid-number": { bad: "struct S { u8 a[⟦0x⟧] }", good: "struct S { u8 a[0x10] }" },
   "invalid-hex-bytes": { bad: 'const u8 K[2] = ⟦x"abc"⟧', good: 'const u8 K[2] = x"abcd"' },
-  "invalid-base64": { bad: 'const u8 K[2] = ⟦b64"!!"⟧', good: 'const u8 K[3] = b64"AQID"' },
-  "invalid-fourcc": { bad: "struct S { u32 t = ⟦''⟧ }", good: "struct S { u32le t = 'ARCV' }" },
   // parser
   "syntax-error": { bad: "struct S { u32 a = ⟦)⟧ }", good: "struct S { u32 a = 1 }" },
   "reserved-word": { bad: "struct ⟦if⟧ { u32 a }", good: "struct If { u32 a }" },
@@ -108,10 +106,6 @@ const CASES: Record<string, { bad: string; good: string; message?: string | RegE
     bad: "export struct R { u32 $v  M m }\nexport struct Q { char $⟦v⟧[4]  M m }\nstruct M { u8 x }",
     good: "export struct R { u32 $v  M m }\nexport struct Q { u16 $v  M m }\nstruct M { u8 x }"
   },
-  "outer-unavailable": {
-    bad: "struct O { u32 n  struct I { u8 d[n] } }\nexport struct X { ⟦O.I⟧ i }",
-    good: "export struct O { u32 n  struct I { u8 d[n] }  I i }"
-  },
   "index-unavailable": {
     bad: "export struct R { E e }\nstruct E { u8 d[⟦$index⟧] }",
     good: "export struct R { E e[4] }\nstruct E { u8 d[$index] }"
@@ -123,11 +117,6 @@ const CASES: Record<string, { bad: string; good: string; message?: string | RegE
   "string-too-long": {
     bad: 'struct S { char t[2] = ⟦"ARCV"⟧ }',
     good: 'struct S { char t[4] = "ARCV" }'
-  },
-  "fourcc-size": { bad: "struct S { u16 t = ⟦'ARCV'⟧ }", good: "struct S { u32 t = 'ARCV' }" },
-  "fourcc-endian": {
-    bad: "struct S { u32 t  switch (t) { case ⟦'ARCV'⟧: u8 a } }",
-    good: "struct S { u32le t  switch (t) { case 'ARCV': u8 a } }"
   },
   "wrong-argument-count": {
     bad: "struct B(u32 n) { u8 d[n] }\nstruct S { ⟦B⟧ b }",
@@ -157,7 +146,10 @@ const CASES: Record<string, { bad: string; good: string; message?: string | RegE
     bad: "struct P { u8 x }\nstruct S { u8 d[⟦P⟧] }",
     good: "struct P { u8 x }\nstruct S { u8 d[sizeof(P)] }"
   },
-  "not-constant": { bad: "struct S { u8 n  u8 b : ⟦n⟧ }", good: "struct S { u8 n  u8 b : 4 }" },
+  "not-constant": {
+    bad: "struct S { u8 n  bits u8 { u8 b : ⟦n⟧ } }",
+    good: "struct S { u8 n  bits u8 { u8 b : 4 } }"
+  },
   "division-by-zero": { bad: "const u32 N = ⟦4 / 0⟧", good: "const u32 N = 4 / 2" },
   "alias-cycle": {
     bad: "type A = B\ntype B = ⟦A⟧\nstruct S { A a }",
@@ -171,9 +163,9 @@ const CASES: Record<string, { bad: string; good: string; message?: string | RegE
     bad: "const u32 A = B\nconst u32 B = ⟦A⟧",
     good: "const u32 A = 1\nconst u32 B = A"
   },
-  "not-implemented": {
-    bad: "struct S { char s⟦[before 0]⟧ }",
-    good: 'struct S { str pool[before ""] }'
+  "fn-cycle": {
+    bad: "fn f(u32 x) -> u32 = g(x)\nfn g(u32 x) -> u32 = ⟦f⟧(x)",
+    good: "fn f(u32 x) -> u32 = x + 1\nfn g(u32 x) -> u32 = f(x)"
   },
   "invalid-regex": {
     bad: "struct S { str v in ⟦/(a)\\1/⟧ }",
@@ -183,10 +175,13 @@ const CASES: Record<string, { bad: string; good: string; message?: string | RegE
     bad: "struct P { u8 x }\nstruct S { u32 r  P p from ⟦r⟧ }",
     good: "struct P { u8 x }\nstruct S { u8 r[4]  P p from r }"
   },
-  "invalid-length": { bad: "struct S { char s[until ⟦1⟧] }", good: "struct S { char s[until 0] }" },
+  "invalid-length": {
+    bad: 'struct S { char s[until ⟦"ab"⟧] }',
+    good: "struct S { char s[until 0x3a] }"
+  },
   "rest-not-last": {
-    bad: "struct S { u8 ⟦rest⟧[]  u32 after }",
-    good: "struct S { u32 n  u8 rest[] @size(n)  u32 after }"
+    bad: "struct S { u8 ⟦rest⟧[]  str after }",
+    good: "struct S { u8 rest[]  u32 after }"
   },
   "unreachable-case": {
     bad: "struct S { u8 t  switch (t) { case 1: u8 a  case ⟦1⟧: u16 b } }",
@@ -210,7 +205,10 @@ const CASES: Record<string, { bad: string; good: string; message?: string | RegE
     bad: "struct S { bits u8 { u8 a : 5  u8 b : ⟦4⟧ } }",
     good: "struct S { bits u8 { u8 a : 4  u8 b : 4 } }"
   },
-  "bitfield-width": { bad: "struct S { u8 a : ⟦9⟧ }", good: "struct S { u8 a : 8 }" },
+  "bitfield-width": {
+    bad: "struct S { bits u8 { u8 a : ⟦9⟧ } }",
+    good: "struct S { bits u8 { u8 a : 8 } }"
+  },
   "bitfield-type": {
     bad: "struct S { bits ⟦f32⟧ { u8 a : 4 } }",
     good: "struct S { bits u32 { u8 a : 4 } }"
@@ -221,8 +219,8 @@ const CASES: Record<string, { bad: string; good: string; message?: string | RegE
     good: "struct P { u8 x }\nstruct S { P *p : u32 }"
   },
   "pointer-attribute": {
-    bad: "struct S { u32 a ⟦@relative⟧ }",
-    good: "struct P { u8 x }\nstruct S { P *p : i32 @relative }"
+    bad: "struct S { u32 a ⟦@origin⟧(0) }",
+    good: "struct P { u8 x }\nstruct S { P *p : i32 @origin(0) }"
   },
   // derivation and consistency
   "contradictory-formula": {
@@ -286,15 +284,6 @@ const CASES: Record<string, { bad: string; good: string; message?: string | RegE
   "invalid-lambda": {
     bad: "struct S { u8 n  u8 xs[n]  u8 c[2] = filter(xs, ⟦x⟧) }",
     good: "struct S { u8 n  u8 xs[n]  u8 c[2] = filter(xs, x => x > 1) }"
-  },
-  "slice-carrier-input": {
-    bad: "struct P { u16 a }\nstruct S { u8 ⟦raw⟧[8]  P p from raw[0..2] }",
-    good: "struct P { u16 a }\nstruct S { u8 raw[8] @hidden  P p from raw[0..2] }",
-    message: "bytes 2..8 aren't covered"
-  },
-  "slice-overlap": {
-    bad: "struct P { u16 a }\nstruct S { u8 raw[4]  P p from raw[0..2]  P q ⟦from raw[1..3]⟧  P r from raw[2..4] }",
-    good: "struct P { u16 a }\nstruct S { u8 raw[4]  P p from raw[0..2]  P q from raw[2..4] }"
   },
   // project
   "import-not-found": {

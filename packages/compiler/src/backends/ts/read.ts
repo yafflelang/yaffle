@@ -17,10 +17,13 @@ import type {
 } from "../../ir/index.ts";
 import { boundStructLayers, windowSizes } from "../../ir/walk.ts";
 import { Code, group, ident, prop, slotKey, str, ungroup } from "./code.ts";
-import { ExprCompiler, constCtx, formatInt, type CExpr, type ExprCtx } from "./expr.ts";
+import { ExprCompiler, constCtx, type CExpr, type ExprCtx } from "./expr.ts";
 import {
   Model,
+  allMembers,
+  arraySelfRefs,
   decodedSizeLayer,
+  fieldValueTypeOf,
   isOneWay,
   literalInt,
   primIsBig,
@@ -28,6 +31,7 @@ import {
   readSideExtents,
   someExpr,
   stripLayers,
+  usesCount,
   usesIndex,
   valueTypeOf,
   type Frame
@@ -44,6 +48,8 @@ export interface RCtx {
   async: boolean;
   /** Code of `$index`. */
   index: string;
+  /** Code of `$count`. */
+  count: string;
   /** Array nesting depth (path index variables `$i0`, `$i1`, …). */
   depth: number;
   /** Code of `it` when compiling checks and transforms. */
@@ -60,8 +66,10 @@ export interface RCtx {
   seg: string;
   /** The field being read (scan mode). */
   field?: string | undefined;
-  /** Where the field's value goes (pointers with `@origin` assign it after the members). */
-  lvalue?: string | undefined;
+  /** Array local being built incrementally (for self-prefix `arr[0..$index]` references). */
+  selfArray?: { name: string; local: string } | undefined;
+  /** Runtime `[start, end][]` expression of fields to zero in `bytesof(this)` / `encode(this)`. */
+  zeroRanges?: string | undefined;
   /** The conditional branches being read (which declaration a field name means). */
   scope?: readonly Frame[] | undefined;
   /**
@@ -85,12 +93,24 @@ interface StructState {
   needExtent: Set<string>;
   /** Array nesting depth reached (path index variables `$i0`, `$i1`, …). */
   maxDepth: number;
-  /** Statements run after the members (pointers with `@origin`). */
+  /** Statements run after the members (deferred `@origin` reads & `@verify` checks). */
   deferred: string[];
+  /** Self-zeroing fields in rank order. */
+  zeroFields: { name: string; rank: number }[];
 }
 
-function freshState(needExtent: Set<string>): StructState {
-  return { hidden: new Map(), extents: new Map(), needExtent, maxDepth: 0, deferred: [] };
+function freshState(
+  needExtent: Set<string>,
+  zeroFields: { name: string; rank: number }[] = []
+): StructState {
+  return {
+    hidden: new Map(),
+    extents: new Map(),
+    needExtent,
+    maxDepth: 0,
+    deferred: [],
+    zeroFields
+  };
 }
 
 export class ReadEmitter {
@@ -106,6 +126,17 @@ export class ReadEmitter {
   /** Encoder for patching elements of lazy scalar arrays in place (set by the backend). */
   elementEncoder:
     ((s: IrStruct, t: IrType, field: string | undefined) => string | undefined) | undefined;
+  /** Encoder for generalized `sizeof`/`bytesof`/`encode` on non-field expressions. */
+  exprEncoder:
+    | ((
+        s: IrStruct,
+        t: IrType,
+        valCode: string,
+        endian: string,
+        le: string,
+        plain: boolean
+      ) => string)
+    | undefined;
 
   constructor(model: Model, x: ExprCompiler, types: TypeEmitter, mod: ModuleCtx) {
     this.model = model;
@@ -117,7 +148,13 @@ export class ReadEmitter {
   /** Emits `read_X` (or `readAsync_X`, or the view scanner `scan_X`). */
   emitStruct(out: Code, s: IrStruct, async: boolean, scan = false): void {
     const name = this.model.structName(s.id);
-    this.st = freshState(readSideExtents(s));
+    const zeroFields: { name: string; rank: number }[] = [];
+    for (const m of allMembers(s.members)) {
+      if (m.kind === "field" && m.zeroSelf !== undefined)
+        zeroFields.push({ name: m.name, rank: m.zeroSelf });
+    }
+    zeroFields.sort((a, b) => a.rank - b.rank);
+    this.st = freshState(readSideExtents(s), zeroFields);
     const body = new Code();
     this.code = body;
     const ctx: RCtx = {
@@ -127,6 +164,7 @@ export class ReadEmitter {
       le: "$le",
       async,
       index: "$index",
+      count: "$count",
       depth: 0,
       slot: name,
       owner: scan ? undefined : "$v",
@@ -164,21 +202,25 @@ export class ReadEmitter {
         );
         if (scan) out.line(`const $R: $rt.Ranges = {};`);
         if (usesIndex(s)) out.line(`const $index = $r.index;`);
+        if (usesCount(s)) out.line(`const $count = $r.arrayCount;`);
         for (const [fname, local] of this.st.hidden) {
           const f = this.model.field(s, fname)!.field!;
-          out.line(`let ${local}!: ${this.types.type(f.type, "out")};`);
+          const ft = this.types.fieldType(f, "out");
+          out.line(`let ${local}!: ${ft};`);
         }
+        if (this.st.needExtent.has("this")) this.extent("this");
+        for (const n of this.st.needExtent) if (n !== "this") this.extent(n);
         for (const [n, e] of this.st.extents) {
           out.line(
             n === "this"
-              ? `const ${e.start} = $r.pos, ${e.end} = -1;`
+              ? `const ${e.start} = $r.pos; let ${e.end} = -1;`
               : `let ${e.start} = -1, ${e.end} = -1;`
           );
         }
         out.line(`let $f = "";`);
         // `@verify` checks, run once the members are read
-        if (this.st.deferred.some(d => d.startsWith("$verify")))
-          out.line(`const $verify: (() => void)[] = [];`);
+        const hasVerify = this.st.deferred.some(d => d.startsWith("$verify"));
+        if (hasVerify) out.line(`const $verify: (() => void)[] = [];`);
         for (let i = 0; i < this.st.maxDepth; i++) out.line(`let $i${i} = -1;`);
         const idx = Array.from({ length: this.st.maxDepth }, (_, i) => `, $i${i}`).join("");
         if (s.base) {
@@ -193,10 +235,18 @@ export class ReadEmitter {
             () => {
               out.append(body);
               for (const d of this.st.deferred) if (!d.startsWith("$verify")) out.line(d);
-              if (this.st.deferred.some(d => d.startsWith("$verify")))
-                out.line(`for (const $c of $verify) $c();`);
-              if (ends.length) out.line(`$f = "";`);
-              out.append(tail);
+              if (s.base) {
+                if (ends.length) {
+                  out.line(`$f = "";`);
+                  out.append(tail);
+                } else {
+                  if (scan) out.line(`$r.inlineEnd = $r.pos;`);
+                  out.line(`$r.pos = Math.max($r.pos, $r.maxEnd);`);
+                }
+              }
+              const eThis = this.st.extents.get("this");
+              if (eThis) out.line(`${eThis.end} = $r.pos;`);
+              if (hasVerify) out.line(`for (const $c of $verify) $c();`);
             }
           ],
           [
@@ -209,8 +259,6 @@ export class ReadEmitter {
           ]
         ]);
         if (s.base) {
-          if (scan && !ends.length) out.line(`$r.inlineEnd = $r.pos;`);
-          out.line(`$r.pos = Math.max($r.pos, $r.maxEnd);`);
           out.line(`$r.base = $base;`);
           out.line(`$r.maxEnd = Math.max($max, $r.pos);`);
         }
@@ -234,6 +282,7 @@ export class ReadEmitter {
       le: "$le",
       async,
       index: "-1",
+      count: "-1",
       depth: 0,
       slot: this.model.structName(s.id),
       scan: false,
@@ -250,11 +299,11 @@ export class ReadEmitter {
     return {
       mode: "read",
       field: (name, type) => {
-        const hidden = this.st.hidden.get(name);
-        if (hidden) return this.x.typed(hidden, type);
+        if (ctx.selfArray?.name === name) return this.x.typed(ctx.selfArray.local, type);
+        const ref = this.st.hidden.get(name) ?? prop("$v", name);
         if (ctx.scan && this.lazyField(s, name, ctx.scope))
-          return this.x.typed(`$rt.force(${prop("$v", name)})`, type);
-        return this.x.typed(prop("$v", name), type);
+          return this.x.typed(`$rt.force(${ref})`, type);
+        return this.x.typed(ref, type);
       },
       param: (name, type) => {
         const p = s.params.find(q => q.name === name);
@@ -269,8 +318,21 @@ export class ReadEmitter {
       builtin: name => {
         if (name === "offset") return `(${ctx.r}.pos - ${ctx.r}.base)`;
         if (name === "end") return `(${ctx.r}.end - ${ctx.r}.base)`;
+        if (name === "count") return ctx.count;
         return ctx.index;
       },
+      peek: (targetType, offset) => {
+        const off = this.x.asOffset(this.expr(offset, ctx));
+        const pctx: RCtx = { ...ctx, scan: false };
+        const body = this.inClosure(targetType, pctx);
+        if (ctx.async && this.model.isAsyncType(targetType)) {
+          return `(await ${ctx.r}.peekAsync(${off}, async () => ${body}))`;
+        }
+        return `${ctx.r}.peek(${off}, () => ${body})`;
+      },
+      encodeExpr: this.exprEncoder
+        ? (valCode, t, plain) => this.exprEncoder!(ctx.s, t, valCode, ctx.endian, ctx.le, plain)
+        : undefined,
       sizeof: f => {
         const e = this.extent(f);
         return `(${e.end} - ${e.start})`;
@@ -285,11 +347,13 @@ export class ReadEmitter {
       },
       bytesof: f => {
         const e = this.extent(f);
-        return `${ctx.r}.peekBytes(${e.start}, ${e.end})`;
+        const raw = `${ctx.r}.peekBytes(${e.start}, ${e.end})`;
+        return f === "this" && ctx.zeroRanges ? `$rt.zeroRanges(${raw}, ${ctx.zeroRanges})` : raw;
       },
       encode: f => {
         const e = this.extent(f);
-        return `${ctx.r}.peekBytes(${e.start}, ${e.end})`;
+        const raw = `${ctx.r}.peekBytes(${e.start}, ${e.end})`;
+        return f === "this" && ctx.zeroRanges ? `$rt.zeroRanges(${raw}, ${ctx.zeroRanges})` : raw;
       },
       externFn: id => this.mod.extern(id),
       hoist: (code, hint) => this.mod.hoist(code, hint),
@@ -371,7 +435,7 @@ export class ReadEmitter {
           const parts: [string, () => void][] = [];
           for (const [i, cs] of m.cases.entries()) {
             const conds = cs.values.map(v =>
-              this.x.equality("==", dExpr, this.x.literal(v, m.discriminant.type, this.constCtx))
+              this.x.switchCaseCond(dExpr, v, m.discriminant.type, this.constCtx)
             );
             parts.push([
               `${parts.length ? "else if" : "if"} (${conds.join(" || ")})`,
@@ -406,20 +470,21 @@ export class ReadEmitter {
 
   emitField(f: IrField, ctx: RCtx): void {
     const c = this.code;
-    c.line(`$f = ${str(f.name)};`);
+    const fname = f.name.startsWith("_ptr_") ? f.name.slice(5) : f.name;
+    c.line(`$f = ${str(fname)};`);
     const fctx: RCtx = {
       ...ctx,
       slot: `${ctx.s.id}.${f.name}`,
       seg: ctx.scan ? `[${str(f.name)}]` : ctx.seg,
       field: f.name
     };
+    const fieldVt = fieldValueTypeOf(this.model, f);
     if (f.virtual) {
       // `virtual u40 size = …`: no bytes; the value is computed here.
       const tgtV = this.target(f);
-      const vtV = valueTypeOf(this.model, f.type);
       const v = this.expr(f.virtual.read, fctx);
-      c.line(`${tgtV} = ${this.x.toChecked(v, vtV, `virtual ${f.name}`)};`);
-      this.emitChecks(f.checks, f.type, tgtV, `${ctx.r}.pos`, ctx);
+      c.line(`${tgtV} = ${this.x.toChecked(v, fieldVt, `virtual ${f.name}`)};`);
+      this.emitChecks(f.checks, fieldVt, tgtV, `${ctx.r}.pos`, ctx, f.zeroSelf);
       return;
     }
     const ext = this.st.needExtent.has(f.name) ? this.extent(f.name) : undefined;
@@ -430,52 +495,82 @@ export class ReadEmitter {
       c.line(ext ? `${start} = ${ctx.r}.pos;` : `const ${start} = ${ctx.r}.pos;`);
     }
     const tgt = this.target(f);
-    const fType = this.types.type(f.type, "out");
+    const fType = this.types.fieldType(f, "out");
     if (f.placement) {
-      let off = this.num(f.placement.offset, ctx);
-      // `@nullable(empty)`: offset 0 reads as an empty array.
-      const emptyNull = f.placement.emptyIsNull === true;
-      if (emptyNull) {
-        const o = c.fresh("$o");
-        c.line(`const ${o} = ${off};`);
-        off = o;
-      }
-      const addr = c.fresh("$at");
-      c.line(`const ${addr} = ${ctx.r}.base + ${off};`);
-      const orEmpty = (x: string): string =>
-        emptyNull ? `${off} === 0 ? ${emptyValue(f.type)} : ${x}` : x;
-      if (ext) c.line(`${ext.start} = ${addr};`);
-      start = addr;
-      const key = this.targetKey(f.type, ctx);
-      if (ctx.scan) {
-        const v = this.inClosure(f.type, {
-          ...fctx,
-          r: "$r2",
-          seg: "[]",
-          identKey: this.windowKey(f.type, ctx)
-        });
-        c.line(
-          `${tgt} = ${orEmpty(`$rt.lazyTarget(${ctx.r}, ${addr}, ${key}, ($r2) => ${v}, [${str(f.name)}])`)};`
-        );
-        c.line(`$R[${str(f.name)}] = [${addr}, ${addr}];`);
-        // a hidden target (`u8 raw[n] at ofs @hidden` read `from`): kept, so a commit leaves it
-        // where it was
-        if (!f.output) c.line(`$rt.setHidden($v, ${str(f.name)}, ${tgt});`);
+      const emitPlaced = (pc: Code, pctx: RCtx): void => {
+        const savedCode = this.code;
+        this.code = pc;
+        const pl = f.placement!;
+        const cs = ext ? ext.start : pc.fresh("$s");
+        if (!ext) pc.line(`let ${cs} = ${pctx.r}.pos;`);
+        const followTarget = (): void => {
+          const off = this.num(pl.offset, pctx);
+          const addr = pc.fresh("$at");
+          pc.line(`const ${addr} = ${pctx.r}.base + ${off};`);
+          pc.line(`${cs} = ${addr};`);
+          if (ext) pc.line(`${ext.end} = -1;`);
+          const key = this.targetKey(f.type, pctx);
+          if (pctx.scan) {
+            const v = this.inClosure(f.type, {
+              ...pctx,
+              r: "$r2",
+              seg: "[]",
+              identKey: this.windowKey(f.type, pctx)
+            });
+            pc.line(
+              `${tgt} = $rt.lazyTarget(${pctx.r}, ${addr}, ${key}, ($r2) => ${v}, [${str(f.name)}]);`
+            );
+            pc.line(`$R[${str(f.name)}] = [${addr}, ${addr}];`);
+            if (!f.output) pc.line(`$rt.setHidden($v, ${str(f.name)}, ${tgt});`);
+          } else {
+            const v = this.inClosure(f.type, { ...pctx, identKey: structKey(f.type, key) });
+            const m = targetMethod(f.type);
+            const ref = pl.ownership === "ref" ? ", true" : "";
+            if (pctx.async)
+              pc.line(
+                `${tgt} = await ${pctx.r}.${m}Async(${addr}, ${key}, async () => ${v}${ref});`
+              );
+            else pc.line(`${tgt} = ${pctx.r}.${m}(${addr}, ${key}, () => ${v}${ref});`);
+          }
+          if (ext) {
+            const size = this.model.staticSize(f.type);
+            pc.line(
+              `${ext.end} = ${size !== undefined ? `${addr} + ${size}` : `${pctx.r}.lastTargetEnd`};`
+            );
+          }
+        };
+        if (pl.nullWhen) {
+          const isNull = this.expr(pl.nullWhen, pctx).code;
+          const empty = pl.emptyIsNull ? emptyValue(f.type) : "null";
+          pc.chain([
+            [
+              `if (${ungroup(isNull)})`,
+              () => {
+                pc.line(`${tgt} = ${empty};`);
+                pc.line(`${cs} = ${pctx.r}.base;`);
+                if (ext) pc.line(`${ext.end} = ${pctx.r}.base;`);
+                if (pctx.scan) pc.line(`$R[${str(f.name)}] = [${pctx.r}.pos, ${pctx.r}.pos];`);
+              }
+            ],
+            ["else", followTarget]
+          ]);
+        } else {
+          followTarget();
+        }
+        const checkValue =
+          pctx.scan && this.lazyField(pctx.s, f.name, pctx.scope) ? `$rt.force(${tgt})` : tgt;
+        this.emitChecks(f.checks, fieldVt, checkValue, cs, pctx, f.zeroSelf);
+        this.code = savedCode;
+      };
+      if (f.placement.deferred) {
+        const dc = c.child();
+        dc.line(`$f = ${str(fname)};`);
+        emitPlaced(dc, fctx);
+        this.st.deferred.push(dc.toString());
       } else {
-        const v = this.inClosure(f.type, { ...fctx, identKey: structKey(f.type, key) });
-        const m = targetMethod(f.type);
-        if (ctx.async)
-          c.line(
-            `${tgt} = ${orEmpty(`await ${ctx.r}.${m}Async(${addr}, ${key}, async () => ${v})`)};`
-          );
-        else c.line(`${tgt} = ${orEmpty(`${ctx.r}.${m}(${addr}, ${key}, () => ${v})`)};`);
+        emitPlaced(c, fctx);
       }
-      if (ext) {
-        const size = this.model.staticSize(f.type);
-        c.line(
-          `${ext.end} = ${size !== undefined ? `${addr} + ${size}` : `${ctx.r}.lastTargetEnd`};`
-        );
-      }
+      return;
     } else if (f.from) {
       const stream = this.stream(f.from.stream, ctx);
       if (ctx.scan) {
@@ -492,7 +587,7 @@ export class ReadEmitter {
       }
     } else {
       this.lastRaw = undefined;
-      const v = this.read(f.type, { ...fctx, lvalue: f.type.kind === "pointer" ? tgt : undefined });
+      const v = this.read(f.type, fctx);
       c.line(`${tgt} = ${v};`);
       // One-way transforms: canonical JSON shows the raw value.
       if (this.lastRaw && isOneWay(f.type) && f.output)
@@ -513,7 +608,7 @@ export class ReadEmitter {
     }
     const checkValue =
       ctx.scan && this.lazyField(ctx.s, f.name, ctx.scope) ? `$rt.force(${tgt})` : tgt;
-    this.emitChecks(f.checks, f.type, checkValue, start, ctx);
+    this.emitChecks(f.checks, fieldVt, checkValue, start, ctx, f.zeroSelf);
   }
 
   /** In scan mode, values of this field may be `Lazy` (bytes, targets, codec regions, streams). */
@@ -522,8 +617,7 @@ export class ReadEmitter {
     if (!f) return false;
     if (f.placement || f.from) return true;
     const visit = (t: IrType): boolean => {
-      if (t.kind === "bytes") return t.length.kind !== "until";
-      if (t.kind === "pointer") return true;
+      if (t.kind === "bytes") return t.length.kind === "count" || t.length.kind === "rest";
       if (t.kind === "layered") return t.layers.some(l => l.kind === "via") || visit(t.inner);
       return false;
     };
@@ -532,13 +626,31 @@ export class ReadEmitter {
 
   emitChecks(
     checks: readonly { expr: IrExpr; message: string; strictOnly: boolean; deferred?: true }[],
-    t: IrType,
+    vt: IrValueType,
     value: string,
     start: string,
-    ctx: RCtx
+    ctx: RCtx,
+    zeroSelf?: number
   ): void {
+    const zRanges =
+      zeroSelf !== undefined && this.st.zeroFields.length
+        ? (() => {
+            const fields = this.st.zeroFields.filter(z => z.rank >= zeroSelf);
+            const eThis = this.extent("this");
+            return `[${fields
+              .map(z => {
+                const e = this.extent(z.name);
+                return `[${e.start} >= 0 ? ${e.start} - ${eThis.start} : 0, ${e.end} >= 0 ? ${e.end} - ${eThis.start} : 0]`;
+              })
+              .join(", ")}]`;
+          })()
+        : undefined;
     for (const ch of checks) {
-      const ictx: RCtx = { ...ctx, it: { code: value, type: valueTypeOf(this.model, t) } };
+      const ictx: RCtx = {
+        ...ctx,
+        it: { code: value, type: vt },
+        ...(ch.deferred && zRanges ? { zeroRanges: zRanges } : {})
+      };
       const cond = this.expr(ch.expr, ictx).code;
       const guard = ch.strictOnly ? `${this.strictCode(ctx)} && ` : "";
       const fail = `if (${guard}!${group(cond)}) ${ctx.r}.checkFail(${str(ch.message)}, ${start});`;
@@ -588,13 +700,6 @@ export class ReadEmitter {
         if (ctx.scan) return `$rt.viewPieces(${this.target(f.field)}, ${str(s.field)})`;
         return `$rt.joinStream($rt.pieces(${this.target(f.field)}, ${str(s.field)}))`;
       }
-      case "slice": {
-        const inner = this.stream(s.stream, ctx);
-        const a = this.num(s.start, ctx);
-        const b = s.end ? this.num(s.end, ctx) : undefined;
-        const fn = ctx.scan ? "$rt.streamSlice" : "$rt.sliceStream";
-        return `${fn}(${inner}, ${a}${b !== undefined ? `, ${b}` : ""})`;
-      }
     }
   }
 
@@ -641,6 +746,8 @@ export class ReadEmitter {
     switch (t.kind) {
       case "prim":
         return this.prim(t.prim, this.leOf(t.endian, ctx), r);
+      case "dynInt":
+        return `${r}.dynInt(${this.len(t.width, ctx)}, ${t.signed}, ${this.leOf(t.endian, ctx)})`;
       case "bool":
         return `${r}.bool(${this.strictCode(ctx)})`;
       case "string": {
@@ -649,20 +756,51 @@ export class ReadEmitter {
           const exact = t.exact ? ", true" : "";
           return `${r}.str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${str(t.encoding)}, ${le}${exact})`;
         }
-        if (t.length.kind === "until") return `${r}.strUntil(${t.unit}, ${str(t.encoding)}, ${le})`;
-        // a rest string whose window size is derived from it keeps every unit
-        if (t.exact)
-          return `${r}.str(Math.floor((${r}.end - ${r}.pos) / ${t.unit}), ${t.unit}, ${str(t.encoding)}, ${le}, true)`;
+        if (t.length.kind === "until") {
+          const term = this.x.asNum(this.expr(t.length.terminator, ctx));
+          return `${r}.strUntil(${t.unit}, ${str(t.encoding)}, ${le}${term === "0" ? "" : `, ${term}`})`;
+        }
+        if (t.length.kind === "rest") {
+          const res = t.length.reserveEnd ?? 0;
+          if (res || t.exact)
+            return `${r}.strRest(${t.unit}, ${str(t.encoding)}, ${le}, ${res}${t.exact ? ", true" : ""})`;
+          return `${r}.strRest(${t.unit}, ${str(t.encoding)}, ${le})`;
+        }
         return `${r}.strRest(${t.unit}, ${str(t.encoding)}, ${le})`;
       }
       case "bytes":
         if (ctx.scan && t.length.kind === "count")
           return `$rt.lazyBytes(${r}, ${this.count(t.length.expr, ctx, 1)})`;
-        if (ctx.scan && t.length.kind === "rest") return `$rt.lazyRest(${r})`;
+        if (ctx.scan && t.length.kind === "rest") {
+          const res = t.length.reserveEnd ?? 0;
+          return `$rt.lazyRest(${r}${res ? `, ${res}` : ""})`;
+        }
         if (t.length.kind === "count") return `${r}.bytes(${this.count(t.length.expr, ctx, 1)})`;
         if (t.length.kind === "until")
           return `${r}.bytesUntil(${this.x.asNum(this.expr(t.length.terminator, ctx))})`;
-        return `${r}.bytesRest()`;
+        if (t.length.kind === "while" || t.length.kind === "untilPredicate") {
+          const b = c.fresh("$b");
+          c.line(`const ${b}: number[] = [];`);
+          if (t.length.kind === "while") {
+            const len = t.length;
+            const cond = this.expr(len.condition, ctx).code;
+            c.line(`while (${ungroup(cond)}) ${b}.push(${r}.u8());`);
+          } else {
+            const len = t.length;
+            const it = c.fresh("$el");
+            c.block(`for (;;)`, () => {
+              c.line(`const ${it} = ${r}.u8();`);
+              c.line(`${b}.push(${it});`);
+              const cond = this.expr(len.predicate, {
+                ...ctx,
+                it: { code: it, type: { kind: "int", bits: 8, signed: false } }
+              }).code;
+              c.line(`if (${ungroup(cond)}) break;`);
+            });
+          }
+          return `Uint8Array.from(${b})`;
+        }
+        return `${r}.bytesRest(${t.length.reserveEnd || ""})`;
       case "array":
         return this.array(t, ctx);
       case "struct":
@@ -674,8 +812,6 @@ export class ReadEmitter {
         const raw = this.prim(en.storage, this.leOf(t.endian, ctx), r);
         return `$rt.enumRead(${this.mod.enumRef(t.enum, "names")}, ${raw}, ${en.open}, ${r}, ${s})`;
       }
-      case "pointer":
-        return this.pointer(t, ctx);
       case "extern": {
         const x = this.model.extern(t.extern);
         const args = this.x.args(t.args, x.params, this.exprCtx(ctx));
@@ -783,23 +919,42 @@ export class ReadEmitter {
   }
 
   private array(t: Extract<IrType, { kind: "array" }>, ctx: RCtx): string {
+    const selfRef = arraySelfRefs(t, ctx.field);
     if (ctx.scan) {
       const es = this.model.staticSize(t.element);
-      if (t.length.kind === "count" && !t.elementPlacement && es !== undefined && es > 0) {
+      if (
+        t.length.kind === "count" &&
+        !t.elementPlacement &&
+        !selfRef &&
+        es !== undefined &&
+        es > 0
+      ) {
         const n = this.code.fresh("$n");
         this.code.line(`const ${n} = ${this.count(t.length.expr, ctx, es)};`);
-        const ectx: RCtx = { ...ctx, r: "$r2", index: "$i", seg: `[...${ctx.seg}, $i]` };
+        const ectx: RCtx = { ...ctx, r: "$r2", index: "$i", count: n, seg: `[...${ctx.seg}, $i]` };
         const body = this.inClosure(t.element, ectx);
         const elemType = this.types.type(t.element, "out");
         const enc = this.elementEncoder?.(ctx.s, t.element, ctx.field) ?? "undefined";
         return `$rt.lazyArray<${elemType}>(${ctx.r}, ${n}, ${es}, ($r2: $rt.Reader, $i: number) => ${body}, ${enc}, () => ${ctx.seg})`;
       }
-      if (t.elementPlacement && (t.length.kind === "count" || t.length.kind === "rest")) {
+      if (
+        t.elementPlacement &&
+        (t.length.kind === "count" || t.length.kind === "rest") &&
+        !t.elementPlacement.nullWhen &&
+        !selfRef &&
+        !(t.length.kind === "rest" && t.length.reserveEnd)
+      ) {
         // Elements at their own offsets: counted from the offsets alone, read on access.
         const place = t.elementPlacement;
         const n = t.length.kind === "count" ? this.len(t.length.expr, ctx) : "undefined";
-        const off = this.closureOf(() => this.num(place, { ...ctx, index: "$i" }));
-        const ectx: RCtx = { ...ctx, r: "$r2", index: "$i", seg: `[...${ctx.seg}, $i]` };
+        const off = this.closureOf(() => this.num(place.offset, { ...ctx, index: "$i" }));
+        const ectx: RCtx = {
+          ...ctx,
+          r: "$r2",
+          index: "$i",
+          count: n === "undefined" ? "-1" : n,
+          seg: `[...${ctx.seg}, $i]`
+        };
         const body = this.inClosure(t.element, ectx);
         const elemType = this.types.type(t.element, "out");
         return `$rt.placedArray<${elemType}>(${ctx.r}, ${n}, ($i: number) => ${off}, ($r2: $rt.Reader, $i: number) => ${body}, () => ${ctx.seg})`;
@@ -817,17 +972,37 @@ export class ReadEmitter {
     this.st.maxDepth = Math.max(this.st.maxDepth, depth + 1);
     const a = c.fresh("$a");
     const i = c.fresh("$i");
-    const elemType = this.types.type(t.element, "out");
+    const nullable = t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull;
+    const elemType = this.types.type(t.element, "out") + (nullable ? " | null" : "");
+    const setIndex =
+      this.model.elementUsesIndex(t.element) ||
+      (t.elementPlacement !== undefined &&
+        someExpr(t.elementPlacement.offset, x => x.kind === "builtinValue" && x.name === "index"));
+    const setCount = this.model.elementUsesCount(t.element);
+    let countExpr = ctx.count;
+    let countVar: string | undefined;
+    if (t.length.kind === "count") {
+      countVar = c.fresh("$n");
+      const es = t.elementPlacement ? 0 : this.model.staticSize(t.element);
+      c.line(`const ${countVar} = ${this.count(t.length.expr, ctx, es ?? 1)};`);
+      countExpr = countVar;
+    }
     const ectx: RCtx = {
       ...ctx,
       index: i,
+      count: countExpr,
       depth: depth + 1,
-      seg: ctx.scan ? `[...${ctx.seg}, ${i}]` : ctx.seg
+      seg: ctx.scan ? `[...${ctx.seg}, ${i}]` : ctx.seg,
+      ...(ctx.field && !ctx.selfArray ? { selfArray: { name: ctx.field, local: a } } : {})
     };
-    const setIndex = this.model.elementUsesIndex(t.element);
-    c.line(`const ${a}: ${/[|&]/.test(elemType) ? `(${elemType})` : elemType}[] = [];`);
+    c.line(`const ${a}: ${/[|& ]/.test(elemType) ? `(${elemType})` : elemType}[] = [];`);
     const savedIndex = setIndex ? c.fresh("$ix") : "";
     if (setIndex) c.line(`const ${savedIndex} = ${r}.index;`);
+    const savedCount = setCount ? c.fresh("$cx") : "";
+    if (setCount && countVar) {
+      c.line(`const ${savedCount} = ${r}.arrayCount;`);
+      c.line(`${r}.arrayCount = ${countVar};`);
+    }
     const loopBody = (pre: () => void, read: () => string, post?: (el: string) => void): void => {
       pre();
       c.line(`$i${depth} = ${i};`);
@@ -837,78 +1012,133 @@ export class ReadEmitter {
       else c.line(`${a}.push(${v});`);
     };
     if (t.elementPlacement) {
-      const place = t.elementPlacement;
+      const ep = t.elementPlacement;
       const readAt = (): string => {
-        const off = this.num(place, ectx);
-        const addr = c.fresh("$at");
-        c.line(`const ${addr} = ${r}.base + ${off};`);
-        if (t.length.kind === "rest") c.line(`if (${addr} >= ${r}.end) break;`);
-        const body = this.inClosure(t.element, ectx);
-        return ctx.async
-          ? `await ${r}.peekAtAsync(${addr}, async () => ${body})`
-          : `${r}.peekAt(${addr}, () => ${body})`;
+        const readTarget = (): string => {
+          const off = this.num(ep.offset, ectx);
+          const addr = c.fresh("$at");
+          c.line(`const ${addr} = ${r}.base + ${off};`);
+          if (t.length.kind === "rest") {
+            const res = t.length.reserveEnd ?? 0;
+            c.line(`if (${addr} >= ${r}.end${res ? ` - ${res}` : ""}) break;`);
+          }
+          const key = this.targetKey(t.element, ectx);
+          if (ctx.scan) {
+            const sbody = this.inClosure(t.element, {
+              ...ectx,
+              r: "$r2",
+              seg: "[]",
+              identKey: this.windowKey(t.element, ectx)
+            });
+            return `$rt.lazyTarget(${r}, ${addr}, ${key}, ($r2) => ${sbody}, ${ectx.seg})`;
+          }
+          const body = this.inClosure(t.element, {
+            ...ectx,
+            identKey: structKey(t.element, key)
+          });
+          const ref = ep.ownership === "ref" ? ", true" : "";
+          if (setIndex || setCount) {
+            return ctx.async
+              ? `await ${r}.peekAtAsync(${addr}, async () => ${body}${ref})`
+              : `${r}.peekAt(${addr}, () => ${body}${ref})`;
+          }
+          const m = targetMethod(t.element);
+          return ctx.async
+            ? `await ${r}.${m}Async(${addr}, ${key}, async () => ${body}${ref})`
+            : `${r}.${m}(${addr}, ${key}, () => ${body}${ref})`;
+        };
+        if (ep.nullWhen) {
+          const isNull = this.expr(ep.nullWhen, ectx).code;
+          const empty = ep.emptyIsNull ? emptyValue(t.element) : "null";
+          const out = c.fresh("$el");
+          c.line(`let ${out}: ${elemType};`);
+          c.chain([
+            [`if (${ungroup(isNull)})`, () => c.line(`${out} = ${empty};`)],
+            ["else", () => c.line(`${out} = ${readTarget()};`)]
+          ]);
+          return out;
+        }
+        return readTarget();
       };
       if (t.length.kind === "count") {
-        const n = c.fresh("$n");
-        c.line(`const ${n} = ${this.len(t.length.expr, ctx)};`);
-        c.block(`for (let ${i} = 0; ${i} < ${n}; ${i}++)`, () => loopBody(() => {}, readAt));
+        c.block(`for (let ${i} = 0; ${i} < ${countVar}; ${i}++)`, () => loopBody(() => {}, readAt));
       } else if (t.length.kind === "rest") {
         c.block(`for (let ${i} = 0; ; ${i}++)`, () => loopBody(() => {}, readAt));
+      } else if (t.length.kind === "while") {
+        const len = t.length;
+        c.block(`for (let ${i} = 0; ; ${i}++)`, () => {
+          c.line(`$i${depth} = ${i};`);
+          if (setIndex) c.line(`${r}.index = ${i};`);
+          const cond = this.expr(len.condition, ectx).code;
+          c.line(`if (!${group(cond)}) break;`);
+          c.line(`${a}.push(${readAt()});`);
+        });
       } else {
         const len = t.length;
         c.block(`for (let ${i} = 0; ; ${i}++)`, () =>
           loopBody(
             () => {},
             readAt,
-            el => this.terminated(len, t.element, el, a, undefined, ctx)
+            el => this.terminated(len, t.element, el, a, ctx)
           )
         );
       }
     } else if (t.length.kind === "count") {
-      const n = c.fresh("$n");
-      const es = this.model.staticSize(t.element);
-      c.line(`const ${n} = ${this.count(t.length.expr, ctx, es ?? 1)};`);
-      c.block(`for (let ${i} = 0; ${i} < ${n}; ${i}++)`, () =>
+      c.block(`for (let ${i} = 0; ${i} < ${countVar}; ${i}++)`, () =>
         loopBody(
           () => {},
           () => this.read(t.element, ectx)
         )
       );
     } else if (t.length.kind === "rest") {
+      const res = t.length.reserveEnd ?? 0;
+      let rw: string | undefined;
+      if (res > 0) {
+        const avail = c.fresh("$av");
+        rw = c.fresh("$w");
+        c.line(`const ${avail} = ${r}.end - ${r}.pos;`);
+        c.line(
+          `if (${avail} < ${res}) ${r}.fail("EOF", \`need ${res} trailing bytes, only \${${avail}} left\`);`
+        );
+        c.line(`const ${rw} = ${r}.window(${avail} - ${res});`);
+      }
       c.block(`for (let ${i} = 0; ${r}.pos < ${r}.end; ${i}++)`, () =>
         loopBody(
           () => {},
           () => this.read(t.element, ectx)
         )
       );
+      if (rw) c.line(`${r}.end = ${rw};`);
+    } else if (t.length.kind === "while") {
+      const len = t.length;
+      c.block(`for (let ${i} = 0; ; ${i}++)`, () => {
+        c.line(`$i${depth} = ${i};`);
+        if (setIndex) c.line(`${r}.index = ${i};`);
+        const cond = this.expr(len.condition, ectx).code;
+        c.line(`if (!${group(cond)}) break;`);
+        c.line(`${a}.push(${this.read(t.element, ectx)});`);
+      });
     } else {
       const len = t.length;
-      const p = c.fresh("$p");
       c.block(`for (let ${i} = 0; ; ${i}++)`, () =>
         loopBody(
-          () => c.line(`const ${p} = ${r}.pos;`),
+          () => {},
           () => this.read(t.element, ectx),
-          el => this.terminated(len, t.element, el, a, p, ctx)
+          el => this.terminated(len, t.element, el, a, ctx)
         )
       );
     }
+    if (setCount && countVar) c.line(`${r}.arrayCount = ${savedCount};`);
     if (setIndex) c.line(`${r}.index = ${savedIndex};`);
     c.line(`$i${depth} = -1;`);
     return a;
   }
 
   /**
-   * After reading element `el` of a terminated array: `until v` drops the terminator, `before v`
-   * also gives its bytes back (not consumed), `until <predicate>` keeps the element that ends it.
+   * After reading element `el` of a terminated array: `until v` drops the terminator,
+   * `until <predicate>` keeps the element that ends it.
    */
-  private terminated(
-    len: IrLength,
-    elem: IrType,
-    el: string,
-    a: string,
-    pos: string | undefined,
-    ctx: RCtx
-  ): void {
+  private terminated(len: IrLength, elem: IrType, el: string, a: string, ctx: RCtx): void {
     const c = this.code;
     const e = c.fresh("$el");
     c.line(`const ${e} = ${el};`);
@@ -919,66 +1149,10 @@ export class ReadEmitter {
       c.line(`if (${cond}) break;`);
       return;
     }
-    if (len.kind !== "until" && len.kind !== "before")
-      throw new Error(`unexpected length ${len.kind}`);
+    if (len.kind !== "until") throw new Error(`unexpected length ${len.kind}`);
     const eq = this.x.equality("==", this.x.typed(e, vt), this.expr(len.terminator, ctx));
-    if (len.kind === "before" && pos)
-      c.block(`if (${eq})`, () => c.line(`${ctx.r}.pos = ${pos};`).line("break;"));
-    else c.line(`if (${eq}) break;`);
+    c.line(`if (${eq}) break;`);
     c.line(`${a}.push(${e});`);
-  }
-
-  private pointer(t: Extract<IrType, { kind: "pointer" }>, ctx: RCtx): string {
-    const c = this.code;
-    const r = ctx.r;
-    const big = primIsBig(t.storage);
-    const at = c.fresh("$pa");
-    if (t.relative) c.line(`const ${at} = ${r}.pos;`);
-    const p = c.fresh("$p");
-    c.line(`const ${p} = ${this.prim(t.storage, this.leOf(t.storageEndian, ctx), r)};`);
-    const off = big ? `$rt.num(${p}, "pointer")` : p;
-    // `@origin(expr)`: target = base + origin + value; the origin may use positions of later
-    // fields, so a field's pointer is followed once the struct's members are read. (Elements of
-    // an array of pointers are followed right away: their origin may only use earlier fields.)
-    const origin = t.origin ? this.x.asOffset(this.expr(t.origin, ctx)) : undefined;
-    const defer = origin !== undefined && ctx.lvalue !== undefined;
-    const addr = t.relative
-      ? `${at} + ${off}`
-      : `${r}.base + ${origin !== undefined ? `${origin} + ` : ""}${off}`;
-    const key = this.targetKey(t.target, ctx);
-    const empty = t.emptyIsNull ? emptyValue(t.target) : "null";
-    const wrap = (follow: string): string => {
-      if (t.nullValue === undefined) return follow;
-      const nv = big ? `${BigInt(t.nullValue)}n` : formatInt(BigInt(t.nullValue));
-      return `${p} === ${nv} ? ${empty} : ${follow}`;
-    };
-    if (ctx.scan) {
-      const lbody = this.inClosure(t.target, {
-        ...ctx,
-        r: "$r2",
-        seg: "[]",
-        identKey: this.windowKey(t.target, ctx)
-      });
-      const seg = ctx.seg.startsWith("[") ? ctx.seg : "[]";
-      const lazy = wrap(`$rt.lazyTarget(${r}, ${addr}, ${key}, ($r2) => ${lbody}, ${seg})`);
-      if (!defer) return lazy;
-      this.st.deferred.push(`$f = ${str(ctx.field ?? "")}; ${ctx.lvalue} = ${lazy};`);
-      return "undefined as never";
-    }
-    const body = this.inClosure(t.target, {
-      ...ctx,
-      lvalue: undefined,
-      identKey: structKey(t.target, key)
-    });
-    const m = targetMethod(t.target);
-    const follow = wrap(
-      ctx.async
-        ? `await ${r}.${m}Async(${addr}, ${key}, async () => ${body})`
-        : `${r}.${m}(${addr}, ${key}, () => ${body})`
-    );
-    if (!defer) return follow;
-    this.st.deferred.push(`$f = ${str(ctx.field ?? "")}; ${ctx.lvalue} = ${follow};`);
-    return "undefined as never";
   }
 
   /**
@@ -1040,7 +1214,7 @@ export class ReadEmitter {
       }
       c.line(`${target} = ${val};`);
       if (ctx.scan) c.line(`$R[${str(f.name)}] = [${s}, ${s} + ${size}];`);
-      this.emitChecks(f.checks, f.type, target, s, ctx);
+      this.emitChecks(f.checks, valueTypeOf(this.model, f.type), target, s, ctx);
     }
   }
 
@@ -1121,15 +1295,6 @@ export class ReadEmitter {
         c.line(`${r}.pad(${this.len(l.count, ctx)}, ${this.fill(l.fill, ctx)}, ${strict});`);
         return v;
       }
-      case "padUntil": {
-        const s = c.fresh("$s");
-        c.line(`const ${s} = ${r}.pos;`);
-        const v = capture(ctx);
-        c.line(
-          `${r}.padUntil(${s}, ${this.len(l.size, ctx)}, ${this.fill(l.fill, ctx)}, ${strict});`
-        );
-        return v;
-      }
       case "alignEnd": {
         const v = capture(ctx);
         c.line(`${this.alignCall(l, ctx, strict)};`);
@@ -1139,7 +1304,7 @@ export class ReadEmitter {
         const w = c.fresh("$w");
         c.line(`const ${w} = ${r}.window(${this.len(l.size, ctx)});`);
         const v = capture(ctx);
-        c.line(`${r}.closeWindow(${w}, ${strict});`);
+        c.line(`${r}.closeWindow(${w}, ${strict}${l.fill ? `, ${this.fill(l.fill, ctx)}` : ""});`);
         return v;
       }
       case "via": {
@@ -1199,8 +1364,8 @@ export class ReadEmitter {
   }
 
   /**
-   * `align` / `alignEnd` padding (no trailing `;`). With an origin or offset:
-   * `(pos - origin + offset) % to == 0`, the origin being the base or the byte space's start.
+   * `align` / `alignEnd` padding (no trailing `;`). With `from: "file"`,
+   * `(pos - 0) % to == 0`, otherwise from `base`.
    */
   alignCall(
     l: Extract<IrLayer, { kind: "align" | "alignEnd" }>,
@@ -1210,10 +1375,8 @@ export class ReadEmitter {
     const r = ctx.r;
     const to = this.num(l.to, ctx);
     const fill = this.fill(l.fill, ctx);
-    if (l.from !== "file" && !l.offset) return `${r}.align(${to}, ${fill}, ${strict})`;
-    const origin = l.from === "file" ? "0" : `${r}.base`;
-    const off = l.offset ? this.num(l.offset, ctx) : "0";
-    return `${r}.alignAt(${to}, ${fill}, ${strict}, ${origin}, ${off})`;
+    if (l.from !== "file") return `${r}.align(${to}, ${fill}, ${strict})`;
+    return `${r}.alignAt(${to}, ${fill}, ${strict}, 0)`;
   }
 
   fill(f: IrFill, ctx: RCtx): string {

@@ -4,11 +4,6 @@ import { area, parse, perr, ser, serr, w, type Case } from "../lib.ts";
 const cases: Case[] = [];
 const add = (...c: Case[]) => cases.push(...c);
 
-/** The FourCC in the schema's FourCC struct, and its value read as a little- and big-endian u32. */
-const FOURCC = "ARCV";
-const fourccLe = Buffer.from(FOURCC, "latin1").readUInt32LE(0);
-const fourccBe = Buffer.from(FOURCC, "latin1").readUInt32BE(0);
-
 const imports = w().u16(1).u16(2).u8(1).u16(3).u16(4).text("ab").zeros(2).u32(0x800).u8(3);
 add(
   parse("named imports", "Imports", imports, {
@@ -74,33 +69,12 @@ add(
     "CHECK",
     ["bin"]
   ),
-  parse("byte literals", "ByteLiterals", "5f2a91c3 010203", {
+  parse("byte literals", "ByteLiterals", "5f2a91c3", {
     hex: "5f2a91c3",
-    b64: "010203",
     empty: ""
   }),
-  ser("byte literals on write", "ByteLiterals", {}, "5f2a91c3 010203"),
-  perr("base64 literal checked", "ByteLiterals", "5f2a91c3 010204", "CHECK", ["b64"]),
-  parse(
-    "fourcc is written order in every endianness",
-    "FourCC",
-    w().text(FOURCC).text(FOURCC).text(FOURCC),
-    { inherited: fourccLe, big: fourccBe, fixedBe: fourccBe }
-  ),
-  ser("fourcc on write", "FourCC", {}, w().text(FOURCC).text(FOURCC).text(FOURCC)),
-  ser("fourcc under root be", "FourCC", {}, w().text(FOURCC).text(FOURCC).text(FOURCC), {
-    args: { endian: "be" }
-  }),
-  perr(
-    "fourcc checked",
-    "FourCC",
-    w()
-      .text([...FOURCC].reverse().join(""))
-      .text(FOURCC)
-      .text(FOURCC),
-    "CHECK",
-    ["inherited"]
-  ),
+  ser("byte literals on write", "ByteLiterals", {}, "5f2a91c3"),
+  perr("hex literal checked", "ByteLiterals", "5f2a91c4", "CHECK", ["hex"]),
   parse("string literals", "Strings", w().text("CHNK").cstr("hi"), { tag: "CHNK", word: "hi" }),
   perr("string literal checked", "Strings", w().text("CHNK").cstr("ho"), "CHECK", ["word"])
 );

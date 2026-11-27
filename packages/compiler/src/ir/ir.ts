@@ -95,7 +95,7 @@ export interface IrStruct {
   /** `@strict`: padding fill and reserved bits are checked on read (for this struct's own members). */
   strict: boolean;
   /**
-   * Layers that apply to the struct as a whole wherever it is used (`struct H @padUntil(0x80) {`),
+   * Layers that apply to the struct as a whole wherever it is used (`struct H @size(0x80) {`),
    * innermost first. Backends apply them exactly as if they were written on every use site,
    * inside any use-site layers. Their expressions may read the struct's parameters, which there
    * mean the use site's arguments (`boundStructLayers` in walk.ts substitutes them).
@@ -115,10 +115,9 @@ export interface IrParam {
   /**
    * explicit: declared by the user (`struct Blob(u32 n)`).
    * bound:    lowered `$name` (from `u32 $version` somewhere above). `boundName` holds the name without `$`.
-   * outer:    lowered reference to a field of a lexically enclosing struct.
    * endian:   the implicit endianness parameter (`$endian`). Type is { kind: "endian" }.
    */
-  origin: "explicit" | "bound" | "outer" | "endian";
+  origin: "explicit" | "bound" | "endian";
   boundName?: string;
   /** Root parameters with a default (or `endian`, default "le") are optional in parse options. */
   default?: IrExpr;
@@ -177,13 +176,17 @@ export interface IrField {
   /** Name this field is bound under (`u32 $version` → "version"). Informational: uses are already lowered to params. */
   bind?: string;
   /**
-   * Set on a bytes field that is only read through `from`
-   * slices (`T x from raw[a..b]`). On write it is derived (`input: "absent"`): a zero-filled
-   * buffer of the field's own length (or, for `rest`/`[]` lengths, the largest slice end) with
-   * every slice field's encoding written at its start. Overlapping slices must produce identical
-   * bytes, otherwise it's a `DERIVE` error.
+   * Set when the field's `@verify` check or `derive` evaluates `bytesof(this)`.
+   * When computing `bytesof(this)` for this field, its own inline bytes read as zero.
+   * The integer gives dependency order (>= 0) for write-side content fixups (phase = 2 + zeroSelf).
    */
-  carrier?: "slices";
+  zeroSelf?: number;
+  /**
+   * Set when an earlier variable-width field (such as a derived `extern type` length for `@size(len)`)
+   * measures this field before its encoded length is known. The writer pre-encodes this field before
+   * emitting that earlier field and reuses the pre-encoded bytes here.
+   */
+  preEncode?: true;
   /**
    * `virtual u40 size = (sizeHigh << 32) | sizeLow`.
    * A virtual field occupies **no bytes**. Its `type` is the declared type (for type mapping and
@@ -212,7 +215,11 @@ export interface IrBlock {
   else?: IrMember[];
   /** Innermost first. `@endian(x) { … }` → [{ kind: "endian", value: x }]. */
   layers: IrLayer[];
+  /** Set when an earlier variable-width field measures this block before writing it. */
+  preEncode?: true;
 }
+
+export type IrSwitchCaseValue = IrLiteral | { kind: "range"; low: IrLiteral; high: IrLiteral };
 
 /** `switch (expr) { case …: members  default: members }`. Generates a discriminated union. */
 export interface IrSwitch {
@@ -221,7 +228,7 @@ export interface IrSwitch {
   discriminant: IrExpr;
   /** Set when the discriminant is a plain field reference: the field TS narrows on. */
   discriminantField?: string;
-  cases: { values: IrLiteral[]; members: IrMember[] }[];
+  cases: { values: IrSwitchCaseValue[]; members: IrMember[] }[];
   default?: IrMember[];
 }
 
@@ -283,13 +290,13 @@ export type IrEndianSpec = "le" | "be" | "inherit";
 
 export type IrType =
   | IrPrimType
+  | IrDynIntType
   | IrBoolType
   | IrStringType
   | IrBytesType
   | IrArrayType
   | IrStructType
   | IrEnumType
-  | IrPointerType
   | IrExternType
   | IrUnionType
   | IrTransformType
@@ -299,6 +306,14 @@ export interface IrPrimType {
   kind: "prim";
   prim: IrPrimKind;
   endian: IrEndianSpec;
+}
+
+/** Dynamic-width integer (`uint(n)` / `int(n)`, 0..8 bytes). */
+export interface IrDynIntType {
+  kind: "dynInt";
+  signed: boolean;
+  endian: IrEndianSpec;
+  width: IrExpr;
 }
 
 /** One byte. Reads nonzero as true (strict: must be 0 or 1), writes 0/1. */
@@ -334,6 +349,25 @@ export interface IrBytesType {
   length: IrLength;
 }
 
+export interface IrElementPlacement {
+  /** Offset expression per element (`$index` is in scope). */
+  offset: IrExpr;
+  /** If true, read yields null (or `[]` when `emptyIsNull`) without following `offset`. */
+  nullWhen?: IrExpr;
+  /** `@nullable(empty)` on element placement: empty array encodes as sentinel, null reads as `[]`. */
+  emptyIsNull?: true;
+  /** "owned" (default): writer places elements; "ref": writer points at an equal placed value. */
+  ownership?: "owned" | "ref";
+  /**
+   * With `elementPlacement` (`T items[n] at offsets[$index]`): the fields holding the offsets,
+   * optional in the input and derived as `offsets(items)`. When the input gives every one,
+   * element i goes exactly at its offset (existing files keep their gaps); otherwise the elements
+   * are laid out, in order, and the fields derived from where they went. Absent: every element
+   * goes exactly at its offset.
+   */
+  givenBy?: string[];
+}
+
 export interface IrArrayType {
   kind: "array";
   element: IrType;
@@ -343,15 +377,7 @@ export interface IrArrayType {
    * consecutively. Combined with `length: rest`, elements are read while the next element's
    * offset is below the region end.
    */
-  elementPlacement?: IrExpr;
-  /**
-   * With `elementPlacement` (`T items[n] at offsets[$index]`): the fields holding the offsets,
-   * optional in the input and derived as `offsets(items)`. When the input gives every one,
-   * element i goes exactly at its offset (existing files keep their gaps); otherwise the elements
-   * are laid out, in order, and the fields derived from where they went. Absent: every element
-   * goes exactly at its offset.
-   */
-  elementGivenBy?: string[];
+  elementPlacement?: IrElementPlacement;
 }
 
 export type IrLength =
@@ -360,18 +386,15 @@ export type IrLength =
   /** Elements until one equal to `terminator`. It is consumed, not part of the value, and written back. */
   | { kind: "until"; terminator: IrExpr }
   /**
-   * `[before value]`: elements until the next one would equal `terminator`. The terminator is
-   * *not* consumed (it belongs to what follows) and not written. Arrays only.
-   */
-  | { kind: "before"; terminator: IrExpr }
-  /**
    * `[until it.next == 0]`: elements until one satisfies `predicate` (`it` = the element just
    * read); that element *is* included. On write, the last element must satisfy it and no earlier
-   * one may. Arrays only.
+   * one may.
    */
   | { kind: "untilPredicate"; predicate: IrExpr }
-  /** Elements until the end of the enclosing region (`$end`). */
-  | { kind: "rest" };
+  /** `[while cond]`: read elements while `cond` is true before each element. */
+  | { kind: "while"; condition: IrExpr }
+  /** Elements until `$end - (reserveEnd ?? 0)`. */
+  | { kind: "rest"; reserveEnd?: number };
 
 export interface IrStructType {
   kind: "struct";
@@ -384,37 +407,6 @@ export interface IrEnumType {
   kind: "enum";
   enum: EnumId;
   endian: IrEndianSpec;
-}
-
-/**
- * `T *name : u64`. On read: read the offset (storage), and if it equals `nullValue` the value is
- * null; otherwise the target is at base + offset (or field address + offset for `relative`).
- * Equal offsets within one parse yield the same target object (identity preserved).
- */
-export interface IrPointerType {
-  kind: "pointer";
-  storage: IrPrimKind;
-  storageEndian: IrEndianSpec;
-  target: IrType;
-  relative: boolean;
-  /** Decimal string; present iff the pointer is nullable (`@nullable` → "0"). */
-  nullValue?: string;
-  /**
-   * `@nullable(empty)` on a pointer to an array: an empty array is written as `nullValue` ("0"),
-   * and a null pointer reads as an empty array (never as null).
-   */
-  emptyIsNull?: true;
-  /**
-   * `@origin(expr)`: target = base + origin + stored value (instead of base + value). Evaluated in
-   * the struct holding the pointer, like a computed field: it may use `offsetof` of any field of
-   * that struct (also later ones) and `offsetof(this)` (the struct's own start).
-   */
-  origin?: IrExpr;
-  /**
-   * owned: the writer places the target (layout engine).
-   * ref:   `@ref`: the writer points at an equal value already placed in this base or an enclosing one.
-   */
-  ownership: "owned" | "ref";
 }
 
 export interface IrExternType {
@@ -457,18 +449,17 @@ export interface IrLayeredType {
 
 export type IrLayer =
   /**
-   * Exactly N bytes. The inner content is read within this window; bytes after it are padding (fill 0, checked in strict mode).
+   * Exactly N bytes. The inner content is read within this window; bytes after it are padding (fill 0 by default, checked in strict mode or when `strict` is set).
    * `fills`: the content reads to the window's end (`u8 d[] @size(n)`, a struct ending in such a field), so padding
    * would read back as content: on write, content shorter than N is a `DERIVE` error instead of being padded.
    */
-  | { kind: "size"; size: IrExpr; fills?: true }
+  | { kind: "size"; size: IrExpr; fill?: IrFill; strict?: true; fills?: true }
   /** A codec (`@via`). The inner bytes are the codec's decoded side, the outer bytes its encoded side. */
   | { kind: "via"; codec: ExternId; args: IrExpr[] }
   /**
-   * Pad before until (position - origin + offset) % to == 0. The origin is the current base
+   * Pad before until (position - origin) % to == 0. The origin is the current base
    * (default) or, with `from: "file"`, the start of the current byte space: the root source, a
-   * codec's decoded region, or a stream. `offset` defaults to 0
-   * (`@align(4, offset: 0x19)` aligns the position 0x19 bytes ahead).
+   * codec's decoded region, or a stream.
    * `strict`: this padding's fill is checked on read even outside strict mode.
    */
   | {
@@ -476,20 +467,16 @@ export type IrLayer =
       to: IrExpr;
       fill: IrFill;
       from?: "base" | "file";
-      offset?: IrExpr;
       strict?: true;
     }
   | { kind: "padBefore"; count: IrExpr; fill: IrFill; strict?: true }
   | { kind: "padAfter"; count: IrExpr; fill: IrFill; strict?: true }
-  /** Pad after the content until it occupies exactly `size` bytes. Content larger than size is an error. */
-  | { kind: "padUntil"; size: IrExpr; fill: IrFill; strict?: true }
-  /** Pad after the content until (end position - origin + offset) % to == 0 (origin as for `align`). */
+  /** Pad after the content until (end position - origin) % to == 0 (origin as for `align`). */
   | {
       kind: "alignEnd";
       to: IrExpr;
       fill: IrFill;
       from?: "base" | "file";
-      offset?: IrExpr;
       strict?: true;
     }
   /** Sets the `endian` argument for everything inside. */
@@ -505,6 +492,28 @@ export type IrFill =
 export interface IrPlacement {
   /** Offset from the current base. */
   offset: IrExpr;
+  /**
+   * When present, read evaluates this boolean before following `offset`. If true, the field reads
+   * as null (or `[]` when `emptyIsNull` is true).
+   */
+  nullWhen?: IrExpr;
+  /**
+   * `@nullable(empty)` on a placed array: an empty array writes its offset field as null, and null
+   * reads as an empty array.
+   */
+  emptyIsNull?: true;
+  /**
+   * "owned" (default): writer places the target via the layout engine.
+   * "ref": `@ref`: writer points at an equal value already placed in this base or an enclosing one.
+   */
+  ownership?: "owned" | "ref";
+  /**
+   * True when `offset` or `nullWhen` depends on fields/`offsetof` after this placement slot
+   * (e.g. `@origin(offsetof(laterField))`). Read follows the target after inline members finish.
+   */
+  deferred?: true;
+  /** For `at $end - K`: the byte offset subtracted from `$end`, placed as a trailer on write. */
+  trailer?: IrExpr;
   /**
    * Write side: the placement constraint implied by a derived linear offset (`at sector * 0x800` → the
    * target's offset must be ≡ 0 mod 0x800). The layout engine must pick a position satisfying it.
@@ -526,11 +535,6 @@ export interface IrPlacement {
    * (`at base + start` with `start` unsigned: `base`). Uses no sizes or positions.
    */
   min?: IrExpr;
-  /**
-   * `@nullable(empty)` on an `at` array: an empty array writes its offset as 0, and an offset of 0
-   * reads as an empty array.
-   */
-  emptyIsNull?: true;
 }
 
 export interface IrFrom {
@@ -551,9 +555,7 @@ export type IrStreamExpr =
   /** An earlier bytes field of this struct (its decoded/inner bytes). */
   | { kind: "field"; field: string }
   /** `arr[*].field`: the given bytes field of every element of an earlier array field, joined in order. */
-  | { kind: "each"; array: string; field: string }
-  /** `raw[a..b]`: a slice of another stream. `end` omitted means to the end. */
-  | { kind: "slice"; stream: IrStreamExpr; start: IrExpr; end?: IrExpr };
+  | { kind: "each"; array: string; field: string };
 
 export interface IrCheck {
   /** Boolean expression over `it` (the field's value after reading; for transforms, the transformed value) and earlier fields. */
@@ -574,13 +576,6 @@ export interface IrLayoutItem {
   path: IrLayoutPath;
   /** Layers applied to every structure this item places (in practice `align`). */
   layers: IrLayer[];
-  /**
-   * Per-element groups: `layout { volumes[*] { pieces[*]  portals[*].points } }`.
-   * `path` names an array (elements inline or through pointers, without a trailing `[*]`). For each
-   * element in order, `items` (paths relative to that element) are placed in order. Everything the
-   * nested items name is claimed by this group, like any other item (IR.md §4.3).
-   */
-  group?: { items: IrLayoutItem[] };
 }
 
 export type IrLayoutPath = "this" | IrPathSegment[];
@@ -716,11 +711,14 @@ export type IrBuiltinFn =
   | "min"
   /** max(a, b, …) or max(array). */
   | "max"
-  | "abs"
   /** Float → integer, rounding half away from zero (used by inferred inverses of float transforms). */
   | "round"
   /** indexOf(array, value): first index, or a write error if absent (inverse of `names[it]`). */
   | "indexOf"
+  /** findIndex(array, x => pred): first index matching predicate, or -1 if absent. */
+  | "findIndex"
+  /** contains(array | bytes, value): true if value equals an element. */
+  | "contains"
   /** len(array | string | bytes): element count / code units / bytes. */
   | "len"
   /** Byte length of a string in a given unit size and encoding: encodedLength(str, unit, encoding). */
@@ -734,9 +732,8 @@ export type IrBuiltinFn =
    */
   | "lengths"
   /**
-   * offsets(field): the offset (from the base) of each element of an array placed element-wise
-   * (`T items[n] at offsets[$index]`), as an array. Write context only: known after layout.
-   * Derives the offsets: `offsets = offsets(items)` (see `elementGivenBy`).
+   * offsets(field[, origin[, nullValue]]): the offsets (minus optional origin; nullValue for null
+   * elements) of an array placed element-wise, as an array. Write context only: known after layout.
    */
   | "offsets"
   // Derived arrays: the second argument is a `lambda` expression.
@@ -746,17 +743,14 @@ export type IrBuiltinFn =
   | "filter"
   /** indicesWhere(array, x => bool): the indices (as integers) of the elements for which it holds. */
   | "indicesWhere"
-  /**
-   * sortedBy(array, x => key): a stable sort by key. Keys compare as numbers, as strings by code
-   * points, or as bytes lexicographically.
-   */
-  | "sortedBy"
-  /** unique(array): the array without later duplicates (first occurrence kept; value equality). */
-  | "unique"
+  /** isSorted(array, x => key): true if consecutive elements satisfy key(a[i]) <= key(a[i + 1]). */
+  | "isSorted"
+  /** flatten(array): flattens array<array<T>> -> array<T> or array<bytes> -> bytes. */
+  | "flatten"
   /** concat(a, b, …): arrays joined in order. */
   | "concat"
   /**
-   * isNull(x): true if `x` (of a `nullable` type, i.e. a `@nullable` pointer's value) is null.
+   * isNull(x): true if `x` (of a `nullable` type, i.e. a `@nullable` placement/pointer value) is null.
    * The frontend lowers `x == null` to `isNull(x)` and `x != null` to `!isNull(x)`.
    */
   | "isNull"
@@ -782,10 +776,12 @@ export type IrExpr =
   | { kind: "it"; type: IrValueType }
   /** Parameter of an inline lambda (fill functions). */
   | { kind: "lambdaParam"; name: string; type: IrValueType }
-  /** $offset: current position from the base. $end: end of the enclosing region from the base. $index: index in the enclosing array. */
-  | { kind: "builtinValue"; name: "offset" | "end" | "index"; type: IrValueType }
+  /** $offset, $end, $index, $count. */
+  | { kind: "builtinValue"; name: "offset" | "end" | "index" | "count"; type: IrValueType }
   | { kind: "member"; object: IrExpr; name: string; type: IrValueType }
   | { kind: "index"; object: IrExpr; index: IrExpr; type: IrValueType }
+  /** `expr[start..end]`: slice of bytes or array (`start` defaults to 0, `end` defaults to len). */
+  | { kind: "slice"; object: IrExpr; start?: IrExpr; end?: IrExpr; type: IrValueType }
   /** `arr[*].field` in an expression: the array of that field over all elements. */
   | { kind: "map"; array: IrExpr; field: string; type: IrValueType }
   | { kind: "unary"; op: "-" | "!" | "~"; operand: IrExpr; type: IrValueType }
@@ -795,8 +791,14 @@ export type IrExpr =
       kind: "call";
       callee: { kind: "builtin"; name: IrBuiltinFn } | { kind: "extern"; extern: ExternId };
       args: IrExpr[];
+      /** Set for generalized sizeof/bytesof/encode when args[0] is a non-field expression. */
+      argType?: IrType;
       type: IrValueType;
     }
+  /** `peek<T>(delta)`: reads a value at current `$offset + delta` without advancing position. */
+  | { kind: "peek"; targetType: IrType; offset: IrExpr; type: IrValueType }
+  /** `expr is Variant`: true when a union holds the named variant. */
+  | { kind: "isVariant"; value: IrExpr; variant: string; type: { kind: "bool" } }
   /** Membership: `value in (a, b, lo..hi)`. Ranges are inclusive. */
   | {
       kind: "in";
@@ -815,7 +817,7 @@ export type IrExpr =
    */
   | { kind: "this"; type: IrValueType }
   /**
-   * `x => body`: only as an argument of map/filter/indicesWhere/sortedBy. The body
+   * `x => body`: only as an argument of map/filter/indicesWhere/isSorted/findIndex. The body
    * references the parameter as `{ kind: "lambdaParam", name: param }`; it may also use the
    * enclosing context (fields, params). `type` is the parameter's type.
    */

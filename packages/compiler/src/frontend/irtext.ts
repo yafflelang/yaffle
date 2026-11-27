@@ -6,7 +6,6 @@ import type {
   IrExpr,
   IrFill,
   IrLayer,
-  IrLayoutItem,
   IrLength,
   IrMember,
   IrProgram,
@@ -58,20 +57,19 @@ function ex(e: IrExpr): string {
 function len(l: IrLength): string {
   if (l.kind === "count") return `[${ex(l.expr)}]`;
   if (l.kind === "until") return `[until ${ex(l.terminator)}]`;
-  if (l.kind === "before") return `[before ${ex(l.terminator)}]`;
   if (l.kind === "untilPredicate") return `[until ${ex(l.predicate)} (inclusive)]`;
-  return "[]";
+  if (l.kind === "while") return `[while ${ex(l.condition)}]`;
+  return l.reserveEnd ? `[](reserveEnd: ${l.reserveEnd})` : "[]";
 }
 
 function fill(f: IrFill): string {
   return f.kind === "byte" ? (f.value ? `, ${f.value}` : "") : `, ${f.param} => ${ex(f.expr)}`;
 }
 
-/** `, strict`, `, from: file`, `, offset: n`. */
+/** `, strict`, `, from: file`. */
 function extras(l: IrLayer): string {
   let out = "";
   if ((l.kind === "align" || l.kind === "alignEnd") && l.from) out += `, from: ${l.from}`;
-  if ((l.kind === "align" || l.kind === "alignEnd") && l.offset) out += `, offset: ${ex(l.offset)}`;
   if ("strict" in l && l.strict) out += ", strict";
   return out;
 }
@@ -79,7 +77,7 @@ function extras(l: IrLayer): string {
 export function layerText(l: IrLayer): string {
   switch (l.kind) {
     case "size":
-      return `@size(${ex(l.size)})`;
+      return `@size(${ex(l.size)}${l.fill ? fill(l.fill) : ""}${extras(l)})`;
     case "via":
       return `@via(${l.codec}${l.args.length ? `(${l.args.map(ex).join(", ")})` : ""})`;
     case "align":
@@ -88,8 +86,6 @@ export function layerText(l: IrLayer): string {
       return `@padBefore(${ex(l.count)}${fill(l.fill)}${extras(l)})`;
     case "padAfter":
       return `@padAfter(${ex(l.count)}${fill(l.fill)}${extras(l)})`;
-    case "padUntil":
-      return `@padUntil(${ex(l.size)}${fill(l.fill)}${extras(l)})`;
     case "alignEnd":
       return `@alignEnd(${ex(l.to)}${fill(l.fill)}${extras(l)})`;
     case "endian":
@@ -103,20 +99,22 @@ function typeText(t: IrType): string {
   switch (t.kind) {
     case "prim":
       return t.prim + (t.endian === "inherit" ? "" : t.endian);
+    case "dynInt":
+      return `${t.signed ? "int" : "uint"}${t.endian === "inherit" ? "" : t.endian}(${ex(t.width)})`;
     case "bool":
       return "bool";
     case "string":
       return `string<${t.encoding}${t.unit > 1 && t.endian !== "inherit" ? " " + t.endian : ""}>${len(t.length)}${t.exact ? " exact" : ""}`;
     case "bytes":
       return `bytes${len(t.length)}`;
-    case "array":
-      return `${typeText(t.element)}${len(t.length)}${t.elementPlacement ? ` at(${ex(t.elementPlacement)})` : ""}${t.elementGivenBy ? ` givenBy(${t.elementGivenBy.join(", ")})` : ""}`;
+    case "array": {
+      const ep = t.elementPlacement;
+      return `${typeText(t.element)}${len(t.length)}${ep ? ` at(${ex(ep.offset)})${ep.nullWhen ? ` nullable(${ex(ep.nullWhen)})` : ""}${ep.emptyIsNull ? " emptyIsNull" : ""}${ep.ownership === "ref" ? " ref" : ""}${ep.givenBy ? ` givenBy(${ep.givenBy.join(", ")})` : ""}` : ""}`;
+    }
     case "struct":
       return `${t.struct}(${t.args.map(ex).join(", ")})`;
     case "enum":
       return `enum ${t.enum}${t.endian === "inherit" ? "" : " " + t.endian}`;
-    case "pointer":
-      return `*${typeText(t.target)} : ${t.storage}${t.storageEndian === "inherit" ? "" : t.storageEndian}${t.relative ? " relative" : ""}${t.nullValue !== undefined ? ` nullable(${t.nullValue})` : ""}${t.emptyIsNull ? " emptyIsNull" : ""}${t.ownership === "ref" ? " ref" : ""}${t.origin ? ` origin(${ex(t.origin)})` : ""}`;
     case "extern":
       return `extern ${t.extern}(${t.args.map(ex).join(", ")})`;
     case "union":
@@ -134,8 +132,9 @@ function membersText(ms: IrMember[], indent: string, out: string[]): void {
       case "field": {
         const parts = [`${indent}${m.name}: ${typeText(m.type)}`];
         if (m.placement) {
+          const pl = m.placement;
           parts.push(
-            `at ${ex(m.placement.offset)}${m.placement.fixed ? " fixed" : ""}${m.placement.givenBy ? ` givenBy(${m.placement.givenBy.join(", ")})` : ""}${m.placement.min ? ` min(${ex(m.placement.min)})` : ""}${m.placement.emptyIsNull ? " emptyIsNull" : ""}${m.placement.constraint ? ` (≡ ${m.placement.constraint.remainder} mod ${m.placement.constraint.modulus})` : ""}`
+            `at ${ex(pl.offset)}${pl.fixed ? " fixed" : ""}${pl.givenBy ? ` givenBy(${pl.givenBy.join(", ")})` : ""}${pl.min ? ` min(${ex(pl.min)})` : ""}${pl.nullWhen ? ` nullable(${ex(pl.nullWhen)})` : ""}${pl.emptyIsNull ? " emptyIsNull" : ""}${pl.ownership === "ref" ? " ref" : ""}${pl.deferred ? " deferred" : ""}${pl.trailer ? ` trailer(${ex(pl.trailer)})` : ""}${pl.constraint ? ` (≡ ${pl.constraint.remainder} mod ${pl.constraint.modulus})` : ""}`
           );
         }
         if (m.from)
@@ -145,7 +144,8 @@ function membersText(ms: IrMember[], indent: string, out: string[]): void {
         if (m.virtual) parts.push(`virtual ${ex(m.virtual.read)}`);
         if (m.derive) parts.push(`= ${ex(m.derive)} [${m.deriveKind}]`);
         if (m.input !== "required") parts.push(`input ${m.input}`);
-        if (m.carrier) parts.push(`carrier ${m.carrier}`);
+        if (m.zeroSelf !== undefined) parts.push(`zeroSelf(${m.zeroSelf})`);
+        if (m.preEncode) parts.push("preEncode");
         for (const f of m.memberFills ?? [])
           parts.push(`fills ${f.each ? "[*]." : ""}${f.member} = ${ex(f.value)}`);
         if (m.hidden) parts.push("hidden");
@@ -176,7 +176,7 @@ function membersText(ms: IrMember[], indent: string, out: string[]): void {
         break;
       case "block":
         out.push(
-          `${indent}${m.condition ? `if (${ex(m.condition)})` : "block"}${m.layers.length ? " " + m.layers.map(layerText).join(" ") : ""} {`
+          `${indent}${m.condition ? `if (${ex(m.condition)})` : "block"}${m.layers.length ? " " + m.layers.map(layerText).join(" ") : ""}${m.preEncode ? " preEncode" : ""} {`
         );
         membersText(m.members, indent + "  ", out);
         if (m.else) {
@@ -190,9 +190,12 @@ function membersText(ms: IrMember[], indent: string, out: string[]): void {
           `${indent}switch (${ex(m.discriminant)})${m.discriminantField ? ` on ${m.discriminantField}` : ""} {`
         );
         for (const c of m.cases) {
-          out.push(
-            `${indent}  case ${c.values.map(v => printIrExpr({ kind: "literal", value: v, type: { kind: "bool" } })).join(", ")}:`
+          const vals = c.values.map(v =>
+            "kind" in v && v.kind === "range"
+              ? `${printIrExpr({ kind: "literal", value: v.low, type: { kind: "bool" } })}..${printIrExpr({ kind: "literal", value: v.high, type: { kind: "bool" } })}`
+              : printIrExpr({ kind: "literal", value: v, type: { kind: "bool" } })
           );
+          out.push(`${indent}  case ${vals.join(", ")}:`);
           membersText(c.members, indent + "    ", out);
         }
         if (m.default) {
@@ -206,9 +209,7 @@ function membersText(ms: IrMember[], indent: string, out: string[]): void {
 }
 
 function streamText(s: IrStreamExpr): string {
-  if (s.kind === "field") return s.field;
-  if (s.kind === "each") return `${s.array}[*].${s.field}`;
-  return `${streamText(s.stream)}[${ex(s.start)}..${s.end ? ex(s.end) : ""}]`;
+  return s.kind === "field" ? s.field : `${s.array}[*].${s.field}`;
 }
 
 function structText(s: IrStruct): string {
@@ -233,25 +234,15 @@ function structText(s: IrStruct): string {
   membersText(s.members, "  ", out);
   if (s.layout) {
     out.push("  layout {");
-    const items = (list: IrLayoutItem[], indent: string) => {
-      for (const i of list) {
-        const path =
-          i.path === "this"
-            ? "this"
-            : i.path
-                .map((seg, k) => (seg.kind === "each" ? "[*]" : (k ? "." : "") + seg.name))
-                .join("");
-        const head = `${indent}${path}${i.group ? "[*]" : ""}${i.layers.length ? " " + i.layers.map(layerText).join(" ") : ""}`;
-        if (!i.group) {
-          out.push(head);
-          continue;
-        }
-        out.push(`${head} {`);
-        items(i.group.items, indent + "  ");
-        out.push(`${indent}}`);
-      }
-    };
-    items(s.layout, "    ");
+    for (const i of s.layout) {
+      const path =
+        i.path === "this"
+          ? "this"
+          : i.path
+              .map((seg, k) => (seg.kind === "each" ? "[*]" : (k ? "." : "") + seg.name))
+              .join("");
+      out.push(`    ${path}${i.layers.length ? " " + i.layers.map(layerText).join(" ") : ""}`);
+    }
     out.push("  }");
   }
   return out.join("\n");

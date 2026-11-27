@@ -1,13 +1,12 @@
 module main.yfl (main)
 root S = S
 struct S [S] (endian endian: endian = le)
-  a: u8 @align(4, offset: 3)
+  a: u8 @align(4)
   b: u8 @align(4)
   c: u8 @align(16, 255, from: file)
-  d: u8 @padUntil(4, strict) @padBefore(1, strict) @padAfter(1, 204, strict)
-  k: u8
-  e: u8 @alignEnd(8, offset: k)
-  block @padUntil(8, strict) {
+  d: u8 @size(4, strict) @padBefore(1, strict) @padAfter(1, 204, strict)
+  e: u8 @alignEnd(8)
+  block @size(8, strict) {
     f: u8
   }
   g: E($endian)

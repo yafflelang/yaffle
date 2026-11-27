@@ -7,6 +7,7 @@ import type {
   IrBitField,
   IrBlock,
   IrCheck,
+  IrElementPlacement,
   IrEnum,
   IrExpr,
   IrExtern,
@@ -81,10 +82,6 @@ function typeVt(t: IrType): IrValueType {
       return vt.struct(t.struct);
     case "enum":
       return vt.enum(t.enum);
-    case "pointer":
-      return t.nullValue !== undefined
-        ? { kind: "nullable", inner: typeVt(t.target) }
-        : typeVt(t.target);
     case "transform":
       return t.valueType;
     case "layered":
@@ -95,6 +92,7 @@ function typeVt(t: IrType): IrValueType {
         variants: t.variants.map(v => ({ name: v.name, type: typeVt(v.type) }))
       };
     case "extern":
+    case "dynInt":
       return vt.big;
   }
 }
@@ -141,12 +139,6 @@ export const rest: IrLength = { kind: "rest" };
 export function fieldStream(field: string): IrStreamExpr {
   return { kind: "field", field };
 }
-/** `stream[start..end]` (`end` omitted: to the end). */
-export function sliceOf(stream: IrStreamExpr, start: number, end?: number): IrStreamExpr {
-  return end === undefined
-    ? { kind: "slice", stream, start: int(start) }
-    : { kind: "slice", stream, start: int(start), end: int(end) };
-}
 
 export function str(
   length: IrLength,
@@ -171,10 +163,17 @@ export function bytes(length: IrLength): IrType {
   return { kind: "bytes", length };
 }
 
-export function array(element: IrType, length: IrLength, elementPlacement?: IrExpr): IrType {
-  return elementPlacement
-    ? { kind: "array", element, length, elementPlacement }
-    : { kind: "array", element, length };
+export function array(
+  element: IrType,
+  length: IrLength,
+  elementPlacement?: IrElementPlacement | IrExpr
+): IrType {
+  if (!elementPlacement) return { kind: "array", element, length };
+  const ep: IrElementPlacement =
+    "kind" in elementPlacement
+      ? { offset: elementPlacement, fixed: false, ownership: "owned" }
+      : elementPlacement;
+  return { kind: "array", element, length, elementPlacement: ep };
 }
 
 /** A struct type; the endian param is passed through first, then `args`. */
@@ -186,28 +185,104 @@ export function enumT(id: string, endian: "le" | "be" | "inherit" = "inherit"): 
   return { kind: "enum", enum: id, endian };
 }
 
-export function ptr(
+export function ptrFields(
+  name: string,
   target: IrType,
   storage: IrPrimKind = "u64",
   opts: {
     relative?: boolean;
     nullable?: string | boolean;
+    emptyIsNull?: boolean;
+    origin?: IrExpr;
     ref?: boolean;
     endian?: "le" | "be" | "inherit";
+    deferred?: true;
   } = {}
-): IrType {
-  const t: IrType = {
-    kind: "pointer",
-    storage,
-    storageEndian: opts.endian ?? "inherit",
-    target,
-    relative: opts.relative ?? false,
+): IrField[] {
+  const ptrName = `_ptr_${name}`;
+  const stType = prim(storage, opts.endian ?? "inherit");
+  const stVt = primVt(storage);
+  const tgtVt = typeVt(target);
+  const baseOrigin: IrExpr | undefined = opts.relative ? offsetof(ptrName) : opts.origin;
+  const targetRef: IrExpr = offsetof(name);
+  let ptrDerive: IrExpr = baseOrigin ? sub(targetRef, baseOrigin) : targetRef;
+  let offset: IrExpr = convert(fr(ptrName, stVt), vt.big);
+  if (baseOrigin) offset = add(baseOrigin, offset);
+  let nullWhen: IrExpr | undefined;
+  let placement: NonNullable<IrField["placement"]>;
+  if (opts.nullable !== undefined && opts.nullable !== false) {
+    const nv = opts.nullable === true ? "0" : opts.nullable;
+    const nullLit = int(nv, stVt);
+    const nullBig = int(nv, vt.big);
+    const emptyCheck = opts.emptyIsNull
+      ? eq(len(fr(name, tgtVt)), int(0))
+      : call("isNull", [fr(name, { kind: "nullable", inner: tgtVt })], vt.bool);
+    ptrDerive = cond(emptyCheck, nullLit, convert(ptrDerive, stVt), stVt);
+    nullWhen = eq(convert(fr(ptrName, stVt), vt.big), nullBig);
+    placement = {
+      offset,
+      fixed: false,
+      nullWhen,
+      emptyIsNull: opts.emptyIsNull ?? false,
+      ownership: opts.ref ? "ref" : "owned",
+      ...(opts.deferred ? { deferred: true } : {})
+    };
+  } else {
+    placement = {
+      offset,
+      fixed: false,
+      ownership: opts.ref ? "ref" : "owned",
+      ...(opts.deferred ? { deferred: true } : {})
+    };
+  }
+  return [derived(ptrName, stType, ptrDerive, { hidden: true }), f(name, target, { placement })];
+}
+
+export function ptrArrayFields(
+  name: string,
+  target: IrType,
+  storage: IrPrimKind,
+  length: IrLength,
+  opts: {
+    relative?: boolean;
+    nullable?: string | boolean;
+    emptyIsNull?: boolean;
+    origin?: IrExpr;
+    ref?: boolean;
+    endian?: "le" | "be" | "inherit";
+    ptrPlacement?: IrField["placement"];
+  } = {}
+): IrField[] {
+  const ptrName = `_ptr_${name}`;
+  const stType = prim(storage, opts.endian ?? "inherit");
+  const stVt = primVt(storage);
+  const arrType: IrType = { kind: "array", element: stType, length };
+  const ptrDerive: IrExpr = call(
+    "offsets",
+    opts.origin
+      ? [fr(name, vt.array(typeVt(target))), opts.origin]
+      : [fr(name, vt.array(typeVt(target)))],
+    vt.array(vt.big)
+  );
+  let offset: IrExpr = convert(index(fr(ptrName, vt.array(stVt)), $index, stVt), vt.big);
+  if (opts.origin) offset = add(opts.origin, offset);
+  const ep: IrElementPlacement = {
+    offset,
+    fixed: false,
     ownership: opts.ref ? "ref" : "owned"
   };
   if (opts.nullable !== undefined && opts.nullable !== false) {
-    (t as { nullValue?: string }).nullValue = opts.nullable === true ? "0" : opts.nullable;
+    const nv = opts.nullable === true ? "0" : opts.nullable;
+    ep.nullWhen = eq(convert(index(fr(ptrName, vt.array(stVt)), $index, stVt), vt.big), int(nv));
+    ep.emptyIsNull = opts.emptyIsNull ?? false;
   }
-  return t;
+  return [
+    derived(ptrName, arrType, ptrDerive, {
+      hidden: true,
+      ...(opts.ptrPlacement ? { placement: opts.ptrPlacement } : {})
+    }),
+    f(name, array(target, length, ep))
+  ];
 }
 
 export function layered(inner: IrType, ...layers: IrLayer[]): IrType {
@@ -253,24 +328,21 @@ interface PadOpts {
 
 interface AlignOpts extends PadOpts {
   from?: "base" | "file";
-  offset?: IrExpr | number;
-}
-
-function alignOpts({
-  offset,
-  ...rest
-}: AlignOpts): Omit<AlignOpts, "offset"> & { offset?: IrExpr } {
-  return offset === undefined ? rest : { ...rest, offset: num(offset) };
 }
 
 export const L = {
-  size: (n: IrExpr | number): IrLayer => ({ kind: "size", size: num(n) }),
+  size: (n: IrExpr | number, fill?: IrFill, opts: PadOpts = {}): IrLayer => ({
+    kind: "size",
+    size: num(n),
+    ...(fill ? { fill } : {}),
+    ...opts
+  }),
   via: (codec: string, ...args: IrExpr[]): IrLayer => ({ kind: "via", codec, args }),
   align: (to: IrExpr | number, fill: IrFill = fill0, opts: AlignOpts = {}): IrLayer => ({
     kind: "align",
     to: num(to),
     fill,
-    ...alignOpts(opts)
+    ...opts
   }),
   padBefore: (n: IrExpr | number, fill: IrFill = fill0, opts: PadOpts = {}): IrLayer => ({
     kind: "padBefore",
@@ -284,17 +356,11 @@ export const L = {
     fill,
     ...opts
   }),
-  padUntil: (n: IrExpr | number, fill: IrFill = fill0, opts: PadOpts = {}): IrLayer => ({
-    kind: "padUntil",
-    size: num(n),
-    fill,
-    ...opts
-  }),
   alignEnd: (to: IrExpr | number, fill: IrFill = fill0, opts: AlignOpts = {}): IrLayer => ({
     kind: "alignEnd",
     to: num(to),
     fill,
-    ...alignOpts(opts)
+    ...opts
   }),
   endian: (value: IrExpr): IrLayer => ({ kind: "endian", value }),
   strict: (): IrLayer => ({ kind: "strict" })
@@ -618,15 +684,6 @@ export function layoutItem(path: "this" | string, ...layers: IrLayer[]): IrLayou
     }),
     layers
   };
-}
-
-/** A layout group: per element of `path`, `items` are placed in order. */
-export function layoutGroup(
-  path: string,
-  items: IrLayoutItem[],
-  ...layers: IrLayer[]
-): IrLayoutItem {
-  return { ...layoutItem(path, ...layers), group: { items } };
 }
 
 export function enumDecl(

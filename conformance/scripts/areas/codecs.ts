@@ -283,13 +283,6 @@ add(
     `04 ${aaa} ff`,
     { n: 4, raw: "01610261", s: "aaa", after: 255 },
     { roundtrip: "value" }
-  ),
-  parse(
-    "codec reuse for a from slice",
-    "ReuseSlices",
-    `${aaa} 0102 ff`,
-    { s: "aaa", p: { a: 1, b: 2 }, after: 255 },
-    { roundtrip: "value" }
   )
 );
 

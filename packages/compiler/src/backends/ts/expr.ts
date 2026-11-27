@@ -4,9 +4,9 @@
  * Integer subexpressions carry a value range. When every operand is a `number` and the result
  * provably stays within ±2^53 the code computes in `number`; otherwise it computes in `bigint`.
  */
-import type { IrExpr, IrLiteral, IrType, IrValueType } from "../../ir/index.ts";
+import type { IrExpr, IrLiteral, IrSwitchCaseValue, IrType, IrValueType } from "../../ir/index.ts";
 import { group, str } from "./code.ts";
-import { stripType, type Model } from "./model.ts";
+import { stripType, valueTypeOf, type Model } from "./model.ts";
 
 export type Repr = "num" | "big" | "bool" | "str" | "bytes" | "other";
 export type Range = [bigint, bigint];
@@ -61,15 +61,19 @@ export interface ExprCtx {
   param(name: string, type: IrValueType): CExpr;
   it(type: IrValueType): CExpr;
   lambda(name: string): string;
-  /** `$offset`, `$end`, `$index` (numbers). */
-  builtin(name: "offset" | "end" | "index"): string;
+  /** `$offset`, `$end`, `$index`, `$count` (numbers). */
+  builtin(name: "offset" | "end" | "index" | "count"): string;
+  /** `peek<T>(delta)`: reads a value at `$offset + delta` without advancing. */
+  peek?(targetType: IrType, offset: IrExpr): string;
+  /** Generalized `sizeof`/`bytesof`/`encode` over a non-field expression. */
+  encodeExpr?: ((valCode: string, t: IrType, plain: boolean) => string) | undefined;
   /** sizeof/offsetof/encodedSize/bytesof/encode of a field (field name). */
   sizeof(field: string): string;
   offsetof(field: string): string;
   encodedSize(field: string, layer: number): string;
   bytesof(field: string): string;
   encode(field: string): string;
-  /** `offsets(items)`: the element offsets of an array placed element-wise (write side). */
+  /** `offsets(items)`: the element Placeables of an array placed element-wise (write side). */
   offsets?(field: string): string;
   /** Local name of an imported extern implementation. */
   externFn(id: string): string;
@@ -286,6 +290,23 @@ export class ExprCompiler {
           return this.typed(`$rt.big(${at})`, e.type);
         return this.typed(at, e.type);
       }
+      case "slice": {
+        const o = this.compile(e.object, ctx);
+        const start = e.start ? this.asLen(this.compile(e.start, ctx), "slice start") : "0";
+        const end = e.end ? `, ${this.asLen(this.compile(e.end, ctx), "slice end")}` : "";
+        if (e.type.kind === "bytes") {
+          return { code: `$rt.sliceBytes(${o.code}, ${start}${end})`, repr: "bytes" };
+        }
+        return { code: `$rt.sliceArr(${o.code}, ${start}${end})`, repr: "other" };
+      }
+      case "peek": {
+        if (!ctx.peek) throw new Error("peek() is not available here");
+        return this.typed(ctx.peek(e.targetType, e.offset), e.type);
+      }
+      case "isVariant": {
+        const v = this.compile(e.value, ctx);
+        return { code: `(${wrapCall(v.code)}.type === ${str(e.variant)})`, repr: "bool" };
+      }
       case "map": {
         const o = this.compile(e.array, ctx);
         const et = e.array.type.kind === "array" ? e.array.type.element : e.array.type;
@@ -471,6 +492,16 @@ export class ExprCompiler {
       return { code: this.relational(op, a, b), repr: "bool" };
     }
     return this.arith(op, a, b, t);
+  }
+
+  /** Condition matching a switch case value (single literal or inclusive range). */
+  switchCaseCond(dExpr: CExpr, v: IrSwitchCaseValue, discType: IrValueType, ctx: ExprCtx): string {
+    if (v.kind === "range") {
+      const lo = this.literal(v.low, discType, ctx);
+      const hi = this.literal(v.high, discType, ctx);
+      return `(${this.relational(">=", dExpr, lo)} && ${this.relational("<=", dExpr, hi)})`;
+    }
+    return this.equality("==", dExpr, this.literal(v, discType, ctx));
   }
 
   equality(op: "==" | "!=", a: CExpr, b: CExpr): string {
@@ -679,10 +710,42 @@ export class ExprCompiler {
         return aggregate("lengths");
       case "offsets": {
         if (!ctx.offsets) throw new Error("offsets() is only known on write");
-        return { code: ctx.offsets(fieldArg()), repr: "other" };
+        const list = ctx.offsets(fieldArg());
+        const origArg = e.args[1];
+        const nullArg = e.args[2];
+        let orig = "0";
+        if (origArg) {
+          const oi = `$oi${this.lambdaCount++}`;
+          const oc = this.compile(origArg, {
+            ...ctx,
+            builtin: n => (n === "index" ? oi : ctx.builtin(n))
+          });
+          orig = `(${oi}: number) => ${this.asBig(oc)}`;
+        }
+        const nv = nullArg ? `, ${this.asBig(this.compile(nullArg, ctx))}` : "";
+        return {
+          code: origArg || nullArg ? `$rt.offsets(${list}, ${orig}${nv})` : `$rt.offsets(${list})`,
+          repr: "other"
+        };
       }
-      case "sizeof":
+      case "sizeof": {
+        if (e.argType) {
+          const s = this.model.staticSize(e.argType);
+          if (s !== undefined) {
+            const b = BigInt(s);
+            return { code: String(s), repr: "num", range: [b, b], lit: b };
+          }
+          if (!ctx.encodeExpr) throw new Error("sizeof(expr) cannot encode this type here");
+          const val = this.compile(e.args[0]!, ctx);
+          const conv = this.toType(val, e.args[0]!.type, valueTypeOf(this.model, e.argType));
+          return {
+            code: `${ctx.encodeExpr(conv, e.argType, false)}.length`,
+            repr: "num",
+            range: [0n, LEN_MAX]
+          };
+        }
         return { code: ctx.sizeof(fieldArg()), repr: "num", range: [0n, LEN_MAX] };
+      }
       case "offsetof":
         return { code: ctx.offsetof(fieldArg()), repr: "num", range: [0n, LEN_MAX] };
       case "encodedSize": {
@@ -692,9 +755,21 @@ export class ExprCompiler {
         return { code: ctx.encodedSize(fieldArg(), layer), repr: "num", range: [0n, LEN_MAX] };
       }
       case "bytesof":
-        return { code: ctx.bytesof(fieldArg()), repr: "bytes" };
-      case "encode":
-        return { code: ctx.encode(fieldArg()), repr: "bytes" };
+      case "encode": {
+        if (e.argType) {
+          if (!ctx.encodeExpr) throw new Error(`${name}(expr) cannot encode this type here`);
+          const val = this.compile(e.args[0]!, ctx);
+          const conv = this.toType(val, e.args[0]!.type, valueTypeOf(this.model, e.argType));
+          return {
+            code: ctx.encodeExpr(conv, e.argType, name === "encode"),
+            repr: "bytes"
+          };
+        }
+        return {
+          code: name === "bytesof" ? ctx.bytesof(fieldArg()) : ctx.encode(fieldArg()),
+          repr: "bytes"
+        };
+      }
       case "crc32":
       case "adler32": {
         const a = this.compile(e.args[0]!, ctx);
@@ -725,14 +800,6 @@ export class ExprCompiler {
         for (const x of xs.slice(1)) code = `$rt.${name}(${code}, ${this.asBig(x)})`;
         return { code, repr: "big", range };
       }
-      case "abs": {
-        const x = this.compile(e.args[0]!, ctx);
-        if (x.float) return { code: `Math.abs(${x.code})`, repr: "num", float: true };
-        const r = x.range ?? FULL;
-        const m = maxB(absB(r[0]), absB(r[1]));
-        if (x.repr === "num") return { code: `Math.abs(${x.code})`, repr: "num", range: [0n, m] };
-        return { code: `$rt.absBig(${x.code})`, repr: "big", range: [0n, m] };
-      }
       case "round": {
         const x = this.compile(e.args[0]!, ctx);
         const tr = this.rangeOf(e.type) ?? FULL;
@@ -745,6 +812,20 @@ export class ExprCompiler {
         const arr = this.compile(e.args[0]!, ctx);
         const v = this.compile(e.args[1]!, ctx);
         return { code: `$rt.indexOf(${arr.code}, ${v.code})`, repr: "num", range: [0n, LEN_MAX] };
+      }
+      case "findIndex": {
+        const arr = this.compile(e.args[0]!, ctx);
+        const l = this.lambda(e.args[1]!, ctx);
+        return {
+          code: `$rt.findIndex(${arr.code}, (${l.param}) => ${l.body.code})`,
+          repr: "num",
+          range: [-1n, LEN_MAX]
+        };
+      }
+      case "contains": {
+        const arr = this.compile(e.args[0]!, ctx);
+        const v = this.compile(e.args[1]!, ctx);
+        return { code: `$rt.contains(${arr.code}, ${v.code})`, repr: "bool" };
       }
       case "len": {
         const a0 = e.args[0]!;
@@ -766,8 +847,7 @@ export class ExprCompiler {
       }
       case "map":
       case "filter":
-      case "indicesWhere":
-      case "sortedBy": {
+      case "indicesWhere": {
         const arr = this.compile(e.args[0]!, ctx);
         const l = this.lambda(e.args[1]!, ctx);
         let body = l.body.code;
@@ -778,8 +858,7 @@ export class ExprCompiler {
         const fns: Record<string, string> = {
           map: "mapArr",
           filter: "filterArr",
-          indicesWhere: "indicesWhere",
-          sortedBy: "sortedBy"
+          indicesWhere: "indicesWhere"
         };
         const fn = fns[name]!;
         const el = e.type.kind === "array" ? e.type.element : undefined;
@@ -789,9 +868,19 @@ export class ExprCompiler {
           repr: "other"
         };
       }
-      case "unique": {
+      case "isSorted": {
         const arr = this.compile(e.args[0]!, ctx);
-        return { code: `$rt.unique(${arr.code})`, repr: "other" };
+        const l = this.lambda(e.args[1]!, ctx);
+        return {
+          code: `$rt.isSorted(${arr.code}, (${l.param}) => ${l.body.code})`,
+          repr: "bool"
+        };
+      }
+      case "flatten": {
+        const arr = this.compile(e.args[0]!, ctx);
+        return e.type.kind === "bytes"
+          ? { code: `$rt.flattenBytes(${arr.code})`, repr: "bytes" }
+          : { code: `$rt.flatten(${arr.code})`, repr: "other" };
       }
       case "concat": {
         const xs = e.args.map(a => this.compile(a, ctx).code);

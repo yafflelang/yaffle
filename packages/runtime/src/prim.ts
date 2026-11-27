@@ -110,6 +110,7 @@ export function readUintN(b: Uint8Array, off: number, size: number, le: boolean)
 
 /** Reads an unsigned integer of `size` bytes (any) as a bigint. */
 export function readUintNBig(b: Uint8Array, off: number, size: number, le: boolean): bigint {
+  if (size <= 0) return 0n;
   if (size <= 6) return BigInt(readUintN(b, off, size, le));
   const lo = le ? readUintN(b, off, 4, true) : readUintN(b, off + size - 4, 4, false);
   const hi = le ? readUintN(b, off + 4, size - 4, true) : readUintN(b, off, size - 4, false);
@@ -290,6 +291,41 @@ export function checkPrim(v: unknown, kind: PrimKind, what: string = kind): numb
     return fail("RANGE", `${typeof v === "bigint" ? v : n} is out of range for ${kind}`);
   }
   return n;
+}
+
+/**
+ * Validates a value for a dynamic-width integer (`0..8` bytes), returning a `bigint`.
+ */
+export function checkDynInt(v: unknown, width: number, signed: boolean, what = "integer"): bigint {
+  if (!Number.isSafeInteger(width) || width < 0 || width > 8) {
+    fail("RANGE", `dynamic integer width ${width} must be in 0..8`);
+  }
+  let b: bigint;
+  if (typeof v === "bigint") b = v;
+  else if (typeof v === "number" && Number.isInteger(v)) b = BigInt(v);
+  else return fail("INPUT", `expected an integer for ${what}, got ${describe(v)}`);
+  if (width === 0) {
+    if (b !== 0n) fail("RANGE", `${b} does not fit in 0 bytes`);
+    return 0n;
+  }
+  const bits = BigInt(width * 8);
+  const lo = signed ? -(1n << (bits - 1n)) : 0n;
+  const hi = signed ? (1n << (bits - 1n)) - 1n : (1n << bits) - 1n;
+  if (b < lo || b > hi) fail("RANGE", `${b} is out of range for ${width}-byte integer`);
+  return b;
+}
+
+/** Writes a validated dynamic-width integer (`0..8` bytes). */
+export function writeDynInt(
+  b: Uint8Array,
+  off: number,
+  width: number,
+  _signed: boolean,
+  v: bigint,
+  le: boolean
+): void {
+  if (width === 0) return;
+  writeUintNBig(b, off, width, BigInt.asUintN(width * 8, v), le);
 }
 
 export function describe(v: unknown): string {

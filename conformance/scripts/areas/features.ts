@@ -82,13 +82,18 @@ add(
   })
 );
 
-// `before ""`: the empty string is left for `tail`.
+// `while peek<u8>() != 0`: the empty string is left for `tail`.
 add(
-  parse("before does not consume the terminator", "Before", w().cstr("a").cstr("b").cstr(""), {
-    pool: ["a", "b"],
-    tail: ""
-  }),
-  parse("before with an empty array", "Before", w().cstr(""), { pool: [], tail: "" })
+  parse(
+    "while peek leaves the empty string terminator",
+    "Before",
+    w().cstr("a").cstr("b").cstr(""),
+    {
+      pool: ["a", "b"],
+      tail: ""
+    }
+  ),
+  parse("while peek with an empty array", "Before", w().cstr(""), { pool: [], tail: "" })
 );
 
 // Pointer to an array: 5 inline bytes (n, u32 pointer), the target at 5.

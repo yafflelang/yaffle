@@ -1,5 +1,5 @@
 {
-  "description": "Derived arrays: indicesWhere (a set index), map, filter, unique, concat and sortedBy in formulas (counts derived from them), a check stating the rule, sorted keys by code point, bytes and computed keys, arrays of structs and u16, x == null, and range errors.",
+  "description": "Derived arrays: indicesWhere (a set index), map, filter, concat and isSorted in formulas and checks, sorted keys by code point, bytes and computed keys, arrays of structs and u16, x == null, and range errors.",
   "generatedBy": "conformance/scripts/areas/derived-arrays.ts",
   "cases": [
     {
@@ -195,9 +195,9 @@
       "bytes": "02 0161 0162"
     },
     {
-      "name": "map, unique, filter, concat and sortedBy",
+      "name": "map, filter and concat",
       "root": "Derived",
-      "bytes": "03 0501 1400 0c01  03 05140c  02 0100  02 140c  05 05140c0100  03 14050c",
+      "bytes": "03 0501 1400 0c01  03 05140c  02 140c  05 05140c140c",
       "json": {
         "n": 3,
         "items": [
@@ -207,14 +207,10 @@
         ],
         "nIds": 3,
         "ids": "05140c",
-        "nKinds": 2,
-        "kinds": "0100",
         "nBig": 2,
         "big": "140c",
         "nAll": 5,
-        "all": "05140c0100",
-        "nByKind": 3,
-        "byKind": "14050c"
+        "all": "05140c140c"
       }
     },
     {
@@ -227,13 +223,13 @@
           { "id": 12, "kind": 1 }
         ]
       },
-      "bytes": "03 0501 1400 0c01  03 05140c  02 0100  02 140c  05 05140c0100  03 14050c"
+      "bytes": "03 0501 1400 0c01  03 05140c  02 140c  05 05140c140c"
     },
     {
       "name": "derived arrays of nothing",
       "root": "Derived",
       "input": { "items": [] },
-      "bytes": "00 00 00 00 00 00"
+      "bytes": "00 00 00 00"
     },
     {
       "name": "a derived array of structs and of u16",

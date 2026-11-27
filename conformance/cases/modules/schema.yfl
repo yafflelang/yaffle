@@ -1,6 +1,6 @@
 // Modules and literals: named and namespace imports, exported constants and aliases across files,
-// a cross-file type cycle, and every literal form (hex/binary/decimal with `_`, x"…", b64"…",
-// FourCC, negative numbers, strings). Importing an exported generic is in ../modules-generic.
+// a cross-file type cycle, and every literal form (hex/binary/decimal with `_`, x"…", negative
+// numbers, strings). Importing an exported generic is in ../modules-generic.
 
 import { Pt, PtList, Name, SECTOR, VERSION, UsesPrivate } from "./common.yfl"
 import * as shapes from "./shapes.yfl"
@@ -38,15 +38,7 @@ export struct Numbers {
 
 export struct ByteLiterals {
   u8 hex[4] = x"5f2a 91c3"
-  u8 b64[3] = b64"AQID"
   u8 empty[0] = x""
-}
-
-// A FourCC is the bytes in written order, whatever the endianness.
-export struct FourCC {
-  u32   inherited = 'ARCV'
-  @endian(be) { u32 big = 'ARCV' }
-  u32be fixedBe = 'ARCV'
 }
 
 export struct Strings {

@@ -24,6 +24,7 @@ function exprPrec(e: A.Expr): number {
       return binaryPrecedence(e.op);
     case "In":
     case "RegexMatch":
+    case "IsVariant":
       return 3;
     case "Unary":
       return UNARY_PREC;
@@ -46,8 +47,6 @@ export function printExpr(e: A.Expr, opts: PrintOptions = {}): string {
       return quoteString(e.value);
     case "Bytes":
       return e.raw;
-    case "FourCC":
-      return `'${e.value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
     case "Bool":
       return String(e.value);
     case "Endian":
@@ -68,6 +67,12 @@ export function printExpr(e: A.Expr, opts: PrintOptions = {}): string {
       return `${p(e.object, POSTFIX_PREC)}[*]`;
     case "Call":
       return `${p(e.callee, POSTFIX_PREC)}(${e.args.map(a => printArg(a, opts)).join(", ")})`;
+    case "Peek": {
+      const ty = printTypeRef(e.targetType) + e.targetArrays.map(printArraySuffix).join("");
+      return `peek<${ty}>(${e.offset ? printExpr(e.offset, opts) : ""})`;
+    }
+    case "IsVariant":
+      return `${p(e.value, 4)} is ${e.variant.name}`;
     case "Unary":
       return `${e.op}${p(e.operand, UNARY_PREC)}`;
     case "Binary": {
@@ -132,7 +137,7 @@ function printTypeArg(t: A.TypeArg): string {
 
 export function printArraySuffix(a: A.ArraySuffix): string {
   if (a.mode === "rest") return "[]";
-  if (a.mode === "until" || a.mode === "before")
+  if (a.mode === "until" || a.mode === "while")
     return `[${a.mode} ${a.expr ? printExpr(a.expr) : ""}]`;
   return `[${a.expr ? printExpr(a.expr) : ""}]`;
 }
@@ -161,6 +166,7 @@ function irPrec(e: IrExpr): number {
       return binaryPrecedence(e.op);
     case "in":
     case "regex":
+    case "isVariant":
       return 3;
     case "unary":
       return UNARY_PREC;
@@ -191,7 +197,6 @@ export function printIrExpr(e: IrExpr, opts: IrPrintOptions = {}): string {
       if (opts.paramName) return opts.paramName(e.name);
       if (e.name === "endian") return "$endian";
       if (e.name.startsWith("\u0000b:")) return "$" + e.name.slice(3);
-      if (e.name.startsWith("\u0000o:")) return e.name.slice(e.name.lastIndexOf(".") + 1);
       return e.name;
     case "it":
       return opts.itName ?? "it";
@@ -203,8 +208,14 @@ export function printIrExpr(e: IrExpr, opts: IrPrintOptions = {}): string {
       return `${p(e.object, POSTFIX_PREC)}.${e.name}`;
     case "index":
       return `${p(e.object, POSTFIX_PREC)}[${printIrExpr(e.index, opts)}]`;
+    case "slice":
+      return `${p(e.object, POSTFIX_PREC)}[${e.start ? printIrExpr(e.start, opts) : ""}..${e.end ? printIrExpr(e.end, opts) : ""}]`;
     case "map":
       return `${p(e.array, POSTFIX_PREC)}[*].${e.field}`;
+    case "peek":
+      return `peek<…>(${printIrExpr(e.offset, opts)})`;
+    case "isVariant":
+      return `${p(e.value, 4)} is ${e.variant}`;
     case "unary":
       // `!isNull(x)` is `x != null`
       if (

@@ -22,6 +22,7 @@ import {
   LArray,
   LStruct,
   Placeable,
+  alignRegionEndSize,
   fileStart,
   lcm,
   modulo,
@@ -30,8 +31,8 @@ import {
 } from "./writer.ts";
 
 export type LayoutLayer =
-  /** With `offset`/`file`, the block start satisfies `(start - origin + offset) % to == 0`. */
-  | { kind: "align"; to: number; offset?: number; file?: boolean }
+  /** With `file`, the block start satisfies `(start - origin) % to == 0`. */
+  | { kind: "align"; to: number; file?: boolean }
   | { kind: "padBefore"; count: number }
   | { kind: "padAfter"; count: number }
   | { kind: "alignEnd"; to: number };
@@ -40,12 +41,6 @@ export interface LayoutItem {
   /** "this", or field names with "*" for `[*]`. */
   path: "this" | readonly string[];
   layers: readonly LayoutLayer[];
-  /**
-   * Per-element group: `path` names an array; for each element in order, these
-   * items (paths relative to the element, "this" = the element itself when it is a target) are
-   * placed in order. Everything they name is claimed by the group.
-   */
-  group?: readonly LayoutItem[];
 }
 
 /**
@@ -157,18 +152,20 @@ class Engine {
   readonly claimed = new Set<Placeable>();
   /** Placeables whose unit is being placed (cycles in the target graph). */
   private readonly visiting = new Set<Placeable>();
+  /** Alignment / constraint requirements collected for trailer placeables. */
+  readonly trailerReqs = new Map<Placeable, Requirement>();
 
   /** What a block's start must satisfy: its own alignment plus its item layers'. */
   requirement(p: Placeable, layers: readonly LayoutLayer[]): Requirement {
     let align = p.block.align;
-    // `@align(n, offset: k)` / `from: file` items: a residue instead of a plain alignment.
+    // `from: file` items: a residue instead of a plain alignment.
     const residues: { to: number; rem: number }[] = [];
     for (const l of layers) {
       if (l.kind !== "align") continue;
       checkAlign(l.to);
-      if (l.offset || l.file) {
-        const origin = l.file ? fileStart(this.region.root, l.to) : 0;
-        residues.push({ to: l.to, rem: modulo(-(origin + (l.offset ?? 0)), l.to) });
+      if (l.file) {
+        const origin = fileStart(this.region.root, l.to);
+        residues.push({ to: l.to, rem: modulo(-origin, l.to) });
       } else align = lcm(align, l.to);
     }
     return { align, residues };
@@ -185,6 +182,10 @@ class Engine {
   }
 
   placeBlock(p: Placeable, layers: readonly LayoutLayer[]): void {
+    if (p.trailer !== undefined) {
+      if (!this.trailerReqs.has(p)) this.trailerReqs.set(p, this.requirement(p, layers));
+      return;
+    }
     if (p.placed) {
       // Reaching a fixed placement moves the running position past it.
       if (p.fixed !== undefined) this.cursor = Math.max(this.cursor, p.block.pos + p.block.size);
@@ -252,17 +253,18 @@ class Engine {
     for (const e of s.fields.values()) this.placeRemaining(e, inherited);
   }
 
-  /** Claims every placeable the items name (group items: for every element of their array). */
+  /** Claims every placeable the items name. */
   private claimItems(s: LEntry, items: readonly LayoutItem[], mine: Set<Placeable>): void {
     for (const item of items) {
       if (item.path === "this") continue;
       const reached = resolvePath(s, item.path);
-      if (item.group) {
-        for (const el of elementsOf(reached)) this.claimItems(el, item.group, mine);
-        continue;
-      }
       for (const e of reached) {
-        if (e instanceof Placeable && !this.claimed.has(e) && !e.placed) {
+        if (
+          e instanceof Placeable &&
+          !this.claimed.has(e) &&
+          !e.placed &&
+          e.trailer === undefined
+        ) {
           this.claimed.add(e);
           mine.add(e);
         }
@@ -285,17 +287,6 @@ class Engine {
         continue;
       }
       const reached = resolvePath(s, item.path);
-      if (item.group) {
-        // For each element, its items in order (claims stay until the container is done).
-        // An element that is itself a target comes first, like `this` in a unit, unless named.
-        const namesThis = item.group.some(g => g.path === "this");
-        for (const el of elementsOf(reached)) {
-          const self = el instanceof Placeable ? el : undefined;
-          if (self && !namesThis) this.placeBlock(self, layers);
-          this.placeItems(el, item.group, self, layers, mine);
-        }
-        continue;
-      }
       for (const e of reached) {
         if (e instanceof Placeable) {
           if (mine.has(e)) {
@@ -306,19 +297,6 @@ class Engine {
       }
     }
   }
-}
-
-/** The elements of the arrays a group's path reaches (through pointer targets). */
-function elementsOf(reached: readonly LEntry[]): LEntry[] {
-  const out: LEntry[] = [];
-  for (let e of reached) {
-    if (e instanceof Placeable) {
-      if (!e.content) continue;
-      e = e.content;
-    }
-    if (e instanceof LArray) for (const it of e.items) if (it) out.push(it);
-  }
-  return out;
 }
 
 /** Entries a layout path reaches from `s` (descending through placeables' contents). */
@@ -346,7 +324,89 @@ function resolvePath(s: LEntry, path: readonly string[]): LEntry[] {
 /** Runs the engine in default order: the region's own items first, then every unplaced unit. */
 function placeAll(engine: Engine, region: Region): void {
   if (region.lroot) engine.processStruct(region.lroot, rootItems(region), undefined, []);
-  for (const p of region.placeables) if (!p.placed) engine.placeUnit(p, []);
+  for (const p of region.placeables) {
+    if (p.trailer === undefined && !p.placed) engine.placeUnit(p, []);
+  }
+}
+
+/** Places all trailer (`at $end - K`) placeables relative to the finished region end. */
+function placeTrailers(region: Region, engine: Engine, policy?: StickyPolicy): void {
+  const trailers = region.placeables.filter(p => p.trailer !== undefined);
+  if (!trailers.length) return;
+  for (const p of trailers) {
+    const k = p.trailer!;
+    if (!Number.isSafeInteger(k) || k < 0)
+      fail("RANGE", `invalid trailer offset $end - ${k} for ${p.name}`);
+    if (p.block.size > k) {
+      fail("OVERLAP", `trailer ${p.name} encodes to ${p.block.size} bytes, exceeding $end - ${k}`);
+    }
+  }
+  for (let i = 0; i < trailers.length; i++) {
+    const a = trailers[i]!;
+    const aStart = -a.trailer!;
+    const aEnd = aStart + a.block.size;
+    if (a.block.size === 0) continue;
+    for (let j = i + 1; j < trailers.length; j++) {
+      const b = trailers[j]!;
+      const bStart = -b.trailer!;
+      const bEnd = bStart + b.block.size;
+      if (b.block.size > 0 && aStart < bEnd && bStart < aEnd) {
+        fail("OVERLAP", `trailers ${a.name} and ${b.name} overlap`);
+      }
+    }
+  }
+  const occupied: Range[] = [];
+  let maxEnd = region.root.size;
+  if (region.root.size > 0) occupied.push({ start: 0, end: region.root.size, name: "base" });
+  for (const p of region.placeables) {
+    if (p.trailer !== undefined || p.block.pos < 0) continue;
+    if (p.block.size > 0 || !p.block.kept) maxEnd = Math.max(maxEnd, p.block.pos + p.block.size);
+    if (p.block.size > 0)
+      occupied.push({ start: p.block.pos, end: p.block.pos + p.block.size, name: p.name });
+  }
+  if (policy && policy.grow !== "splice" && policy.origSize !== undefined) {
+    maxEnd = Math.max(maxEnd, policy.origSize);
+  }
+  let regionEnd = maxEnd;
+  for (const p of trailers) {
+    const k = p.trailer!;
+    regionEnd = Math.max(regionEnd, k, (p.min ?? 0) + k);
+    if (region.root.size > 0) regionEnd = Math.max(regionEnd, region.root.size + k);
+  }
+  for (let guard = 0; guard < 1 << 16; guard++) {
+    regionEnd = alignRegionEndSize(region, regionEnd);
+    let bumped = false;
+    for (const p of trailers) {
+      const k = p.trailer!;
+      const pos = regionEnd - k;
+      if (pos < (p.min ?? 0)) {
+        regionEnd = (p.min ?? 0) + k;
+        bumped = true;
+        break;
+      }
+      if (p.block.size > 0) {
+        const end = pos + p.block.size;
+        const hit = occupied.find(r => pos < r.end && r.start < end);
+        if (hit) {
+          regionEnd = Math.max(regionEnd + 1, hit.end + k);
+          bumped = true;
+          break;
+        }
+      }
+      const req = engine.trailerReqs.get(p) ?? { align: p.block.align, residues: [] };
+      if (!fits(p, req, pos)) {
+        regionEnd++;
+        bumped = true;
+        break;
+      }
+    }
+    if (!bumped) {
+      for (const p of trailers) p.block.pos = regionEnd - p.trailer!;
+      region.minSize = Math.max(region.minSize, regionEnd);
+      return;
+    }
+  }
+  fail("DERIVE", "no region size satisfies all trailer alignments and constraints");
 }
 
 /** Assigns positions to every block of the region. */
@@ -357,8 +417,10 @@ export function layoutRegion(region: Region): void {
   }
   for (const p of region.placeables) p.block.pos = -1;
   const engine = new Engine(region);
-  for (const p of region.placeables) if (p.fixed !== undefined) engine.placeFixed(p);
+  for (const p of region.placeables)
+    if (p.fixed !== undefined && p.trailer === undefined) engine.placeFixed(p);
   placeAll(engine, region);
+  placeTrailers(region, engine);
 }
 
 /**
@@ -416,7 +478,7 @@ function stickyLayout(region: Region, policy: StickyPolicy): void {
     fail("DERIVE", `the base grew from ${origRoot} to ${region.root.size} bytes (grow: "error")`);
   }
   const old = region.placeables
-    .filter(p => p.orig !== undefined && p.fixed === undefined)
+    .filter(p => p.orig !== undefined && p.fixed === undefined && p.trailer === undefined)
     .sort((a, b) => a.orig! - b.orig!);
   const toEnd: Placeable[] = [];
   let origCursor = origRoot;
@@ -472,16 +534,20 @@ function stickyLayout(region: Region, policy: StickyPolicy): void {
   }
   // Moved and new placeables go at the end, in default layout order.
   engine.cursor = Math.max(engine.cursor, policy.grow === "splice" ? engine.cursor : origEnd);
-  const rest = new Set<Placeable>([...toEnd, ...region.placeables.filter(p => !p.placed)]);
+  const rest = new Set<Placeable>([
+    ...toEnd,
+    ...region.placeables.filter(p => !p.placed && p.trailer === undefined)
+  ]);
   for (const p of order) {
-    if (!rest.has(p) || p.placed) continue;
+    if (!rest.has(p) || p.placed || p.trailer !== undefined) continue;
     p.block.pos = engine.findPosFor(p, reqOf(p), engine.cursor);
     engine.cursor = p.block.pos + p.block.size;
   }
   for (const p of region.placeables) {
-    if (!p.placed) {
+    if (!p.placed && p.trailer === undefined) {
       p.block.pos = engine.findPos(p, p.block.align, engine.cursor);
       engine.cursor = p.block.pos + p.block.size;
     }
   }
+  placeTrailers(region, engine, policy);
 }

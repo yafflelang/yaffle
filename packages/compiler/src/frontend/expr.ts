@@ -6,21 +6,22 @@
  */
 import type * as A from "./ast.ts";
 import { unparen } from "./ast.ts";
-import { OUTER_PREFIX, type Ctx } from "./ctx.ts";
+import type { Ctx } from "./ctx.ts";
 import { replaceFix, type DiagOptions } from "./diagnostics.ts";
 import type { Elaborator } from "./elaborate.ts";
 import type {
   IrBinaryOp,
   IrBuiltinFn,
-  IrEndianSpec,
   IrExpr,
+  IrLayer,
+  IrLength,
   IrLiteral,
   IrType,
   IrValueType
 } from "../ir/index.ts";
 import { printExpr } from "./printer.ts";
 import type { Span } from "./source.ts";
-import { exclusive, type FieldSym, type LambdaParamSym } from "./symbols.ts";
+import { exclusive, type FieldSym, type FnSym, type LambdaParamSym } from "./symbols.ts";
 import {
   BIGINT,
   BOOL,
@@ -38,7 +39,8 @@ import {
   isIntType,
   isNumericType,
   isTypeParamType,
-  sameValueType
+  sameValueType,
+  valueTypeOf
 } from "./types.ts";
 
 export const BUILTIN_FUNCTIONS: Record<
@@ -46,9 +48,9 @@ export const BUILTIN_FUNCTIONS: Record<
   { signature: string; doc: string; params: string[] }
 > = {
   sizeof: {
-    signature: "sizeof(field | Type) -> int",
+    signature: "sizeof(expr | Type) -> int",
     params: ["x"],
-    doc: "Size on disk of a field (all layers), or the static size of a type."
+    doc: "Size on disk in bytes (all layers) of a field or typed value, or the static size of a type."
   },
   offsetof: {
     signature: "offsetof(field) -> int",
@@ -56,24 +58,24 @@ export const BUILTIN_FUNCTIONS: Record<
     doc: "Offset of a field's first byte from the nearest `@base`."
   },
   bytesof: {
-    signature: "bytesof(field) -> bytes",
-    params: ["field"],
-    doc: "The field's bytes on disk (after codecs)."
+    signature: "bytesof(expr) -> bytes",
+    params: ["expr"],
+    doc: "The bytes on disk (after codecs) of a field or typed value."
   },
   encode: {
-    signature: "encode(field) -> bytes",
-    params: ["field"],
-    doc: "The field's plain encoding (before codecs)."
+    signature: "encode(expr) -> bytes",
+    params: ["expr"],
+    doc: "The plain encoding (before codecs) of a field or typed value."
   },
   crc32: {
-    signature: "crc32(bytes) -> u32",
+    signature: "crc32(bytes | expr) -> u32",
     params: ["data"],
-    doc: "CRC-32 (IEEE) of bytes, or of a field's bytes on disk."
+    doc: "CRC-32 (IEEE) of bytes, or of a field or typed value's bytes on disk."
   },
   adler32: {
-    signature: "adler32(bytes) -> u32",
+    signature: "adler32(bytes | expr) -> u32",
     params: ["data"],
-    doc: "Adler-32 of bytes, or of a field's bytes on disk."
+    doc: "Adler-32 of bytes, or of a field or typed value's bytes on disk."
   },
   min: {
     signature: "min(a, b, …)",
@@ -85,7 +87,6 @@ export const BUILTIN_FUNCTIONS: Record<
     params: ["a", "b"],
     doc: "The largest argument, or the largest element of one array (`max(probes[*].total)`)."
   },
-  abs: { signature: "abs(x)", params: ["x"], doc: "Absolute value." },
   round: {
     signature: "round(x) -> int",
     params: ["x"],
@@ -111,15 +112,25 @@ export const BUILTIN_FUNCTIONS: Record<
     params: ["array", "x => bool"],
     doc: "The indices of the elements for which the condition holds, e.g. `u8 index[s] = indicesWhere(records, r => r.model != null)`."
   },
-  sortedBy: {
-    signature: "sortedBy(array, x => key) -> array",
+  isSorted: {
+    signature: "isSorted(array[, x => key]) -> bool",
     params: ["array", "x => key"],
-    doc: "A stable sort by `key`: numbers by value, strings by code points, bytes lexicographically. In a check: `where it == sortedBy(it, k => k.name)`."
+    doc: "True if elements are sorted in non-decreasing order by `key` (or by value if omitted)."
   },
-  unique: {
-    signature: "unique(array) -> array",
+  findIndex: {
+    signature: "findIndex(array, x => bool) -> int",
+    params: ["array", "x => bool"],
+    doc: "Index of the first element matching the predicate, or -1 if none matches."
+  },
+  contains: {
+    signature: "contains(array, value) -> bool",
+    params: ["array", "value"],
+    doc: "True if `value` equals any element of `array` (or byte of `bytes`)."
+  },
+  flatten: {
+    signature: "flatten(array) -> array | bytes",
     params: ["array"],
-    doc: "The array without later duplicates (the first occurrence is kept; values compare by value)."
+    doc: "Concatenates an array of arrays (`T[][] -> T[]`) or an array of byte arrays (`bytes[] -> bytes`)."
   },
   concat: {
     signature: "concat(a, b, …) -> array",
@@ -129,12 +140,7 @@ export const BUILTIN_FUNCTIONS: Record<
 };
 
 /** Builtins whose second argument is a lambda. */
-export const LAMBDA_BUILTINS = new Set(["map", "filter", "indicesWhere", "sortedBy"]);
-
-export interface ExprHint {
-  /** Endianness for four-character codes compared with / assigned to integers. */
-  endian?: IrEndianSpec;
-}
+export const LAMBDA_BUILTINS = new Set(["map", "filter", "indicesWhere", "isSorted", "findIndex"]);
 
 export function errorExpr(): IrExpr {
   return { kind: "literal", value: { kind: "int", value: "0" }, type: ERROR_TYPE };
@@ -299,14 +305,8 @@ function isConstant(e: IrExpr): boolean {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-export function lowerExpr(
-  el: Elaborator,
-  ctx: Ctx,
-  e: A.Expr,
-  expected?: IrValueType,
-  hint: ExprHint = {}
-): IrExpr {
-  const r = lowerExprInner(el, ctx, e, expected, hint);
+export function lowerExpr(el: Elaborator, ctx: Ctx, e: A.Expr, expected?: IrValueType): IrExpr {
+  const r = lowerExprInner(el, ctx, e, expected);
   if (ctx.record) el.model.exprTypes.set(e, r.type);
   return r;
 }
@@ -315,8 +315,7 @@ function lowerExprInner(
   el: Elaborator,
   ctx: Ctx,
   e: A.Expr,
-  expected: IrValueType | undefined,
-  hint: ExprHint
+  expected: IrValueType | undefined
 ): IrExpr {
   switch (e.kind) {
     case "Int": {
@@ -335,8 +334,6 @@ function lowerExprInner(
       return lit({ kind: "string", value: e.value }, STRING);
     case "Bytes":
       return lit({ kind: "bytes", hex: e.hex }, BYTES);
-    case "FourCC":
-      return lowerFourCC(el, ctx, e, expected, hint);
     case "Bool":
       return boolLit(e.value);
     case "Endian":
@@ -357,7 +354,7 @@ function lowerExprInner(
       }
       return { kind: "it", type: ctx.it };
     case "Paren":
-      return lowerExpr(el, ctx, e.expr, expected, hint);
+      return lowerExpr(el, ctx, e.expr, expected);
     case "Member":
       return lowerMember(el, ctx, e);
     case "Index": {
@@ -392,9 +389,83 @@ function lowerExprInner(
         "`[*]` must be followed by `.field` in an expression."
       );
       return errorExpr();
-    case "Slice":
-      el.report(ctx, e.span, "type-mismatch", "Slices are only allowed in `from` streams.");
-      return errorExpr();
+    case "Slice": {
+      const obj = lowerExpr(el, ctx, e.object);
+      const start = e.start ? lowerExpr(el, ctx, e.start, BIGINT) : undefined;
+      const end = e.end ? lowerExpr(el, ctx, e.end, BIGINT) : undefined;
+      if (start && !isError(start) && !isIntType(start.type)) {
+        el.report(ctx, e.start!.span, "type-mismatch", "Slice bounds must be integers.");
+        return errorExpr();
+      }
+      if (end && !isError(end) && !isIntType(end.type)) {
+        el.report(ctx, e.end!.span, "type-mismatch", "Slice bounds must be integers.");
+        return errorExpr();
+      }
+      if (isError(obj) || (start && isError(start)) || (end && isError(end))) return errorExpr();
+      const t = obj.type.kind === "nullable" ? obj.type.inner : obj.type;
+      if (t.kind !== "bytes" && t.kind !== "array") {
+        el.report(
+          ctx,
+          e.object.span,
+          "type-mismatch",
+          `Only arrays and bytes can be sliced, but this is ${displayValueType(obj.type, el.displayName)}.`
+        );
+        return errorExpr();
+      }
+      const rt: IrValueType = t.kind === "bytes" ? BYTES : { kind: "array", element: t.element };
+      return {
+        kind: "slice",
+        object: obj,
+        ...(start ? { start } : {}),
+        ...(end ? { end } : {}),
+        type: rt
+      };
+    }
+    case "Peek": {
+      if (ctx.side === "const") {
+        el.report(ctx, e.span, "not-constant", "`peek` isn't a constant.");
+        return errorExpr();
+      }
+      const base = el.lowerBaseType(ctx, e.targetType);
+      const ir =
+        base && e.targetArrays.length ? el.applyArrays(ctx, base, e.targetArrays) : base?.ir;
+      const offset = e.offset ? lowerExpr(el, ctx, e.offset, BIGINT) : intLit(0);
+      if (!isError(offset) && !isIntType(offset.type)) {
+        el.report(
+          ctx,
+          e.offset!.span,
+          "type-mismatch",
+          `peek offset must be an integer, but this is ${displayValueType(offset.type, el.displayName)}.`
+        );
+        return errorExpr();
+      }
+      if (!ir || isError(offset)) return errorExpr();
+      const value = valueTypeOf(ir, undefined, el.externValueType);
+      return { kind: "peek", targetType: ir, offset, type: value };
+    }
+    case "IsVariant": {
+      const value = lowerExpr(el, ctx, e.value);
+      if (isError(value)) return errorExpr();
+      if (value.type.kind !== "union") {
+        el.report(
+          ctx,
+          e.value.span,
+          "type-mismatch",
+          `\`is\` requires a union value, but this is ${displayValueType(value.type, el.displayName)}.`
+        );
+        return errorExpr();
+      }
+      if (!value.type.variants.some(v => v.name === e.variant.name)) {
+        el.report(
+          ctx,
+          e.variant.span,
+          "unknown-member",
+          `Union has no variant '${e.variant.name}'.`
+        );
+        return errorExpr();
+      }
+      return { kind: "isVariant", value, variant: e.variant.name, type: { kind: "bool" } };
+    }
     case "Call":
       return lowerCall(el, ctx, e, expected);
     case "Unary":
@@ -413,8 +484,8 @@ function lowerExprInner(
       }
       const guardCtx: Ctx = { ...ctx, guards: [...ctx.guards, { expr: e.test, positive: true }] };
       const elseCtx: Ctx = { ...ctx, guards: [...ctx.guards, { expr: e.test, positive: false }] };
-      let then = lowerExpr(el, guardCtx, e.then, expected, hint);
-      let els = lowerExpr(el, elseCtx, e.else, expected ?? then.type, hint);
+      let then = lowerExpr(el, guardCtx, e.then, expected);
+      let els = lowerExpr(el, elseCtx, e.else, expected ?? then.type);
       if (isError(test) || isError(then) || isError(els)) return errorExpr();
       const t = unify(then.type, els.type);
       if (!t) {
@@ -445,7 +516,7 @@ function lowerExprInner(
         ctx,
         e.span,
         "invalid-lambda",
-        "A lambda (`x => …`) is only allowed as the second argument of map, filter, indicesWhere or sortedBy, or as a padding fill."
+        "A lambda (`x => …`) is only allowed as the second argument of map, filter, indicesWhere, isSorted or findIndex, or as a padding fill."
       );
       return errorExpr();
     case "Error":
@@ -490,6 +561,8 @@ function lowerName(el: Elaborator, ctx: Ctx, e: A.NameExpr, expected?: IrValueTy
       if (sym) el.recordRef(ctx, e.span, sym);
       return { kind: "lambdaParam", name: e.name, type: res.type };
     }
+    case "let":
+      return structuredClone(res.binding.ir);
     case "paramArg":
       return structuredClone(res.expr);
     case "field":
@@ -502,33 +575,6 @@ function lowerName(el: Elaborator, ctx: Ctx, e: A.NameExpr, expected?: IrValueTy
       const t = el.paramValueType(ctx, res.sym);
       return { kind: "param", name: res.sym.name, type: t };
     }
-    case "outerField":
-    case "outerParam": {
-      if (ctx.side === "const") {
-        el.report(ctx, e.span, "not-constant", `'${e.name}' isn't a constant.`);
-        return errorExpr();
-      }
-      const sym = res.kind === "outerField" ? res.syms[0]! : res.sym;
-      const type =
-        res.kind === "outerField"
-          ? el.outerFieldValueType(res.syms[0]!)
-          : el.paramValueType(ctx, res.sym);
-      const expr = {
-        kind: "param" as const,
-        name: `${OUTER_PREFIX}${el.idOf(res.owner)}.${e.name}`,
-        type
-      };
-      ctx.out.outerReads.push({
-        owner: res.owner,
-        member: e.name,
-        memberKind: res.kind === "outerField" ? "field" : "param",
-        sym,
-        file: ctx.module.file,
-        span: e.span,
-        expr
-      });
-      return expr;
-    }
     case "decl": {
       const s = res.sym;
       if (s.kind === "const") return el.constValue(s, ctx, e.span);
@@ -536,7 +582,7 @@ function lowerName(el: Elaborator, ctx: Ctx, e: A.NameExpr, expected?: IrValueTy
         ctx,
         e.span,
         "not-a-value",
-        `'${e.name}' is a ${s.kind === "alias" ? "type" : s.kind === "externFn" ? "function" : s.kind}, not a value.`
+        `'${e.name}' is a ${s.kind === "alias" ? "type" : s.kind === "externFn" || s.kind === "fn" ? "function" : s.kind}, not a value.`
       );
       return errorExpr();
     }
@@ -565,7 +611,7 @@ function lowerName(el: Elaborator, ctx: Ctx, e: A.NameExpr, expected?: IrValueTy
           ctx,
           e.span,
           "type-mismatch",
-          "`null` can only be compared with a @nullable pointer: `x == null` or `x != null`."
+          "`null` can only be compared with a @nullable field or pointer: `x == null` or `x != null`."
         );
         return errorExpr();
       }
@@ -599,6 +645,8 @@ export function lowerFieldRef(
   }
   let candidates = syms;
   if (ctx.self && candidates.includes(ctx.self)) {
+    if (ctx.selfPrefix?.sym === ctx.self)
+      return { kind: "field", name, type: ctx.selfPrefix.value };
     if (ctx.selfIsIt && ctx.it) return { kind: "it", type: ctx.it };
     if (candidates.length === 1) {
       el.report(ctx, span, "self-reference", `'${name}' can't refer to itself here.`);
@@ -671,6 +719,18 @@ function lowerDollar(el: Elaborator, ctx: Ctx, e: A.DollarExpr): IrExpr {
       if (ctx.side === "const") break;
       if (!ctx.insideArray) ctx.out.indexReads.push({ file: ctx.module.file, span: e.span });
       return { kind: "builtinValue", name: "index", type: BIGINT };
+    case "count":
+      if (ctx.side === "const") break;
+      if (!ctx.insideCountedArray) {
+        el.report(
+          ctx,
+          e.span,
+          "index-unavailable",
+          "`$count` is only available inside an array with a count length."
+        );
+        return errorExpr();
+      }
+      return { kind: "builtinValue", name: "count", type: BIGINT };
     default:
       break;
   }
@@ -816,7 +876,7 @@ function lowerCall(el: Elaborator, ctx: Ctx, e: A.CallExpr, expected?: IrValueTy
         ctx,
         callee.span,
         "unknown-function",
-        `Unknown function '${callee.name}'.${suggestion ? ` Did you mean '${suggestion}'?` : " Declare it with `extern fn`."}`,
+        `Unknown function '${callee.name}'.${suggestion ? ` Did you mean '${suggestion}'?` : " Declare it with `fn` or `extern fn`."}`,
         suggestion ? { fixes: [replaceFix(ctx.module.file, callee.span, suggestion)] } : {}
       );
       for (const a of e.args) lowerExpr(el, ctx, a.value);
@@ -829,6 +889,7 @@ function lowerCall(el: Elaborator, ctx: Ctx, e: A.CallExpr, expected?: IrValueTy
     fnSym = el.resolveStaticPath(ctx, callee);
   }
   if (builtin) return lowerBuiltinCall(el, ctx, builtin, e, expected);
+  if (fnSym && fnSym.kind === "fn") return expandFnCall(el, ctx, fnSym, callee.span, e);
   if (!fnSym || fnSym.kind !== "externFn") {
     if (fnSym && fnSym.kind === "codec") {
       el.report(
@@ -862,6 +923,269 @@ function lowerCall(el: Elaborator, ctx: Ctx, e: A.CallExpr, expected?: IrValueTy
     args,
     type: sig.returns
   };
+}
+
+function expandFnCall(
+  el: Elaborator,
+  ctx: Ctx,
+  fnSym: FnSym,
+  calleeSpan: Span,
+  e: A.CallExpr
+): IrExpr {
+  if (el.isFnPending(fnSym)) {
+    el.report(ctx, calleeSpan, "fn-cycle", `Function '${fnSym.name}' calls itself recursively.`);
+    for (const a of e.args) lowerExpr(el, { ...ctx, report: false }, a.value);
+    return errorExpr();
+  }
+  const info = el.fnInfo(fnSym, ctx.report);
+  if (!info) {
+    for (const a of e.args) lowerExpr(el, { ...ctx, report: false }, a.value);
+    return errorExpr();
+  }
+  const args = matchArgs(
+    el,
+    ctx,
+    e.args,
+    info.params.map(p => ({ name: p.name, type: p.type, optional: false })),
+    e.argsSpan,
+    `'${fnSym.name}'`
+  );
+  if (!args) return errorExpr();
+  const subs = new Map<string, IrExpr>();
+  info.params.forEach((p, i) => subs.set(p.internal, args[i]!));
+  return substituteExpr(info.body, subs, new Set());
+}
+
+/**
+ * Substitutes `lambdaParam` references in `expr` (respecting shadowing by inner `lambda`s)
+ * and constant-folds any newly constant arithmetic/logic/conditional expressions.
+ */
+export function substituteExpr(
+  expr: IrExpr,
+  subs: Map<string, IrExpr>,
+  bound: Set<string> = new Set()
+): IrExpr {
+  const subType = (t: IrType): IrType => {
+    switch (t.kind) {
+      case "dynInt":
+        return { ...t, width: substituteExpr(t.width, subs, bound) };
+      case "string":
+        return { ...t, length: subLength(t.length) };
+      case "bytes":
+        return { ...t, length: subLength(t.length) };
+      case "array":
+        return {
+          ...t,
+          element: subType(t.element),
+          length: subLength(t.length),
+          ...(t.elementPlacement
+            ? {
+                elementPlacement: {
+                  ...t.elementPlacement,
+                  offset: substituteExpr(t.elementPlacement.offset, subs, bound),
+                  ...(t.elementPlacement.nullWhen
+                    ? { nullWhen: substituteExpr(t.elementPlacement.nullWhen, subs, bound) }
+                    : {})
+                }
+              }
+            : {})
+        };
+      case "struct":
+        return { ...t, args: t.args.map(a => substituteExpr(a, subs, bound)) };
+      case "extern":
+        return { ...t, args: t.args.map(a => substituteExpr(a, subs, bound)) };
+      case "union":
+        return { ...t, variants: t.variants.map(v => ({ ...v, type: subType(v.type) })) };
+      case "transform":
+        return {
+          ...t,
+          inner: subType(t.inner),
+          read: substituteExpr(t.read, subs, bound),
+          ...(t.write ? { write: substituteExpr(t.write, subs, bound) } : {})
+        };
+      case "layered":
+        return { ...t, inner: subType(t.inner), layers: t.layers.map(subLayer) };
+      default:
+        return t;
+    }
+  };
+  const subLength = (l: IrLength): IrLength => {
+    switch (l.kind) {
+      case "count":
+        return { ...l, expr: substituteExpr(l.expr, subs, bound) };
+      case "until":
+        return { ...l, terminator: substituteExpr(l.terminator, subs, bound) };
+      case "untilPredicate":
+        return { ...l, predicate: substituteExpr(l.predicate, subs, bound) };
+      case "while":
+        return { ...l, condition: substituteExpr(l.condition, subs, bound) };
+      default:
+        return l;
+    }
+  };
+  const subLayer = (l: IrLayer): IrLayer => {
+    switch (l.kind) {
+      case "size":
+        return {
+          ...l,
+          size: substituteExpr(l.size, subs, bound),
+          ...(l.fill
+            ? {
+                fill:
+                  l.fill.kind === "fn"
+                    ? {
+                        ...l.fill,
+                        expr: substituteExpr(l.fill.expr, subs, new Set([...bound, l.fill.param]))
+                      }
+                    : l.fill
+              }
+            : {})
+        };
+      case "align":
+      case "alignEnd":
+        return {
+          ...l,
+          to: substituteExpr(l.to, subs, bound),
+          fill:
+            l.fill.kind === "fn"
+              ? {
+                  ...l.fill,
+                  expr: substituteExpr(l.fill.expr, subs, new Set([...bound, l.fill.param]))
+                }
+              : l.fill
+        };
+      case "padBefore":
+      case "padAfter":
+        return {
+          ...l,
+          count: substituteExpr(l.count, subs, bound),
+          fill:
+            l.fill.kind === "fn"
+              ? {
+                  ...l.fill,
+                  expr: substituteExpr(l.fill.expr, subs, new Set([...bound, l.fill.param]))
+                }
+              : l.fill
+        };
+      case "via":
+        return { ...l, args: l.args.map(a => substituteExpr(a, subs, bound)) };
+      case "endian":
+        return { ...l, value: substituteExpr(l.value, subs, bound) };
+      default:
+        return l;
+    }
+  };
+
+  switch (expr.kind) {
+    case "lambdaParam":
+      return !bound.has(expr.name) && subs.has(expr.name)
+        ? structuredClone(subs.get(expr.name)!)
+        : expr;
+    case "lambda": {
+      const inner = new Set(bound);
+      inner.add(expr.param);
+      return { ...expr, body: substituteExpr(expr.body, subs, inner) };
+    }
+    case "member":
+      return { ...expr, object: substituteExpr(expr.object, subs, bound) };
+    case "index":
+      return {
+        ...expr,
+        object: substituteExpr(expr.object, subs, bound),
+        index: substituteExpr(expr.index, subs, bound)
+      };
+    case "slice":
+      return {
+        ...expr,
+        object: substituteExpr(expr.object, subs, bound),
+        ...(expr.start ? { start: substituteExpr(expr.start, subs, bound) } : {}),
+        ...(expr.end ? { end: substituteExpr(expr.end, subs, bound) } : {})
+      };
+    case "peek":
+      return {
+        ...expr,
+        targetType: subType(expr.targetType),
+        offset: substituteExpr(expr.offset, subs, bound)
+      };
+    case "isVariant":
+      return { ...expr, value: substituteExpr(expr.value, subs, bound) };
+    case "map":
+      return { ...expr, array: substituteExpr(expr.array, subs, bound) };
+    case "convert":
+      return convertTo(substituteExpr(expr.operand, subs, bound), expr.type);
+    case "unary": {
+      const operand = substituteExpr(expr.operand, subs, bound);
+      if (expr.op === "!" && operand.kind === "literal" && operand.value.kind === "bool")
+        return boolLit(!operand.value.value);
+      if (expr.type.kind === "float" && operand.kind === "literal") {
+        const n = literalNumber(operand);
+        if (n !== undefined) return lit({ kind: "float", value: -n }, expr.type);
+      }
+      if (expr.op !== "!") {
+        const v = literalInt(operand);
+        if (v !== undefined && expr.type.kind === "bigint")
+          return intLit(expr.op === "-" ? -v : ~v);
+      }
+      return { ...expr, operand };
+    }
+    case "binary": {
+      const left = substituteExpr(expr.left, subs, bound);
+      const right = substituteExpr(expr.right, subs, bound);
+      if (expr.op === "&&" && left.kind === "literal" && left.value.kind === "bool")
+        return left.value.value ? right : left;
+      if (expr.op === "||" && left.kind === "literal" && left.value.kind === "bool")
+        return left.value.value ? left : right;
+      if (expr.type.kind === "bool") {
+        const a = literalInt(left);
+        const b = literalInt(right);
+        if (a !== undefined && b !== undefined) return boolLit(evalIntOp(expr.op, a, b) as boolean);
+        if (
+          left.kind === "literal" &&
+          right.kind === "literal" &&
+          (expr.op === "==" || expr.op === "!=")
+        ) {
+          const eq = JSON.stringify(left.value) === JSON.stringify(right.value);
+          return boolLit(expr.op === "==" ? eq : !eq);
+        }
+        return { ...expr, left, right };
+      }
+      return foldBinary(undefined, undefined, expr.op, left, right, expr.type);
+    }
+    case "cond": {
+      const test = substituteExpr(expr.test, subs, bound);
+      const then = substituteExpr(expr.then, subs, bound);
+      const els = substituteExpr(expr.else, subs, bound);
+      if (test.kind === "literal" && test.value.kind === "bool")
+        return test.value.value ? then : els;
+      return { ...expr, test, then, else: els };
+    }
+    case "in":
+      return {
+        ...expr,
+        value: substituteExpr(expr.value, subs, bound),
+        items: expr.items.map(it =>
+          it.kind === "value"
+            ? { kind: "value", value: substituteExpr(it.value, subs, bound) }
+            : {
+                kind: "range",
+                low: substituteExpr(it.low, subs, bound),
+                high: substituteExpr(it.high, subs, bound)
+              }
+        )
+      };
+    case "regex":
+      return { ...expr, value: substituteExpr(expr.value, subs, bound) };
+    case "call": {
+      const args = expr.args.map(a => substituteExpr(a, subs, bound));
+      return {
+        ...expr,
+        args,
+        ...(expr.argType ? { argType: subType(expr.argType) } : {})
+      };
+    }
+    default:
+      return expr;
+  }
 }
 
 /** Matches positional and named arguments to parameters; returns lowered args in parameter order. */
@@ -933,6 +1257,7 @@ export function matchArgs(
   return out.filter((x): x is IrExpr => !!x);
 }
 
+/** Resolves a field or `this` argument (resolving pointer fields `*p` to their hidden `_ptr_<name>` slot). */
 function fieldArg(
   el: Elaborator,
   ctx: Ctx,
@@ -950,12 +1275,12 @@ function fieldArg(
   }
   // `this`: the current struct
   if (a.name === "this" && ctx.struct && !ctx.struct.fieldsByName.has("this")) {
-    if (fn === "sizeof" && ctx.side === "read") {
+    if ((fn === "sizeof" || fn === "bytesof" || fn === "encode") && ctx.side === "read") {
       el.report(
         ctx,
         a.span,
         "self-reference",
-        "sizeof(this) is only known when writing; it can't be used while reading the struct."
+        `${fn}(this) is only known when writing; it can't be used while reading the struct.`
       );
       return undefined;
     }
@@ -971,10 +1296,45 @@ function fieldArg(
     else el.report(ctx, a.span, "type-mismatch", `${fn}() takes a field of the current struct.`);
     return undefined;
   }
+  // Pointer fields `*p : S` allow `offsetof(p)`/`sizeof(p)`/`bytesof(p)`/`encode(p)` on their
+  // inline `_ptr_p` slot even inside `@origin(offsetof(p))` (when `p === ctx.self`).
+  if (ctx.self && res.syms.includes(ctx.self)) {
+    const selfFt = ctx.fieldTypes.get(ctx.self);
+    if (selfFt?.ptrSlot) {
+      el.recordRef(ctx, a.span, ctx.self);
+      return {
+        expr: { kind: "field", name: selfFt.ptrSlot.name, type: selfFt.ptrSlot.value },
+        sym: ctx.self
+      };
+    }
+  }
   const expr = lowerFieldRef(el, ctx, res.syms, a.span, a.name);
   if (isError(expr)) return undefined;
   if (ctx.record) el.model.exprTypes.set(a, expr.type);
-  return { expr, sym: res.syms[0]! };
+  const matching = res.syms.filter(
+    c =>
+      c !== ctx.self &&
+      !exclusive(c.frames, ctx.frames) &&
+      (ctx.side !== "read" || c.order < ctx.position)
+  );
+  const cands = matching.length ? matching : res.syms;
+  const slots = cands.map(c => ctx.fieldTypes.get(c)?.ptrSlot);
+  if (slots.some(Boolean)) {
+    if (slots.every(s => s && s.name === slots[0]!.name)) {
+      return {
+        expr: { kind: "field", name: slots[0]!.name, type: slots[0]!.value },
+        sym: cands[0]!
+      };
+    }
+    el.report(
+      ctx,
+      a.span,
+      "type-mismatch",
+      `'${a.name}' has inconsistent storage across branches.`
+    );
+    return undefined;
+  }
+  return { expr, sym: cands[0]! };
 }
 
 function lowerBuiltinCall(
@@ -998,17 +1358,17 @@ function lowerBuiltinCall(
   switch (name) {
     case "sizeof":
       return lowerSizeof(el, ctx, e);
-    case "offsetof":
-    case "bytesof":
-    case "encode": {
+    case "offsetof": {
       if (ctx.side === "const") {
-        el.report(ctx, e.span, "not-constant", `${name}() isn't a constant.`);
+        el.report(ctx, e.span, "not-constant", "offsetof() isn't a constant.");
         return errorExpr();
       }
       const f = fieldArg(el, ctx, e, name);
-      if (!f) return errorExpr();
-      return call(name, [f.expr], name === "offsetof" ? BIGINT : BYTES);
+      return f ? call(name, [f.expr], BIGINT) : errorExpr();
     }
+    case "bytesof":
+    case "encode":
+      return lowerExtentExprCall(el, ctx, name, e);
     case "crc32":
     case "adler32": {
       const arg = single();
@@ -1016,13 +1376,29 @@ function lowerBuiltinCall(
       const a = arg.expr;
       if (a.type.kind === "bytes") return call(name, [a], U32);
       if (a.kind === "field") return call(name, [call("bytesof", [a], BYTES)], U32);
+      const irType = a.type.kind !== "string" ? inferExprIrType(el, ctx, arg.node, a) : undefined;
+      if (irType) {
+        return call(
+          name,
+          [
+            {
+              kind: "call",
+              callee: { kind: "builtin", name: "bytesof" },
+              args: [a],
+              argType: irType,
+              type: BYTES
+            }
+          ],
+          U32
+        );
+      }
       el.report(
         ctx,
         arg.node.span,
         "type-mismatch",
         a.type.kind === "string"
           ? `${name}() needs bytes; pass the string field itself to checksum its encoding.`
-          : `${name}() needs bytes or a field, but this is ${displayValueType(a.type, el.displayName)}.`
+          : `${name}() needs bytes or a typed value, but this is ${displayValueType(a.type, el.displayName)}.`
       );
       return errorExpr();
     }
@@ -1033,28 +1409,12 @@ function lowerBuiltinCall(
     case "map":
     case "filter":
     case "indicesWhere":
-    case "sortedBy":
-    case "unique":
+    case "isSorted":
+    case "findIndex":
+    case "contains":
+    case "flatten":
     case "concat":
       return lowerDerivedArray(el, ctx, name, e);
-    case "abs": {
-      const arg = single();
-      if (!arg) return errorExpr();
-      const a = arg.expr;
-      if (!isNumericType(a.type)) {
-        el.report(
-          ctx,
-          arg.node.span,
-          "type-mismatch",
-          `abs() takes a number, but this is ${displayValueType(a.type, el.displayName)}.`
-        );
-        return errorExpr();
-      }
-      const rt = a.type.kind === "float" ? a.type : BIGINT;
-      const v = literalInt(a);
-      if (v !== undefined) return intLit(v < 0n ? -v : v);
-      return call("abs", [convertTo(a, rt)], rt);
-    }
     case "round": {
       const arg = single();
       if (!arg) return errorExpr();
@@ -1077,13 +1437,18 @@ function lowerBuiltinCall(
   return errorExpr();
 }
 
-/** `sizeof(Type)` (a constant when the size is static) or `sizeof(field)`. */
+/** `sizeof(Type)`, `sizeof(field)`, or `sizeof(expr)`. */
 function lowerSizeof(el: Elaborator, ctx: Ctx, e: A.CallExpr): IrExpr {
-  if (e.args.length === 1) {
+  if (e.args.length === 1 && !e.args[0]!.name) {
     const a = unparen(e.args[0]!.value);
     if (a.kind === "Name") {
       const res = el.lookupValue(ctx, a.name, a.span);
-      if (res.kind !== "field") {
+      if (
+        res.kind !== "field" &&
+        res.kind !== "let" &&
+        res.kind !== "lambda" &&
+        res.kind !== "param"
+      ) {
         const size = el.staticSizeOfNamedType(ctx, a);
         if (size !== undefined) return intLit(size);
         if (res.kind === "none" && el.isTypeName(ctx, a.name)) {
@@ -1093,12 +1458,340 @@ function lowerSizeof(el: Elaborator, ctx: Ctx, e: A.CallExpr): IrExpr {
       }
     }
   }
+  return lowerExtentExprCall(el, ctx, "sizeof", e);
+}
+
+function lowerExtentExprCall(
+  el: Elaborator,
+  ctx: Ctx,
+  name: "sizeof" | "bytesof" | "encode",
+  e: A.CallExpr
+): IrExpr {
   if (ctx.side === "const") {
-    el.report(ctx, e.span, "not-constant", "sizeof(field) isn't a constant.");
+    el.report(ctx, e.span, "not-constant", `${name}() isn't a constant.`);
     return errorExpr();
   }
-  const f = fieldArg(el, ctx, e, "sizeof");
-  return f ? builtinCall("sizeof", [f.expr], BIGINT) : errorExpr();
+  if (e.args.length !== 1) {
+    el.report(ctx, e.argsSpan, "wrong-argument-count", `${name}() takes one argument.`);
+    for (const a of e.args) lowerExpr(el, { ...ctx, report: false }, a.value);
+    return errorExpr();
+  }
+  if (e.args[0]!.name) {
+    el.report(
+      ctx,
+      e.args[0]!.name.span,
+      "unknown-argument",
+      `${name}() takes a positional argument.`
+    );
+    return errorExpr();
+  }
+  const rt = name === "sizeof" ? BIGINT : BYTES;
+  const node = e.args[0]!.value;
+  const u = unparen(node);
+  if (u.kind === "Name") {
+    if (u.name === "this" && ctx.struct && !ctx.struct.fieldsByName.has("this")) {
+      const f = fieldArg(el, ctx, e, name);
+      return f ? builtinCall(name, [f.expr], rt) : errorExpr();
+    }
+    const res = el.lookupValue({ ...ctx, report: false, record: false }, u.name, u.span);
+    if (res.kind === "field") {
+      const f = fieldArg(el, ctx, e, name);
+      return f ? builtinCall(name, [f.expr], rt) : errorExpr();
+    }
+  }
+  const expr = lowerExpr(el, ctx, node);
+  if (isError(expr)) return errorExpr();
+  if (expr.kind === "field" || expr.kind === "this") return builtinCall(name, [expr], rt);
+  const argType = inferExprIrType(el, ctx, node, expr);
+  if (!argType) {
+    el.report(
+      ctx,
+      node.span,
+      "type-mismatch",
+      `Cannot determine the wire encoding of this ${displayValueType(expr.type, el.displayName)} expression for ${name}().`
+    );
+    return errorExpr();
+  }
+  return { kind: "call", callee: { kind: "builtin", name }, args: [expr], argType, type: rt };
+}
+
+/** Infers the wire `IrType` of a lowered expression (e.g. for generalized `sizeof`/`bytesof`/`encode`). */
+export function inferExprIrType(
+  el: Elaborator,
+  ctx: Ctx,
+  node: A.Expr | undefined,
+  expr: IrExpr
+): IrType | undefined {
+  const fromValueType = (t: IrValueType): IrType | undefined => {
+    switch (t.kind) {
+      case "bool":
+        return { kind: "bool" };
+      case "bytes":
+        return { kind: "bytes", length: { kind: "rest" } };
+      case "string":
+        return {
+          kind: "string",
+          unit: 1,
+          encoding: "utf8",
+          endian: "inherit",
+          length: { kind: "rest" }
+        };
+      case "int":
+        return t.bits === 8 || t.bits === 16 || t.bits === 32 || t.bits === 64
+          ? { kind: "prim", prim: `${t.signed ? "i" : "u"}${t.bits}` as "u8", endian: "inherit" }
+          : { kind: "dynInt", signed: t.signed, endian: "inherit", width: intLit(t.bits / 8) };
+      case "float":
+        return { kind: "prim", prim: `f${t.bits}` as "f32", endian: "inherit" };
+      case "enum": {
+        const en = el.enumsById.get(t.enum);
+        return en ? { kind: "enum", enum: t.enum, endian: el.enumInfo(en).endian } : undefined;
+      }
+      case "struct": {
+        const inst = el.instancesById.get(t.struct);
+        return inst && inst.sym.params.length === 0
+          ? { kind: "struct", struct: t.struct, args: [] }
+          : undefined;
+      }
+      case "extern": {
+        const ex = el.externsById.get(t.extern);
+        return ex && ex.kind === "externType" && el.externTypeSignature(ex).params.length === 0
+          ? { kind: "extern", extern: t.extern, args: [] }
+          : undefined;
+      }
+      case "array": {
+        const elem = fromValueType(t.element);
+        return elem ? { kind: "array", element: elem, length: { kind: "rest" } } : undefined;
+      }
+      default:
+        return undefined;
+    }
+  };
+
+  if (node) {
+    const u = unparen(node);
+    if (u.kind === "Name") {
+      const res = el.lookupValue({ ...ctx, report: false, record: false }, u.name, u.span);
+      if (res.kind === "let" && res.binding.irType) return res.binding.irType;
+    }
+  }
+  switch (expr.kind) {
+    case "field": {
+      const f = ctx.struct?.fieldsByName.get(expr.name)?.[0];
+      return (f && ctx.fieldTypes.get(f)?.ir) ?? fromValueType(expr.type);
+    }
+    case "lambdaParam":
+      return ctx.lambdaIrTypes?.get(expr.name) ?? fromValueType(expr.type);
+    case "peek":
+      return expr.targetType;
+    case "member": {
+      const ot = expr.object.type.kind === "nullable" ? expr.object.type.inner : expr.object.type;
+      if (ot.kind === "struct") {
+        const raw = el.structMemberIr(ot.struct, expr.name);
+        if (raw) {
+          const cleaned = cleanExternalIrType(raw, expr.object, ot.struct, el);
+          if (cleaned) return cleaned;
+        }
+      }
+      return fromValueType(expr.type);
+    }
+    case "index": {
+      const base = inferExprIrType(el, ctx, undefined, expr.object);
+      if (base) {
+        const c = coreType(base);
+        if (c.kind === "array") return c.element;
+        if (c.kind === "bytes") return { kind: "prim", prim: "u8", endian: "inherit" };
+      }
+      return fromValueType(expr.type);
+    }
+    case "slice": {
+      const base = inferExprIrType(el, ctx, undefined, expr.object);
+      if (base) {
+        const c = coreType(base);
+        if (c.kind === "array")
+          return { kind: "array", element: c.element, length: { kind: "rest" } };
+        if (c.kind === "bytes") return { kind: "bytes", length: { kind: "rest" } };
+      }
+      return fromValueType(expr.type);
+    }
+    case "cond": {
+      const a = inferExprIrType(el, ctx, undefined, expr.then);
+      const b = inferExprIrType(el, ctx, undefined, expr.else);
+      if (a && b && JSON.stringify(a) === JSON.stringify(b)) return a;
+      return fromValueType(expr.type);
+    }
+    default:
+      return fromValueType(expr.type);
+  }
+}
+
+/** Makes a field `IrType` obtained from another struct self-contained in the caller's scope. */
+function cleanExternalIrType(
+  t: IrType,
+  obj: IrExpr,
+  objStructId: string,
+  el: Elaborator
+): IrType | undefined {
+  let ok = true;
+  const rewriteExpr = (e: IrExpr): IrExpr => {
+    switch (e.kind) {
+      case "field": {
+        const mt = el.structMember(
+          {
+            ...el.moduleCtx(el.instancesById.get(objStructId)!.sym.module, false),
+            report: false,
+            record: false
+          } as Ctx,
+          objStructId,
+          e.name,
+          { start: 0, end: 0 }
+        );
+        if (!mt || isErrorType(mt)) {
+          ok = false;
+          return e;
+        }
+        return { kind: "member", object: obj, name: e.name, type: mt };
+      }
+      case "param":
+      case "builtinValue":
+      case "it":
+      case "lambdaParam":
+      case "this":
+        ok = false;
+        return e;
+      case "member":
+        return { ...e, object: rewriteExpr(e.object) };
+      case "index":
+        return { ...e, object: rewriteExpr(e.object), index: rewriteExpr(e.index) };
+      case "slice":
+        return {
+          ...e,
+          object: rewriteExpr(e.object),
+          ...(e.start ? { start: rewriteExpr(e.start) } : {}),
+          ...(e.end ? { end: rewriteExpr(e.end) } : {})
+        };
+      case "map":
+        return { ...e, array: rewriteExpr(e.array) };
+      case "unary":
+        return { ...e, operand: rewriteExpr(e.operand) };
+      case "binary":
+        return { ...e, left: rewriteExpr(e.left), right: rewriteExpr(e.right) };
+      case "cond":
+        return {
+          ...e,
+          test: rewriteExpr(e.test),
+          then: rewriteExpr(e.then),
+          else: rewriteExpr(e.else)
+        };
+      case "convert":
+        return { ...e, operand: rewriteExpr(e.operand) };
+      case "call":
+        return { ...e, args: e.args.map(rewriteExpr) };
+      default:
+        return e;
+    }
+  };
+  const hasDynamicRef = (e: IrExpr): boolean => {
+    let dyn = false;
+    const visit = (x: IrExpr): void => {
+      if (dyn) return;
+      if (
+        x.kind === "field" ||
+        x.kind === "param" ||
+        x.kind === "builtinValue" ||
+        x.kind === "it" ||
+        x.kind === "this"
+      ) {
+        dyn = true;
+        return;
+      }
+      switch (x.kind) {
+        case "member":
+          visit(x.object);
+          break;
+        case "index":
+          visit(x.object);
+          visit(x.index);
+          break;
+        case "slice":
+          visit(x.object);
+          if (x.start) visit(x.start);
+          if (x.end) visit(x.end);
+          break;
+        case "map":
+          visit(x.array);
+          break;
+        case "unary":
+        case "convert":
+          visit(x.operand);
+          break;
+        case "binary":
+          visit(x.left);
+          visit(x.right);
+          break;
+        case "cond":
+          visit(x.test);
+          visit(x.then);
+          visit(x.else);
+          break;
+        case "call":
+          for (const a of x.args) visit(a);
+          break;
+      }
+    };
+    visit(e);
+    return dyn;
+  };
+  const rewriteLength = (l: IrLength): IrLength => {
+    if (l.kind === "count" && !hasDynamicRef(l.expr)) return l;
+    if (l.kind === "until" && !hasDynamicRef(l.terminator)) return l;
+    if (l.kind === "rest") return l;
+    return { kind: "rest" };
+  };
+  const cleanType = (x: IrType): IrType => {
+    switch (x.kind) {
+      case "dynInt":
+        return { ...x, width: rewriteExpr(x.width) };
+      case "string":
+        return { ...x, length: rewriteLength(x.length) };
+      case "bytes":
+        return { ...x, length: rewriteLength(x.length) };
+      case "array":
+        return {
+          kind: "array",
+          element: cleanType(x.element),
+          length: rewriteLength(x.length)
+        };
+      case "struct":
+        return { ...x, args: x.args.map(rewriteExpr) };
+      case "extern":
+        return { ...x, args: x.args.map(rewriteExpr) };
+      case "union":
+        return { ...x, variants: x.variants.map(v => ({ ...v, type: cleanType(v.type) })) };
+      case "transform":
+        return cleanType(x.inner);
+      case "layered": {
+        const inner = cleanType(x.inner);
+        const layers = x.layers.filter(l => l.kind !== "size");
+        return layers.length
+          ? {
+              kind: "layered",
+              inner,
+              layers: layers.map(l =>
+                l.kind === "via"
+                  ? { ...l, args: l.args.map(rewriteExpr) }
+                  : l.kind === "endian"
+                    ? { ...l, value: rewriteExpr(l.value) }
+                    : l
+              )
+            }
+          : inner;
+      }
+      default:
+        return x;
+    }
+  };
+  const res = cleanType(t);
+  return ok ? res : undefined;
 }
 
 /** `sum`, `min` and `max` of one array, or `min`/`max` of several numbers. */
@@ -1195,8 +1888,7 @@ function sortableKey(t: IrValueType): boolean {
 }
 
 /**
- * `map(arr, x => e)`, `filter(arr, x => b)`, `indicesWhere(arr, x => b)`, `sortedBy(arr, x => k)`,
- * `unique(arr)` and `concat(a, b, …)`. Lambdas are typed with the array's element type.
+ * `map`, `filter`, `indicesWhere`, `isSorted`, `findIndex`, `contains`, `flatten` and `concat`.
  */
 function lowerDerivedArray(el: Elaborator, ctx: Ctx, name: string, e: A.CallExpr): IrExpr {
   const call = (args: IrExpr[], type: IrValueType): IrExpr => ({
@@ -1229,14 +1921,48 @@ function lowerDerivedArray(el: Elaborator, ctx: Ctx, name: string, e: A.CallExpr
     }
     return { expr: x, array, elem };
   };
-  if (name === "unique") {
+  if (name === "flatten") {
     if (e.args.length !== 1) {
-      el.report(ctx, e.argsSpan, "wrong-argument-count", "unique() takes one array.");
+      el.report(ctx, e.argsSpan, "wrong-argument-count", "flatten() takes one array of arrays.");
       for (const a of e.args) lowerExpr(el, ctx, a.value);
       return errorExpr();
     }
     const a = lowerArray(e.args[0]!);
-    return a ? call([a.expr], a.array) : errorExpr();
+    if (!a) return errorExpr();
+    if (a.array.kind !== "array" || (a.elem.kind !== "array" && a.elem.kind !== "bytes")) {
+      el.report(
+        ctx,
+        e.args[0]!.value.span,
+        "type-mismatch",
+        `flatten() needs an array of arrays or byte arrays, but elements are ${displayValueType(a.elem, el.displayName)}.`
+      );
+      return errorExpr();
+    }
+    return call(
+      [a.expr],
+      a.elem.kind === "bytes" ? BYTES : { kind: "array", element: a.elem.element }
+    );
+  }
+  if (name === "contains") {
+    if (e.args.length !== 2) {
+      el.report(ctx, e.argsSpan, "wrong-argument-count", "contains() takes an array and a value.");
+      for (const a of e.args) lowerExpr(el, ctx, a.value);
+      return errorExpr();
+    }
+    const a = lowerArray(e.args[0]!);
+    const val = lowerExpr(el, ctx, e.args[1]!.value, a?.elem);
+    if (!a || isError(val)) return errorExpr();
+    if (!equalityComparable(a.elem, val.type)) {
+      el.report(
+        ctx,
+        e.args[1]!.value.span,
+        "type-mismatch",
+        `contains() can't search an array of ${displayValueType(a.elem, el.displayName)} for ${displayValueType(val.type, el.displayName)}.`
+      );
+      return errorExpr();
+    }
+    const v = isNumericType(a.elem) && isNumericType(val.type) ? matchNumeric(val, a.elem) : val;
+    return call([a.expr, v], BOOL);
   }
   if (name === "concat") {
     if (e.args.length === 0) {
@@ -1270,7 +1996,28 @@ function lowerDerivedArray(el: Elaborator, ctx: Ctx, name: string, e: A.CallExpr
       { kind: "array", element: elem! }
     );
   }
-  // map / filter / indicesWhere / sortedBy: (array, x => body)
+  // 1-argument `isSorted(arr)` sugar -> `isSorted(arr, $x => $x)`
+  if (name === "isSorted" && e.args.length === 1) {
+    const arr = lowerArray(e.args[0]!);
+    if (!arr) return errorExpr();
+    if (!sortableKey(arr.elem)) {
+      el.report(
+        ctx,
+        e.args[0]!.value.span,
+        "type-mismatch",
+        `isSorted() keys are numbers, strings or bytes, but elements are ${displayValueType(arr.elem, el.displayName)}.`
+      );
+      return errorExpr();
+    }
+    const lambda: IrExpr = {
+      kind: "lambda",
+      param: "$x",
+      body: { kind: "lambdaParam", name: "$x", type: arr.elem },
+      type: arr.elem
+    };
+    return call([arr.expr, lambda], BOOL);
+  }
+  // map / filter / indicesWhere / isSorted / findIndex: (array, x => body)
   if (e.args.length !== 2) {
     el.report(
       ctx,
@@ -1288,7 +2035,7 @@ function lowerDerivedArray(el: Elaborator, ctx: Ctx, name: string, e: A.CallExpr
       ctx,
       e.args[1]!.value.span,
       "invalid-lambda",
-      `The second argument of ${name}() is a lambda, e.g. \`${name}(${printExpr(e.args[0]!.value)}, x => ${name === "map" ? "x.value" : name === "sortedBy" ? "x.name" : "x.size > 0"})\`.`
+      `The second argument of ${name}() is a lambda, e.g. \`${name}(${printExpr(e.args[0]!.value)}, x => ${name === "map" ? "x.value" : name === "isSorted" ? "x.name" : "x.size > 0"})\`.`
     );
     lowerExpr(el, { ...ctx, report: false }, e.args[1]!.value);
     return errorExpr();
@@ -1303,14 +2050,25 @@ function lowerDerivedArray(el: Elaborator, ctx: Ctx, name: string, e: A.CallExpr
     detail: `element of ${printExpr(e.args[0]!.value)}`,
     type: elem
   };
-  // (the parameter may shadow a field: `indicesWhere(records, r => …)` next to a count `r`)
   el.recordRef(ctx, fnNode.param.span, sym, true);
+  const arrIr = arr ? inferExprIrType(el, ctx, e.args[0]!.value, arr.expr) : undefined;
+  const arrCore = arrIr && coreType(arrIr);
+  const elemIr =
+    arrCore?.kind === "array"
+      ? arrCore.element
+      : arrCore?.kind === "bytes"
+        ? ({ kind: "prim", prim: "u8", endian: "inherit" } as IrType)
+        : undefined;
   const lctx: Ctx = {
     ...ctx,
     lambdas: new Map([...ctx.lambdas, [pname, elem]]),
+    lambdaIrTypes: new Map([
+      ...(ctx.lambdaIrTypes ?? []),
+      ...(elemIr ? ([[pname, elemIr]] as const) : [])
+    ]),
     lambdaSyms: new Map([...(ctx.lambdaSyms ?? []), [pname, sym]])
   };
-  const wantBool = name === "filter" || name === "indicesWhere";
+  const wantBool = name === "filter" || name === "indicesWhere" || name === "findIndex";
   const body = lowerExpr(el, lctx, fnNode.body, wantBool ? BOOL : undefined);
   if (ctx.record) el.model.exprTypes.set(fnNode, elem);
   if (!arr || isError(body)) return errorExpr();
@@ -1323,12 +2081,12 @@ function lowerDerivedArray(el: Elaborator, ctx: Ctx, name: string, e: A.CallExpr
     );
     return errorExpr();
   }
-  if (name === "sortedBy" && !sortableKey(body.type)) {
+  if (name === "isSorted" && !sortableKey(body.type)) {
     el.report(
       ctx,
       fnNode.body.span,
       "type-mismatch",
-      `sortedBy() keys are numbers, strings or bytes, but this is ${displayValueType(body.type, el.displayName)}.`
+      `isSorted() keys are numbers, strings or bytes, but this is ${displayValueType(body.type, el.displayName)}.`
     );
     return errorExpr();
   }
@@ -1338,6 +2096,10 @@ function lowerDerivedArray(el: Elaborator, ctx: Ctx, name: string, e: A.CallExpr
       return call([arr.expr, lambda], { kind: "array", element: body.type });
     case "indicesWhere":
       return call([arr.expr, lambda], { kind: "array", element: BIGINT });
+    case "findIndex":
+      return call([arr.expr, lambda], BIGINT);
+    case "isSorted":
+      return call([arr.expr, lambda], BOOL);
     default:
       return call([arr.expr, lambda], arr.array);
   }
@@ -1399,7 +2161,6 @@ function isLiteralish(e: A.Expr): boolean {
   return (
     u.kind === "Int" ||
     u.kind === "Float" ||
-    u.kind === "FourCC" ||
     (u.kind === "Unary" &&
       (unparen(u.operand).kind === "Int" || unparen(u.operand).kind === "Float")) ||
     u.kind === "Name"
@@ -1552,20 +2313,6 @@ export function evalIntOp(
   }
 }
 
-/** Endianness of an expression that reads a primitive field directly. */
-function exprEndian(ctx: Ctx, e: IrExpr): IrEndianSpec | undefined {
-  let f: FieldSym | undefined;
-  if (e.kind === "field") f = ctx.struct?.fieldsByName.get(e.name)?.[0];
-  else if (e.kind === "it") f = ctx.self;
-  const t = f && ctx.fieldTypes.get(f)?.ir;
-  return t && primEndian(t);
-}
-
-function primEndian(t: IrType): IrEndianSpec | undefined {
-  const core = coreType(t);
-  return core.kind === "prim" || core.kind === "enum" ? core.endian : undefined;
-}
-
 /** `null` written as a value (no field, parameter or declaration has that name). */
 function isNullWord(el: Elaborator, ctx: Ctx, e: A.Expr): boolean {
   const u = unparen(e);
@@ -1590,7 +2337,7 @@ function lowerNullComparison(el: Elaborator, ctx: Ctx, e: A.BinaryExpr): IrExpr 
       ctx,
       other.span,
       "type-mismatch",
-      `This is ${displayValueType(x.type, el.displayName)}, which is never null: only @nullable pointers can be.`
+      `This is ${displayValueType(x.type, el.displayName)}, which is never null: only @nullable fields or pointers can be.`
     );
     return errorExpr();
   }
@@ -1706,9 +2453,6 @@ export function lowerOperandIn(el: Elaborator, ctx: Ctx, e: A.Expr, other: IrExp
     );
     return errorExpr();
   }
-  const hint: ExprHint = {};
-  const end = exprEndian(ctx, other);
-  if (end) hint.endian = end;
   return lowerExpr(
     el,
     ctx,
@@ -1717,61 +2461,8 @@ export function lowerOperandIn(el: Elaborator, ctx: Ctx, e: A.Expr, other: IrExp
       ? other.type
       : other.type.kind === "string" || other.type.kind === "bytes"
         ? other.type
-        : undefined,
-    hint
+        : undefined
   );
-}
-
-function lowerFourCC(
-  el: Elaborator,
-  ctx: Ctx,
-  e: A.FourCCLit,
-  expected: IrValueType | undefined,
-  hint: ExprHint
-): IrExpr {
-  const bytes = [...e.value].map(c => c.charCodeAt(0) & 0xff);
-  if (expected && expected.kind === "int") {
-    const n = expected.bits / 8;
-    if (bytes.length !== n) {
-      el.report(
-        ctx,
-        e.span,
-        "fourcc-size",
-        `'${e.value}' has ${bytes.length} characters but is compared with a ${n}-byte integer.`
-      );
-      return errorExpr();
-    }
-    let le = 0n;
-    let be = 0n;
-    bytes.forEach((b, i) => {
-      le |= BigInt(b) << BigInt(8 * i);
-      be = (be << 8n) | BigInt(b);
-    });
-    if (expected.signed) {
-      le = BigInt.asIntN(expected.bits, le);
-      be = BigInt.asIntN(expected.bits, be);
-    }
-    const endian = hint.endian ?? "inherit";
-    if (endian === "le") return intLit(le, expected);
-    if (endian === "be") return intLit(be, expected);
-    if (le === be) return intLit(le, expected);
-    return {
-      kind: "cond",
-      test: {
-        kind: "binary",
-        op: "==",
-        left: { kind: "param", name: "endian", type: ENDIAN },
-        right: lit({ kind: "endian", value: "be" }, ENDIAN),
-        type: BOOL
-      },
-      then: intLit(be, expected),
-      else: intLit(le, expected),
-      type: expected
-    };
-  }
-  if (expected && expected.kind === "bytes")
-    return lit({ kind: "bytes", hex: Buffer.from(bytes).toString("hex") }, BYTES);
-  return lit({ kind: "string", value: e.value }, STRING);
 }
 
 export function lowerInItems(el: Elaborator, ctx: Ctx, value: IrExpr, items: A.InItem[]): IrExpr {

@@ -59,9 +59,9 @@ describe("completion", () => {
     expect(l).toContain("Entry");
   });
 
-  it("type parameters and nested structs", () => {
-    const l = labels("struct Sp<T> {\n  struct In { u8 x }\n  |\n}");
-    expect(l).toEqual(expect.arrayContaining(["T", "In"]));
+  it("type parameters and generic structs", () => {
+    const l = labels("struct Sp<T> {\n  |\n}");
+    expect(l).toContain("T");
   });
 
   it("imported types and namespaces", () => {
@@ -91,8 +91,8 @@ describe("completion", () => {
     expect(labels("struct S {\n  u16 a as |\n}")).toContain("it");
   });
 
-  it("fields of enclosing structs", () => {
-    const l = labels("struct O {\n  u32 count\n  struct I {\n    u8 d[|]\n  }\n}");
+  it("bound fields flow into inner structs", () => {
+    const l = labels("struct R { u32 $count  I i }\nstruct I {\n  u8 d[$|]\n}");
     expect(l).toContain("count");
   });
 
@@ -120,9 +120,9 @@ describe("completion", () => {
         "size",
         "via",
         "align",
-        "padUntil",
         "hidden",
-        "relative",
+        "fixed",
+        "origin",
         "nullable",
         "ref",
         "encoding",
@@ -137,13 +137,13 @@ describe("completion", () => {
 
   it("attributes valid on structs, enums, codecs, blocks, layout items", () => {
     expect(labels("struct S @| {\n}")).toEqual(
-      expect.arrayContaining(["base", "padUntil", "endian", "strict", "bitorder"])
+      expect.arrayContaining(["base", "size", "endian", "strict", "bitorder"])
     );
     expect(labels("struct S @| {\n}")).not.toContain("hidden");
     expect(labels("enum E : u8 @| { A }")).toEqual(["open"]);
     expect(labels("extern codec zstd @|")).toEqual(["ranged", "streaming"]);
     const block = labels("struct S {\n  @|\n  u8 a\n}");
-    expect(block).toEqual(expect.arrayContaining(["endian", "padUntil"]));
+    expect(block).toEqual(expect.arrayContaining(["endian", "size"]));
     expect(block).not.toContain("hidden");
     expect(labels("struct P { u8 x }\nstruct S {\n  P *p : u64\n  layout { p @| }\n}")).toEqual([
       "align"
@@ -154,7 +154,7 @@ describe("completion", () => {
     const size = items("struct S {\n  u32 a @|\n}").find(i => i.label === "size")!;
     expect(size.insertText).toBe("size(${1:n})");
     expect(size.insertTextFormat).toBe("snippet");
-    expect(size.detail).toBe("@size(n)");
+    expect(size.detail).toBe("@size(n, fill?, strict?)");
     expect(size.documentation).toContain("Measures whatever it wraps");
   });
 
@@ -256,7 +256,7 @@ describe("completion", () => {
 
   it("length keywords right after [", () => {
     const l = labels("struct S {\n  u32 n\n  u8 d[|]\n}");
-    expect(l.slice(0, 2)).toEqual(["until", "before"]);
+    expect(l.slice(0, 2)).toEqual(["until", "while"]);
     expect(labels("struct S {\n  u32 n\n  u8 d[n + |]\n}")).not.toContain("until");
   });
 
@@ -292,7 +292,7 @@ describe("signature help", () => {
 
   it("attributes", () => {
     const s = sig("struct S {\n  u32 a @align(4, |)\n}")!;
-    expect(s.signatures[0]!.label).toBe("@align(to, fill?, strict?, from: file | base, offset: n)");
+    expect(s.signatures[0]!.label).toBe("@align(to, fill?, strict?, from: file | base)");
     expect(s.activeParameter).toBe(1);
   });
 

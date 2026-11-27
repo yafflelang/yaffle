@@ -62,47 +62,50 @@ add(
 );
 
 add(
-  parse("pad until", "PadUntil", w().cstr("hello").fill(2, 0xff).u8(7), {
+  parse("size window with custom fill", "PadUntil", w().cstr("hello").fill(2, 0xff).u8(7), {
     name: "hello",
     after: 7
   }),
   ser(
-    "pad until writes the fill",
+    "size window with fill writes the fill",
     "PadUntil",
     { name: "hi", after: 1 },
     w().cstr("hi").fill(5, 0xff).u8(1)
   ),
   ser(
-    "pad until exactly full",
+    "size window with fill exactly full",
     "PadUntil",
     { name: "1234567", after: 1 },
     w().cstr("1234567").u8(1)
   ),
-  perr("pad until content too large", "PadUntil", w().cstr("hellohello").u8(1), "CHECK", ["name"]),
+  perr("size window content too large", "PadUntil", w().cstr("hellohello").u8(1), "EOF", ["name"]),
   serr(
-    "pad until content too large on write",
+    "size window content too large on write",
     "PadUntil",
     { name: "12345678", after: 1 },
-    "INPUT",
+    "DERIVE",
     ["name"]
   ),
-  parse("pad until exact size", "PadUntilExact", w().text("ABCD").u8(1), { tag: "ABCD", after: 1 }),
-  parse("pad until a struct", "PadUntilStruct", w().u8(1).u16(2).zeros(3).u8(3), {
+  parse("size window exact size", "PadUntilExact", w().text("ABCD").u8(1), {
+    tag: "ABCD",
+    after: 1
+  }),
+  parse("size window around a struct", "PadUntilStruct", w().u8(1).u16(2).zeros(3).u8(3), {
     s: { a: 1, b: 2 },
     after: 3
   }),
   ser(
-    "pad until a struct on write",
+    "size window around a struct on write",
     "PadUntilStruct",
     { s: { a: 1, b: 2 }, after: 3 },
     w().u8(1).u16(2).zeros(3).u8(3)
   ),
-  parse("struct-level pad until", "UsesHeader", w().text("TEST").u32(5).zeros(8).u8(1), {
+  parse("struct-level size window", "UsesHeader", w().text("TEST").u32(5).zeros(8).u8(1), {
     h: { tag: "TEST", n: 5 },
     after: 1
   }),
   ser(
-    "struct-level pad until on write",
+    "struct-level size window on write",
     "UsesHeader",
     { h: { n: 5 }, after: 1 },
     w().text("TEST").u32(5).zeros(8).u8(1)
@@ -348,6 +351,6 @@ add(
 
 export default area(
   "padding",
-  "@padBefore/@padAfter/@align/@padUntil/@alignEnd/@size, fill bytes and functions, @strict, attribute order.",
+  "@padBefore/@padAfter/@align/@alignEnd/@size (with fill and strict), fill bytes and functions, @strict, attribute order.",
   cases
 );

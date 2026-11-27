@@ -26,8 +26,12 @@ struct N { u8 e[$n] }
 export struct R @base { u8 $n  M *p : u32  U u  M arr[2] }`);
     const r = struct(p, "R");
     expect(field(r, "p").type).toMatchObject({
-      kind: "pointer",
-      target: { args: [{}, { kind: "field", name: "n" }] }
+      kind: "struct",
+      args: [{}, { kind: "field", name: "n" }]
+    });
+    expect(field(r, "p").placement).toMatchObject({
+      offset: { operand: { kind: "field", name: "_ptr_p" } },
+      ownership: "owned"
     });
     expect(field(r, "u").type).toMatchObject({
       kind: "union",
@@ -103,43 +107,22 @@ export struct R { u8 $v  M m }`);
   });
 });
 
-describe("lexical nesting", () => {
-  it("passes outer fields through intermediate nested structs", () => {
-    const p = ok(`export struct O {
-  u32 n
-  struct A { struct B { u8 d[n] }  B b }
-  A a
-}`);
-    expect(struct(p, "O.A.B").params[1]).toMatchObject({ name: "n", origin: "outer" });
-    expect(struct(p, "O.A").params[1]).toMatchObject({ name: "n", origin: "outer" });
-    expect(field(struct(p, "O.A"), "b").type).toMatchObject({
-      args: [{}, { kind: "param", name: "n" }]
-    });
-    expect(field(struct(p, "O"), "a").type).toMatchObject({
-      args: [{}, { kind: "field", name: "n" }]
-    });
+describe("nested structs removal", () => {
+  it("reports a helpful error for nested struct declarations", () => {
+    expectDiag(
+      "export struct O { struct I { u8 d }  I i }",
+      "syntax-error",
+      /Nested 'struct' declarations inside structs were removed/
+    );
   });
 
-  it("outer parameters", () => {
+  it("explicit parameters replace nested structs cleanly", () => {
     const p = ok(
-      "export struct O(u32 k) { struct I { u8 d[k] }  I i }\nexport struct R { O(3) o }"
+      "struct I(u32 k) { u8 d[k] }\nexport struct O(u32 k) { I(k) i }\nexport struct R { O(3) o }"
     );
     expect(field(struct(p, "O"), "i").type).toMatchObject({
       args: [{}, { kind: "param", name: "k" }]
     });
-  });
-
-  it("using a nested struct before the outer field it reads is an error", () => {
-    expectDiag(
-      "export struct O { struct I { u8 d[n] }  I i  u32 n }",
-      "outer-unavailable",
-      "declared after this use"
-    );
-  });
-
-  it("nested types are visible by qualified name", () => {
-    const p = ok("struct O { struct I { u8 x }  I i }\nexport struct R { O.I direct  O o }");
-    expect(field(struct(p, "R"), "direct").type).toMatchObject({ struct: "O.I" });
   });
 });
 
@@ -153,7 +136,9 @@ describe("$index", () => {
   it("element placement uses the element's own index", () => {
     const p = ok("struct F { u8 x }\nexport struct R { F fs[] at $index * 0x10 }");
     expect(field(struct(p, "R"), "fs").type).toMatchObject({
-      elementPlacement: { kind: "binary", op: "*", left: { kind: "builtinValue", name: "index" } }
+      elementPlacement: {
+        offset: { kind: "binary", op: "*", left: { kind: "builtinValue", name: "index" } }
+      }
     });
   });
 });
@@ -307,7 +292,7 @@ describe("placements and derivations", () => {
 
   it("derived sizes for nested size layers", () => {
     const p = ok(
-      "export struct S { u32 outer  u32 inner  u8 d[] @size(inner) @padUntil(16) @size(outer) }"
+      "export struct S { u32 outer  u32 inner  u8 d[] @size(inner) @size(16) @size(outer) }"
     );
     const s = struct(p, "S");
     expect(printIrExpr(field(s, "inner").derive!)).toBe("encodedSize(d, 0)");
@@ -316,20 +301,23 @@ describe("placements and derivations", () => {
 });
 
 describe("bitfields", () => {
-  it("C-style runs start a new unit when full or when the type changes", () => {
-    const p = ok("export struct S { u8 a : 6  u8 b : 4  u16 c : 3 }");
-    const units = struct(p, "S").members as IrBits[];
-    expect(units.map(u => [u.storage, u.fields.filter(f => f.name).map(f => f.name)])).toEqual([
-      ["u8", ["a"]],
-      ["u8", ["b"]],
-      ["u16", ["c"]]
-    ]);
+  it("rejects standalone C-style bitfields", () => {
+    expectDiag(
+      "export struct S { u8 a : 6 }",
+      "syntax-error",
+      /Standalone C-style bitfields were removed/
+    );
   });
 
-  it("an unnamed zero-width field starts a new unit", () => {
-    const units = struct(ok("export struct S { u8 a : 2  u8 : 0  u8 b : 2 }"), "S")
+  it("bits blocks hold fields and unnamed padding", () => {
+    const units = struct(ok("export struct S { bits u8 { u8 a : 2  u8 : 2  u8 b : 4 } }"), "S")
       .members as IrBits[];
-    expect(units.length).toBe(2);
+    expect(units).toHaveLength(1);
+    expect(units[0]!.fields.map(f => [f.name, f.width])).toEqual([
+      ["a", 2],
+      [null, 2],
+      ["b", 4]
+    ]);
   });
 
   it("enum bitfields must hold every value", () => {
@@ -431,10 +419,22 @@ describe("expressions", () => {
     );
   });
 
-  it("character codes with a fixed-endian discriminant", () => {
-    const p = ok("export struct S { u32be t  switch (t) { case 'ARCV': u8 a } }");
+  it("switch range cases", () => {
+    const p = ok(
+      "export struct S { u32be t  switch (t) { case 0x41524356..0x41524359: u8 a  default: u8 b } }"
+    );
     expect(struct(p, "S").members[1]).toMatchObject({
-      cases: [{ values: [{ kind: "int", value: String(0x41524356) }] }]
+      cases: [
+        {
+          values: [
+            {
+              kind: "range",
+              low: { value: String(0x41524356) },
+              high: { value: String(0x41524359) }
+            }
+          ]
+        }
+      ]
     });
   });
 

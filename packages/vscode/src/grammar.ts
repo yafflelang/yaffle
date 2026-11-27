@@ -68,19 +68,23 @@ const RESERVED = [
   "where",
   "until",
   "fn",
+  "let",
+  "while",
+  "peek",
+  "is",
   "async",
   "virtual"
 ].join("|");
 
 const PRIMITIVE = String.raw`\b(?:[ui](?:8|16|24|32|40|48|56|64)|f(?:16|32|64)|bool|char(?:16|32)?|str(?:16|32)?)(?:le|be)?\b`;
-const BUILTIN_TYPE = String.raw`\b(?:uleb128|sleb128)\b`;
+const BUILTIN_TYPE = String.raw`\b(?:uleb128|sleb128|(?:uint|int)(?:le|be)?)\b`;
 
 /** One level of nested generic arguments: `<T>`, `<Span<T>, u8>`. */
 const GENERIC_ARGS = String.raw`<(?:[^<>]|<[^<>]*>)*>`;
 /** Two levels of nested parentheses: `(16)`, `(n: f(x))`. */
 const CALL_ARGS = String.raw`\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)`;
 /** Words that end a declaration, so they can never be its name (`type`, `bits`… can be). */
-const CLAUSE_WORDS = "in|as|where|at|from|until";
+const CLAUSE_WORDS = "in|as|where|at|from|until|is";
 /** What may follow a declared field or parameter name. */
 const AFTER_NAME = String.raw`(?=\s*(?:[\[:=@;,)}]|\?=|\/\/|\/\*|$)|\s+(?:in|as|where|at|from)\b|\s+[A-Za-z_$*])`;
 
@@ -146,6 +150,8 @@ export const grammar: Grammar = {
         inc("export"),
         inc("const"),
         inc("extern"),
+        inc("fn"),
+        inc("let"),
         inc("struct"),
         inc("union"),
         inc("enum"),
@@ -257,6 +263,37 @@ export const grammar: Grammar = {
       },
       end: s(/(?=;|\/\/|\/\*)|$/),
       patterns: [{ match: s(/=/), name: "keyword.operator.assignment.yaffle" }, inc("expression")]
+    },
+
+    fn: {
+      comment: "Pure compile-time expression function: fn name(params) [-> Type] = expr",
+      name: "meta.function.yaffle",
+      begin: String.raw`\b(fn)\s+(${ID})`,
+      beginCaptures: {
+        "1": { name: "storage.type.function.yaffle" },
+        "2": { name: "entity.name.function.yaffle" }
+      },
+      end: s(/(?=;|\/\/|\/\*)|$/),
+      patterns: [
+        inc("comments"),
+        inc("parameters"),
+        { match: s(/->/), name: "keyword.operator.arrow.yaffle" },
+        { match: s(/=/), name: "keyword.operator.assignment.yaffle" },
+        inc("expression")
+      ]
+    },
+
+    let: {
+      comment: "Lexically scoped alias inside a struct: let name = expr",
+      name: "meta.let.yaffle",
+      begin: String.raw`\b(let)\s+(${ID})\s*(=)`,
+      beginCaptures: {
+        "1": { name: "storage.type.let.yaffle" },
+        "2": { name: "variable.other.constant.yaffle" },
+        "3": { name: "keyword.operator.assignment.yaffle" }
+      },
+      end: s(/(?=;|\/\/|\/\*|\})|$/),
+      patterns: [inc("expression")]
     },
 
     extern: {
@@ -428,15 +465,6 @@ export const grammar: Grammar = {
         inc("comments"),
         inc("attributes"),
         inc("wildcard"),
-        {
-          comment: "A per-element group: volumes[*] { pieces[*]  portals[*].points }",
-          name: "meta.layout.group.yaffle",
-          begin: s(/\{/),
-          end: s(/\}/),
-          beginCaptures: { "0": { name: "punctuation.definition.block.begin.yaffle" } },
-          endCaptures: { "0": { name: "punctuation.definition.block.end.yaffle" } },
-          patterns: [inc("layout-items")]
-        },
         { match: s(/\bthis\b/), name: "variable.language.this.yaffle" },
         { match: s(/\./), name: "punctuation.accessor.yaffle" },
         { match: s(/,/), name: "punctuation.separator.comma.yaffle" },
@@ -649,6 +677,7 @@ export const grammar: Grammar = {
           }
         },
         { match: s(/\b(?:le|be)\b/), name: "constant.language.endian.yaffle" },
+        { match: s(/\b(?:while|peek|is)\b/), name: "keyword.control.yaffle" },
         { match: s(/\buntil\b/), name: "keyword.control.until.yaffle" },
         inc("regex-in"),
         { match: s(/\bin\b/), name: "keyword.other.in.yaffle" },
@@ -680,7 +709,7 @@ export const grammar: Grammar = {
           patterns: [
             {
               match: s(
-                /\b(?:sizeof|offsetof|bytesof|encode|crc32|crc16|adler32|min|max|sum|abs|round|map|filter|indicesWhere|sortedBy|unique|concat)\b/
+                /\b(?:sizeof|offsetof|bytesof|encode|crc32|crc16|adler32|min|max|sum|round|map|filter|indicesWhere|isSorted|findIndex|contains|flatten|concat)\b/
               ),
               name: "support.function.builtin.yaffle"
             },
@@ -765,7 +794,7 @@ export const grammar: Grammar = {
     "bound-values": {
       patterns: [
         {
-          match: s(/(\$)(endian|offset|end|index)\b/),
+          match: s(/(\$)(endian|offset|end|index|count)\b/),
           name: "variable.language.bound.yaffle",
           captures: { "1": { name: "punctuation.definition.variable.yaffle" } }
         },
@@ -798,28 +827,13 @@ export const grammar: Grammar = {
     },
 
     strings: {
-      patterns: [
-        inc("string-hex"),
-        inc("string-base64"),
-        inc("string-double"),
-        inc("string-fourcc")
-      ]
+      patterns: [inc("string-hex"), inc("string-double")]
     },
 
     "string-double": {
       name: "string.quoted.double.yaffle",
       begin: s(/"/),
       end: s(/"|$/),
-      beginCaptures: { "0": { name: "punctuation.definition.string.begin.yaffle" } },
-      endCaptures: { "0": { name: "punctuation.definition.string.end.yaffle" } },
-      patterns: [inc("string-escapes")]
-    },
-
-    "string-fourcc": {
-      comment: "Four-character codes: 'ARCV'",
-      name: "string.quoted.single.fourcc.yaffle",
-      begin: s(/'/),
-      end: s(/'|$/),
       beginCaptures: { "0": { name: "punctuation.definition.string.begin.yaffle" } },
       endCaptures: { "0": { name: "punctuation.definition.string.end.yaffle" } },
       patterns: [inc("string-escapes")]
@@ -846,19 +860,6 @@ export const grammar: Grammar = {
       },
       endCaptures: { "0": { name: "punctuation.definition.string.end.yaffle" } },
       patterns: [{ match: s(/[^0-9A-Fa-f\s"_]/), name: "invalid.illegal.hex.yaffle" }]
-    },
-
-    "string-base64": {
-      comment: 'Base64 bytes: b64"…"',
-      name: "string.quoted.double.base64.yaffle",
-      begin: s(/\b(b64)(")/),
-      end: s(/"|$/),
-      beginCaptures: {
-        "1": { name: "storage.type.string.yaffle" },
-        "2": { name: "punctuation.definition.string.begin.yaffle" }
-      },
-      endCaptures: { "0": { name: "punctuation.definition.string.end.yaffle" } },
-      patterns: [{ match: s(/[^A-Za-z0-9+/=\s"]/), name: "invalid.illegal.base64.yaffle" }]
     },
 
     "regex-in": {

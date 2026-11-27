@@ -9,11 +9,22 @@
  * reading it through member access (`p.d.length`) reads `written(p.d)`: the bytes the writer
  * produced for it.
  */
-import type { IrExpr, IrField, IrProgram, IrStreamExpr, IrStruct } from "../ir/index.ts";
+import type { IrExpr, IrField, IrProgram, IrStruct } from "../ir/index.ts";
 import { flatFields, mapExpr, walkExpr } from "../ir/walk.ts";
 
 /** Builtins a value formula may call (no sizes, positions or encodings). */
-const VALUE_CALLS = new Set(["len", "encodedLength", "lengths", "min", "max", "sum", "abs"]);
+const VALUE_CALLS = new Set([
+  "len",
+  "encodedLength",
+  "lengths",
+  "min",
+  "max",
+  "sum",
+  "flatten",
+  "contains",
+  "isSorted",
+  "findIndex"
+]);
 
 export function inlineMemberDerives(program: IrProgram): void {
   const byId = new Map(program.structs.map(s => [s.id, s]));
@@ -62,8 +73,9 @@ export function inlineMemberDerives(program: IrProgram): void {
       const fields = flatFields(s.members);
       for (const f of fields) {
         if (f.kind !== "field" || !f.from) continue;
-        const root = streamField(f.from.stream);
-        if (root === undefined) continue;
+        const st = f.from.stream;
+        if (st.kind !== "field") continue;
+        const root = st.field;
         const decls = fields.filter(g => g.name === root);
         if (decls.every(g => g.kind === "field" && g.input === "absent" && !g.derive && !g.virtual))
           c.add(root);
@@ -81,12 +93,6 @@ export function inlineMemberDerives(program: IrProgram): void {
         : x
     );
   for (const s of program.structs) rewriteStruct(s, rewrite, written);
-}
-
-/** The field a stream reads from (through slices), unless it joins array elements. */
-function streamField(st: IrStreamExpr): string | undefined {
-  if (st.kind === "slice") return streamField(st.stream);
-  return st.kind === "field" ? st.field : undefined;
 }
 
 function rewriteStruct(

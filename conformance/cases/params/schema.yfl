@@ -1,6 +1,5 @@
-// Parameters (positional, named, struct-typed), root parameters, nested structs that see outer
-// fields lexically, bound `$values` (nearest binding wins), and the built-ins $offset, $end and
-// $index.
+// Parameters (positional, named, struct-typed), root parameters, bound `$values` (nearest binding
+// wins), and the built-ins $offset, $end and $index.
 
 struct Blob(u32 n) { u8 data[n] }
 export struct Uses {
@@ -36,14 +35,6 @@ export struct Shadow {
 
 // A bound root parameter.
 export struct RootBound(u8 $version) { Leaf l }
-
-// Nested structs see outer fields lexically.
-export struct Lexical {
-  u8 n
-  struct Item { u8 vals[n] }
-  u8   count
-  Item items[count]
-}
 
 // $offset: the current position from the base, evaluated where the expression is used (a length
 // is evaluated just before its field is read); $end: the end of the enclosing region.
@@ -128,9 +119,7 @@ export struct ArgPerBranch { u8 kind  u8 n  Branchy(kind, n) p }
 struct SizedArg(u8 n) { u8 d[] @size(n) }
 export struct ArgSize { u8 n  SizedArg(n) b }
 
-// A field read by a nested struct is derived like an argument; so is an argument of a struct
-// declared after its use.
-export struct LexicalArg { u8 n  struct In { u8 d[n] }  In i }
+// An argument of a struct declared after its use is derived like any other parameter.
 export struct ArgForward { u8 n  LaterArg(n) b }
 struct LaterArg(u8 n) { u8 d[n] }
 

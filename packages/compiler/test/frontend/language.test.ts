@@ -26,12 +26,10 @@ describe("stream carriers", () => {
       "hidden-not-derivable"
     );
   });
-  it("a sliced field whose slices leave gaps stays an input", () => {
-    const s = struct(
-      ok("struct P { u8 x }\nexport struct S { u8 raw[8]  P p from raw[2..4] }"),
-      "S"
-    );
+  it("slicing bytes in an expression keeps the source field as input", () => {
+    const s = struct(ok("export struct S { u8 raw[8]  u8 sub[2] = raw[2..4] }"), "S");
     expect(field(s, "raw").input).toBe("required");
+    expect(field(s, "sub").derive).toMatchObject({ kind: "slice" });
   });
   it("other @hidden fields must be derived or computed", () => {
     expectDiag("export struct S { u32 a @hidden }", "hidden-not-derivable");
@@ -110,21 +108,30 @@ describe("exported generics and imported roots", () => {
   });
 });
 
-describe("not-implemented diagnostics", () => {
-  it.each([["before on strings", "struct S { char s[before 0] }"]])("%s", (_name, src) => {
-    expect(codes(src)).toContain("not-implemented");
+describe("v0.0.5 features and removals", () => {
+  it("reports removed syntax cleanly", () => {
+    expect(codes("struct S { char s[before 0] }")).toContain("syntax-error");
+    expect(
+      codes(
+        "struct P { u8 x }\nstruct V { P *p : u64 }\nstruct S { V *vs[2] : u64  layout { vs[*] { p } } }"
+      )
+    ).toContain("syntax-error");
   });
   it.each([
-    [
-      "per-element layout groups",
-      "struct P { u8 x }\nstruct V { P *p : u64 }\nstruct S { V *vs[2] : u64  layout { vs[*] { p } } }"
-    ],
-    ["@align origin and offset", "struct S { u8 a  u8 b @align(4, offset: 0x19, from: file) }"],
+    ["while with peek", "struct S { u8 xs[while peek<u8>() != 0] }"],
+    ["@align from: file", "struct S { u8 a  u8 b @align(4, from: file) }"],
     ["virtual fields", "struct S { u8 hi  u32 lo  virtual u40 size = (hi << 32) | lo }"],
-    ["strict fill shorthand", "struct S { u8 a @padUntil(0x80, strict) }"],
-    ["derived arrays", "struct S { u8 n  u8 xs[n]  u8 m[2] = indicesWhere(xs, x => x > 0) }"]
-  ])("%s are implemented", (_name, src) => {
-    expect(codes(src)).not.toContain("not-implemented");
+    ["strict fill via @size", "struct S { u8 a @size(0x80, strict) }"],
+    ["derived arrays", "struct S { u8 n  u8 xs[n]  u8 m[2] = indicesWhere(xs, x => x > 0) }"],
+    [
+      "fn and let",
+      "fn add1(u32 x) -> u32 = x + 1\nstruct S { u32 a  let y = add1(a)  u32 b = y * 2 }"
+    ],
+    [
+      "dynInt and is",
+      "struct A { u8 v } struct B { u8 v } union U { A B } struct S { u8 w uint(w) x U u bool isA = u is A }"
+    ]
+  ])("%s compiles without errors", (_name, src) => {
     ok(src);
   });
 });
@@ -282,10 +289,11 @@ describe("pointers to arrays", () => {
       ok("struct Pt { f32 x  f32 y }\nexport struct S @base { u64 n  Pt[n] *points : u64 }"),
       "S"
     );
-    expect(field(s, "points").type).toMatchObject({
-      kind: "pointer",
-      storage: "u64",
-      target: { kind: "array", element: { struct: "Pt" } }
+    expect(field(s, "_ptr_points").type).toMatchObject({ kind: "prim", prim: "u64" });
+    expect(field(s, "points").type).toMatchObject({ kind: "array", element: { struct: "Pt" } });
+    expect(field(s, "points").placement).toMatchObject({
+      offset: { operand: { kind: "field", name: "_ptr_points" } },
+      ownership: "owned"
     });
     expect(printIrExpr(field(s, "n").derive!)).toBe("points.length");
   });
@@ -301,9 +309,8 @@ describe("pointers to arrays", () => {
       ),
       "S"
     );
-    expect(field(s, "list").type).toMatchObject({
-      kind: "pointer",
-      nullValue: "0",
+    expect(field(s, "list").placement).toMatchObject({
+      nullWhen: { kind: "binary", op: "==" },
       emptyIsNull: true
     });
     expect(field(s, "data").placement).toMatchObject({ emptyIsNull: true });
@@ -328,14 +335,16 @@ describe("pointers to arrays", () => {
         args: [{ kind: "field", name: "lists" }]
       }
     });
+    expect(field(s, "_ptr_lists").type).toMatchObject({
+      kind: "array",
+      element: { kind: "prim", prim: "u64" }
+    });
     expect(field(s, "lists").type).toMatchObject({
       kind: "array",
+      elementPlacement: { ownership: "owned" },
       element: {
-        kind: "pointer",
-        target: {
-          kind: "array",
-          length: { expr: { kind: "index", index: { kind: "builtinValue", name: "index" } } }
-        }
+        kind: "array",
+        length: { expr: { kind: "index", index: { kind: "builtinValue", name: "index" } } }
       }
     });
     expectNoDiag(
@@ -361,13 +370,12 @@ describe("chains and non-consuming terminators", () => {
       }
     });
   });
-  it("before a value", () => {
-    const s = struct(ok('export struct S { str pool[before ""]  u16 xs[before 0xffff] }'), "S");
-    expect(field(s, "pool").type).toMatchObject({
+  it("while with peek (non-consuming lookahead)", () => {
+    const s = struct(ok("export struct S { u16 xs[while peek<u16>() != 0]  u16 zero }"), "S");
+    expect(field(s, "xs").type).toMatchObject({
       kind: "array",
-      length: { kind: "before", terminator: { value: { kind: "string", value: "" } } }
+      length: { kind: "while", condition: { kind: "binary", op: "!=", left: { kind: "peek" } } }
     });
-    expect(field(s, "xs").type).toMatchObject({ length: { kind: "before" } });
   });
   it("predicates must be bool", () => {
     expectDiag(
@@ -376,27 +384,20 @@ describe("chains and non-consuming terminators", () => {
       "must be bool"
     );
   });
-  it("a bool until expression without it is a predicate (L2)", () => {
+  it("a bool until expression without it is a predicate (L2), including on bytes", () => {
     const s = struct(
       ok(
-        "struct B { u8 x }\nexport struct S { u8 end  B bs[until $offset >= end]  u16 xs[until $offset >= end] }"
+        "struct B { u8 x }\nexport struct S { u8 end  B bs[until $offset >= end]  u16 xs[until $offset >= end]  u8 d[until $offset >= end] }"
       ),
       "S"
     );
-    for (const name of ["bs", "xs"])
+    for (const name of ["bs", "xs", "d"])
       expect(field(s, name).type).toMatchObject({
-        kind: "array",
         length: { kind: "untilPredicate", predicate: { kind: "binary", op: ">=" } }
       });
     // bool elements compare with the value
     const b = struct(ok("export struct S { bool flags[until true] }"), "S");
     expect(field(b, "flags").type).toMatchObject({ length: { kind: "until" } });
-    // a byte array has no predicates yet
-    expectDiag(
-      "export struct S { u8 end  u8 d⟦[until $offset >= end]⟧ }",
-      "not-implemented",
-      "with a predicate"
-    );
   });
 });
 
@@ -424,15 +425,22 @@ describe("pointer origins", () => {
       ok("export struct S @base { str *name : i32 @ref @origin(offsetof(values))  u8 values[4] }"),
       "S"
     );
-    expect(field(s, "name").type).toMatchObject({
-      kind: "pointer",
+    expect(field(s, "name").type).toMatchObject({ kind: "string" });
+    expect(field(s, "name").placement).toMatchObject({
       ownership: "ref",
-      origin: { callee: { name: "offsetof" }, args: [{ kind: "field", name: "values" }] }
+      offset: { kind: "binary", op: "+" }
+    });
+    expect(field(s, "_ptr_name").derive).toMatchObject({
+      kind: "binary",
+      op: "-",
+      right: { callee: { name: "offsetof" }, args: [{ kind: "field", name: "values" }] }
     });
   });
   it("offsetof(this) is the struct's start", () => {
     const s = struct(ok("export struct S @base { str *name : i32 @origin(offsetof(this)) }"), "S");
-    expect(field(s, "name").type).toMatchObject({ origin: { args: [{ kind: "this" }] } });
+    expect(field(s, "_ptr_name").derive).toMatchObject({
+      right: { args: [{ kind: "this" }] }
+    });
   });
   it("only on pointers", () => {
     expectDiag("export struct S { u32 a ⟦@origin⟧(4) }", "pointer-attribute");

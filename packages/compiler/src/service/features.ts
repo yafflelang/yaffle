@@ -63,11 +63,6 @@ export function documentSymbols(an: Analysis, mod: ModuleInfo): DocumentSymbol[]
         case "SwitchMember":
           for (const c of m.cases) out.push(...fieldSyms(c.members));
           break;
-        case "StructDecl":
-        case "EnumDecl":
-        case "UnionDecl":
-          out.push(declSym(m)!);
-          break;
         case "LayoutMember":
           break;
       }
@@ -175,12 +170,16 @@ const KEYWORDS = new Set([
   "default",
   "layout",
   "bits",
+  "fn",
+  "let",
+  "while",
+  "peek",
+  "is",
   "at",
   "as",
   "in",
   "where",
   "until",
-  "before",
   "true",
   "false",
   "it",
@@ -205,6 +204,7 @@ function symToken(s: Sym): { type: SemanticTokenType; mods: SemanticTokenModifie
       return { type: "type", mods: [] };
     case "builtinType":
       return { type: "type", mods: ["defaultLibrary"] };
+    case "fn":
     case "externFn":
     case "codec":
       return { type: "function", mods: [] };
@@ -282,8 +282,6 @@ export function semanticTokens(an: Analysis, mod: ModuleInfo): SemanticToken[] {
         break;
       case "string":
       case "hexbytes":
-      case "b64bytes":
-      case "fourcc":
         items.push({ start: t.start, end: t.end, type: "string", mods: [] });
         break;
       case "regex":
@@ -293,7 +291,7 @@ export function semanticTokens(an: Analysis, mod: ModuleInfo): SemanticToken[] {
         items.push({ start: t.start, end: t.end, type: "decorator", mods: [] });
         break;
       case "dollar": {
-        const builtin = ["endian", "offset", "end", "index"].includes(t.value);
+        const builtin = ["endian", "offset", "end", "index", "count"].includes(t.value);
         items.push({
           start: t.start,
           end: t.end,
@@ -399,21 +397,6 @@ export function inlayHints(an: Analysis, mod: ModuleInfo, range: Range): InlayHi
             paddingLeft: true
           });
         }
-      }
-      // a bytes field assembled from its `from` slices on write
-      if (isIrField(fr.ir) && fr.ir.carrier === "slices") {
-        const lastArray = decl.arrays[decl.arrays.length - 1];
-        const at = file.positionAt(
-          lastArray ? lastArray.span.end : decl.name ? decl.name.span.end : decl.span.end
-        );
-        const from = fr.deriveSource?.replace(/^assembled from its slices \(|\)$/g, "");
-        if (inRange(range, at))
-          out.push({
-            position: at,
-            label: `= slices of ${from ?? "it"}`,
-            tooltip: `Assembled on write from the fields read from its slices (zeros elsewhere); \`${f.name}\` is not in the input type.`,
-            paddingLeft: true
-          });
       }
       // inferred transform inverse
       if (fr.inferredWrite && decl.clauses.asRead) {

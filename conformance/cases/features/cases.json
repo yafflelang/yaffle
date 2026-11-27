@@ -85,13 +85,13 @@
       "json": { "flags": [false, false], "after": 7 }
     },
     {
-      "name": "before does not consume the terminator",
+      "name": "while peek leaves the empty string terminator",
       "root": "Before",
       "bytes": "6100620000",
       "json": { "pool": ["a", "b"], "tail": "" }
     },
     {
-      "name": "before with an empty array",
+      "name": "while peek with an empty array",
       "root": "Before",
       "bytes": "00",
       "json": { "pool": [], "tail": "" }

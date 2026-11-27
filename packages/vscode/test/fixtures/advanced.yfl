@@ -1,5 +1,6 @@
-// Layout groups, alignment origin and offset, the strict fill shorthand, virtual fields,
-// derived arrays with lambdas, writable slices.
+// Alignment origin, strict fill, virtual fields, derived arrays, flat layout paths, and fn/let.
+
+fn scale(u8 x) -> u16 = x * 2
 
 struct Volume {
   u8     nPieces
@@ -11,17 +12,15 @@ export struct Options {
   Volume volumes[n]
   layout {
     volumes @align(16)
-    volumes[*] { pieces[*]  portals[*].points }
-    volumes[*] @align(16) {
-      pieces
-    }
+    volumes[*].pieces[*]
+    volumes[*] @align(16)
   }
 }
 
 export struct Dict {
-  u8  head[0x19] @align(4, offset: 0x19)
+  u8  head[0x19] @align(4)
   Blk blocks[n]  @align(0x100, from: file)
-  u8  pad        @padUntil(0x80, strict) @alignEnd(4, 0xff, strict)
+  u8  pad        @size(0x80, strict) @alignEnd(4, 0xff, strict)
 }
 
 struct Node {
@@ -36,13 +35,13 @@ struct Chunk {
   u8  s
   Rec records[r]
   u8  index[s] = indicesWhere(records, r => r.model != null)
-  Key keys[n] where it == sortedBy(it, k => k.name)
+  Key keys[n] where isSorted(it, k => k.name)
   u8  ids[m] = map(filter(records, x => x.model == null), x => x.flags)
-  u8  all[k] = concat(index, unique(ids))
+  u8  flat[k] = flatten(ids)
 }
 
 struct Overlay {
   u8     raw[0x40] @hidden
-  Header hdr  from raw[0x00..0x20]
-  Footer foot from raw[0x20..0x40]
+  u8     head[0x20] = raw[0x00..0x20]
+  u8     tail[0x20] = raw[0x20..0x40]
 }

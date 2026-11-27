@@ -24,7 +24,6 @@ const {
   array,
   bytes,
   count,
-  rest,
   ref,
   fr,
   len,
@@ -37,8 +36,6 @@ const {
   member,
   lambda,
   lambdaParam,
-  fieldStream,
-  sliceOf,
   it: itE
 } = ir;
 
@@ -173,11 +170,19 @@ describe("derived arrays and composite equality", () => {
           { deriveKind: "formula" }
         ),
         derived(
-          "uniq",
+          "idx7",
           u8,
-          len(
-            call("unique", [call("concat", [fr("vals", arrU8), fr("vals", arrU8)], arrU8)], arrU8)
+          call(
+            "findIndex",
+            [fr("vals", arrU8), lambda("v", eq(lambdaParam("v", vt.int(8)), 7), vt.int(8))],
+            vt.int(8)
           ),
+          { deriveKind: "formula" }
+        ),
+        derived(
+          "has7",
+          ir.bool,
+          call("contains", [fr("vals", arrU8), int(7, vt.int(8))], vt.bool),
           { deriveKind: "formula" }
         )
       ]),
@@ -185,18 +190,12 @@ describe("derived arrays and composite equality", () => {
         f("keys", array(u16, count(3)), {
           checks: [
             check(
-              eq(
-                itE(vt.array(vt.int(16))),
-                call(
-                  "sortedBy",
-                  [
-                    itE(vt.array(vt.int(16))),
-                    lambda("k", lambdaParam("k", vt.int(16)), vt.int(16))
-                  ],
-                  vt.array(vt.int(16))
-                )
+              call(
+                "isSorted",
+                [itE(vt.array(vt.int(16))), lambda("k", lambdaParam("k", vt.int(16)), vt.int(16))],
+                vt.bool
               ),
-              "keys == sortedBy(keys, k => k)"
+              "isSorted(keys, k => k)"
             )
           ]
         })
@@ -206,16 +205,13 @@ describe("derived arrays and composite equality", () => {
         f("recs", array(ref("Rec"), count(3)), {
           checks: [
             check(
-              eq(
-                itE(vt.array(recT)),
-                call(
-                  "sortedBy",
-                  [
-                    itE(vt.array(recT)),
-                    lambda("r", member(lambdaParam("r", recT), "name", vt.string), recT)
-                  ],
-                  vt.array(recT)
-                )
+              call(
+                "isSorted",
+                [
+                  itE(vt.array(recT)),
+                  lambda("r", member(lambdaParam("r", recT), "name", vt.string), recT)
+                ],
+                vt.bool
               ),
               "recs sorted by name"
             )
@@ -245,23 +241,25 @@ describe("derived arrays and composite equality", () => {
     roots: ["D", "K", "Names"]
   });
 
-  it("indicesWhere/map/filter/unique/concat in formulas and checks", async () => {
+  it("indicesWhere/map/filter/findIndex/contains/concat in formulas and checks", async () => {
     const m = await build("derived-arrays", P);
     const out = m.D.serialize({ vals: new Uint8Array([1, 7, 3, 9, 9]) });
-    // n=5, vals, m=3, idx=[1,3,4], twice=58, big=3, uniq=4
-    expect(toHex(out)).toBe("05" + "0107030909" + "03" + "010304" + "3a00" + "03" + "04");
+    // n=5, vals, m=3, idx=[1,3,4], twice=58, big=3, idx7=1, has7=true
+    expect(toHex(out)).toBe("05" + "0107030909" + "03" + "010304" + "3a00" + "03" + "01" + "01");
     const v = m.D.parse(out);
     expect(Array.from(v.idx)).toEqual([1, 3, 4]);
     expect(v.twice).toBe(58);
+    expect(v.idx7).toBe(1);
+    expect(v.has7).toBe(true);
     // The check states the rule on read, in parse and in views.
-    const bad = hex("05" + "0107030909" + "03" + "010305" + "3a00" + "03" + "04");
+    const bad = hex("05" + "0107030909" + "03" + "010305" + "3a00" + "03" + "01" + "01");
     expect(errorOf(() => m.D.parse(bad)).code).toBe("CHECK");
     const view = m.D.view(out);
     expect(Array.from(view.idx as Uint8Array)).toEqual([1, 3, 4]);
     expect(errorOf(() => m.D.view(bad).idx).code).toBe("CHECK");
   });
 
-  it("sortedBy checks over numbers and structs (strings by code point)", async () => {
+  it("isSorted checks over numbers and structs (strings by code point)", async () => {
     const m = await build("sorted-by", P);
     expect(m.K.parse(hex("0100 0200 0300")).keys).toEqual([1, 2, 3]);
     expect(errorOf(() => m.K.parse(hex("0200 0100 0300"))).code).toBe("CHECK");
@@ -278,7 +276,7 @@ describe("derived arrays and composite equality", () => {
     );
   });
 
-  it("from source: indicesWhere over nullable pointers, and a sortedBy check", async () => {
+  it("from source: indicesWhere over nullable pointers, and an isSorted check", async () => {
     const m = await buildSource(
       "derived-arrays-src",
       `struct M { u8 x }
@@ -292,7 +290,7 @@ describe("derived arrays and composite equality", () => {
        struct Key { u8 id  u8 v }
        export struct K {
          u8  n
-         Key keys[n] where it == sortedBy(it, k => k.id)
+         Key keys[n] where isSorted(it, k => k.id)
        }`
     );
     const value = {
@@ -322,78 +320,104 @@ describe("derived arrays and composite equality", () => {
   });
 });
 
-describe("fields assembled from their slices", () => {
+describe("slicing bytes and array expressions", () => {
+  const u8arr = vt.array(vt.int(8));
+  const slice = (
+    object: IrExpr,
+    start: number | undefined,
+    end: number | undefined,
+    type: typeof vt.bytes | typeof u8arr
+  ): IrExpr => ({
+    kind: "slice",
+    object,
+    ...(start !== undefined ? { start: int(start) } : {}),
+    ...(end !== undefined ? { end: int(end) } : {}),
+    type
+  });
   const P = program({
     structs: [
-      S("Hdr", [f("x", u16), f("y", u16)]),
-      S("Ov", [
-        { ...f("raw", bytes(count(8)), { hidden: true }), carrier: "slices" },
-        f("hdr", ref("Hdr"), { from: { stream: sliceOf(fieldStream("raw"), 0, 4) } }),
-        f("tail", bytes(rest), { from: { stream: sliceOf(fieldStream("raw"), 4, 8) } })
+      S("Sl", [
+        f("raw", bytes(count(8))),
+        derived("head", bytes(count(4)), slice(fr("raw", vt.bytes), undefined, 4, vt.bytes), {
+          deriveKind: "formula",
+          checks: [
+            check(eq(itE(vt.bytes), slice(fr("raw", vt.bytes), undefined, 4, vt.bytes)), "head")
+          ]
+        }),
+        derived("tail", bytes(count(4)), slice(fr("raw", vt.bytes), 4, undefined, vt.bytes), {
+          deriveKind: "formula",
+          checks: [
+            check(eq(itE(vt.bytes), slice(fr("raw", vt.bytes), 4, undefined, vt.bytes)), "tail")
+          ]
+        })
       ]),
-      S("Two", [
-        { ...f("raw", bytes(rest), { hidden: true }), carrier: "slices" },
-        f("a", u32, { from: { stream: sliceOf(fieldStream("raw"), 0, 4) } }),
-        f("b", u16, { from: { stream: sliceOf(fieldStream("raw"), 2, 4) } }),
-        f("c", u8, { from: { stream: sliceOf(fieldStream("raw"), 6) } })
-      ]),
-      S("Long", [
-        { ...f("raw", bytes(count(4)), { hidden: true }), carrier: "slices" },
-        f("a", u32, { from: { stream: sliceOf(fieldStream("raw"), 0, 2) } })
+      S("Arr", [
+        f("nums", array(u8, count(4))),
+        derived("mid", array(u8, count(2)), slice(fr("nums", u8arr), 1, 3, u8arr), {
+          deriveKind: "formula"
+        })
       ])
     ],
-    roots: ["Ov", "Two", "Long"]
+    roots: ["Sl", "Arr"]
   });
 
-  it("assembles the sliced field from its slices", async () => {
+  it("slices bytes and arrays with optional bounds", async () => {
     const m = await build("slices", P);
-    const bytes0 = hex("0100 0200 0a0b0c0d");
-    const v = m.Ov.parse(bytes0);
-    expect(v).toEqual({ hdr: { x: 1, y: 2 }, tail: hex("0a0b0c0d") });
-    expect(toHex(m.Ov.serialize(v))).toBe("010002000a0b0c0d");
-    // Short slices are zero-filled to the field's length.
-    expect(toHex(m.Ov.serialize({ hdr: { x: 1, y: 2 }, tail: hex("0a") }))).toBe(
-      "010002000a000000"
-    );
-    expect(toHex(m.Ov.serialize(m.Ov.fromJson(m.Ov.toJson(v))))).toBe("010002000a0b0c0d");
-    // Views read slices of a hidden field.
-    const view = m.Ov.view(bytes0);
-    expect(view.hdr.y).toBe(2);
+    const bytes0 = hex("01020304 0a0b0c0d 01020304 0a0b0c0d");
+    const v = m.Sl.parse(bytes0);
+    expect(v).toEqual({
+      raw: hex("01020304 0a0b0c0d"),
+      head: hex("01020304"),
+      tail: hex("0a0b0c0d")
+    });
+    expect(toHex(m.Sl.serialize({ raw: hex("01020304 0a0b0c0d") }))).toBe(toHex(bytes0));
+    expect(toHex(m.Sl.serialize(m.Sl.fromJson(m.Sl.toJson(v))))).toBe(toHex(bytes0));
+    const view = m.Sl.view(bytes0);
+    expect(toHex(view.head as Uint8Array)).toBe("01020304");
     expect(toHex(view.tail as Uint8Array)).toBe("0a0b0c0d");
+
+    const bad = hex("01020304 0a0b0c0d 99020304 0a0b0c0d");
+    expect(errorOf(() => m.Sl.parse(bad)).code).toBe("CHECK");
+
+    const arrOut = m.Arr.serialize({ nums: [10, 20, 30, 40] });
+    expect(toHex(arrOut)).toBe("0a141e28141e");
+    expect(m.Arr.parse(arrOut)).toEqual({ nums: [10, 20, 30, 40], mid: [20, 30] });
   });
 
-  it("overlapping slices must agree; a rest field ends at the largest slice end", async () => {
-    const m = await build("slices-two", P);
-    const out = m.Two.serialize({ a: 0x11223344, b: 0x1122, c: 9 });
-    expect(toHex(out)).toBe("44332211" + "0000" + "09");
-    expect(m.Two.parse(out)).toEqual({ a: 0x11223344, b: 0x1122, c: 9 });
-    expect(errorOf(() => m.Two.serialize({ a: 0x11223344, b: 0x9999, c: 9 })).code).toBe("DERIVE");
-    expect(errorOf(() => m.Long.serialize({ a: 1 })).code).toBe("DERIVE");
-  });
-
-  it("from source: views edit through slices", async () => {
+  it("from source: slices, flatten, contains, findIndex and view edits", async () => {
     const m = await buildSource(
       "slices-src",
-      `struct Hdr { u16 a  u16 b }
+      `struct Pair { u8 xs[2] }
        export struct Sl {
-         u8  raw[8] @hidden
-         Hdr h from raw[0..4]
-         Hdr t from raw[4..8]
-         u8  tail
+         u8   raw[8]
+         u8   head[4] = raw[0..4]
+         u8   tail[4] = raw[4..]
+         u8   n
+         Pair pairs[n]
+         bool has5 = contains(flatten(pairs[*].xs), 5)
+         i32  pos5 = findIndex(raw, b => b == 5)
+         u8   endByte
        }`
     );
-    const bytes = hex("01000200 03000400 05");
-    expect(expectRoundTrip(m.Sl, bytes)).toEqual({
-      h: { a: 1, b: 2 },
-      t: { a: 3, b: 4 },
-      tail: 5
+    const out: Uint8Array = m.Sl.serialize({
+      raw: hex("01020304 05060708"),
+      pairs: [{ xs: hex("0102") }, { xs: hex("0506") }],
+      endByte: 0xff
     });
-    expect(toHex(m.Sl.serialize({ h: { a: 9, b: 8 }, t: { a: 7, b: 6 }, tail: 0 }))).toBe(
-      "090008000700060000"
-    );
-    const v = m.Sl.view(bytes);
-    v.t.b = 0x44;
-    expect(toHex(v.$commit())).toBe("010002000300440005");
+    const parsed = m.Sl.parse(out);
+    expect(toHex(parsed.head)).toBe("01020304");
+    expect(toHex(parsed.tail)).toBe("05060708");
+    expect(parsed.has5).toBe(true);
+    expect(parsed.pos5).toBe(4);
+    expect(parsed.endByte).toBe(0xff);
+    expectRoundTrip(m.Sl, out);
+
+    const v = m.Sl.view(out);
+    v.raw = hex("11121314 15161718");
+    const edited = m.Sl.parse(v.$commit());
+    expect(toHex(edited.head)).toBe("11121314");
+    expect(toHex(edited.tail)).toBe("15161718");
+    expect(edited.pos5).toBe(-1);
   });
 });
 

@@ -68,14 +68,9 @@ export function getCompletions(an: Analysis, path: string, pos: Position): Compl
 
   const layout = findLast(nodes, n => n.kind === "LayoutMember") as A.LayoutMember | undefined;
   if (layout && struct && offset > layout.bodySpan.start) {
-    const scope = layoutScope(an, struct, nodes, offset) ?? struct;
     return [
-      ...scope.fields.filter(f => f.name).map(f => item(f.name, "field", fieldDetail(an, f))),
-      item(
-        "this",
-        "keyword",
-        scope === struct ? "the struct's own inline bytes" : "the element's own inline bytes"
-      )
+      ...struct.fields.filter(f => f.name).map(f => item(f.name, "field", fieldDetail(an, f))),
+      item("this", "keyword", "the struct's own inline bytes")
     ];
   }
 
@@ -151,57 +146,13 @@ function structBodyItems(
       if (/\[\s*$/.test(before) && !/[=]/.test(before)) {
         return [
           item("until", "keyword", "until value (consumed) or until <condition on it> (inclusive)"),
-          item(
-            "before",
-            "keyword",
-            "before value: stop before an element equal to it (not consumed)"
-          ),
+          item("while", "keyword", "while <condition>: read while the condition holds"),
           ...values
         ];
       }
       return values;
     }
   }
-}
-
-/** The element struct of the innermost layout group around `offset`. */
-function layoutScope(
-  an: Analysis,
-  struct: StructSym,
-  nodes: Node[],
-  offset: number
-): StructSym | undefined {
-  let scope: StructSym | undefined = struct;
-  let found = false;
-  for (const n of nodes) {
-    if (n.kind !== "LayoutItem" || !n.group || n.path === "this") continue;
-    if (offset <= n.group.span.start || offset >= n.group.span.end) continue;
-    let t: IrValueType | undefined;
-    for (const seg of n.path) {
-      if (!scope) return undefined;
-      if (seg.kind === "each") {
-        if (t?.kind === "nullable") t = t.inner;
-        t = t?.kind === "array" ? t.element : undefined;
-        continue;
-      }
-      if (t) {
-        if (t.kind === "nullable") t = t.inner;
-        if (t.kind !== "struct") return undefined;
-        scope = an.el.instancesById.get(t.struct)?.sym;
-        if (!scope) return undefined;
-      }
-      const f: FieldSym | undefined = scope.fieldsByName.get(seg.name.name)?.[0];
-      if (!f) return undefined;
-      t = an.fieldResult(f)?.value ?? f.valueType;
-    }
-    if (t?.kind === "nullable") t = t.inner;
-    if (t?.kind === "array") t = t.element;
-    if (t?.kind === "nullable") t = t.inner;
-    if (t?.kind !== "struct") return undefined;
-    scope = an.el.instancesById.get(t.struct)?.sym;
-    found = true;
-  }
-  return found ? scope : undefined;
 }
 
 /** Lambda parameters in scope at the cursor (`map(records, r => r.|)`), with their types. */
@@ -256,16 +207,12 @@ function inCommentOrString(mod: ModuleInfo, offset: number): boolean {
   const last = toks[toks.length - 2];
   if (
     last &&
-    (last.kind === "string" ||
-      last.kind === "fourcc" ||
-      last.kind === "hexbytes" ||
-      last.kind === "regex") &&
+    (last.kind === "string" || last.kind === "hexbytes" || last.kind === "regex") &&
     last.end === offset - start
   ) {
     const raw = last.text;
     const closed =
-      raw.length > 1 &&
-      (raw.endsWith('"') || raw.endsWith("'") || (last.kind === "regex" && raw.endsWith("/")));
+      raw.length > 1 && (raw.endsWith('"') || (last.kind === "regex" && raw.endsWith("/")));
     return !closed;
   }
   return false;
@@ -397,7 +344,7 @@ function lineContext(text: string, offset: number, start: number): LineContext {
   const idents = toks.filter(t => t.kind === "ident" || t.kind === "dollar");
   // `Type` (typing the type) → type; `Type name ` → clause keywords; `Type ` → nothing useful (name)
   if (toks.length === 1 && sameAsCursor && last.kind === "ident") return { kind: "member" };
-  // `T *name : |` → the pointer's storage type; `T name : |` → a bit width
+  // `T *name : |` → the pointer's storage type; `bits` field `T name : |` → width expression
   if (last.kind === ":")
     return toks.some(t => t.kind === "*") ? { kind: "storage" } : { kind: "expr" };
   // generic arguments `T<|`
@@ -469,11 +416,8 @@ function typeItems(an: Analysis, mod: ModuleInfo, struct: StructSym | undefined)
     seen.add(it.label);
     out.push(it);
   };
-  let o: StructSym | undefined = struct;
-  while (o) {
-    for (const tp of o.typeParams) add(item(tp.name, "type", "type parameter"));
-    for (const [n, d] of o.nested) add(declItem(an, n, d));
-    o = o.parent;
+  if (struct) {
+    for (const tp of struct.typeParams) add(item(tp.name, "type", "type parameter"));
   }
   for (const [n, d] of mod.decls) if (isTypeDecl(d)) add(declItem(an, n, d));
   for (const [n, b] of mod.imports)
@@ -502,7 +446,7 @@ function declItem(an: Analysis, name: string, d: DeclSym): CompletionItem {
         ? "enum"
         : d.kind === "const"
           ? "const"
-          : d.kind === "externFn"
+          : d.kind === "externFn" || d.kind === "fn"
             ? "function"
             : d.kind === "codec"
               ? "codec"
@@ -538,35 +482,21 @@ function valueItems(
     }
     for (const p of struct.params)
       add(item(p.name, "parameter", paramDeclText(p.decl), { sortText: "b" + p.name }));
-    let o = struct.parent;
-    while (o) {
-      for (const f of o.fields)
-        if (f.name)
-          add(
-            item(f.name, "field", `${fieldDetail(an, f)} (from ${o.name})`, {
-              sortText: "c" + f.name
-            })
-          );
-      for (const p of o.params)
-        add(
-          item(p.name, "parameter", `${paramDeclText(p.decl)} (from ${o.name})`, {
-            sortText: "c" + p.name
-          })
-        );
-      o = o.parent;
-    }
   }
   if (allowIt) add(item("it", "keyword", "this field's own value", { sortText: "a" }));
   for (const l of lambdasAt(ctx))
     add(item(l.name, "parameter", `${l.detail} (lambda parameter)`, { sortText: "a0" }));
   for (const [n, d] of mod.decls) {
-    if (d.kind === "const" || d.kind === "enum" || d.kind === "externFn")
+    if (d.kind === "const" || d.kind === "enum" || d.kind === "externFn" || d.kind === "fn")
       add({ ...declItem(an, n, d), sortText: "d" + n });
   }
   for (const [n, b] of mod.imports) {
     if (
       b.target &&
-      (b.target.kind === "const" || b.target.kind === "enum" || b.target.kind === "externFn")
+      (b.target.kind === "const" ||
+        b.target.kind === "enum" ||
+        b.target.kind === "externFn" ||
+        b.target.kind === "fn")
     )
       add({ ...declItem(an, n, b.target), sortText: "d" + n });
   }
@@ -594,7 +524,8 @@ function boundItems(an: Analysis, struct: StructSym | undefined): CompletionItem
     item("endian", "bound", "$endian: byte order in effect (le | be)"),
     item("offset", "bound", "$offset: current position from the base"),
     item("end", "bound", "$end: end of the enclosing region"),
-    item("index", "bound", "$index: index in the enclosing array")
+    item("index", "bound", "$index: index in the enclosing array"),
+    item("count", "bound", "$count: number of elements read so far")
   ];
   // only bindings that can be in effect here: the struct's own (fields and `$` params), and
   // those of structs whose instances (transitively) contain this one
@@ -632,7 +563,6 @@ function structsReaching(an: Analysis, target: StructSym): Set<StructSym> {
         if (!set) usedBy.set(u, (set = new Set()));
         set.add(s);
       }
-      for (const d of s.nested.values()) if (d.kind === "struct") visit(d);
     };
     for (const d of m.decls.values()) if (d.kind === "struct") visit(d);
   }
@@ -773,7 +703,6 @@ function memberItems(ctx: Ctx, dotOffset: number): CompletionItem[] {
         item(m.name, "enumMember", `${decl.name}.${m.name} = ${m.value ?? "?"}`)
       );
     if (ns?.target) return [...ns.target.decls].map(([n, d]) => declItem(an, n, d));
-    if (decl?.kind === "struct") return [...decl.nested].map(([n, d]) => declItem(an, n, d));
   }
   // layout paths and value paths: walk field types
   const struct = ctx.struct;
@@ -991,21 +920,13 @@ export function getSignatureHelp(
       b.doc
     );
   }
-  // look up the declaration (lexically from the cursor)
-  const nodes = nodePath(mod.ast, offset);
-  const structDecl = findLast(nodes, n => n.kind === "StructDecl") as A.StructDecl | undefined;
-  let d: DeclSym | undefined;
-  let s = structDecl ? an.structByDecl.get(structDecl) : undefined;
-  while (s && !d) {
-    d = s.nested.get(name);
-    s = s.parent;
-  }
-  d ??= mod.decls.get(name) ?? mod.imports.get(name)?.target;
+  const d = mod.decls.get(name) ?? mod.imports.get(name)?.target;
   if (!d) return undefined;
   switch (d.kind) {
     case "struct":
     case "union":
     case "alias":
+    case "fn":
     case "externFn":
     case "codec":
     case "externType": {

@@ -12,6 +12,8 @@
         { "include": "#export" },
         { "include": "#const" },
         { "include": "#extern" },
+        { "include": "#fn" },
+        { "include": "#let" },
         { "include": "#struct" },
         { "include": "#union" },
         { "include": "#enum" },
@@ -119,6 +121,35 @@
         { "match": "=", "name": "keyword.operator.assignment.yaffle" },
         { "include": "#expression" }
       ]
+    },
+    "fn": {
+      "comment": "Pure compile-time expression function: fn name(params) [-> Type] = expr",
+      "name": "meta.function.yaffle",
+      "begin": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "beginCaptures": {
+        "1": { "name": "storage.type.function.yaffle" },
+        "2": { "name": "entity.name.function.yaffle" }
+      },
+      "end": "(?=;|\\/\\/|\\/\\*)|$",
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#parameters" },
+        { "match": "->", "name": "keyword.operator.arrow.yaffle" },
+        { "match": "=", "name": "keyword.operator.assignment.yaffle" },
+        { "include": "#expression" }
+      ]
+    },
+    "let": {
+      "comment": "Lexically scoped alias inside a struct: let name = expr",
+      "name": "meta.let.yaffle",
+      "begin": "\\b(let)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(=)",
+      "beginCaptures": {
+        "1": { "name": "storage.type.let.yaffle" },
+        "2": { "name": "variable.other.constant.yaffle" },
+        "3": { "name": "keyword.operator.assignment.yaffle" }
+      },
+      "end": "(?=;|\\/\\/|\\/\\*|\\})|$",
+      "patterns": [{ "include": "#expression" }]
     },
     "extern": {
       "patterns": [
@@ -291,15 +322,6 @@
         { "include": "#comments" },
         { "include": "#attributes" },
         { "include": "#wildcard" },
-        {
-          "comment": "A per-element group: volumes[*] { pieces[*]  portals[*].points }",
-          "name": "meta.layout.group.yaffle",
-          "begin": "\\{",
-          "end": "\\}",
-          "beginCaptures": { "0": { "name": "punctuation.definition.block.begin.yaffle" } },
-          "endCaptures": { "0": { "name": "punctuation.definition.block.end.yaffle" } },
-          "patterns": [{ "include": "#layout-items" }]
-        },
         { "match": "\\bthis\\b", "name": "variable.language.this.yaffle" },
         { "match": "\\.", "name": "punctuation.accessor.yaffle" },
         { "match": ",", "name": "punctuation.separator.comma.yaffle" },
@@ -347,7 +369,7 @@
     },
     "field-declaration": {
       "comment": "A declaration: Type<Args>(args) *name — the name is a variable.other.member.yaffle",
-      "match": "\\b(?!(?:struct|union|enum|bits|type|extern|codec|const|import|export|layout|switch|case|default|if|else|at|from|as|in|where|until|fn|async|virtual)\\b)((?:[A-Za-z_][A-Za-z0-9_]*\\s*\\.\\s*)*[A-Za-z_][A-Za-z0-9_]*)(\\s*<(?:[^<>]|<[^<>]*>)*>)?(\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s*(\\*\\s*)?(?!(?:in|as|where|at|from|until)\\b)(\\$?[A-Za-z_][A-Za-z0-9_]*)(?=\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from)\\b|\\s+[A-Za-z_$*])",
+      "match": "\\b(?!(?:struct|union|enum|bits|type|extern|codec|const|import|export|layout|switch|case|default|if|else|at|from|as|in|where|until|fn|let|while|peek|is|async|virtual)\\b)((?:[A-Za-z_][A-Za-z0-9_]*\\s*\\.\\s*)*[A-Za-z_][A-Za-z0-9_]*)(\\s*<(?:[^<>]|<[^<>]*>)*>)?(\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s*(\\*\\s*)?(?!(?:in|as|where|at|from|until|is)\\b)(\\$?[A-Za-z_][A-Za-z0-9_]*)(?=\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from)\\b|\\s+[A-Za-z_$*])",
       "captures": {
         "1": { "patterns": [{ "include": "#type-name" }] },
         "2": { "patterns": [{ "include": "#type-arguments" }] },
@@ -363,7 +385,7 @@
     },
     "parameter-declaration": {
       "comment": "A declaration: Type<Args>(args) *name — the name is a variable.parameter.yaffle",
-      "match": "\\b(?!(?:struct|union|enum|bits|type|extern|codec|const|import|export|layout|switch|case|default|if|else|at|from|as|in|where|until|fn|async|virtual)\\b)((?:[A-Za-z_][A-Za-z0-9_]*\\s*\\.\\s*)*[A-Za-z_][A-Za-z0-9_]*)(\\s*<(?:[^<>]|<[^<>]*>)*>)?(\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s*(\\*\\s*)?(?!(?:in|as|where|at|from|until)\\b)(\\$?[A-Za-z_][A-Za-z0-9_]*)(?=\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from)\\b|\\s+[A-Za-z_$*])",
+      "match": "\\b(?!(?:struct|union|enum|bits|type|extern|codec|const|import|export|layout|switch|case|default|if|else|at|from|as|in|where|until|fn|let|while|peek|is|async|virtual)\\b)((?:[A-Za-z_][A-Za-z0-9_]*\\s*\\.\\s*)*[A-Za-z_][A-Za-z0-9_]*)(\\s*<(?:[^<>]|<[^<>]*>)*>)?(\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s*(\\*\\s*)?(?!(?:in|as|where|at|from|until|is)\\b)(\\$?[A-Za-z_][A-Za-z0-9_]*)(?=\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from)\\b|\\s+[A-Za-z_$*])",
       "captures": {
         "1": { "patterns": [{ "include": "#type-name" }] },
         "2": { "patterns": [{ "include": "#type-arguments" }] },
@@ -384,35 +406,35 @@
         {
           "begin": "\\b(in)\\b",
           "beginCaptures": { "1": { "name": "keyword.other.in.yaffle" } },
-          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until)\\b))|$",
+          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until|is)\\b))|$",
           "name": "meta.clause.in.yaffle",
           "patterns": [{ "include": "#expression" }]
         },
         {
           "begin": "\\b(as)\\b",
           "beginCaptures": { "1": { "name": "keyword.other.as.yaffle" } },
-          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until)\\b))|$",
+          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until|is)\\b))|$",
           "name": "meta.clause.as.yaffle",
           "patterns": [{ "include": "#expression" }]
         },
         {
           "begin": "\\b(where)\\b",
           "beginCaptures": { "1": { "name": "keyword.other.where.yaffle" } },
-          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until)\\b))|$",
+          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until|is)\\b))|$",
           "name": "meta.clause.where.yaffle",
           "patterns": [{ "include": "#expression" }]
         },
         {
           "begin": "\\b(at)\\b",
           "beginCaptures": { "1": { "name": "keyword.other.at.yaffle" } },
-          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until)\\b))|$",
+          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until|is)\\b))|$",
           "name": "meta.clause.at.yaffle",
           "patterns": [{ "include": "#expression" }]
         },
         {
           "begin": "\\b(from)\\b",
           "beginCaptures": { "1": { "name": "keyword.other.from.yaffle" } },
-          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until)\\b))|$",
+          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until|is)\\b))|$",
           "name": "meta.clause.from.yaffle",
           "patterns": [{ "include": "#expression" }]
         },
@@ -420,14 +442,14 @@
           "name": "meta.clause.default.yaffle",
           "begin": "\\?=",
           "beginCaptures": { "0": { "name": "keyword.operator.assignment.default.yaffle" } },
-          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until)\\b))|$",
+          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until|is)\\b))|$",
           "patterns": [{ "include": "#expression" }]
         },
         {
           "name": "meta.clause.formula.yaffle",
           "begin": "(?<![=!<>?])=(?![=>])",
           "beginCaptures": { "0": { "name": "keyword.operator.assignment.yaffle" } },
-          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until)\\b))|$",
+          "end": "(?=[@;}]|\\/\\/|\\/\\*)|(?=\\s+(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*<(?:[^<>]|<[^<>]*>)*>)?(?:\\s*\\((?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*\\))?\\s+\\$?(?!(?:in|as|where|at|from|until|is)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:[\\[:=@;,)}]|\\?=|\\/\\/|\\/\\*|$)|\\s+(?:in|as|where|at|from|until|is)\\b))|$",
           "patterns": [{ "include": "#expression" }]
         }
       ]
@@ -491,7 +513,10 @@
           "match": "\\b(?:[ui](?:8|16|24|32|40|48|56|64)|f(?:16|32|64)|bool|char(?:16|32)?|str(?:16|32)?)(?:le|be)?\\b",
           "name": "support.type.primitive.yaffle"
         },
-        { "match": "\\b(?:uleb128|sleb128)\\b", "name": "support.type.builtin.yaffle" }
+        {
+          "match": "\\b(?:uleb128|sleb128|(?:uint|int)(?:le|be)?)\\b",
+          "name": "support.type.builtin.yaffle"
+        }
       ]
     },
     "attributes": {
@@ -555,6 +580,7 @@
           }
         },
         { "match": "\\b(?:le|be)\\b", "name": "constant.language.endian.yaffle" },
+        { "match": "\\b(?:while|peek|is)\\b", "name": "keyword.control.yaffle" },
         { "match": "\\buntil\\b", "name": "keyword.control.until.yaffle" },
         { "include": "#regex-in" },
         { "match": "\\bin\\b", "name": "keyword.other.in.yaffle" },
@@ -584,7 +610,7 @@
         "1": {
           "patterns": [
             {
-              "match": "\\b(?:sizeof|offsetof|bytesof|encode|crc32|crc16|adler32|min|max|sum|abs|round|map|filter|indicesWhere|sortedBy|unique|concat)\\b",
+              "match": "\\b(?:sizeof|offsetof|bytesof|encode|crc32|crc16|adler32|min|max|sum|round|map|filter|indicesWhere|isSorted|findIndex|contains|flatten|concat)\\b",
               "name": "support.function.builtin.yaffle"
             },
             {
@@ -664,7 +690,7 @@
     "bound-values": {
       "patterns": [
         {
-          "match": "(\\$)(endian|offset|end|index)\\b",
+          "match": "(\\$)(endian|offset|end|index|count)\\b",
           "name": "variable.language.bound.yaffle",
           "captures": { "1": { "name": "punctuation.definition.variable.yaffle" } }
         },
@@ -689,27 +715,11 @@
         { "match": "\\b[0-9](?:[0-9_]*[0-9])?\\b", "name": "constant.numeric.decimal.yaffle" }
       ]
     },
-    "strings": {
-      "patterns": [
-        { "include": "#string-hex" },
-        { "include": "#string-base64" },
-        { "include": "#string-double" },
-        { "include": "#string-fourcc" }
-      ]
-    },
+    "strings": { "patterns": [{ "include": "#string-hex" }, { "include": "#string-double" }] },
     "string-double": {
       "name": "string.quoted.double.yaffle",
       "begin": "\"",
       "end": "\"|$",
-      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.yaffle" } },
-      "endCaptures": { "0": { "name": "punctuation.definition.string.end.yaffle" } },
-      "patterns": [{ "include": "#string-escapes" }]
-    },
-    "string-fourcc": {
-      "comment": "Four-character codes: 'ARCV'",
-      "name": "string.quoted.single.fourcc.yaffle",
-      "begin": "'",
-      "end": "'|$",
       "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.yaffle" } },
       "endCaptures": { "0": { "name": "punctuation.definition.string.end.yaffle" } },
       "patterns": [{ "include": "#string-escapes" }]
@@ -734,18 +744,6 @@
       },
       "endCaptures": { "0": { "name": "punctuation.definition.string.end.yaffle" } },
       "patterns": [{ "match": "[^0-9A-Fa-f\\s\"_]", "name": "invalid.illegal.hex.yaffle" }]
-    },
-    "string-base64": {
-      "comment": "Base64 bytes: b64\"…\"",
-      "name": "string.quoted.double.base64.yaffle",
-      "begin": "\\b(b64)(\")",
-      "end": "\"|$",
-      "beginCaptures": {
-        "1": { "name": "storage.type.string.yaffle" },
-        "2": { "name": "punctuation.definition.string.begin.yaffle" }
-      },
-      "endCaptures": { "0": { "name": "punctuation.definition.string.end.yaffle" } },
-      "patterns": [{ "match": "[^A-Za-z0-9+/=\\s\"]", "name": "invalid.illegal.base64.yaffle" }]
     },
     "regex-in": {
       "comment": "A regex literal after `in`: str ver in /v\\d\\.\\d{1,2}/",

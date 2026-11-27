@@ -1,7 +1,7 @@
 // Features of DESIGN.md that the other areas don't exercise: `until` with a predicate over `it`,
-// `[before …]`, pointers to arrays (`T[n] *p`), `@nullable(empty)`, element-wise pointer arrays
-// (`u8[lens[$index]] *lists[n]`), `@origin`, `bytesof`, `sum`/`min`/`max` over arrays and byte
-// strings, the built-in `uleb128`/`sleb128`, a struct-level `@via`, and pointer
+// `[while peek<T>() != …]`, pointers to arrays (`T[n] *p`), `@nullable(empty)`, element-wise
+// pointer arrays (`u8[lens[$index]] *lists[n]`), `@origin`, `bytesof`, `sum`/`min`/`max` over
+// arrays and byte strings, the built-in `uleb128`/`sleb128`, a struct-level `@via`, and pointer
 // targets at one address that differ only in a length or a struct argument.
 
 extern codec xor(u8 key) @ranged
@@ -20,8 +20,8 @@ export struct UntilOffsetNoIt { u8 end  Bank banks[until $offset >= end]  u8 aft
 export struct UntilOffsetScalars { u8 end  u16 xs[until $offset >= end]  u8 after }
 export struct UntilBoolValue { bool flags[until true]  u8 after }
 
-// `before`: stops before an element equal to the terminator, without consuming it.
-export struct Before { str pool[before ""]  str tail }
+// `while peek<u8>() != 0`: stops before an empty NUL-terminated string, without consuming it.
+export struct Before { str pool[while peek<u8>() != 0]  str tail }
 
 struct Pt {
   u16 x

@@ -23,7 +23,7 @@ const {
   len,
   vt,
   cstr,
-  ptr,
+  ptrFields,
   layered,
   L
 } = ir;
@@ -44,8 +44,8 @@ function docIr() {
         f("items", array(ref("Item"), count(fr("count", vt.int(8))))),
         derived("nblob", u32, len(fr("blob", vt.bytes))),
         f("blob", bytes(count(fr("nblob")))),
-        f("extra", ptr(ref("Item"), "u32", { nullable: true })),
-        f("note", ptr(layered(cstr, L.align(4)), "u16")),
+        ...ptrFields("extra", ref("Item"), "u32", { nullable: true }),
+        ...ptrFields("note", layered(cstr, L.align(4)), "u16"),
         f("tail", array(u16, count(3)))
       ])
     ],

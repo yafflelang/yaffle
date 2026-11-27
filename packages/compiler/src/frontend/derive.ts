@@ -10,15 +10,15 @@
  * formulas are sampled against the read side: contradictions are errors, partial agreement and
  * lossy formulas are warnings, formulas equal to what the field would be derived as are hints.
  */
-import { OUTER_PREFIX, type Ctx } from "./ctx.ts";
+import type { Ctx } from "./ctx.ts";
 import { removalFix, type Related } from "./diagnostics.ts";
 import { exprKey, type Elaborator } from "./elaborate.ts";
 import { intLit, literalInt } from "./expr.ts";
 import type {
   IrBlock,
-  IrLiteral,
   IrMember,
   IrSwitch,
+  IrSwitchCaseValue,
   IrBuiltinFn,
   IrExpr,
   IrField,
@@ -32,7 +32,7 @@ import { evalIr, invertLinear, irEqual, linear } from "./invert.ts";
 import type { FieldResult, StructResult } from "./model.ts";
 import { printIrExpr } from "./printer.ts";
 import { widenLeft } from "./source.ts";
-import { exclusive, type CondFrame, type FieldSym, type StructSym } from "./symbols.ts";
+import { exclusive, type CondFrame, type FieldSym } from "./symbols.ts";
 import { BIGINT, BOOL, STRING, coreType, isIntType, isIrField, valueTypeOf } from "./types.ts";
 
 interface Source {
@@ -83,7 +83,12 @@ function call(name: IrBuiltinFn, args: IrExpr[], type: IrValueType = BIGINT): Ir
   return { kind: "call", callee: { kind: "builtin", name }, args, type };
 }
 
-export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResult): void {
+export function analyzeDerivations(
+  el: Elaborator,
+  ctx: Ctx,
+  result: StructResult,
+  fixedFields = new Set<FieldSym>()
+): void {
   const fields = [...result.fields.values()].sort((a, b) => a.sym.order - b.sym.order);
   const byName = new Map<string, FieldResult[]>();
   for (const f of fields) {
@@ -97,41 +102,31 @@ export function analyzeDerivations(el: Elaborator, ctx: Ctx, result: StructResul
   const sources = collectSources(el, result, fields, elementwise, offsets);
   sources.push(...blockSizeSources(result, fields));
   // before the other sources: a count shared with the offsets comes from the placed array
-  const derivedOffsets = deriveElementOffsets(result, offsets, byName);
+  const derivedOffsets = deriveElementOffsets(result, offsets, byName, fixedFields);
   sources.sort((a, b) => Number(lenOfAny(a, derivedOffsets)) - Number(lenOfAny(b, derivedOffsets)));
-  deriveFromSources(result, sources, byName);
-  deriveFromBranches(result, sources, fields);
-  deriveElementwise(elementwise, byName);
+  deriveFromSources(result, sources, byName, fixedFields);
+  deriveFromBranches(result, sources, fields, fixedFields);
+  deriveElementwise(elementwise, byName, fixedFields);
   collectMemberFills(result, sources, elementwise, byName);
-  markFixedPlacements(fields, byName);
+  markFixedPlacements(fields, result.ptrSlots, byName);
   if (ctx.report) {
     for (const x of fields) {
       if (x.ir.deriveKind !== "formula" || !x.ir.derive || x.ir.input === "required") continue;
+      if (x.sym.decl.clauses.defaultValue) continue;
       const src = sources.find(
         s => fieldRefs(s.expr).has(x.sym.name) && !exclusive(s.field.frames, x.sym.frames)
       );
       if (src) analyzeFormula(el, ctx, x, x.ir.derive, src);
     }
-    // reported once every struct is checked (program.ts): a field consumed by a stream
-    // is derived by the writer, and the pieces of `from arr[*].piece` live in other structs
+    // reported once every struct is checked (program.ts)
     for (const f of fields) {
       const ir = f.ir as IrField;
       if (ir.kind === "field" && ir.hidden && !ir.derive && !result.streamFields.has(f.sym.name))
         result.hiddenCandidates.push(f);
     }
   }
-  reportLayoutCycles(el, ctx, fields, byName);
-  // for callers passing a field as an argument; also for the fields of enclosing structs a
-  // nested struct reads (`struct In { u8 d[n] }`: implicit parameters, named by owner and field)
-  const outer = new Set<string>();
-  for (const src of sources) {
-    const name = linearParam(src.expr)?.name;
-    if (name?.startsWith(OUTER_PREFIX)) outer.add(name);
-  }
-  const params = [
-    ...result.sym.params.filter(p => !p.bound).map(p => p.name),
-    ...[...outer].sort()
-  ];
+  reportLayoutCycles(el, ctx, result, fields, byName);
+  const params = result.sym.params.filter(p => !p.bound).map(p => p.name);
   for (const name of params) {
     const p = { name };
     const uses = sources.filter(src => linearParam(src.expr)?.name === p.name);
@@ -174,13 +169,36 @@ function branchDerivation(
       branches.push({ test: { kind: "unary", op: "!", operand: m.condition!, type: BOOL } });
   } else {
     const disc = m.discriminant;
-    const eq = (v: IrLiteral): IrExpr => ({
-      kind: "binary",
-      op: "==",
-      left: disc,
-      right: { kind: "literal", value: v, type: disc.type },
-      type: BOOL
-    });
+    const eq = (v: IrSwitchCaseValue): IrExpr => {
+      if ("kind" in v && v.kind === "range") {
+        return {
+          kind: "binary",
+          op: "&&",
+          left: {
+            kind: "binary",
+            op: "<=",
+            left: { kind: "literal", value: v.low, type: disc.type },
+            right: disc,
+            type: BOOL
+          },
+          right: {
+            kind: "binary",
+            op: "<=",
+            left: disc,
+            right: { kind: "literal", value: v.high, type: disc.type },
+            type: BOOL
+          },
+          type: BOOL
+        };
+      }
+      return {
+        kind: "binary",
+        op: "==",
+        left: disc,
+        right: { kind: "literal", value: v, type: disc.type },
+        type: BOOL
+      };
+    };
     for (const c of m.cases) {
       const tests = c.values.map(eq);
       if (!tests.length) return undefined;
@@ -263,19 +281,19 @@ function setDerived(x: FieldResult, derive: IrExpr, source: string): void {
 function deriveFromSources(
   result: StructResult,
   sources: Source[],
-  byName: Map<string, FieldResult[]>
+  byName: Map<string, FieldResult[]>,
+  fixedFields: Set<FieldSym>
 ): void {
   for (const src of sources) {
-    if (src.kind === "at" && deriveBasedOffset(result, src, byName)) continue;
+    if (src.kind === "at" && deriveBasedOffset(result, src, byName, fixedFields)) continue;
     const lin = linear(src.expr);
     if (!lin || !lin.x || lin.a === 0n) continue;
     // A name declared in several exclusive branches: each declaration the source can see
     for (const x of visibleFrom(byName.get(lin.x.name), src.field)) {
-      // a length behind an `as` (`u16 len as it - 0xb000  u8 d[len]`): an optional input, used
-      // exactly when given (files keep their bytes), derived from what it measures otherwise
+      // a length behind an `as` (`u16 len as it - 0xb000  u8 d[len]`): an optional input
       if (
         (src.kind === "len" || src.kind === "size") &&
-        transformDerivable(x) &&
+        transformDerivable(x, fixedFields) &&
         !x.ir.derive &&
         isPrefix(src.field.frames, x.sym.frames, true) &&
         !containsIt(src.measure)
@@ -288,7 +306,7 @@ function deriveFromSources(
         continue;
       }
       // an explicit formula, or already derived by an earlier source (shared count)
-      if (!derivable(x) || x.ir.derive) continue;
+      if (!derivable(x, fixedFields) || x.ir.derive) continue;
       if (!isPrefix(src.field.frames, x.sym.frames, src.kind !== "at")) continue;
       if (containsIt(src.measure)) {
         if (lin.a !== 1n || lin.b !== 0n) continue;
@@ -308,7 +326,38 @@ function deriveFromSources(
         x.deriveSource = src.describe;
         continue;
       }
-      setDerived(x, invertLinear(lin, src.measure), src.describe);
+      let derived = invertLinear(lin, src.measure);
+      const fir = result.fields.get(src.field)?.ir;
+      const pl = fir && isIrField(fir) ? fir.placement : undefined;
+      if (src.kind === "at" && pl?.nullWhen && pl.nullWhen.kind === "binary") {
+        const nullLin = linear(pl.nullWhen.left);
+        const nullVal = literalInt(pl.nullWhen.right);
+        if (nullLin?.x?.name === x.sym.name && nullLin.a !== 0n && nullVal !== undefined) {
+          const fe: IrExpr = {
+            kind: "field",
+            name: src.field.name,
+            type: result.fields.get(src.field)!.value
+          };
+          const isNullTest: IrExpr = pl.emptyIsNull
+            ? {
+                kind: "binary",
+                op: "==",
+                left: call("len", [fe]),
+                right: intLit(0),
+                type: BOOL
+              }
+            : call("isNull", [fe], BOOL);
+          const nullDerive = invertLinear(nullLin, intLit(nullVal));
+          derived = {
+            kind: "cond",
+            test: isNullTest,
+            then: nullDerive,
+            else: derived,
+            type: BIGINT
+          };
+        }
+      }
+      setDerived(x, derived, src.describe);
       if (src.kind === "at") {
         // `virtual u8 next = nextHigh * 4` at `next`: the offset must be one the parts can hold
         const v = isIrField(x.ir) && x.ir.virtual ? linear(x.ir.virtual.read) : undefined;
@@ -325,15 +374,13 @@ function deriveFromSources(
 }
 
 /**
- * `u8 data[len] at base + start` (`base` made of parameters: an argument, an outer field or a
- * bound value): `start` is derived as `offsetof(data) - base` when the input leaves it out, and
- * used as given otherwise (the target then goes exactly there, keeping the gaps of existing
- * files). Laid out, the target goes no lower than `base` when `start` is unsigned.
+ * `u8 data[len] at base + start` (`base` made of parameters or constants).
  */
 function deriveBasedOffset(
   result: StructResult,
   src: Source,
-  byName: Map<string, FieldResult[]>
+  byName: Map<string, FieldResult[]>,
+  fixedFields: Set<FieldSym>
 ): boolean {
   const split = splitParams(src.expr);
   if (!split) return false;
@@ -348,7 +395,7 @@ function deriveBasedOffset(
       : { kind: "binary", op: "+", left: split.paramPart, right: intLit(lin.b), type: BIGINT };
   let derived = false;
   for (const x of visibleFrom(byName.get(lin.x.name), src.field)) {
-    if (!derivable(x) || x.ir.derive) continue;
+    if (!derivable(x, fixedFields) || x.ir.derive) continue;
     if (!isPrefix(src.field.frames, x.sym.frames)) continue;
     const measure: IrExpr = {
       kind: "binary",
@@ -428,9 +475,14 @@ function splitParams(e: IrExpr): { fieldPart: IrExpr; paramPart: IrExpr } | unde
  * branch taken, else the single value that makes the guard false (`if (n != 0)`: 0), else `it`:
  * the input is required there (an INPUT error naming the field).
  */
-function deriveFromBranches(result: StructResult, sources: Source[], fields: FieldResult[]): void {
+function deriveFromBranches(
+  result: StructResult,
+  sources: Source[],
+  fields: FieldResult[],
+  fixedFields: Set<FieldSym>
+): void {
   for (const x of fields) {
-    if (!x.sym.name || x.sym.frames.length || !derivable(x) || x.ir.derive) continue;
+    if (!x.sym.name || x.sym.frames.length || !derivable(x, fixedFields) || x.ir.derive) continue;
     if (x.ir.input !== "required") continue;
     const uses = sources.filter(src => {
       if (src.kind !== "len" && src.kind !== "size" && src.kind !== "at") return false;
@@ -479,9 +531,7 @@ function givenBy(result: StructResult, u: Source, x: FieldResult): void {
 }
 
 /**
- * `u8 n  if (n != 0) { u8 d[] @size(n) }` (N6): left out, `n` is the measure of `d` when the
- * input gives `d` (content that would make the condition false is an INPUT error), else the single
- * value that makes the condition false (0 for `n != 0`, or `n > 0` unsigned), else required.
+ * `u8 n  if (n != 0) { u8 d[] @size(n) }` (N6).
  */
 function selfGuardDerivation(
   result: StructResult,
@@ -581,22 +631,20 @@ function visibleFrom(cands: FieldResult[] | undefined, at: FieldSym): FieldResul
 }
 
 /**
- * `u32 offsets[n]  T items[n] at offsets[$index]`: `offsets` is derived as `offsets(items)` when
- * the input leaves it out, and used as given otherwise (each element then goes exactly at its
- * offset, keeping the gaps of existing files). Only for an unconditional integer array of the
- * same count that nothing else reads. Returns the derived fields.
+ * `u32 offsets[n]  T items[n] at offsets[$index]`: `offsets` is derived as `offsets(items)`.
  */
 function deriveElementOffsets(
   result: StructResult,
   list: ElementOffsets[],
-  byName: Map<string, FieldResult[]>
+  byName: Map<string, FieldResult[]>,
+  fixedFields: Set<FieldSym>
 ): Set<FieldResult> {
   const out = new Set<FieldResult>();
   for (const eo of list) {
     const cands = byName.get(eo.target) ?? [];
     if (cands.length !== 1 || eo.field.frames.length || eo.array.length.kind !== "count") continue;
     const x = cands[0]!;
-    if (x.sym.frames.length || x.ir.derive || !isIrField(x.ir)) continue;
+    if (x.sym.frames.length || x.ir.derive || !isIrField(x.ir) || fixedFields.has(x.sym)) continue;
     if (x.ir.placement || x.ir.from || x.ir.virtual || x.ir.hidden) continue;
     const t = x.ir.type;
     if (t.kind !== "bytes" && (t.kind !== "array" || !isIntType(valueTypeOf(t.element)))) continue;
@@ -615,7 +663,7 @@ function deriveElementOffsets(
     x.ir.input = "optional";
     x.deriveDisplay = printIrExpr(eo.measure);
     x.deriveSource = `element offsets of ${eo.field.name}`;
-    eo.array.elementGivenBy = [x.sym.name];
+    if (eo.array.elementPlacement) eo.array.elementPlacement.givenBy = [x.sym.name];
     out.add(x);
   }
   return out;
@@ -639,13 +687,17 @@ function constrain(result: StructResult, src: Source, lin: { a: bigint; b: bigin
     };
 }
 
-function deriveElementwise(elementwise: Elementwise[], byName: Map<string, FieldResult[]>): void {
+function deriveElementwise(
+  elementwise: Elementwise[],
+  byName: Map<string, FieldResult[]>,
+  fixedFields: Set<FieldSym>
+): void {
   for (const ew of elementwise) {
     if (ew.member) continue;
     for (const x of visibleFrom(byName.get(ew.target), ew.field)) {
-      if (x.ir.derive || !isIrField(x.ir) || x.ir.placement || x.ir.from) continue;
+      if (x.ir.derive || !isIrField(x.ir) || x.ir.placement || x.ir.from || fixedFields.has(x.sym))
+        continue;
       const t = coreType(x.ir.type);
-      // `u8 lens[n]` is a byte string, the other integer element types an array
       if (t.kind !== "bytes" && (t.kind !== "array" || !isIntType(valueTypeOf(t.element))))
         continue;
       if (!isPrefix(ew.field.frames, x.sym.frames, true)) continue;
@@ -654,33 +706,62 @@ function deriveElementwise(elementwise: Elementwise[], byName: Map<string, Field
   }
 }
 
-/** A placement is `fixed` unless every field its offset uses is derived by the writer. */
-function markFixedPlacements(fields: FieldResult[], byName: Map<string, FieldResult[]>): void {
-  for (const f of fields) {
-    const ir = f.ir as IrField;
-    if (ir.kind !== "field" || !ir.placement) continue;
-    // optional offsets (`at base + start`): fixed only when given, which the writer decides
-    if (ir.placement.givenBy) {
+/** A placement is `fixed` unless its offset uses only layout-derived fields (or optional `?= offsetof(...)` fields). */
+function markFixedPlacements(
+  fields: FieldResult[],
+  ptrSlots: StructResult["ptrSlots"],
+  byName: Map<string, FieldResult[]>
+): void {
+  const usesOffsetOf = (e: IrExpr, target: string): boolean => {
+    let hit = false;
+    walkExpr(e, x => {
+      if (
+        x.kind === "call" &&
+        x.callee.kind === "builtin" &&
+        x.callee.name === "offsetof" &&
+        x.args[0]?.kind === "field" &&
+        x.args[0].name === target
+      )
+        hit = true;
+    });
+    return hit;
+  };
+  const candidates: IrField[] = [];
+  for (const f of fields) if (isIrField(f.ir)) candidates.push(f.ir);
+  for (const p of ptrSlots) candidates.push(p.ir);
+
+  for (const ir of candidates) {
+    if (!ir.placement) continue;
+    if (ir.placement.trailer) {
       ir.placement.fixed = false;
       continue;
     }
     const refs = fieldRefs(ir.placement.offset);
-    let usesOther = false;
-    walkExpr(ir.placement.offset, e => {
-      if (
-        e.kind === "param" ||
-        e.kind === "builtinValue" ||
-        e.kind === "member" ||
-        e.kind === "call"
-      )
-        usesOther = true;
-    });
-    const allDerived =
-      refs.size > 0 &&
-      [...refs].every(n =>
-        (byName.get(n) ?? []).every(r => r.ir.derive && !r.ir.input.startsWith("req"))
+    // Connect `?= expr` optional offset fields referencing `offsetof(thisField)` to `givenBy`.
+    for (const n of refs) {
+      for (const r of byName.get(n) ?? []) {
+        if (r.ir.input === "optional" && r.ir.derive && usesOffsetOf(r.ir.derive, ir.name)) {
+          ir.placement.givenBy = [...new Set([...(ir.placement.givenBy ?? []), r.sym.name])];
+        }
+      }
+    }
+    if (ir.placement.givenBy) {
+      ir.placement.fixed = false;
+      continue;
+    }
+    const hasDerivedOffset = [...refs].some(n => {
+      if (ptrSlots.some(p => p.ir.name === n && p.ir.derive && usesOffsetOf(p.ir.derive, ir.name)))
+        return true;
+      const decls = byName.get(n);
+      return (
+        !!decls &&
+        decls.length > 0 &&
+        decls.every(
+          r => !!r.ir.derive && r.ir.input === "absent" && usesOffsetOf(r.ir.derive, ir.name)
+        )
       );
-    ir.placement.fixed = !(allDerived && !usesOther);
+    });
+    ir.placement.fixed = !hasDerivedOffset;
   }
 }
 
@@ -688,6 +769,7 @@ function markFixedPlacements(fields: FieldResult[], byName: Map<string, FieldRes
 function reportLayoutCycles(
   el: Elaborator,
   ctx: Ctx,
+  result: StructResult,
   fields: FieldResult[],
   byName: Map<string, FieldResult[]>
 ): void {
@@ -704,8 +786,7 @@ function reportLayoutCycles(
     });
     return dep;
   };
-  // A size or length computed from the position of the field itself or a later one: writing
-  // it moves that position (`Inner a @size(bOfs - aOfs)` with `bOfs = offsetof(b)`).
+  // A size or length computed from the position of the field itself or a later one.
   const laterOffset = (
     e: IrExpr,
     from: FieldResult,
@@ -733,8 +814,7 @@ function reportLayoutCycles(
     });
     return hit;
   };
-  // An argument of a struct-typed field computed from that field's own size or encoding
-  // (`u8 size = sizeof(s)  Stream(size) s`): its content depends on the argument.
+  // An argument of a struct-typed field computed from that field's own size or encoding.
   const selfMeasure = (e: IrExpr, f: FieldResult, seen: Set<FieldResult>): boolean => {
     let hit = false;
     walkExpr(e, x => {
@@ -743,7 +823,7 @@ function reportLayoutCycles(
         x.kind === "call" &&
         x.callee.kind === "builtin" &&
         EXTENT_MEASURES.has(x.callee.name) &&
-        x.callee.name !== "offsetof" && // its position doesn't depend on its content
+        x.callee.name !== "offsetof" &&
         x.args[0]?.kind === "field" &&
         x.args[0].name === f.sym.name
       )
@@ -761,7 +841,6 @@ function reportLayoutCycles(
     if (!isIrField(f.ir)) continue;
     const st = coreType(f.ir.type);
     if (st.kind !== "struct") continue;
-    // args[0] is the endian argument
     if (st.args.slice(1).some(a => selfMeasure(a, f, new Set()))) {
       el.report(
         ctx,
@@ -771,8 +850,6 @@ function reportLayoutCycles(
       );
     }
   }
-  // (also of a target: `u8 a[] @size(bStart - aStart) at aStart`, both derived, is laid out
-  // only once its size is known)
   for (const f of fields) {
     if (!isIrField(f.ir) || f.ir.from) continue;
     for (const e of sizeExprs(f.ir.type)) {
@@ -789,8 +866,6 @@ function reportLayoutCycles(
       break;
     }
   }
-  // A value behind a codec measuring what is written after it (`u8 cs = sizeof(data) @via(c)  u8
-  // data[2]`): its encoded size depends on its value, which isn't known until those bytes are.
   const laterMeasure = (
     e: IrExpr,
     from: FieldResult,
@@ -830,6 +905,8 @@ function reportLayoutCycles(
       `'${f.sym.name}' goes through a codec, so its encoded size depends on its value, which measures ${later.startsWith("$") || later === "this" ? later : `'${later}'`} (not written yet). Use \`.length\` of the data (known before it is written), compute it from earlier fields, or make it an input.`
     );
   }
+  // Variable-width extern length fields measuring later content: pre-encode that content before writing the length.
+  markPreEncodeTargets(result, el, ctx, fields, byName);
   for (const f of fields) {
     if (!f.ir.derive || !isIrField(f.ir)) continue;
     if (el.staticSize(f.type) !== undefined) continue;
@@ -844,15 +921,127 @@ function reportLayoutCycles(
   }
 }
 
+function markPreEncodeTargets(
+  result: StructResult,
+  el: Elaborator,
+  ctx: Ctx,
+  fields: FieldResult[],
+  byName: Map<string, FieldResult[]>
+): void {
+  const sizeBlockByField = new Map<IrField, IrBlock>();
+  const scanBlocks = (ms: readonly IrMember[]) => {
+    for (const m of ms) {
+      if (m.kind === "block") {
+        scanBlocks(m.members);
+        if (m.else) scanBlocks(m.else);
+        if (m.layers[0]?.kind === "size") {
+          for (const child of m.members) {
+            if (child.kind === "field") sizeBlockByField.set(child, m);
+          }
+        }
+      } else if (m.kind === "switch") {
+        for (const c of m.cases) scanBlocks(c.members);
+        if (m.default) scanBlocks(m.default);
+      }
+    }
+  };
+  scanBlocks(result.ir.members);
+
+  const dependsOnOuterPosition = (e: IrExpr): boolean => {
+    let hit = false;
+    walkExpr(e, x => {
+      if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end")) hit = true;
+      if (x.kind === "call" && x.callee.kind === "builtin" && x.callee.name === "offsetof")
+        hit = true;
+    });
+    return hit;
+  };
+  const fieldDependsOnOuterPos = (ir: IrField): boolean => {
+    if (ir.placement || ir.from) return true;
+    if (ir.derive && dependsOnOuterPosition(ir.derive)) return true;
+    return false;
+  };
+
+  for (const f of fields) {
+    if (!f.ir.derive || f.ir.input === "required" || !isIrField(f.ir)) continue;
+    if (f.ir.type.kind === "layered" && f.ir.type.layers.some(l => l.kind === "via")) continue;
+    if (coreType(f.type).kind !== "extern" || el.staticSize(f.type) !== undefined) continue;
+    const targets: FieldResult[] = [];
+    const seen = new Set<FieldResult>([f]);
+    const collect = (e: IrExpr): void => {
+      walkExpr(e, x => {
+        if (
+          x.kind === "call" &&
+          x.callee.kind === "builtin" &&
+          EXTENT_MEASURES.has(x.callee.name) &&
+          x.callee.name !== "offsetof"
+        ) {
+          const a = x.args[0];
+          if (a?.kind === "field") {
+            for (const o of visibleFrom(byName.get(a.name), f.sym)) {
+              if (o.sym.order > f.sym.order) targets.push(o);
+            }
+          }
+        }
+        if (x.kind === "field") {
+          for (const o of visibleFrom(byName.get(x.name), f.sym)) {
+            if (!seen.has(o) && o.ir.derive && o.ir.input !== "required") {
+              seen.add(o);
+              collect(o.ir.derive);
+            }
+          }
+        }
+      });
+    };
+    collect(f.ir.derive);
+    if (!targets.length) continue;
+    const blockTargets = new Set<IrBlock>();
+    const fieldTargets = new Set<IrField>();
+    for (const t of targets) {
+      if (!isIrField(t.ir)) continue;
+      const b = sizeBlockByField.get(t.ir);
+      if (b && b.layers[0]?.kind === "size" && fieldRefs(b.layers[0].size).has(f.sym.name)) {
+        blockTargets.add(b);
+      } else {
+        fieldTargets.add(t.ir);
+      }
+    }
+    for (const b of blockTargets) {
+      const bad = b.members.some(m => m.kind === "field" && fieldDependsOnOuterPos(m));
+      if (bad) {
+        el.report(
+          ctx,
+          f.sym.nameSpan,
+          "layout-cycle",
+          `'${f.sym.name}' has variable width and measures a block that depends on offsets.`
+        );
+      } else {
+        b.preEncode = true;
+      }
+    }
+    for (const t of fieldTargets) {
+      if (fieldDependsOnOuterPos(t)) {
+        el.report(
+          ctx,
+          f.sym.nameSpan,
+          "layout-cycle",
+          `'${f.sym.name}' has variable width and measures '${t.name}', which depends on positions.`
+        );
+      } else {
+        t.preEncode = true;
+      }
+    }
+  }
+}
+
 /**
- * The layer arguments that decide how many bytes a value of `t` takes inline. (Array lengths
- * only check the value given, after layout.)
+ * The layer arguments that decide how many bytes a value of `t` takes inline.
  */
 function sizeExprs(t: IrType): IrExpr[] {
   const out: IrExpr[] = [];
   if (t.kind === "layered") {
     for (const l of t.layers) {
-      if (l.kind === "size" || l.kind === "padUntil") out.push(l.size);
+      if (l.kind === "size") out.push(l.size);
       else if (l.kind === "padBefore" || l.kind === "padAfter") out.push(l.count);
     }
     out.push(...sizeExprs(t.inner));
@@ -861,7 +1050,8 @@ function sizeExprs(t: IrType): IrExpr[] {
 }
 
 /** An integer field behind an `as` with an inverse (written back through it). */
-function transformDerivable(x: FieldResult): boolean {
+function transformDerivable(x: FieldResult, fixedFields: Set<FieldSym>): boolean {
+  if (fixedFields.has(x.sym)) return false;
   if (!isIrField(x.ir) || x.ir.placement || x.ir.from || x.ir.input !== "required") return false;
   let t = x.ir.type;
   if (t.kind === "layered") t = t.inner;
@@ -871,12 +1061,13 @@ function transformDerivable(x: FieldResult): boolean {
   return inner.kind === "prim" && isIntType(x.value);
 }
 
-function derivable(x: FieldResult): boolean {
+function derivable(x: FieldResult, fixedFields: Set<FieldSym>): boolean {
+  if (fixedFields.has(x.sym)) return false;
   if (isIrField(x.ir)) {
     let t = x.ir.type;
     if (t.kind === "layered") t = t.inner;
-    // integers and integer-valued extern types (varints); not transforms, arrays or pointers
-    if (t.kind !== "prim" && t.kind !== "extern") return false;
+    // integers and integer-valued extern types (varints); not transforms, arrays or placements
+    if (t.kind !== "prim" && t.kind !== "extern" && t.kind !== "dynInt") return false;
     if (x.ir.placement || x.ir.from) return false;
   }
   return isIntType(x.value);
@@ -964,7 +1155,14 @@ export function applyMemberFills(results: Iterable<StructResult>): void {
       if (t.kind !== "struct") continue;
       const owner = byId.get(t.struct);
       const m = owner && [...owner.fields.values()].find(f => f.sym.name === fill.member);
-      if (!m || m.sym.frames.length || !derivable(m) || m.ir.derive) continue;
+      const ownerFixed = owner
+        ? new Set(
+            [...owner.fields.values()]
+              .filter(f => f.sym.decl.attrs.some(a => a.name.name === "fixed"))
+              .map(f => f.sym)
+          )
+        : new Set<FieldSym>();
+      if (!m || m.sym.frames.length || !derivable(m, ownerFixed) || m.ir.derive) continue;
       if (m.ir.input !== "required" || (isIrField(m.ir) && m.ir.hidden)) continue;
       const it: IrExpr = { kind: "convert", operand: { kind: "it", type: m.value }, type: BIGINT };
       m.ir.derive = it;
@@ -1058,14 +1256,32 @@ function collectSources(
   offsets: ElementOffsets[]
 ): Source[] {
   const out: Source[] = [];
+  for (const ps of result.ptrSlots) {
+    const ptrFe: IrExpr = {
+      kind: "field",
+      name: ps.ir.name,
+      type: valueTypeOf(ps.ir.type, undefined, el.externValueType)
+    };
+    sizeSources(ps.owner, ps.ir, ptrFe, out);
+    if (ps.ir.placement && !ps.ir.placement.trailer) {
+      out.push({
+        kind: "at",
+        field: ps.owner,
+        expr: ps.ir.placement.offset,
+        measure: call("offsetof", [ptrFe]),
+        key: `off:${ps.ir.name}`,
+        describe: `offset of ${ps.owner.name}`
+      });
+    }
+  }
   for (const f of fields) {
     if (!isIrField(f.ir) || !f.sym.name) continue;
     const ir = f.ir;
     const fe: IrExpr = { kind: "field", name: f.sym.name, type: f.value };
-    sizeSources(f, ir, fe, out);
+    sizeSources(f.sym, ir, fe, out);
     const own = coreType(ir.type);
     if (own.kind === "array" && own.elementPlacement && own.length.kind === "count") {
-      const target = elementwiseTarget(own.elementPlacement);
+      const target = elementwiseTarget(own.elementPlacement.offset);
       if (target)
         offsets.push({
           field: f.sym,
@@ -1074,12 +1290,9 @@ function collectSources(
           measure: call("offsets", [fe], { kind: "array", element: BIGINT })
         });
     }
-    // lengths, also of a pointer's target array (`T[n] *p : u64`)
-    let core = coreType(ir.type);
-    if (core.kind === "pointer") core = coreType(core.target);
+    const core = coreType(ir.type);
     if (core.kind === "array") {
-      let elt = coreType(core.element);
-      if (elt.kind === "pointer") elt = coreType(elt.target);
+      const elt = coreType(core.element);
       if ((elt.kind === "array" || elt.kind === "bytes") && elt.length.kind === "count") {
         const target = elementwiseTarget(elt.length.expr);
         const member = target ? undefined : elementwiseMember(elt.length.expr);
@@ -1119,7 +1332,7 @@ function collectSources(
         ...(core.kind === "string" ? { string: core } : {})
       });
     }
-    if (ir.placement) {
+    if (ir.placement && !ir.placement.trailer) {
       out.push({
         kind: "at",
         field: f.sym,
@@ -1129,13 +1342,20 @@ function collectSources(
         describe: `offset of ${f.sym.name}`
       });
     }
-    argumentSources(el, result, f, ir, fe, out);
-    elementArgumentSources(el, result, f, ir, fe, elementwise);
+    if (!(ir.placement?.nullWhen && !ir.placement.emptyIsNull)) {
+      argumentSources(el, result, f, ir, fe, out);
+    }
+    if (
+      core.kind === "array" &&
+      !(core.elementPlacement?.nullWhen && !core.elementPlacement.emptyIsNull)
+    ) {
+      elementArgumentSources(el, result, f, ir, fe, elementwise);
+    }
   }
   return out;
 }
 
-function sizeSources(f: FieldResult, ir: IrField, fe: IrExpr, out: Source[]): void {
+function sizeSources(field: FieldSym, ir: IrField, fe: IrExpr, out: Source[]): void {
   const layers: IrLayer[] = ir.type.kind === "layered" ? ir.type.layers : [];
   layers.forEach((l, i) => {
     if (l.kind !== "size") return;
@@ -1143,66 +1363,47 @@ function sizeSources(f: FieldResult, ir: IrField, fe: IrExpr, out: Source[]): vo
     const outsideVia = layers.slice(0, i).some(x => x.kind === "via");
     out.push({
       kind: "size",
-      field: f.sym,
+      field,
       expr: l.size,
       measure: call("encodedSize", [fe, intLit(i)]),
-      key: sizeKey(f.sym.name, layers, i),
+      key: sizeKey(ir.name, layers, i),
       describe: insideVia
-        ? `decoded size of ${f.sym.name}`
+        ? `decoded size of ${field.name}`
         : outsideVia
-          ? `on-disk size of ${f.sym.name}`
-          : `size of ${f.sym.name}`
+          ? `on-disk size of ${field.name}`
+          : `size of ${field.name}`
     });
   });
 }
 
 /**
- * `Blob(len) c`: `len` is derived through Blob's own derivation of its parameter, also through a
- * pointer that can't be null (`Blob(len) *p : u32`: the value is the target).
+ * `Blob(len) c`: `len` is derived through Blob's own derivation of its parameter.
  */
 function argumentSources(
   el: Elaborator,
-  result: StructResult,
+  _result: StructResult,
   f: FieldResult,
   ir: IrField,
   fe: IrExpr,
   out: Source[]
 ): void {
-  const c = argumentCallee(el, result, ir.type);
+  const c = argumentCallee(el, ir.type);
   if (!c) return;
   const { inst, callee, st } = c;
-  // A nested struct reading a field of this one (`struct In { u8 d[n] }  In i`): the field is
-  // the implicit argument (its parameter is named by the owner and the field until assembly).
-  const own = `${OUTER_PREFIX}${el.idOf(result.sym)}.`;
-  const fieldOf = (name: string): IrExpr | undefined => {
-    if (!name.startsWith(own)) return undefined;
-    const member = name.slice(own.length);
-    const decls = [...result.fields.values()].filter(r => r.sym.name === member);
-    if (decls.length !== 1) return undefined;
-    return { kind: "field", name: member, type: decls[0]!.value };
-  };
-  const params: { name: string; arg: IrExpr | undefined }[] = [
-    ...inst.sym.params.map((p, idx) => ({ name: p.name, arg: st.args[idx + 1] })),
-    ...[...callee.paramDerivations.keys()]
-      .filter(n => n.startsWith(OUTER_PREFIX))
-      .map(n => ({ name: n, arg: fieldOf(n) }))
-  ];
-  for (const p of params) {
-    const arg = p.arg;
+  for (let idx = 0; idx < inst.sym.params.length; idx++) {
+    const p = inst.sym.params[idx]!;
+    const arg = st.args[idx + 1];
     const d = callee.paramDerivations.get(p.name);
     if (!arg || !d) continue;
-    const measure = argumentMeasure(callee, st, d, fe, fieldOf);
+    const measure = argumentMeasure(callee, st, d, fe);
     if (!measure) continue;
-    const pname = p.name.startsWith(OUTER_PREFIX)
-      ? p.name.slice(p.name.lastIndexOf(".") + 1)
-      : p.name;
     out.push({
       kind: "arg",
       field: f.sym,
       expr: arg,
       measure,
-      key: `arg:${f.sym.name}:${pname}`,
-      describe: `argument ${pname} of ${f.sym.name}`
+      key: `arg:${f.sym.name}:${p.name}`,
+      describe: `argument ${p.name} of ${f.sym.name}`
     });
   }
 }
@@ -1213,7 +1414,7 @@ function argumentSources(
  */
 function elementArgumentSources(
   el: Elaborator,
-  result: StructResult,
+  _result: StructResult,
   f: FieldResult,
   ir: IrField,
   fe: IrExpr,
@@ -1221,7 +1422,7 @@ function elementArgumentSources(
 ): void {
   const arr = coreType(ir.type);
   if (arr.kind !== "array" || f.value.kind !== "array") return;
-  const c = argumentCallee(el, result, arr.element);
+  const c = argumentCallee(el, arr.element);
   if (!c) return;
   const { inst, callee, st } = c;
   const elType = f.value.element;
@@ -1234,7 +1435,7 @@ function elementArgumentSources(
     const member = arg && !target ? elementwiseMember(arg) : undefined;
     const d = callee.paramDerivations.get(p.name);
     if ((!target && !member) || !d || containsIt(d)) return;
-    const body = argumentMeasure(callee, st, d, x, () => undefined);
+    const body = argumentMeasure(callee, st, d, x);
     // the other arguments it reads must be the same for every element
     let perElement = false;
     if (body) walkExpr(body, e => (perElement ||= e.kind === "builtinValue"));
@@ -1251,10 +1452,9 @@ function elementArgumentSources(
   });
 }
 
-/** The struct a field of type `t` holds (inline, or through a pointer that can't be null). */
+/** The struct a field of type `t` holds. */
 function argumentCallee(
   el: Elaborator,
-  result: StructResult,
   t: IrType
 ):
   | {
@@ -1263,16 +1463,11 @@ function argumentCallee(
       st: Extract<IrType, { kind: "struct" }>;
     }
   | undefined {
-  let st = coreType(t);
-  if (st.kind === "pointer" && st.nullValue === undefined) st = coreType(st.target);
+  const st = coreType(t);
   if (st.kind !== "struct") return undefined;
   const inst = el.instancesById.get(st.struct);
   if (!inst) return undefined;
-  // A struct with parameters declared later, or nested in this one, is lowered now (one in
-  // progress, as in a cycle, isn't done).
-  const needed =
-    !inst.typeArgs.length &&
-    (inst.sym.params.some(p => !p.bound) || isNestedIn(inst.sym, result.sym));
+  const needed = !inst.typeArgs.length && inst.sym.params.some(p => !p.bound);
   const callee = el.results.get(st.struct) ?? (needed ? el.structResult(inst.sym) : undefined);
   if (!callee?.done) return undefined;
   return { inst, callee, st };
@@ -1286,11 +1481,9 @@ function argumentMeasure(
   callee: StructResult,
   st: Extract<IrType, { kind: "struct" }>,
   d: IrExpr,
-  object: IrExpr,
-  fieldOf: (name: string) => IrExpr | undefined
+  object: IrExpr
 ): IrExpr | undefined {
   let ok = true;
-  // the plain size of a byte array is its length (a value: measurable through a member)
   const types = new Map(
     [...callee.fields.values()]
       .filter(r => isIrField(r.ir))
@@ -1304,18 +1497,15 @@ function argumentMeasure(
     const inner = t?.kind === "layered" ? t.inner : t;
     return a && inner?.kind === "bytes" && literalInt(k!) === 0n ? call("len", [a]) : e;
   });
-  // positions and sizes of the callee's fields can't be measured through a member
-  // (`struct B(u8 o) { u8 d[2] at o }`: `o` stays an input of the caller)
   walkExpr(dv, e => {
     if (e.kind === "call" && e.callee.kind === "builtin" && EXTENT_MEASURES.has(e.callee.name))
       ok = false;
   });
   const measure = mapExpr(dv, e => {
     if (e.kind === "field") return { kind: "member", object, name: e.name, type: e.type };
-    // a parameter (a switch on `type`): this use site's argument for it
     if (e.kind === "param") {
       const i = callee.ir.params.findIndex(q => q.name === e.name);
-      const a = i >= 0 ? st.args[i] : fieldOf(e.name);
+      const a = i >= 0 ? st.args[i] : undefined;
       if (a) return a;
       ok = false;
     }
@@ -1323,11 +1513,6 @@ function argumentMeasure(
     return e;
   });
   return ok ? measure : undefined;
-}
-
-function isNestedIn(s: StructSym, owner: StructSym): boolean {
-  for (let p = s.parent; p; p = p.parent) if (p === owner) return true;
-  return false;
 }
 
 /** Sizes measured through a run of size layers are the same value. */

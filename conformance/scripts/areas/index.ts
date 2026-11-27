@@ -13,7 +13,6 @@ import features from "./features.ts";
 import formulas from "./formulas.ts";
 import generics from "./generics.ts";
 import layoutFields from "./layout-fields.ts";
-import layoutGroups from "./layout-groups.ts";
 import layout from "./layout.ts";
 import modulesGeneric from "./modules-generic.ts";
 import modules from "./modules.ts";
@@ -22,13 +21,12 @@ import params from "./params.ts";
 import pointers from "./pointers.ts";
 import primitives from "./primitives.ts";
 import sameNames from "./same-names.ts";
-import slicesWrite from "./slices-write.ts";
 import streamsHidden from "./streams-hidden.ts";
-import streamsSlices from "./streams-slices.ts";
 import streams from "./streams.ts";
 import strictFill from "./strict-fill.ts";
 import strings from "./strings.ts";
 import transforms from "./transforms.ts";
+import v005 from "./v005.ts";
 import virtualFields from "./virtual.ts";
 
 export const areas: Area[] = [
@@ -53,13 +51,11 @@ export const areas: Area[] = [
   modulesGeneric,
   streams,
   streamsHidden,
-  streamsSlices,
-  layoutGroups,
   alignOrigin,
   strictFill,
   layoutFields,
   virtualFields,
   derivedArrays,
-  slicesWrite,
-  features
+  features,
+  v005
 ];

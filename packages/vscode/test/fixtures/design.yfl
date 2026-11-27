@@ -68,7 +68,7 @@ struct Strings {
   char   title[len]
 }
 
-struct Header @padUntil(0x80) {
+struct Header @size(0x80) {
   char tag[4] = "ARCV"
   u32  count
 }
@@ -78,14 +78,14 @@ struct Padded {
   u32 b        @padAfter(4, 0xcc)
   u8  data[16] @align(0x100)
   u8  tail[]   @align(0x10, i => i & 0xff) @strict
-  str name     @padUntil(0x20, 0xff)
+  str name     @size(0x20, 0xff)
   u64 offset   @align(8)
                @padAfter(8)
 }
 
 struct Chunk @base {
   Model  *model : u64
-  Graph  *graph : i32 @relative
+  Graph  *graph : i32 @origin($offset)
   Extra  *extra : u64 @nullable
   Record *recs[count] : u64
   u64    tableOfs
@@ -156,18 +156,17 @@ struct Flags {
   u16 level    : 4
 }
 
-export struct Archive { u32 tag = 'ARCV'  u64 big = 0x5643_5241 }
+export struct Archive { u32 tag = 0x5643_5241  u64 big = 0x5643_5241 }
 
 struct Literals {
   u8 a[4] = x"5f2a 91c3"
-  u8 b[3] = b64"AAEC"
   u32 c = 0b1010
   u32 d = 1_000
   f32 e = 1.5e3
 }
 
 struct LayoutDemo @base @alignEnd(0x10) {
-  @padUntil(0x80) { /* header */ }
+  @size(0x80) { /* header */ }
   str     pool[until ""]
   Record  records[r]        at recordsOfs
   Record *recPtrs[r] : u64  at recPtrsOfs @ref

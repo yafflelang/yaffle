@@ -4,14 +4,13 @@
  */
 import type {
   IrBitField,
+  IrElementPlacement,
   IrExpr,
   IrField,
   IrFill,
   IrLayer,
-  IrLayoutItem,
   IrLength,
   IrMember,
-  IrStreamExpr,
   IrStruct,
   IrType
 } from "./ir.ts";
@@ -25,6 +24,11 @@ function forEachSubExpr(e: IrExpr, fn: (x: IrExpr) => void): void {
     case "index":
       fn(e.object);
       fn(e.index);
+      break;
+    case "slice":
+      fn(e.object);
+      if (e.start) fn(e.start);
+      if (e.end) fn(e.end);
       break;
     case "map":
       fn(e.array);
@@ -44,6 +48,12 @@ function forEachSubExpr(e: IrExpr, fn: (x: IrExpr) => void): void {
       break;
     case "call":
       e.args.forEach(a => fn(a));
+      break;
+    case "peek":
+      fn(e.offset);
+      break;
+    case "isVariant":
+      fn(e.value);
       break;
     case "in":
       fn(e.value);
@@ -66,9 +76,61 @@ function forEachSubExpr(e: IrExpr, fn: (x: IrExpr) => void): void {
   }
 }
 
+function mapTypeExpr(t: IrType, fn: (e: IrExpr) => IrExpr): IrType {
+  const m = (e: IrExpr): IrExpr => mapExpr(e, fn);
+  switch (t.kind) {
+    case "dynInt":
+      return { ...t, width: m(t.width) };
+    case "string":
+    case "bytes":
+      return { ...t, length: mapLength(t.length, m) };
+    case "array":
+      return {
+        ...t,
+        element: mapTypeExpr(t.element, fn),
+        length: mapLength(t.length, m),
+        ...(t.elementPlacement ? { elementPlacement: mapElemPlace(t.elementPlacement, m) } : {})
+      };
+    case "struct":
+    case "extern":
+      return { ...t, args: t.args.map(m) };
+    case "union":
+      return { ...t, variants: t.variants.map(v => ({ ...v, type: mapTypeExpr(v.type, fn) })) };
+    case "transform":
+      return {
+        ...t,
+        inner: mapTypeExpr(t.inner, fn),
+        read: m(t.read),
+        ...(t.write ? { write: m(t.write) } : {})
+      };
+    case "layered":
+      return {
+        ...t,
+        inner: mapTypeExpr(t.inner, fn),
+        layers: t.layers.map(l => mapLayer(l, fn))
+      };
+    default:
+      return t;
+  }
+}
+
+function mapLength(l: IrLength, m: (e: IrExpr) => IrExpr): IrLength {
+  if (l.kind === "count") return { ...l, expr: m(l.expr) };
+  if (l.kind === "until") return { ...l, terminator: m(l.terminator) };
+  if (l.kind === "untilPredicate") return { ...l, predicate: m(l.predicate) };
+  if (l.kind === "while") return { ...l, condition: m(l.condition) };
+  return l;
+}
+
+function mapElemPlace(p: IrElementPlacement, m: (e: IrExpr) => IrExpr): IrElementPlacement {
+  return { ...p, offset: m(p.offset), ...(p.nullWhen ? { nullWhen: m(p.nullWhen) } : {}) };
+}
+
 /** Calls `fn` on `e` and every sub-expression, parents first. */
 export function walkExpr(e: IrExpr, fn: (x: IrExpr) => void): void {
   fn(e);
+  if (e.kind === "peek") visitType(e.targetType, { expr: x => fn(x) });
+  if (e.kind === "call" && e.argType) visitType(e.argType, { expr: x => fn(x) });
   forEachSubExpr(e, x => walkExpr(x, fn));
 }
 
@@ -81,6 +143,14 @@ export function mapExpr(e: IrExpr, fn: (e: IrExpr) => IrExpr): IrExpr {
       break;
     case "index":
       r = { ...e, object: mapExpr(e.object, fn), index: mapExpr(e.index, fn) };
+      break;
+    case "slice":
+      r = {
+        ...e,
+        object: mapExpr(e.object, fn),
+        ...(e.start ? { start: mapExpr(e.start, fn) } : {}),
+        ...(e.end ? { end: mapExpr(e.end, fn) } : {})
+      };
       break;
     case "map":
       r = { ...e, array: mapExpr(e.array, fn) };
@@ -95,7 +165,17 @@ export function mapExpr(e: IrExpr, fn: (e: IrExpr) => IrExpr): IrExpr {
       r = { ...e, test: mapExpr(e.test, fn), then: mapExpr(e.then, fn), else: mapExpr(e.else, fn) };
       break;
     case "call":
-      r = { ...e, args: e.args.map(a => mapExpr(a, fn)) };
+      r = {
+        ...e,
+        args: e.args.map(a => mapExpr(a, fn)),
+        ...(e.argType ? { argType: mapTypeExpr(e.argType, fn) } : {})
+      };
+      break;
+    case "peek":
+      r = { ...e, targetType: mapTypeExpr(e.targetType, fn), offset: mapExpr(e.offset, fn) };
+      break;
+    case "isVariant":
+      r = { ...e, value: mapExpr(e.value, fn) };
       break;
     case "in":
       r = {
@@ -152,12 +232,17 @@ export interface Visitor {
 
 export function visitExpr(e: IrExpr, v: Visitor): void {
   forEachSubExpr(e, x => visitExpr(x, v));
+  if (e.kind === "peek") visitType(e.targetType, v);
+  if (e.kind === "call" && e.argType) visitType(e.argType, v);
   v.expr?.(e);
 }
 
 export function visitType(t: IrType, v: Visitor): void {
   v.type?.(t);
   switch (t.kind) {
+    case "dynInt":
+      visitExpr(t.width, v);
+      break;
     case "string":
     case "bytes":
       visitLength(t.length, v);
@@ -165,15 +250,14 @@ export function visitType(t: IrType, v: Visitor): void {
     case "array":
       visitType(t.element, v);
       visitLength(t.length, v);
-      if (t.elementPlacement) visitExpr(t.elementPlacement, v);
+      if (t.elementPlacement) {
+        visitExpr(t.elementPlacement.offset, v);
+        if (t.elementPlacement.nullWhen) visitExpr(t.elementPlacement.nullWhen, v);
+      }
       break;
     case "struct":
     case "extern":
       for (const a of t.args) visitExpr(a, v);
-      break;
-    case "pointer":
-      visitType(t.target, v);
-      if (t.origin) visitExpr(t.origin, v);
       break;
     case "union":
       for (const x of t.variants) visitType(x.type, v);
@@ -194,14 +278,16 @@ export function visitType(t: IrType, v: Visitor): void {
 
 function visitLength(l: IrLength, v: Visitor): void {
   if (l.kind === "count") visitExpr(l.expr, v);
-  else if (l.kind === "until" || l.kind === "before") visitExpr(l.terminator, v);
+  else if (l.kind === "until") visitExpr(l.terminator, v);
   else if (l.kind === "untilPredicate") visitExpr(l.predicate, v);
+  else if (l.kind === "while") visitExpr(l.condition, v);
 }
 
 export function visitLayer(l: IrLayer, v: Visitor): void {
   switch (l.kind) {
     case "size":
       visitExpr(l.size, v);
+      if (l.fill?.kind === "fn") visitExpr(l.fill.expr, v);
       return;
     case "via":
       for (const a of l.args) visitExpr(a, v);
@@ -210,15 +296,10 @@ export function visitLayer(l: IrLayer, v: Visitor): void {
     case "alignEnd":
       visitExpr(l.to, v);
       if (l.fill.kind === "fn") visitExpr(l.fill.expr, v);
-      if (l.offset) visitExpr(l.offset, v);
       return;
     case "padBefore":
     case "padAfter":
       visitExpr(l.count, v);
-      if (l.fill.kind === "fn") visitExpr(l.fill.expr, v);
-      return;
-    case "padUntil":
-      visitExpr(l.size, v);
       if (l.fill.kind === "fn") visitExpr(l.fill.expr, v);
       return;
     case "endian":
@@ -235,7 +316,7 @@ export function mapLayer(l: IrLayer, fn: (e: IrExpr) => IrExpr): IrLayer {
   const fill = (f: IrFill): IrFill => (f.kind === "fn" ? { ...f, expr: m(f.expr) } : f);
   switch (l.kind) {
     case "size":
-      return { ...l, size: m(l.size) };
+      return { ...l, size: m(l.size), ...(l.fill ? { fill: fill(l.fill) } : {}) };
     case "via":
       return { ...l, args: l.args.map(m) };
     case "align":
@@ -243,14 +324,11 @@ export function mapLayer(l: IrLayer, fn: (e: IrExpr) => IrExpr): IrLayer {
       return {
         ...l,
         to: m(l.to),
-        fill: fill(l.fill),
-        ...(l.offset ? { offset: m(l.offset) } : {})
+        fill: fill(l.fill)
       };
     case "padBefore":
     case "padAfter":
       return { ...l, count: m(l.count), fill: fill(l.fill) };
-    case "padUntil":
-      return { ...l, size: m(l.size), fill: fill(l.fill) };
     case "endian":
       return { ...l, value: m(l.value) };
     case "strict":
@@ -321,17 +399,14 @@ export function visitMembers(members: IrMember[], v: Visitor): void {
       case "field":
         visitType(m.type, v);
         for (const c of m.checks) visitExpr(c.expr, v);
-        if (m.placement) visitExpr(m.placement.offset, v);
+        if (m.placement) {
+          visitExpr(m.placement.offset, v);
+          if (m.placement.nullWhen) visitExpr(m.placement.nullWhen, v);
+          if (m.placement.trailer) visitExpr(m.placement.trailer, v);
+          if (m.placement.min) visitExpr(m.placement.min, v);
+        }
         if (m.derive) visitExpr(m.derive, v);
         if (m.virtual) visitExpr(m.virtual.read, v);
-        if (m.from) {
-          let s: IrStreamExpr | undefined = m.from.stream;
-          while (s && s.kind === "slice") {
-            visitExpr(s.start, v);
-            if (s.end) visitExpr(s.end, v);
-            s = s.stream;
-          }
-        }
         break;
       case "bits":
         for (const f of m.fields) {
@@ -359,13 +434,7 @@ export function visitStruct(s: IrStruct, v: Visitor): void {
   for (const p of s.params) if (p.default) visitExpr(p.default, v);
   for (const l of s.layers) visitLayer(l, v);
   visitMembers(s.members, v);
-  const items = (list: IrLayoutItem[]) => {
-    for (const i of list) {
-      for (const l of i.layers) visitLayer(l, v);
-      if (i.group) items(i.group.items);
-    }
-  };
-  items(s.layout ?? []);
+  for (const i of s.layout ?? []) for (const l of i.layers) visitLayer(l, v);
 }
 
 /** All named fields of a member list (flattened through blocks, switches and bits). */

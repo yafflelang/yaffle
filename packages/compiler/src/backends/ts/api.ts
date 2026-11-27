@@ -44,7 +44,7 @@ export class ApiEmitter {
     const T = this.mod.useType(s.module, sname);
     const TIn = this.mod.useType(s.module, `${sname}Input`);
     const opts = `${api}Options`;
-    const params = s.params.filter(p => p.origin !== "endian" && p.origin !== "outer");
+    const params = s.params.filter(p => p.origin !== "endian");
     const isAsync = s.async;
     const x = this.reader.x;
 

@@ -35,6 +35,7 @@ export class Reader {
   /** End of the byte space, which `@size` windows narrow `_end` within (targets past a window). */
   private readonly spaceEnd: number;
   index = -1;
+  arrayCount = -1;
   strict: boolean;
   /** Bytes values are copied instead of aliasing the store (decoded regions). */
   copy = false;
@@ -200,10 +201,10 @@ export class Reader {
     return saved;
   }
 
-  /** Skips the rest of the window (padding, strict: zero) and restores the outer end. */
-  closeWindow(saved: number, strict: boolean): void {
+  /** Skips the rest of the window (padding, default fill: 0) and restores the outer end. */
+  closeWindow(saved: number, strict: boolean, fill: Fill = 0): void {
     const left = this._end - this.pos;
-    if (left > 0) this.pad(left, 0, strict);
+    if (left > 0) this.pad(left, fill, strict);
     this._end = saved;
   }
 
@@ -280,6 +281,16 @@ export class Reader {
   i56(le: boolean): bigint {
     return BigInt.asIntN(56, this.u56(le));
   }
+  /** Dynamic-width integer (`uint(n)` / `int(n)`, 0..8 bytes) as a bigint. */
+  dynInt(width: number, signed: boolean, le: boolean): bigint {
+    if (!Number.isSafeInteger(width) || width < 0 || width > 8) {
+      this.fail("RANGE", `dynamic integer width ${width} must be in 0..8`);
+    }
+    if (width === 0) return 0n;
+    const p = this.take(width);
+    const v = readUintNBig(this.buf, p, width, le);
+    return signed ? BigInt.asIntN(width * 8, v) : v;
+  }
 
   bool(strict: boolean): boolean {
     const at = this.pos;
@@ -332,21 +343,28 @@ export class Reader {
     return out;
   }
 
-  /** Bytes to the end of the region. */
-  bytesRest(): Uint8Array {
-    return this.bytes(this.end - this.pos);
+  /** Bytes to the end of the region, leaving `reserveEnd` trailing bytes untouched. */
+  bytesRest(reserveEnd = 0): Uint8Array {
+    const avail = this.end - this.pos;
+    if (avail < reserveEnd) {
+      this.fail(
+        "EOF",
+        `need ${reserveEnd} trailing bytes at 0x${this.pos.toString(16)}, only ${avail} left`
+      );
+    }
+    return this.bytes(avail - reserveEnd);
   }
 
   /**
    * Index (in units, from `pos`) of the first unit satisfying `pred` before the region end.
    * EOF if there is none.
    */
-  findUnit(unit: number, pred: (u: number) => boolean): number {
+  findUnit(unit: number, pred: (u: number) => boolean, le = false): number {
     // Over a lazy-size store, look ahead in growing chunks before resolving the region end.
     let i = 0;
     if (this._end === UNKNOWN_END) {
       for (let look = 256; this.covers(this.pos + look * unit); look *= 4) {
-        const hit = this.scanUnits(unit, i, look, pred);
+        const hit = this.scanUnits(unit, i, look, pred, le);
         if (hit >= 0) return hit;
         i = look;
       }
@@ -354,7 +372,7 @@ export class Reader {
     }
     const avail = Math.floor((this.end - this.pos) / unit);
     for (let chunk = Math.min(avail, 256); ; chunk = Math.min(avail, chunk * 4)) {
-      const hit = this.scanUnits(unit, i, chunk, pred);
+      const hit = this.scanUnits(unit, i, chunk, pred, le);
       if (hit >= 0) return hit;
       if (chunk >= avail) return this.fail("EOF", "terminator not found before the region end");
       i = chunk;
@@ -362,7 +380,13 @@ export class Reader {
   }
 
   /** The first unit index in `[from, to)` (from `pos`) satisfying `pred`, or -1. */
-  private scanUnits(unit: number, from: number, to: number, pred: (u: number) => boolean): number {
+  private scanUnits(
+    unit: number,
+    from: number,
+    to: number,
+    pred: (u: number) => boolean,
+    le = false
+  ): number {
     this.need(to * unit);
     const b = this.buf;
     const base = this.pos - this.off0;
@@ -370,6 +394,7 @@ export class Reader {
       const p = base + i * unit;
       let u = 0;
       if (unit === 1) u = b[p]!;
+      else if (le) for (let k = unit - 1; k >= 0; k--) u = u * 256 + b[p + k]!;
       else for (let k = 0; k < unit; k++) u = u * 256 + b[p + k]!;
       if (pred(u)) return i;
     }
@@ -378,7 +403,6 @@ export class Reader {
 
   // ── strings ───────────────────────────────────────────────────────────────
 
-  /** Fixed length: `nUnits` code units, the value stops at the first NUL unit. */
   /** `nUnits` code units; the value stops at the first NUL unit unless `exact`. */
   str(nUnits: number, unit: StringUnit, enc: StringEncoding, le: boolean, exact = false): string {
     const n = nUnits * unit;
@@ -390,17 +414,30 @@ export class Reader {
     return s;
   }
 
-  /** NUL-terminated: units up to a NUL unit (consumed). */
-  strUntil(unit: StringUnit, enc: StringEncoding, le: boolean): string {
-    const i = this.findUnit(unit, u => u === 0);
-    const s = this.str(i, unit, enc, le);
+  /** Terminated by code unit `term` (default 0 = NUL; consumed). */
+  strUntil(unit: StringUnit, enc: StringEncoding, le: boolean, term = 0): string {
+    const i = this.findUnit(unit, u => u === term, le);
+    const s = this.str(i, unit, enc, le, term !== 0);
     this.pos += unit;
     return s;
   }
 
-  /** To the end of the region (the value stops at the first NUL unit). */
-  strRest(unit: StringUnit, enc: StringEncoding, le: boolean): string {
-    return this.str(Math.floor((this.end - this.pos) / unit), unit, enc, le);
+  /** To the end of the region (leaving `reserveEnd` bytes untouched). */
+  strRest(
+    unit: StringUnit,
+    enc: StringEncoding,
+    le: boolean,
+    reserveEnd = 0,
+    exact = false
+  ): string {
+    const avail = this.end - this.pos;
+    if (avail < reserveEnd) {
+      this.fail(
+        "EOF",
+        `need ${reserveEnd} trailing bytes at 0x${this.pos.toString(16)}, only ${avail} left`
+      );
+    }
+    return this.str(Math.floor((avail - reserveEnd) / unit), unit, enc, le, exact);
   }
 
   // ── padding ───────────────────────────────────────────────────────────────
@@ -427,27 +464,18 @@ export class Reader {
 
   /** `align(to)`: pads until `(pos - base) % to == 0`. */
   align(to: number, fill: Fill, strict: boolean): void {
-    this.alignAt(to, fill, strict, this.base, 0);
+    this.alignAt(to, fill, strict, this.base);
   }
 
   /**
-   * `align(to, from: …, offset: …)`: pads until `(pos - origin + offset) % to == 0`. `origin` is
+   * `align(to, from: …)`: pads until `(pos - origin) % to == 0`. `origin` is
    * the absolute position alignment counts from: `base` for the nearest `@base`, 0 for the start
    * of the current byte space (`from: file`).
    */
-  alignAt(to: number, fill: Fill, strict: boolean, origin: number, offset: number): void {
+  alignAt(to: number, fill: Fill, strict: boolean, origin: number): void {
     if (!Number.isSafeInteger(to) || to <= 0) this.fail("RANGE", `invalid alignment ${to}`);
-    if (!Number.isSafeInteger(offset)) this.fail("RANGE", `invalid alignment offset ${offset}`);
-    const rel = (((this.pos - origin + offset) % to) + to) % to;
+    const rel = (((this.pos - origin) % to) + to) % to;
     this.pad((to - rel) % to, fill, strict);
-  }
-
-  /** `padUntil(size)` after content that started at `start`. */
-  padUntil(start: number, size: number, fill: Fill, strict: boolean): void {
-    const used = this.pos - start;
-    if (used > size)
-      this.fail("CHECK", `content of ${used} bytes exceeds padUntil(${size})`, start);
-    this.pad(size - used, fill, strict);
   }
 
   // ── targets ───────────────────────────────────────────────────────────────
@@ -455,21 +483,29 @@ export class Reader {
   // The sync and async variants below share their bookkeeping; only the `read` call differs.
 
   /** The value read before at this address and type (`lastTargetEnd` set as if read again). */
-  private known<T>(k: string, addr: number): T {
-    this.lastTargetEnd = this.identEnd.get(k) ?? addr;
+  private known<T>(k: string, addr: number, ref = false): T {
+    const end = this.identEnd.get(k) ?? addr;
+    this.lastTargetEnd = end;
+    if (!ref && end > this.maxEnd) this.maxEnd = end;
     return this.ident.get(k) as T;
   }
 
   /** Moves to a target at `addr`; returns what `leaveTarget` restores. */
-  private enterTarget(addr: number): [pos: number, index: number, end: number] {
+  private enterTarget(addr: number): [pos: number, index: number, count: number, end: number] {
     // An address past the end is an EOF error once the target reads a byte there; an empty
     // target (`u8 data[0] at 0x10`) may sit anywhere.
     if (!Number.isSafeInteger(addr) || addr < 0) {
       this.fail("EOF", `target address 0x${addr.toString(16)} is outside the data`);
     }
-    const saved: [number, number, number] = [this.pos, this.index, this._end];
+    const saved: [number, number, number, number] = [
+      this.pos,
+      this.index,
+      this.arrayCount,
+      this._end
+    ];
     this.pos = addr;
     this.index = -1;
+    this.arrayCount = -1;
     this._end = this.targetEndAt(addr);
     return saved;
   }
@@ -491,7 +527,7 @@ export class Reader {
    * Rethrows an error of reading a target; at an address past the end of the data, an EOF inside
    * is the target's own error (only an empty target may sit there).
    */
-  private targetFailed(addr: number, saved: [number, number, number], e: unknown): never {
+  private targetFailed(addr: number, saved: [number, number, number, number], e: unknown): never {
     if (e instanceof YaffleError && e.code === "EOF" && !storeCovers(this.store, addr)) {
       this.pos = saved[0];
       this.fail("EOF", `target address 0x${addr.toString(16)} is outside the data`);
@@ -499,9 +535,10 @@ export class Reader {
     throw e;
   }
 
-  private leaveTarget([pos, index, end]: [number, number, number]): void {
+  private leaveTarget([pos, index, count, end]: [number, number, number, number]): void {
     this.pos = pos;
     this.index = index;
+    this.arrayCount = count;
     this._end = end;
   }
 
@@ -512,14 +549,14 @@ export class Reader {
   onTarget: ((value: unknown, addr: number, size: number) => void) | undefined;
 
   /** Records where the target under key `k` ended. */
-  private targetRead(k: string): void {
+  private targetRead(k: string, ref = false): void {
     const addr = Number(k.slice(0, k.indexOf(":")));
     const v = this.ident.get(k);
     if (this.onTarget && typeof v === "object" && v !== null)
       this.onTarget(v, addr, this.pos - addr);
     this.identEnd.set(k, this.pos);
     this.lastTargetEnd = this.pos;
-    this.reached();
+    if (!ref) this.reached();
   }
 
   private reached(): void {
@@ -530,41 +567,45 @@ export class Reader {
    * Reads a pointer or `at` target at absolute `addr` without moving `pos`. The same address and
    * type key give the same value object within this region.
    */
-  target<T>(addr: number, key: string, read: () => T): T {
+  target<T>(addr: number, key: string, read: () => T, ref = false): T {
     const k = `${addr}:${key}`;
-    if (this.ident.has(k)) return this.known(k, addr);
+    if (this.ident.has(k)) return this.known(k, addr, ref);
+    const savedMax = this.maxEnd;
     const saved = this.enterValueTarget(k, addr);
     try {
       const v = read();
       this.ident.set(k, v);
-      this.targetRead(k);
+      this.targetRead(k, ref);
       return v;
     } catch (e) {
       return this.targetFailed(addr, saved, e);
     } finally {
       this.inProgress.delete(k);
       this.leaveTarget(saved);
+      if (ref) this.maxEnd = savedMax;
     }
   }
 
-  async targetAsync<T>(addr: number, key: string, read: () => Promise<T>): Promise<T> {
+  async targetAsync<T>(addr: number, key: string, read: () => Promise<T>, ref = false): Promise<T> {
     const k = `${addr}:${key}`;
-    if (this.ident.has(k)) return this.known(k, addr);
+    if (this.ident.has(k)) return this.known(k, addr, ref);
+    const savedMax = this.maxEnd;
     const saved = this.enterValueTarget(k, addr);
     try {
       const v = await read();
       this.ident.set(k, v);
-      this.targetRead(k);
+      this.targetRead(k, ref);
       return v;
     } catch (e) {
       return this.targetFailed(addr, saved, e);
     } finally {
       this.inProgress.delete(k);
       this.leaveTarget(saved);
+      if (ref) this.maxEnd = savedMax;
     }
   }
 
-  private enterValueTarget(k: string, addr: number): [number, number, number] {
+  private enterValueTarget(k: string, addr: number): [number, number, number, number] {
     if (this.inProgress.has(k)) this.fail("CHECK", `pointer cycle at 0x${addr.toString(16)}`);
     const saved = this.enterTarget(addr);
     this.inProgress.add(k);
@@ -575,13 +616,14 @@ export class Reader {
    * A struct target: the object is registered under (address, type) before its contents are read,
    * so pointers back to it (cycles) get the same object.
    */
-  targetStruct<T>(addr: number, key: string, read: () => T): T {
+  targetStruct<T>(addr: number, key: string, read: () => T, ref = false): T {
     const k = `${addr}:${key}`;
-    if (this.ident.get(k) !== undefined) return this.known(k, addr);
+    if (this.ident.get(k) !== undefined) return this.known(k, addr, ref);
+    const savedMax = this.maxEnd;
     const saved = this.enterStructTarget(k, addr);
     try {
       const v = read();
-      this.targetRead(k);
+      this.targetRead(k, ref);
       return v;
     } catch (e) {
       this.ident.delete(k);
@@ -589,16 +631,23 @@ export class Reader {
     } finally {
       this.into = undefined;
       this.leaveTarget(saved);
+      if (ref) this.maxEnd = savedMax;
     }
   }
 
-  async targetStructAsync<T>(addr: number, key: string, read: () => Promise<T>): Promise<T> {
+  async targetStructAsync<T>(
+    addr: number,
+    key: string,
+    read: () => Promise<T>,
+    ref = false
+  ): Promise<T> {
     const k = `${addr}:${key}`;
-    if (this.ident.get(k) !== undefined) return this.known(k, addr);
+    if (this.ident.get(k) !== undefined) return this.known(k, addr, ref);
+    const savedMax = this.maxEnd;
     const saved = this.enterStructTarget(k, addr);
     try {
       const v = await read();
-      this.targetRead(k);
+      this.targetRead(k, ref);
       return v;
     } catch (e) {
       this.ident.delete(k);
@@ -606,10 +655,11 @@ export class Reader {
     } finally {
       this.into = undefined;
       this.leaveTarget(saved);
+      if (ref) this.maxEnd = savedMax;
     }
   }
 
-  private enterStructTarget(k: string, addr: number): [number, number, number] {
+  private enterStructTarget(k: string, addr: number): [number, number, number, number] {
     const saved = this.enterTarget(addr);
     const obj = {};
     this.ident.set(k, obj);
@@ -699,34 +749,71 @@ export class Reader {
     return obj;
   }
 
-  /** Runs `read` at absolute `addr` and restores `pos` (no identity tracking). */
-  peekAt<T>(addr: number, read: () => T): T {
+  /** `peek<T>(delta)`: reads at `pos + delta` without advancing `pos` or expanding `maxEnd`. */
+  peek<T>(delta: number, read: () => T): T {
     const savePos = this.pos;
     const saveEnd = this._end;
-    this.pos = addr;
-    this._end = this.targetEndAt(addr);
+    const target = savePos + delta;
+    if (!Number.isSafeInteger(target) || target < 0 || !this.covers(target)) {
+      this.fail("EOF", `peek offset 0x${target.toString(16)} is outside the region`, savePos);
+    }
+    this.pos = target;
     try {
-      const v = read();
-      this.reached();
-      return v;
+      return read();
     } finally {
       this.pos = savePos;
       this._end = saveEnd;
     }
   }
 
-  async peekAtAsync<T>(addr: number, read: () => Promise<T>): Promise<T> {
+  async peekAsync<T>(delta: number, read: () => Promise<T>): Promise<T> {
     const savePos = this.pos;
     const saveEnd = this._end;
+    const target = savePos + delta;
+    if (!Number.isSafeInteger(target) || target < 0 || !this.covers(target)) {
+      this.fail("EOF", `peek offset 0x${target.toString(16)} is outside the region`, savePos);
+    }
+    this.pos = target;
+    try {
+      return await read();
+    } finally {
+      this.pos = savePos;
+      this._end = saveEnd;
+    }
+  }
+
+  /** Runs `read` at absolute `addr` and restores `pos` (no identity tracking). */
+  peekAt<T>(addr: number, read: () => T, ref = false): T {
+    const savePos = this.pos;
+    const saveEnd = this._end;
+    const saveMax = this.maxEnd;
     this.pos = addr;
     this._end = this.targetEndAt(addr);
     try {
-      const v = await read();
-      this.reached();
+      const v = read();
+      if (!ref) this.reached();
       return v;
     } finally {
       this.pos = savePos;
       this._end = saveEnd;
+      if (ref) this.maxEnd = saveMax;
+    }
+  }
+
+  async peekAtAsync<T>(addr: number, read: () => Promise<T>, ref = false): Promise<T> {
+    const savePos = this.pos;
+    const saveEnd = this._end;
+    const saveMax = this.maxEnd;
+    this.pos = addr;
+    this._end = this.targetEndAt(addr);
+    try {
+      const v = await read();
+      if (!ref) this.reached();
+      return v;
+    } finally {
+      this.pos = savePos;
+      this._end = saveEnd;
+      if (ref) this.maxEnd = saveMax;
     }
   }
 

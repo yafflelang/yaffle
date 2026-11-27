@@ -18,8 +18,6 @@ export const DIAGNOSTIC_CODES = {
     "error",
     'An x"…" literal with an odd number of digits or non-hex characters.'
   ],
-  "invalid-base64": ["error", 'A b64"…" literal that is not valid base64.'],
-  "invalid-fourcc": ["error", "A four-character code that is empty, too long or not ASCII."],
   // ── parser ─────────────────────────────────────────────────────────────────
   "syntax-error": ["error", "The parser expected something else."],
   "reserved-word": ["error", "A keyword used as a name."],
@@ -59,24 +57,12 @@ export const DIAGNOSTIC_CODES = {
     "error",
     "Bindings of a $value with incompatible types reach the same reader."
   ],
-  "outer-unavailable": [
-    "error",
-    "A nested struct is used where the enclosing struct's fields it reads aren't available."
-  ],
   "index-unavailable": ["error", "$index is read on a path that isn't inside an array."],
   "self-reference": ["error", "A field's read-side expression refers to the field itself."],
   // ── types ──────────────────────────────────────────────────────────────────
   "type-mismatch": ["error", "An expression has the wrong type for where it is used."],
   "value-out-of-range": ["error", "A constant doesn't fit the type it is stored in."],
   "string-too-long": ["error", "A constant string longer than its fixed-size field."],
-  "fourcc-size": [
-    "error",
-    "A four-character code whose length doesn't match the integer it is compared with."
-  ],
-  "fourcc-endian": [
-    "error",
-    "A four-character code switch case on an integer whose endianness is inherited."
-  ],
   "wrong-argument-count": ["error", "Too many or too few arguments."],
   "unknown-argument": ["error", "A named argument that doesn't match a parameter."],
   "duplicate-argument": ["error", "A parameter given more than once."],
@@ -89,8 +75,9 @@ export const DIAGNOSTIC_CODES = {
   "alias-cycle": ["error", "Type aliases that refer to each other in a cycle."],
   "recursive-struct": ["error", "A struct that contains itself inline (infinite size)."],
   "const-cycle": ["error", "Constants that refer to each other in a cycle."],
+  "fn-cycle": ["error", "Pure functions that call each other in a cycle."],
   "invalid-regex": ["error", "A regex outside the portable RE2-style subset, or malformed."],
-  "invalid-stream": ["error", "A `from` stream that isn't a bytes field, arr[*].field or a slice."],
+  "invalid-stream": ["error", "A `from` stream that isn't a bytes field or arr[*].field."],
   "invalid-length": ["error", "An array declarator that isn't valid for this type."],
   "rest-not-last": ["warning", "A `[]` field followed by more inline fields in the same region."],
   "unreachable-case": ["warning", "A switch case that can never match."],
@@ -109,7 +96,7 @@ export const DIAGNOSTIC_CODES = {
   "pointer-storage": ["error", "A pointer storage type that isn't an integer."],
   "pointer-attribute": [
     "error",
-    "A pointer attribute (@relative, @nullable, @ref, @origin) on a field that isn't a pointer."
+    "A placement attribute (@nullable, @ref, @origin) on a field that is neither a pointer nor placed with `at`."
   ],
   // ── derivation and consistency ─────────────────────────────────────────────
   "contradictory-formula": [
@@ -159,26 +146,14 @@ export const DIAGNOSTIC_CODES = {
   ],
   "invalid-lambda": [
     "error",
-    "A lambda outside map/filter/indicesWhere/sortedBy (or a padding fill), or a built-in missing its lambda."
-  ],
-  "slice-carrier-input": [
-    "hint",
-    "A bytes field read through `from` slices that stays an input (it is also read directly, or can't be assembled)."
-  ],
-  "slice-overlap": [
-    "warning",
-    "Two `from` slices of one field overlap: on write their bytes there must agree."
+    "A lambda outside map/filter/indicesWhere/isSorted/findIndex (or a padding fill), or a built-in missing its lambda."
   ],
   // ── project ────────────────────────────────────────────────────────────────
   "extern-missing-implementation": [
     "warning",
     "An extern without an implementation for a configured target."
   ],
-  "config-error": ["error", "An invalid yaffle.json."],
-  "not-implemented": [
-    "error",
-    "A feature that is designed but not implemented yet (the conformance runner skips on it)."
-  ]
+  "config-error": ["error", "An invalid yaffle.json."]
 } as const satisfies Record<string, readonly [Severity, string]>;
 
 export type DiagnosticCode = keyof typeof DIAGNOSTIC_CODES;

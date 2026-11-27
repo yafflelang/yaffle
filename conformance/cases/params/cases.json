@@ -1,5 +1,5 @@
 {
-  "description": "Positional/named/struct parameters, root parameters, lexical nesting, $bound values and shadowing, $offset/$end/$index.",
+  "description": "Positional/named/struct parameters, root parameters, $bound values and shadowing, $offset/$end/$index.",
   "generatedBy": "conformance/scripts/areas/params.ts",
   "cases": [
     {
@@ -136,28 +136,6 @@
       "args": { "version": 5 },
       "input": { "l": { "extra": 1, "v": 2 } },
       "bytes": "01 02"
-    },
-    {
-      "name": "lexical outer field",
-      "root": "Lexical",
-      "bytes": "02 03 aabb ccdd eeff",
-      "json": {
-        "n": 2,
-        "count": 3,
-        "items": [{ "vals": "aabb" }, { "vals": "ccdd" }, { "vals": "eeff" }]
-      }
-    },
-    {
-      "name": "lexical outer field on write",
-      "root": "Lexical",
-      "input": { "n": 1, "items": [{ "vals": "01" }, { "vals": "02" }] },
-      "bytes": "01 02 01 02"
-    },
-    {
-      "name": "lexical outer field disagrees",
-      "root": "Lexical",
-      "input": { "n": 2, "items": [{ "vals": "01" }] },
-      "error": { "phase": "serialize", "code": "DERIVE", "path": ["items", 0, "vals"] }
     },
     {
       "name": "offset and end",
@@ -391,18 +369,6 @@
       "name": "argument derived from a size",
       "root": "ArgSize",
       "input": { "b": { "d": "aabbcc" } },
-      "bytes": "03 aabbcc"
-    },
-    {
-      "name": "field read by a nested struct",
-      "root": "LexicalArg",
-      "bytes": "02 aabb",
-      "json": { "n": 2, "i": { "d": "aabb" } }
-    },
-    {
-      "name": "field derived through a nested struct",
-      "root": "LexicalArg",
-      "input": { "i": { "d": "aabbcc" } },
       "bytes": "03 aabbcc"
     },
     {

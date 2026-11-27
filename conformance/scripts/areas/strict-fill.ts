@@ -6,9 +6,9 @@ const add = (...c: Case[]) => cases.push(...c);
 
 // PadStrict: a at 0, zero padding 1..3 (checked), b at 4.
 add(
-  parse("strict padUntil: zeros", "PadStrict", "01 000000 02", { a: 1, b: 2 }),
-  perr("strict padUntil: a nonzero byte", "PadStrict", "01 000100 02", "CHECK", ["a"]),
-  ser("strict padUntil on write", "PadStrict", { a: 1, b: 2 }, "01 000000 02")
+  parse("strict size: zeros", "PadStrict", "01 000000 02", { a: 1, b: 2 }),
+  perr("strict size: a nonzero byte", "PadStrict", "01 000100 02", "CHECK", ["a"]),
+  ser("strict size on write", "PadStrict", { a: 1, b: 2 }, "01 000000 02")
 );
 
 // FillStrict: the fill byte 0xff is what's checked.
@@ -72,6 +72,6 @@ add(
 
 export default area(
   "strict-fill",
-  "The strict fill shorthand: `@padUntil(n, strict)`, with a fill byte or function, on @align, @padBefore/@padAfter, a struct-level @alignEnd and a block, checked on read without @strict; other padding stays unchecked.",
+  "The strict fill shorthand: `@size(n, strict)`, with a fill byte or function, on @align, @padBefore/@padAfter, a struct-level @alignEnd and a block, checked on read without @strict; other padding stays unchecked.",
   cases
 );

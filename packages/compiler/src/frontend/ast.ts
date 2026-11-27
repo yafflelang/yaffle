@@ -33,6 +33,7 @@ export type Decl =
   | EnumDecl
   | UnionDecl
   | TypeAliasDecl
+  | FnDecl
   | ExternFnDecl
   | ExternCodecDecl
   | ExternTypeDecl
@@ -132,6 +133,15 @@ export interface TypeSpec extends NodeBase {
   attrs: Attribute[];
 }
 
+export interface FnDecl extends DeclBase {
+  kind: "FnDecl";
+  name: Ident;
+  params: ParamDecl[];
+  returns?: TypeRef;
+  returnArrays: ArraySuffix[];
+  body?: Expr;
+}
+
 export interface ExternFnDecl extends DeclBase {
   kind: "ExternFnDecl";
   name: Ident;
@@ -170,15 +180,14 @@ export interface ConstDecl extends DeclBase {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export type Member =
-  | FieldDecl
-  | BlockMember
-  | IfMember
-  | SwitchMember
-  | BitsMember
-  | LayoutMember
-  | StructDecl
-  | EnumDecl
-  | UnionDecl;
+  FieldDecl | LetMember | BlockMember | IfMember | SwitchMember | BitsMember | LayoutMember;
+
+export interface LetMember extends NodeBase {
+  kind: "LetMember";
+  name: Ident;
+  value?: Expr;
+  doc?: string;
+}
 
 export interface FieldClauses {
   /** `at expr` */
@@ -257,10 +266,14 @@ export interface SwitchMember extends NodeBase {
   bodySpan: Span;
 }
 
+export type SwitchCaseValue =
+  | { kind: "CaseValue"; value: Expr; span: Span }
+  | { kind: "CaseRange"; low: Expr; high: Expr; span: Span };
+
 export interface SwitchCase extends NodeBase {
   kind: "SwitchCase";
   /** Empty for `default`. */
-  values: Expr[];
+  values: SwitchCaseValue[];
   isDefault: boolean;
   members: Member[];
 }
@@ -288,11 +301,6 @@ export interface LayoutItem extends NodeBase {
   /** "this", or a path. */
   path: LayoutSegment[] | "this";
   attrs: Attribute[];
-  /**
-   * `volumes[*] { pieces[*]  portals[*].points }`: for each element of the array
-   * the path names, place the nested items (paths relative to the element) in order.
-   */
-  group?: { items: LayoutItem[]; span: Span };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -316,7 +324,7 @@ export interface TypeArg extends NodeBase {
 
 export interface ArraySuffix extends NodeBase {
   kind: "ArraySuffix";
-  mode: "count" | "until" | "before" | "rest";
+  mode: "count" | "until" | "while" | "rest";
   expr?: Expr;
 }
 
@@ -343,7 +351,6 @@ export type Expr =
   | FloatLit
   | StringLit
   | BytesLit
-  | FourCCLit
   | BoolLit
   | EndianLit
   | NameExpr
@@ -354,6 +361,8 @@ export type Expr =
   | SliceExpr
   | EachExpr
   | CallExpr
+  | PeekExpr
+  | IsVariantExpr
   | UnaryExpr
   | BinaryExpr
   | CondExpr
@@ -382,9 +391,16 @@ export interface BytesLit extends NodeBase {
   hex: string;
   raw: string;
 }
-export interface FourCCLit extends NodeBase {
-  kind: "FourCC";
-  value: string;
+export interface PeekExpr extends NodeBase {
+  kind: "Peek";
+  targetType: TypeRef;
+  targetArrays: ArraySuffix[];
+  offset?: Expr;
+}
+export interface IsVariantExpr extends NodeBase {
+  kind: "IsVariant";
+  value: Expr;
+  variant: Ident;
 }
 export interface BoolLit extends NodeBase {
   kind: "Bool";
@@ -540,6 +556,12 @@ export function forEachChildExpr(e: Expr, fn: (child: Expr) => void): void {
     case "Call":
       fn(e.callee);
       for (const a of e.args) fn(a.value);
+      break;
+    case "Peek":
+      if (e.offset) fn(e.offset);
+      break;
+    case "IsVariant":
+      fn(e.value);
       break;
     case "Unary":
       fn(e.operand);

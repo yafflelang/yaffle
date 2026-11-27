@@ -25,7 +25,8 @@ import {
   lowerConstExpr,
   lowerExpr,
   lowerFieldRef,
-  matchArgs
+  matchArgs,
+  substituteExpr
 } from "./expr.ts";
 import type {
   IrEndianSpec,
@@ -59,6 +60,7 @@ import {
   type ExternFnSym,
   type ExternTypeSym,
   type FieldSym,
+  type FnSym,
   type ModuleInfo,
   type NamespaceSym,
   type ParamSym,
@@ -89,12 +91,10 @@ import {
 import { closest, relativePath, dirname, sanitizeIdent } from "./util.ts";
 
 /** Padding layers: they take a fill and the `strict` word. */
-const PADDING_LAYERS = new Set(["align", "alignEnd", "padBefore", "padAfter", "padUntil"]);
+const PADDING_LAYERS = new Set(["align", "alignEnd", "padBefore", "padAfter", "size"]);
 
 /** C and Ghidra type names, for a quick fix to the yaffle type. */
 const C_TYPE_NAMES: Record<string, string> = {
-  int: "i32",
-  uint: "u32",
   short: "i16",
   ushort: "u16",
   byte: "u8",
@@ -123,10 +123,9 @@ const C_TYPE_NAMES: Record<string, string> = {
 export type ValueRes =
   | { kind: "lambda"; type: IrValueType }
   | { kind: "paramArg"; expr: IrExpr; sym: ParamSym }
+  | { kind: "let"; binding: { ir: IrExpr; irType?: IrType; span: Span } }
   | { kind: "field"; syms: FieldSym[] }
   | { kind: "param"; sym: ParamSym }
-  | { kind: "outerField"; syms: FieldSym[]; owner: StructSym }
-  | { kind: "outerParam"; sym: ParamSym; owner: StructSym }
   | { kind: "decl"; sym: DeclSym }
   | { kind: "namespace"; sym: NamespaceSym }
   | { kind: "builtinFn"; name: string }
@@ -189,6 +188,16 @@ export class Elaborator {
   private readonly usedNames = new Set<string>();
 
   private readonly constCache = new Map<ConstSym, IrExpr | "pending">();
+  private readonly fnReported = new Set<FnSym>();
+  private readonly fnCache = new Map<
+    FnSym,
+    | {
+        params: { name: string; internal: string; type: IrValueType; irType?: IrType }[];
+        returns: IrValueType;
+        body: IrExpr;
+      }
+    | "pending"
+  >();
   private readonly enumCache = new Map<EnumSym, EnumInfo>();
   readonly results = new Map<string, StructResult>();
   private readonly paramTypeCache = new Map<ParamSym, IrValueType>();
@@ -380,25 +389,8 @@ export class Elaborator {
 
   // ── name lookup ──────────────────────────────────────────────────────────
 
-  /** Owner chain for lexical lookup: the owner, then enclosing structs. */
-  private ownerChain(ctx: Ctx): (StructSym | UnionSym | AliasSym)[] {
-    const out: (StructSym | UnionSym | AliasSym)[] = [];
-    let o: StructSym | UnionSym | AliasSym | undefined = ctx.owner ?? ctx.struct;
-    while (o) {
-      out.push(o);
-      o = o.kind === "alias" ? undefined : o.parent;
-    }
-    return out;
-  }
-
-  /** Looks up a declaration name in lexical scope (nested decls, module, imports). */
+  /** Looks up a declaration name in module scope or imports. */
   lookupDecl(ctx: Ctx, name: string): DeclSym | NamespaceSym | undefined {
-    for (const o of this.ownerChain(ctx)) {
-      if (o.kind === "struct") {
-        const n = o.nested.get(name);
-        if (n) return n;
-      }
-    }
     const mod = ctx.module;
     const d = mod.decls.get(name);
     if (d) return d;
@@ -422,6 +414,8 @@ export class Elaborator {
       for (const [p, e] of ctx.paramArgs)
         if (p.name === name) return { kind: "paramArg", expr: e, sym: p };
     }
+    const lb = ctx.lets?.get(name);
+    if (lb) return { kind: "let", binding: lb };
     const s = ctx.struct;
     if (s) {
       const fs = s.fieldsByName.get(name);
@@ -430,20 +424,6 @@ export class Elaborator {
       if (p) {
         this.recordRef(ctx, span, p);
         return { kind: "param", sym: p };
-      }
-      let o = s.parent;
-      while (o) {
-        const ofs = o.fieldsByName.get(name);
-        if (ofs) {
-          this.recordRef(ctx, span, ofs[0]!);
-          return { kind: "outerField", syms: ofs, owner: o };
-        }
-        const op = o.params.find(x => x.name === name);
-        if (op) {
-          this.recordRef(ctx, span, op);
-          return { kind: "outerParam", sym: op, owner: o };
-        }
-        o = o.parent;
       }
     }
     const d = this.lookupDecl(ctx, name);
@@ -464,12 +444,8 @@ export class Elaborator {
         names.push(f.name);
       }
       names.push(...ctx.struct.params.map(p => p.name));
-      let o = ctx.struct.parent;
-      while (o) {
-        names.push(...o.fields.map(f => f.name), ...o.params.map(p => p.name));
-        o = o.parent;
-      }
     }
+    if (ctx.lets) names.push(...ctx.lets.keys());
     for (const [n, d] of ctx.module.decls)
       if (d.kind === "const" || d.kind === "enum") names.push(n);
     for (const [n] of ctx.module.imports) names.push(n);
@@ -480,23 +456,19 @@ export class Elaborator {
   suggestFunction(name: string): string | undefined {
     const names = [...Object.keys(BUILTIN_FUNCTIONS)];
     for (const m of this.modules)
-      for (const [n, d] of m.decls) if (d.kind === "externFn") names.push(n);
+      for (const [n, d] of m.decls) if (d.kind === "externFn" || d.kind === "fn") names.push(n);
     return closest(name, names);
   }
 
-  /** Resolves `Enum`, `ns`, `ns.Enum`, `Struct.Nested` paths used in expressions. */
+  /** Resolves `Enum`, `ns`, `ns.Enum` paths used in expressions. */
   resolveStaticPath(ctx: Ctx, e: A.Expr): DeclSym | NamespaceSym | undefined {
     const u = unparen(e);
     if (u.kind === "Name") {
       if (ctx.struct && ctx.side !== "const") {
         if (ctx.struct.fieldsByName.has(u.name) || ctx.struct.params.some(p => p.name === u.name))
           return undefined;
-        let o = ctx.struct.parent;
-        while (o) {
-          if (o.fieldsByName.has(u.name) || o.params.some(p => p.name === u.name)) return undefined;
-          o = o.parent;
-        }
       }
+      if (ctx.lets?.has(u.name)) return undefined;
       if (ctx.lambdas.has(u.name)) return undefined;
       if (ctx.paramArgs && [...ctx.paramArgs.keys()].some(p => p.name === u.name)) return undefined;
       const d = this.lookupDecl(ctx, u.name);
@@ -506,9 +478,7 @@ export class Elaborator {
     if (u.kind === "Member") {
       const base = this.resolveStaticPath(ctx, u.object);
       if (!base) return undefined;
-      let r: DeclSym | undefined;
-      if (base.kind === "namespace") r = base.target?.decls.get(u.name.name);
-      else if (base.kind === "struct") r = base.nested.get(u.name.name);
+      const r = base.kind === "namespace" ? base.target?.decls.get(u.name.name) : undefined;
       if (r) this.recordRef(ctx, u.name.span, r);
       return r;
     }
@@ -582,7 +552,9 @@ export class Elaborator {
       const c = m.cases[branch];
       if (!c || c.isDefault || !m.discriminant) return false;
       const disc = exprKey(unparen(m.discriminant));
-      const values = new Set(c.values.map(v => exprKey(unparen(v))));
+      const values = new Set(
+        c.values.flatMap(v => (v.kind === "CaseValue" ? [exprKey(unparen(v.value))] : []))
+      );
       return facts.some(f => {
         if (!f.positive) return false;
         const e = f.expr;
@@ -746,7 +718,6 @@ export class Elaborator {
     const cached = this.enumCache.get(sym);
     if (cached) return cached;
     const ctx = this.moduleCtx(sym.module, report);
-    if (sym.parent) ctx.owner = sym.parent;
     const info: EnumInfo = { storage: "u32", endian: "inherit", open: false, values: new Map() };
     this.enumCache.set(sym, info);
     const d = sym.decl;
@@ -894,18 +865,10 @@ export class Elaborator {
     if (!first || !first.name) return { kind: "none" };
     if (parts.length === 1) {
       const name = first.name;
-      for (const o of this.ownerChain(ctx)) {
-        const tp = o.typeParams.find(t => t.name === name);
+      const owner = ctx.owner ?? ctx.struct;
+      if (owner) {
+        const tp = owner.typeParams.find(t => t.name === name);
         if (tp) {
-          if (o !== (ctx.owner ?? ctx.struct)) {
-            this.report(
-              ctx,
-              first.span,
-              "unknown-type",
-              `Nested declarations can't use the enclosing struct's type parameter ${name}.`
-            );
-            return { kind: "none" };
-          }
           this.recordRef(ctx, first.span, tp);
           return { kind: "typeParam", sym: tp };
         }
@@ -918,7 +881,7 @@ export class Elaborator {
           ctx,
           first.span,
           "not-a-type",
-          `'${name}' is a ${d.kind === "externFn" ? "function" : d.kind}, not a type.`
+          `'${name}' is a ${d.kind === "externFn" || d.kind === "fn" ? "function" : d.kind}, not a type.`
         );
         return { kind: "none" };
       }
@@ -938,17 +901,17 @@ export class Elaborator {
       this.reportUnknownType(ctx, first);
       return { kind: "none" };
     }
-    // qualified: ns.Type, Struct.Nested, ns.Struct.Nested
-    let cur: DeclSym | NamespaceSym | undefined = this.lookupDecl(ctx, first.name);
-    if (!cur) {
+    // qualified: ns.Type
+    const firstSym = this.lookupDecl(ctx, first.name);
+    if (!firstSym) {
       this.reportUnknownType(ctx, first);
       return { kind: "none" };
     }
+    let cur: DeclSym | NamespaceSym = firstSym;
     this.recordRef(ctx, first.span, cur);
     for (const part of parts.slice(1)) {
-      let nxt: DeclSym | undefined;
-      if (cur.kind === "namespace") nxt = cur.target?.decls.get(part.name);
-      else if (cur.kind === "struct") nxt = cur.nested.get(part.name);
+      const nxt: DeclSym | undefined =
+        cur.kind === "namespace" ? cur.target?.decls.get(part.name) : undefined;
       if (!nxt) {
         this.report(ctx, part.span, "unknown-type", `'${cur.name}' has no type '${part.name}'.`);
         return { kind: "none" };
@@ -969,12 +932,11 @@ export class Elaborator {
   private reportUnknownType(ctx: Ctx, id: A.Ident): void {
     if (!ctx.report) return;
     const names = new Set<string>(BUILTIN_TYPE_NAMES);
-    for (const o of this.ownerChain(ctx)) {
-      if (o.kind === "struct") for (const n of o.nested.keys()) names.add(n);
-      for (const t of o.typeParams) names.add(t.name);
-    }
+    const owner = ctx.owner ?? ctx.struct;
+    if (owner) for (const t of owner.typeParams) names.add(t.name);
     for (const [n, d] of ctx.module.decls)
-      if (d.kind !== "const" && d.kind !== "externFn" && d.kind !== "codec") names.add(n);
+      if (d.kind !== "const" && d.kind !== "externFn" && d.kind !== "fn" && d.kind !== "codec")
+        names.add(n);
     for (const n of ctx.module.imports.keys()) names.add(n);
     const suggestion = closest(id.name, names);
     const fixes: Fix[] = [];
@@ -983,7 +945,13 @@ export class Elaborator {
     for (const m of this.modules) {
       if (m === ctx.module) continue;
       const d = m.decls.get(id.name);
-      if (d && d.kind !== "const" && d.kind !== "externFn" && d.kind !== "codec") {
+      if (
+        d &&
+        d.kind !== "const" &&
+        d.kind !== "externFn" &&
+        d.kind !== "fn" &&
+        d.kind !== "codec"
+      ) {
         fixes.push(this.importFix(ctx.module, m, id.name));
       }
     }
@@ -1032,6 +1000,57 @@ export class Elaborator {
         return undefined;
       case "builtin": {
         const b = lookupBuiltinType(res.name)!;
+        if (b.kind === "dynInt") {
+          if (ref.typeArgs)
+            this.report(
+              ctx,
+              ref.span,
+              "wrong-type-argument-count",
+              `'${res.name}' takes no type arguments.`
+            );
+          const args = ref.args ?? [];
+          if (args.length !== 1) {
+            this.report(
+              ctx,
+              ref.argsSpan ?? ref.span,
+              "wrong-argument-count",
+              `'${res.name}(width)' takes one integer width argument (0..8 bytes).`
+            );
+            return {
+              ir: { kind: "dynInt", signed: b.signed, endian: b.endian, width: errorExpr() },
+              value: { kind: "int", bits: 64, signed: b.signed }
+            };
+          }
+          if (args[0]!.name)
+            this.report(
+              ctx,
+              args[0]!.name.span,
+              "unknown-argument",
+              `'${res.name}' takes a positional width argument.`
+            );
+          const w = lowerExpr(this, ctx, args[0]!.value, BIGINT);
+          if (!isError(w) && w.type.kind !== "int" && w.type.kind !== "bigint") {
+            this.report(
+              ctx,
+              args[0]!.value.span,
+              "type-mismatch",
+              `'${res.name}' width must be an integer.`
+            );
+          } else if (!isError(w)) {
+            const cn = constInt(w);
+            if (cn !== undefined && (cn < 0 || cn > 8))
+              this.report(
+                ctx,
+                args[0]!.value.span,
+                "value-out-of-range",
+                `'${res.name}' width ${cn} must be 0..8 bytes.`
+              );
+          }
+          return {
+            ir: { kind: "dynInt", signed: b.signed, endian: b.endian, width: w },
+            value: { kind: "int", bits: 64, signed: b.signed }
+          };
+        }
         noArgs(`'${res.name}'`);
         switch (b.kind) {
           case "prim":
@@ -1188,10 +1207,7 @@ export class Elaborator {
       const pbase = this.lowerBaseType(probe, ta.type);
       const pir =
         pbase && (ta.arrays.length ? this.applyArrays(probe, pbase, ta.arrays) : pbase.ir);
-      let usesRuntime =
-        scratch.boundReads.length > 0 ||
-        scratch.outerReads.length > 0 ||
-        scratch.indexReads.length > 0;
+      let usesRuntime = scratch.boundReads.length > 0 || scratch.indexReads.length > 0;
       if (pir) {
         visitType(pir, {
           expr: e => {
@@ -1651,58 +1667,84 @@ export class Elaborator {
   ): IrLength {
     if (a.mode === "rest" || !a.expr) return { kind: "rest" };
     const expr = a.expr;
+    if (a.mode === "while") {
+      const wctx: Ctx = { ...ctx, insideArray: true, insideCountedArray: false };
+      const p = lowerExpr(this, wctx, expr, BOOL);
+      if (!isError(p) && p.type.kind !== "bool") {
+        this.report(ctx, expr.span, "type-mismatch", "A `while` condition must be bool.");
+        return { kind: "rest" };
+      }
+      return { kind: "while", condition: p };
+    }
     // `until` with `it`, or with a bool expression when the elements aren't bool: a predicate
     const usesIt =
       someExpr(expr, x => x.kind === "It") ||
-      (a.mode === "until" && elem.kind !== "bool" && this.isBoolExpr(ctx, expr, elem));
-    if (a.mode === "before" || usesIt) {
-      if (target !== "array") {
+      (a.mode === "until" &&
+        target !== "string" &&
+        elem.kind !== "bool" &&
+        this.isBoolExpr(ctx, expr, elem));
+    if (usesIt) {
+      if (target === "string") {
         this.report(
           ctx,
           a.span,
-          "not-implemented",
-          `\`[${a.mode} …]\`${usesIt ? " with a predicate" : ""} is only implemented for arrays, not ${target === "string" ? "strings" : "bytes"}.`
+          "invalid-length",
+          "String `until` takes a code-unit delimiter, not a predicate (use `[while ...]` for a condition)."
         );
         return { kind: "rest" };
       }
-      if (usesIt) {
-        if (a.mode === "before") {
+      // inclusive predicate: `until it.nextOfs == 0` or `u8 data[until (it & 0x80) == 0]`
+      const p = lowerExpr(
+        this,
+        { ...ctx, it: elem, insideArray: true, insideCountedArray: false },
+        expr,
+        BOOL
+      );
+      if (!isError(p) && p.type.kind !== "bool") {
+        this.report(
+          ctx,
+          expr.span,
+          "type-mismatch",
+          "An `until` condition using `it` must be bool."
+        );
+        return { kind: "rest" };
+      }
+      return { kind: "untilPredicate", predicate: p };
+    }
+    if (a.mode === "until") {
+      if (target === "string") {
+        const u = unparen(expr);
+        if (u.kind === "String") {
+          const cps = [...u.value];
+          if (cps.length !== 1) {
+            this.report(
+              ctx,
+              expr.span,
+              "invalid-length",
+              "String `[until ...]` delimiter must be a single character (or code-unit integer)."
+            );
+            return { kind: "until", terminator: intLiteral(0) };
+          }
+          return { kind: "until", terminator: intLiteral(cps[0]!.codePointAt(0)!) };
+        }
+        const v = lowerExpr(
+          this,
+          { ...ctx, selfPrefix: undefined, insideCountedArray: false },
+          expr,
+          BIGINT
+        );
+        if (!isError(v) && v.type.kind !== "int" && v.type.kind !== "bigint")
           this.report(
             ctx,
             expr.span,
             "invalid-length",
-            "`before` takes a value; use `until <condition>` for a predicate."
+            "String `[until ...]` delimiter must be an integer code unit or single-character string."
           );
-          return { kind: "rest" };
-        }
-        // inclusive predicate: `until it.nextOfs == 0`
-        const p = lowerExpr(this, { ...ctx, it: elem, insideArray: true }, expr, BOOL);
-        if (!isError(p) && p.type.kind !== "bool") {
-          this.report(
-            ctx,
-            expr.span,
-            "type-mismatch",
-            "An `until` condition using `it` must be bool."
-          );
-          return { kind: "rest" };
-        }
-        return { kind: "untilPredicate", predicate: p };
+        return { kind: "until", terminator: v };
       }
-      return this.lowerTerminator(ctx, "before", expr, elem);
+      return this.lowerTerminator(ctx, expr, elem);
     }
-    if (a.mode === "until") {
-      if (target !== "string") return this.lowerTerminator(ctx, "until", expr, elem);
-      const v = lowerConstExpr(this, ctx, expr);
-      if (!isError(v) && !(v.kind === "literal" && v.value.kind === "int" && v.value.value === "0"))
-        this.report(
-          ctx,
-          expr.span,
-          "invalid-length",
-          "Strings can only be terminated by 0 (`[until 0]`)."
-        );
-      return { kind: "until", terminator: intLiteral(0) };
-    }
-    const v = lowerExpr(this, ctx, expr);
+    const v = lowerExpr(this, { ...ctx, selfPrefix: undefined, insideCountedArray: false }, expr);
     if (!isError(v) && v.type.kind !== "int" && v.type.kind !== "bigint") {
       this.report(
         ctx,
@@ -1738,30 +1780,37 @@ export class Elaborator {
   private isBoolExpr(ctx: Ctx, expr: A.Expr, elem: IrValueType): boolean {
     const probe = lowerExpr(
       this,
-      { ...ctx, it: elem, insideArray: true, report: false, record: false },
+      {
+        ...ctx,
+        it: elem,
+        insideArray: true,
+        insideCountedArray: false,
+        report: false,
+        record: false
+      },
       expr
     );
     return !isError(probe) && probe.type.kind === "bool";
   }
 
-  /** `[until v]` / `[before v]` on an array: elements are compared with `v` as values. */
-  private lowerTerminator(
-    ctx: Ctx,
-    kind: "until" | "before",
-    expr: A.Expr,
-    elem: IrValueType
-  ): IrLength {
+  /** `[until v]` on an array or bytes: elements are compared with `v` as values. */
+  private lowerTerminator(ctx: Ctx, expr: A.Expr, elem: IrValueType): IrLength {
     if (elem.kind === "struct" || elem.kind === "array" || elem.kind === "union") {
       this.report(
         ctx,
         expr.span,
         "invalid-length",
-        `\`${kind}\` needs scalar or string elements (compared as values).`
+        "`until` needs scalar or string elements (compared as values)."
       );
       return { kind: "rest" };
     }
-    const v = lowerExpr(this, ctx, expr, elem);
-    return { kind, terminator: coerce(this, ctx, v, elem, expr, "The terminator") };
+    const v = lowerExpr(
+      this,
+      { ...ctx, selfPrefix: undefined, insideCountedArray: false },
+      expr,
+      elem
+    );
+    return { kind: "until", terminator: coerce(this, ctx, v, elem, expr, "The terminator") };
   }
 
   /** `as read [= write]`: returns the transform type. The write side is filled by members.ts. */
@@ -1827,7 +1876,11 @@ export class Elaborator {
       args.strict ? { ...l, strict: true as const } : l;
     switch (name) {
       case "size":
-        return { kind: "size", size: this.intArg(ctx, slots[0], "The size") };
+        return withStrict({
+          kind: "size" as const,
+          size: this.intArg(ctx, slots[0], "The size"),
+          ...(slots[1] ? { fill: this.fillArg(ctx, slots[1]) } : {})
+        });
       case "align":
       case "alignEnd":
         return withStrict({
@@ -1841,12 +1894,6 @@ export class Elaborator {
         return withStrict({
           kind: name as "padBefore" | "padAfter",
           count: this.intArg(ctx, slots[0], "The padding"),
-          fill: this.fillArg(ctx, slots[1])
-        });
-      case "padUntil":
-        return withStrict({
-          kind: "padUntil" as const,
-          size: this.intArg(ctx, slots[0], "The size"),
           fill: this.fillArg(ctx, slots[1])
         });
       case "endian": {
@@ -1892,7 +1939,7 @@ export class Elaborator {
     for (const x of a.args ?? []) {
       if (x.name) {
         const n = x.name.name;
-        const allowed = [...specArgs.map(s => s.name), ...(aligning ? ["from", "offset"] : [])];
+        const allowed = [...specArgs.map(s => s.name), ...(aligning ? ["from"] : [])];
         if (!allowed.includes(n)) {
           const suggestion = closest(n, allowed);
           this.report(
@@ -2011,9 +2058,9 @@ export class Elaborator {
     return { kind: "byte", value: 0 };
   }
 
-  /** `from: file | base` and `offset: n` of @align/@alignEnd (only non-defaults are emitted). */
-  private alignOrigin(ctx: Ctx, named: Map<string, A.Arg>): { from?: "file"; offset?: IrExpr } {
-    const out: { from?: "file"; offset?: IrExpr } = {};
+  /** `from: file | base` of @align/@alignEnd (only non-defaults are emitted). */
+  private alignOrigin(ctx: Ctx, named: Map<string, A.Arg>): { from?: "file" } {
+    const out: { from?: "file" } = {};
     const f = named.get("from");
     if (f) {
       const u = unparen(f.value);
@@ -2030,12 +2077,6 @@ export class Elaborator {
           suggestion ? { fixes: [replaceFix(ctx.module.file, f.value.span, suggestion)] } : {}
         );
       }
-    }
-    const o = named.get("offset");
-    if (o) {
-      const v = this.intArg(ctx, o, "The offset");
-      if (!isError(v) && !(v.kind === "literal" && v.value.kind === "int" && v.value.value === "0"))
-        out.offset = v;
     }
     return out;
   }
@@ -2146,6 +2187,75 @@ export class Elaborator {
     return { params, valueType, ...(fixedSize !== undefined ? { fixedSize } : {}) };
   }
 
+  /** Checks and lowers a pure frontend function declaration (for checking and call-site expansion). */
+  fnInfo(
+    s: FnSym,
+    report = false
+  ):
+    | {
+        params: { name: string; internal: string; type: IrValueType; irType?: IrType }[];
+        returns: IrValueType;
+        body: IrExpr;
+      }
+    | undefined {
+    const cached = this.fnCache.get(s);
+    if (cached === "pending") return undefined;
+    if (cached && (!report || this.fnReported.has(s))) return cached;
+    if (report) this.fnReported.add(s);
+    if (!cached) this.fnCache.set(s, "pending");
+    const c = this.moduleCtx(s.module, report);
+    c.side = "read";
+    if (report) this.recordRef(c, s.nameSpan, s, true);
+    const params: { name: string; internal: string; type: IrValueType; irType?: IrType }[] = [];
+    const lambdas = new Map<string, IrValueType>();
+    const lambdaIrTypes = new Map<string, IrType>();
+    const rename = new Map<string, IrExpr>();
+    for (const p of s.params) {
+      if (report) this.checkParam(c, p);
+      const vt = this.paramValueType({ ...c, report: false, record: false }, p);
+      let irT: IrType | undefined;
+      if (p.decl.type) {
+        const b = this.lowerBaseType({ ...c, report: false, record: false }, p.decl.type);
+        if (b) {
+          irT = p.decl.arrays.length
+            ? this.applyArrays(
+                { ...c, report: false, record: false },
+                b,
+                p.decl.arrays.map(a => ({ kind: a.kind, span: a.span, mode: "rest" as const }))
+              )
+            : b.ir;
+        }
+      }
+      const internal = `\u0000fn:${s.name}:${p.name}`;
+      params.push({ name: p.name, internal, type: vt, ...(irT ? { irType: irT } : {}) });
+      lambdas.set(p.name, vt);
+      if (irT) lambdaIrTypes.set(p.name, irT);
+      rename.set(p.name, { kind: "lambdaParam", name: internal, type: vt });
+      if (report) this.recordRef(c, p.nameSpan, p, true);
+    }
+    let returns: IrValueType = ERROR_TYPE;
+    if (s.decl.returns) {
+      const b = this.lowerBaseType(c, s.decl.returns);
+      if (b) returns = suffixedValueType(b, s.decl.returnArrays.length);
+    }
+    const fctx: Ctx = { ...c, lambdas, lambdaIrTypes };
+    let body = s.decl.body ? lowerExpr(this, fctx, s.decl.body, returns) : errorExpr();
+    if (!isError(body) && !isErrorType(returns))
+      body = coerce(this, fctx, body, returns, s.decl.body!, `Return value of '${s.name}'`);
+    body = substituteExpr(body, rename, new Set());
+    const out = { params, returns, body };
+    this.fnCache.set(s, out);
+    return out;
+  }
+
+  isFnPending(s: FnSym): boolean {
+    return this.fnCache.get(s) === "pending";
+  }
+
+  checkFn(s: FnSym): void {
+    this.fnInfo(s, true);
+  }
+
   /** Checks an extern declaration. */
   checkExtern(s: ExternFnSym | CodecSym | ExternTypeSym): void {
     const ctx = this.ctxForOwner(s);
@@ -2246,10 +2356,18 @@ export class Elaborator {
     return t ?? ERROR_TYPE;
   }
 
-  outerFieldValueType(f: FieldSym): IrValueType {
-    if (f.valueType) return f.valueType;
-    const r = this.results.get(this.instanceId(f.owner, [])) ?? this.structResult(f.owner);
-    return r.fields.get(f)?.value ?? f.valueType ?? ERROR_TYPE;
+  /** The lowered IR type of a field of a struct instance (for generalized bytesof/sizeof/encode). */
+  structMemberIr(structId: string, name: string): IrType | undefined {
+    const inst = this.instancesById.get(structId);
+    if (!inst) return undefined;
+    const fs = inst.sym.fieldsByName.get(name);
+    if (!fs) return undefined;
+    const r =
+      this.results.get(structId) ??
+      (inst.typeArgs.length
+        ? this.instanceResult(inst.sym, inst.typeArgs)
+        : this.structResult(inst.sym));
+    return r.fields.get(fs[0]!)?.ir.type;
   }
 
   /** `s.length` for a string: code units in the string's own encoding. */
@@ -2304,6 +2422,10 @@ export class Elaborator {
     switch (t.kind) {
       case "prim":
         return PRIMS[t.prim].bytes;
+      case "dynInt": {
+        const w = constInt(t.width);
+        return w !== undefined && w >= 0 && w <= 8 ? w : undefined;
+      }
       case "bool":
         return 1;
       case "enum": {
@@ -2325,8 +2447,6 @@ export class Elaborator {
         const e = this.staticSize(t.element, seen);
         return n === undefined || e === undefined ? undefined : n * e;
       }
-      case "pointer":
-        return PRIMS[t.storage].bytes;
       case "extern": {
         const s = this.externsById.get(t.extern);
         return s && s.kind === "externType" ? this.externTypeSignature(s).fixedSize : undefined;
@@ -2393,11 +2513,6 @@ export class Elaborator {
         case "padAfter": {
           const n = constInt(l.count);
           s = n === undefined ? undefined : s + n;
-          break;
-        }
-        case "padUntil": {
-          const n = constInt(l.size);
-          s = n === undefined ? undefined : Math.max(n, s);
           break;
         }
         case "align":
@@ -2601,10 +2716,18 @@ function stripSpans(e: unknown): unknown {
 /** Display of a lowered type for instance names: `Point`, `char[4]`, `Blob(16)`. */
 function irTypeDisplay(t: IrType, el: Elaborator): string {
   const lenStr = (l: IrLength) =>
-    l.kind === "count" ? `[${constInt(l.expr) ?? "?"}]` : l.kind === "until" ? "[until]" : "[]";
+    l.kind === "count"
+      ? `[${constInt(l.expr) ?? "?"}]`
+      : l.kind === "until"
+        ? "[until]"
+        : l.kind === "while"
+          ? "[while]"
+          : "[]";
   switch (t.kind) {
     case "prim":
       return t.prim + (t.endian === "inherit" ? "" : t.endian);
+    case "dynInt":
+      return `${t.signed ? "int" : "uint"}${t.endian === "inherit" ? "" : t.endian}`;
     case "bool":
       return "bool";
     case "string":
@@ -2621,8 +2744,6 @@ function irTypeDisplay(t: IrType, el: Elaborator): string {
     }
     case "enum":
       return el.displayName(t.enum);
-    case "pointer":
-      return `${irTypeDisplay(t.target, el)}*`;
     case "extern":
       return el.displayName(t.extern);
     case "union":

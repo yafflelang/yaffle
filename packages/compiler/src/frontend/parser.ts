@@ -21,6 +21,7 @@ const DECL_WORDS = new Set([
   "enum",
   "union",
   "type",
+  "fn",
   "extern",
   "const",
   "import",
@@ -314,7 +315,7 @@ class Parser {
     if (t.kind !== "ident") {
       if (t.kind !== "error") {
         this.errorHere(
-          `Expected a declaration (struct, enum, union, type, extern, const or import) but found ${this.describe(t)}.`
+          `Expected a declaration (struct, enum, union, type, fn, extern, const or import) but found ${this.describe(t)}.`
         );
       }
       return undefined;
@@ -333,6 +334,8 @@ class Parser {
         return this.parseUnion(start, base);
       case "type":
         return this.parseAlias(start, base);
+      case "fn":
+        return this.parseFn(start, base);
       case "extern":
         return this.parseExtern(start, base);
       case "const":
@@ -345,11 +348,11 @@ class Parser {
         const n = this.peek();
         if (!n.newlineBefore && (n.kind === "ident" || n.kind === "dollar" || n.kind === "*")) {
           this.errorHere("Fields must be declared inside a struct.");
-        } else if (["if", "switch", "bits", "layout"].includes(t.value)) {
+        } else if (["if", "switch", "bits", "layout", "let"].includes(t.value)) {
           this.errorHere(`'${t.value}' is only allowed inside a struct.`);
         } else {
           this.errorHere(
-            `Expected a declaration (struct, enum, union, type, extern, const or import) but found ${this.describe(t)}.`
+            `Expected a declaration (struct, enum, union, type, fn, extern, const or import) but found ${this.describe(t)}.`
           );
         }
         return undefined;
@@ -622,6 +625,36 @@ class Parser {
     return decl;
   }
 
+  private parseFn(
+    start: number,
+    base: { exported: boolean; exportSpan?: Span; doc?: string }
+  ): A.FnDecl {
+    const kw = this.next();
+    const keywordSpan = { start: kw.start, end: kw.end };
+    const name = this.expectIdent("a function name");
+    const params = this.is("(")
+      ? this.parseParams()
+      : (this.errorHere("Expected '(' after the function name."), []);
+    const decl: A.FnDecl = {
+      kind: "FnDecl",
+      ...base,
+      keywordSpan,
+      name,
+      params,
+      returnArrays: [],
+      span: this.span(start)
+    };
+    if (this.eat("->")) {
+      if (this.tok.kind === "ident") {
+        decl.returns = this.parseTypeRef();
+        decl.returnArrays = this.parseArraySuffixes(false);
+      } else this.errorHere("Expected a return type after '->'.");
+    } else this.errorHere("Expected '-> type' after the parameters.");
+    if (this.expect("=", "'=' and the function body")) decl.body = this.parseExpr(TOP);
+    decl.span = this.span(start);
+    return decl;
+  }
+
   private parseExtern(
     start: number,
     base: { exported: boolean; exportSpan?: Span; doc?: string }
@@ -844,11 +877,21 @@ class Parser {
       this.next();
       return { kind: "ArraySuffix", mode: "rest", span: this.span(open.start) };
     }
-    if (this.isWord("until") || this.isWord("before")) {
-      const mode = this.next().value as "until" | "before";
+    if (this.isWord("until") || this.isWord("while")) {
+      const mode = this.next().value as "until" | "while";
       const expr = this.parseExpr(NESTED);
       this.expect("]");
       return { kind: "ArraySuffix", mode, expr, span: this.span(open.start) };
+    }
+    if (this.isWord("before")) {
+      const bw = this.next();
+      this.error(
+        { start: bw.start, end: bw.end },
+        "`[before ...]` was removed; use `[while peek<...>() != ...]`."
+      );
+      const expr = this.parseExpr(NESTED);
+      this.expect("]");
+      return { kind: "ArraySuffix", mode: "while", expr, span: this.span(open.start) };
     }
     const expr = this.parseExpr(NESTED);
     if (!this.expect("]")) {
@@ -940,15 +983,36 @@ class Parser {
               (t.value === "enum" && n2.kind === ":") ||
               n2.newlineBefore);
           if (isDecl) {
-            const base = { exported: false, ...(doc ? { doc } : {}) };
-            if (t.value === "struct") return this.parseStruct(t.start, base);
-            if (t.value === "enum") return this.parseEnum(t.start, base);
-            return this.parseUnion(t.start, base);
+            this.error(
+              { start: t.start, end: t.end },
+              `Nested '${t.value}' declarations inside structs were removed; move '${n1.value}' to the top level.`
+            );
+            this.skipLine(["{"]);
+            if (this.is("{")) this.skipBalanced();
+            return undefined;
           }
           if (n1.kind === "ident") {
             // C style `struct Foo name` used as a field type
             this.next();
             return this.parseFields(t.start, [], doc);
+          }
+          break;
+        }
+        case "let": {
+          if (this.peek().kind === "ident" && !this.peek().newlineBefore) {
+            this.next();
+            const name = this.expectIdent("a variable name");
+            const letNode: A.LetMember = {
+              kind: "LetMember",
+              name,
+              ...(doc ? { doc } : {}),
+              span: { start: t.start, end: this.lastEnd }
+            };
+            if (this.expect("=", "'=' after 'let name'")) {
+              letNode.value = this.parseRequiredExpr();
+            }
+            letNode.span = this.span(t.start);
+            return letNode;
           }
           break;
         }
@@ -997,6 +1061,7 @@ class Parser {
         case "import":
         case "extern":
         case "const":
+        case "fn":
         case "export":
           this.error(
             { start: t.start, end: t.end },
@@ -1147,10 +1212,17 @@ class Parser {
       const cs = this.tok.start;
       if (this.isWord("case")) {
         this.next();
-        const values: A.Expr[] = [];
+        const values: A.SwitchCaseValue[] = [];
         while (!this.is(":") && !this.is("eof") && !this.is("}")) {
           const before = this.p;
-          values.push(this.parseExpr({ noIn: false, nested: true }));
+          const vs = this.tok.start;
+          const low = this.parseExpr({ noIn: false, nested: true });
+          if (this.eat("..")) {
+            const high = this.parseExpr({ noIn: false, nested: true });
+            values.push({ kind: "CaseRange", low, high, span: this.span(vs) });
+          } else {
+            values.push({ kind: "CaseValue", value: low, span: this.span(vs) });
+          }
           if (!this.eat(",")) break;
           if (this.p === before) break;
         }
@@ -1224,7 +1296,7 @@ class Parser {
         continue;
       }
       const before = this.p;
-      const fields = this.parseFields(this.tok.start, [], this.docFor(this.tok));
+      const fields = this.parseFields(this.tok.start, [], this.docFor(this.tok), true);
       for (const f of fields) {
         if (f.kind === "FieldDecl") {
           if (!f.bitWidth && f.name)
@@ -1307,15 +1379,10 @@ class Parser {
       const attrs = this.parseTrailingAttrs();
       const item: A.LayoutItem = { kind: "LayoutItem", path, attrs, span: this.span(s) };
       if (this.is("{") && this.sameLine()) {
-        // per-element group: `volumes[*] { pieces[*]  portals[*].points }`
-        const g = this.next();
-        const inner = this.parseLayoutItems();
-        const close = this.expect("}", "'}' to close the layout group");
-        item.group = {
-          items: inner,
-          span: { start: g.start, end: close ? close.end : this.lastEnd }
-        };
-        item.span = this.span(s);
+        this.errorHere(
+          "Layout groups were removed; list nested paths flatly with [*] (e.g. `volumes[*].pieces[*]`)."
+        );
+        this.skipBalanced();
       }
       items.push(item);
       if (
@@ -1334,20 +1401,19 @@ class Parser {
     return items;
   }
 
-  /** A field declaration, possibly with several comma-separated declarators (`u8 r, g, b`). */
+  /** A field declaration. */
   private parseFields(
     start: number,
     prefixAttrs: A.Attribute[],
-    doc: string | undefined
+    doc: string | undefined,
+    inBits = false
   ): A.FieldDecl[] {
     const type = this.parseTypeRef();
     const typeArrays = this.parseArraySuffixes(false);
-    const out: A.FieldDecl[] = [];
-    out.push(this.parseDeclarator(start, type, typeArrays, prefixAttrs, doc));
-    while (this.is(",") && this.sameLine()) {
+    const decl = this.parseDeclarator(start, type, typeArrays, prefixAttrs, doc, inBits);
+    if (this.is(",") && this.sameLine()) {
       const n1 = this.peek(1);
       const n2 = this.peek(2);
-      // `u8 a, u8 b` separates fields; `u8 a, b` declares another one
       const separator =
         n1.kind === "ident" &&
         !n1.newlineBefore &&
@@ -1358,11 +1424,20 @@ class Parser {
           n2.kind === "(") &&
         !(n2.kind === "ident" && CLAUSE_WORDS.has(n2.value)) &&
         !n2.newlineBefore;
-      if (separator || n1.newlineBefore) break;
-      this.next();
-      out.push(this.parseDeclarator(this.tok.start, type, typeArrays, [], undefined));
+      if (!separator && !n1.newlineBefore) {
+        this.error(
+          { start: this.tok.start, end: this.tok.end },
+          "Multi-field declarations (`T a, b`) were removed; declare each field separately."
+        );
+        const out = [decl];
+        while (this.is(",") && this.sameLine() && !this.peek(1).newlineBefore) {
+          this.next();
+          out.push(this.parseDeclarator(this.tok.start, type, typeArrays, [], undefined, inBits));
+        }
+        return out;
+      }
     }
-    return out;
+    return [decl];
   }
 
   private parseDeclarator(
@@ -1370,7 +1445,8 @@ class Parser {
     type: A.TypeRef,
     typeArrays: A.ArraySuffix[],
     prefixAttrs: A.Attribute[],
-    doc: string | undefined
+    doc: string | undefined,
+    inBits = false
   ): A.FieldDecl {
     const field: A.FieldDecl = {
       kind: "FieldDecl",
@@ -1404,18 +1480,24 @@ class Parser {
       )
     ) {
       field.name = this.ident(this.next());
-    } else if (t.kind === ":" && this.sameLine()) {
+    } else if (inBits && t.kind === ":" && this.sameLine()) {
       // unnamed bitfield
     } else {
       this.errorHere(`Expected a field name after the type but found ${this.describe(t)}.`);
     }
     field.arrays = this.parseArraySuffixes(false);
     if (this.is(":") && this.sameLine()) {
-      this.next();
+      const colon = this.next();
       if (field.pointer) {
         if (this.tok.kind === "ident") field.storage = this.parseTypeRef();
         else this.errorHere("Expected a pointer storage type after ':' (e.g. `: u64`).");
+      } else if (inBits) {
+        field.bitWidth = this.parseExpr(TOP);
       } else {
+        this.error(
+          { start: colon.start, end: colon.end },
+          "Standalone C-style bitfields were removed; use `bits u8 { ... }`."
+        );
         field.bitWidth = this.parseExpr(TOP);
       }
     }
@@ -1513,9 +1595,8 @@ class Parser {
         continue;
       }
       // `?= expr`: optional input with a default
-      if (t.kind === "?" && this.peek().kind === "=" && this.peek().start === t.end) {
+      if (t.kind === "?=") {
         if (t.newlineBefore && inAlias) break;
-        this.next();
         this.next();
         const e = this.parseRequiredExpr();
         if (clauses.defaultValue)
@@ -1615,9 +1696,18 @@ class Parser {
       return true;
     if (t.kind !== "ident") return false;
     if (
-      ["if", "switch", "struct", "layout", "bits", "case", "default", "enum", "union"].includes(
-        t.value
-      )
+      [
+        "if",
+        "switch",
+        "struct",
+        "layout",
+        "bits",
+        "let",
+        "case",
+        "default",
+        "enum",
+        "union"
+      ].includes(t.value)
     )
       return true;
     const n = this.peek();
@@ -1687,6 +1777,19 @@ class Parser {
           this.errorHere("Expected '(' with values or a /regex/ after 'in'.");
           left = { kind: "In", value: left, items: [], span: this.span(left.span.start) };
         }
+        continue;
+      }
+      if (t.kind === "ident" && t.value === "is") {
+        if (t.newlineBefore && !flags.nested) break;
+        if (IN_PREC <= minPrec) break;
+        this.next();
+        const variant = this.expectIdent("a union variant name");
+        left = {
+          kind: "IsVariant",
+          value: left,
+          variant,
+          span: { start: left.span.start, end: Math.max(variant.span.end, t.end) }
+        };
         continue;
       }
       const info = BIN_OPS[t.kind];
@@ -1822,12 +1925,8 @@ class Parser {
         this.next();
         return { kind: "String", value: t.value, span };
       case "hexbytes":
-      case "b64bytes":
         this.next();
         return { kind: "Bytes", hex: t.value, raw: t.text, span };
-      case "fourcc":
-        this.next();
-        return { kind: "FourCC", value: t.value, span };
       case "dollar":
         this.next();
         return { kind: "Dollar", name: t.value, span };
@@ -1838,6 +1937,26 @@ class Parser {
         return { kind: "Paren", expr: inner, span: this.span(t.start) };
       }
       case "ident": {
+        if (t.value === "peek" && this.peek().kind === "<" && !this.peek().newlineBefore) {
+          this.next();
+          this.next();
+          const targetType = this.parseTypeRef();
+          const targetArrays = this.parseArraySuffixes(false);
+          this.splitShift();
+          this.expect(">", "'>' to close the peek type");
+          let offset: A.Expr | undefined;
+          if (this.expect("(", "'(' after peek<Type>")) {
+            if (!this.is(")")) offset = this.parseExpr(NESTED);
+            this.expect(")");
+          }
+          return {
+            kind: "Peek",
+            targetType,
+            targetArrays,
+            ...(offset ? { offset } : {}),
+            span: this.span(t.start)
+          };
+        }
         if (this.peek().kind === "=>") {
           this.next();
           this.next();

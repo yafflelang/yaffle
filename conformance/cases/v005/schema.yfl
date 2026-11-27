@@ -1,0 +1,264 @@
+// Yaffle 0.0.5 features: writable @size with uleb128 (preEncode), [while] + peek<T>(byteOffset?),
+// arbitrary char[until delim], u8[until pred], self-zeroing bytesof(this)/encode(this), expr[a..b]
+// slicing, generalized sizeof/bytesof/encode, rest reserveEnd, at $end - K trailers, uint(n)/int(n),
+// switch ranges, `is Variant`, @fixed, ?= optional derivation, fn and let, isSorted/flatten/findIndex/contains,
+// at $offset + ofs, array prefix arr[0..$index] & $count, and @base @ref escalation.
+
+fn addScaled(u32 a, u32 b) -> u32 = a * 2 + b
+
+// Writable @size with variable-width uleb128 length (preEncode).
+export struct PreEncodeField {
+  uleb128 len
+  u8      data[] @size(len)
+  u8      tail
+}
+
+export struct PreEncodeBlock {
+  uleb128 len
+  @size(len) {
+    uleb128 a
+    u8      rest[]
+  }
+  u8 tail
+}
+
+// [while <cond>] with peek<T>() and peek<T>(byteOffset).
+struct Row {
+  u8 tag
+  u8 val
+}
+
+export struct WhilePeek {
+  Row items[while peek<u8>() != 0]
+  u8  endTag
+  u8  tail
+}
+
+export struct WhilePeekOffset {
+  Row rows[while $offset + 2 <= $end && peek<u8>(1) != 0]
+  u8  endTag
+  u8  endZero
+}
+
+export struct WhileWrite {
+  u8  limit
+  Row items[while $index < limit]
+  u8  tail
+}
+
+// Arbitrary string delimiter and predicate until on bytes.
+export struct UntilDelim {
+  char line[until 0x0a]
+  u8   after
+}
+
+export struct UntilUtf16Delim {
+  @endian(be) {
+    char16 item[until 0x000a]
+  }
+  u8 after
+}
+
+export struct UntilBytePred {
+  u8 chunk[until it < 0x80]
+  u8 after
+}
+
+// Self-zeroing bytesof(this) and encode(this), single and chained.
+export struct SelfCrc {
+  u16 hdr
+  u32 crc = crc32(bytesof(this)) @verify
+  u16 tail
+}
+
+export struct SelfCrcChained {
+  u32 inner = crc32(bytesof(this)) @verify
+  u8  mid
+  u32 outer = crc32(bytesof(this)) @verify
+}
+
+export struct SelfEncode {
+  u16 hdr
+  u32 crc = crc32(encode(this)) @verify
+}
+
+// Expression slicing and generalized sizeof/bytesof/encode.
+struct Pair {
+  u16 x
+  u16 y
+}
+
+export struct ExprSlice {
+  u8  raw[4]
+  u16 vals[3]
+  u8  sub[2] = raw[1..3]
+  u16 firstTwo[2] = vals[0..2]
+  u32 partLen = sizeof(raw[1..3])
+  u32 partCrc = crc32(encode(raw[1..3]))
+  Pair p
+  u8  pEncLen = bytesof(p).length
+}
+
+// Fixed-tail reservation after rest array/bytes.
+export struct ReserveTailBytes {
+  u8  hdr
+  u8  body[]
+  u32 trailer
+}
+
+export struct ReserveTailArray {
+  u8  hdr
+  u16 items[]
+  u16 a
+  u8  b
+}
+
+// Trailer placement (at $end - K).
+struct Footer {
+  u16 sig
+  u16 flags
+}
+
+export struct TrailerSimple {
+  u8     hdr
+  Footer footer at $end - 4
+}
+
+export struct TrailerAligned {
+  u8     hdr
+  Footer footer at $end - 4
+  layout { footer @align(4) }
+}
+
+// Dynamic-width integers uint(n) / int(n) (0..8 bytes, le/be).
+export struct DynInts {
+  u8      w
+  uint(w) uval
+  int(w)  sval
+  @endian(be) {
+    uint(w) uvalBe
+    int(w)  svalBe
+  }
+}
+
+// Switch range cases.
+export struct SwitchRange {
+  u8 tag
+  switch (tag) {
+    case 0:      u8  zero
+    case 1..4, 7: u16 shortVal
+    default:     u32 bigVal
+  }
+}
+
+// Union `is Variant` check.
+struct VSmall {
+  u8 tag where it == 1
+  u8 v
+}
+
+struct VBig {
+  u8  tag where it == 2
+  u16 v
+}
+
+union VarU { VSmall VBig }
+
+export struct UnionIs {
+  VarU u
+  bool small = u is VSmall
+}
+
+// @fixed and ?= optional derivation.
+export struct FixedCount {
+  u8 n @fixed
+  u8 data[n]
+}
+
+export struct OptOffset {
+  u8 hdr
+  u8 ofs ?= offsetof(data)
+  u8 data[2] at ofs
+}
+
+// Pure fn and local let bindings.
+export struct FnAndLet {
+  u8  a
+  u8  b
+  let total = addScaled(a, b)
+  u8  items[total]
+  u16 out = total + 1
+}
+
+// Collections: isSorted (1-arg and 2-arg), contains, findIndex, flatten.
+struct KRec {
+  u8 k
+  u8 v
+}
+
+export struct Collections {
+  u8   n
+  u8   nums[n] where isSorted(it)
+  bool has5 = contains(nums, 5)
+  i8   idx5 = findIndex(nums, x => x == 5)
+  u8   m
+  KRec recs[m] where isSorted(it, r => r.k)
+}
+
+struct Chunk2(u8 k) { u8 d[k] }
+
+export struct FlattenBytes {
+  u8          c
+  u8          lens[c]
+  Chunk2(lens[$index]) chunks[c]
+  u8          tot
+  u8          flat[tot] = flatten(map(chunks, p => p.d))
+}
+
+struct RowVals {
+  u8  k
+  u16 vals[k]
+}
+
+export struct FlattenArrays {
+  u8      r
+  RowVals rows[r]
+  u8      tot
+  u16     all[tot] = flatten(map(rows, row => row.vals))
+}
+
+// Relative `at $offset + ...` (fixed input).
+export struct RelAt {
+  u8  pad
+  u8  ofs
+  u16 target at $offset + ofs
+}
+
+// Array self-prefix `arr[0..$index]` and `$count`.
+struct PrefixStep(u8 prev) {
+  u8 v where it > prev
+}
+
+struct CountStep(u8 rem) {
+  u8 v where it == rem
+}
+
+export struct ArrayPrefixAndCount {
+  PrefixStep($index == 0 ? 0 : vals[0..$index][$index - 1].v) vals[3]
+  u8                                                          n
+  CountStep($count - $index)                                  steps[n]
+}
+
+// @base @ref escalation into an outer base.
+struct PoolItem { u8 v }
+
+struct InnerBase @base {
+  u8        tag
+  PoolItem *ptr : i8 @ref
+}
+
+export struct BaseEscalate {
+  u8        hdr
+  InnerBase sub
+  PoolItem  target
+}

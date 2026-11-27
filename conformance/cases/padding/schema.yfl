@@ -1,6 +1,7 @@
-// Padding and alignment: @padBefore, @padAfter, @align (from the nearest @base), @padUntil,
-// @alignEnd, @size windows, fill bytes and fill functions, @strict checks, and the order in which
-// chained attributes apply (nearest the thing first: the leftmost is innermost).
+// Padding and alignment: @padBefore, @padAfter, @align (from the nearest @base),
+// @alignEnd, @size windows (with optional fill and strict), fill bytes and fill functions,
+// @strict checks, and the order in which chained attributes apply (nearest the thing first:
+// the leftmost is innermost).
 
 export struct PadBefore { u8 a  u32 b @padBefore(3) }
 export struct PadAfter { u32 b @padAfter(4, 0xcc)  u8 c }
@@ -9,14 +10,14 @@ export struct AlignNoop { u32 x  u8 y[2] @align(4) }
 export struct AlignFn { u8 x  u8 tail[2] @align(8, i => 0xa0 + i) }
 export struct AlignBig { u8 a  u64 b @align(8)  u8 c  u32 d @align(4) }
 
-export struct PadUntil { str name @padUntil(8, 0xff)  u8 after }
-export struct PadUntilExact { char tag[4] @padUntil(4)  u8 after }
+export struct PadUntil { str name @size(8, 0xff)  u8 after }
+export struct PadUntilExact { char tag[4] @size(4)  u8 after }
 
 struct Sub2 { u8 a  u16 b }
-export struct PadUntilStruct { Sub2 s @padUntil(6)  u8 after }
+export struct PadUntilStruct { Sub2 s @size(6)  u8 after }
 
 // Struct-level attributes apply wherever the struct is used.
-struct HeaderPad @padUntil(0x10) { char tag[4] = "TEST"  u32 n }
+struct HeaderPad @size(0x10) { char tag[4] = "TEST"  u32 n }
 export struct UsesHeader { HeaderPad h  u8 after }
 
 struct Tail @alignEnd(8) { u8 a  u8 b[2] }
@@ -60,7 +61,7 @@ struct E4 @alignEnd(4) { u8 v }
 export struct PaddedElements { E4 es[3]  u8 after }
 
 // Struct-level layers may read the struct's own parameters: the arguments of each use.
-struct ParamPad(u8 n) @padUntil(n) { u8 a }
+struct ParamPad(u8 n) @size(n) { u8 a }
 export struct StructLayerParam { ParamPad(4) l  u8 after }
 struct ParamAlignEnd(u8 to) @alignEnd(to) { u8 v }
 export struct StructLayerParamArray { ParamAlignEnd(4) items[2]  u8 z }

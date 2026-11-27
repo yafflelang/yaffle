@@ -224,11 +224,11 @@ struct Mid { u8 a  u8 b  layout { b, a } }
 `);
   });
 
-  it("formats bits, layout, nested declarations", () => {
+  it("formats bits, layout, and fn declarations", () => {
     const src =
-      "struct S{bits u8 @bitorder(msb){bool c:1\nu8 k:3}\nlayout{a,b}\nstruct In{u8 x}\nIn i}";
+      "fn double(u8 x)->u8=x+x\nstruct S{u8 a\nu8 b\nlet c=double(a)\nbits u8 @bitorder(msb){bool d:1\nu8 k:3}\nlayout{a,b}}";
     expect(stable(src)).toBe(
-      "struct S {\n  bits u8 @bitorder(msb) {\n    bool c : 1\n    u8   k : 3\n  }\n  layout { a, b }\n  struct In { u8 x }\n  In i\n}\n"
+      "fn double(u8 x) -> u8 = x + x\n\nstruct S {\n  u8 a\n  u8 b\n  let c = double(a)\n  bits u8 @bitorder(msb) {\n    bool d : 1\n    u8   k : 3\n  }\n  layout { a, b }\n}\n"
     );
   });
 
