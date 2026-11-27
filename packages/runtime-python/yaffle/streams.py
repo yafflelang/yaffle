@@ -4,6 +4,7 @@ slice carriers)."""
 
 from __future__ import annotations
 
+import bisect
 import copy
 import sys
 from typing import Any, Callable, Sequence
@@ -125,6 +126,7 @@ def split_stream(
     if fit is None:
         fail("INPUT", "cannot split the stream: give every piece's size in the input")
     out: list[Any] = []
+    blocks = None if isinstance(fit, int) else _FitBlocks(fit[0])
     pos = 0
     k = 0
     while pos < len(data):
@@ -138,13 +140,9 @@ def split_stream(
             k += 1
             continue
         offset_of, size_of = fit
-        # no next offset (``at list[$index]`` past the end of list: RANGE): the piece takes the rest
-        try:
-            cap = offset_of(k + 1) - offset_of(k)
-        except YaffleError as e:
-            if e.code != "RANGE":
-                raise
-            cap = sys.maxsize
+        assert blocks is not None
+        end = blocks.end(k)
+        cap = sys.maxsize if end is None else end - offset_of(k)
         left = len(data) - pos
 
         def fits(n: int, base: Any = base, pos: int = pos) -> bool:
@@ -199,3 +197,41 @@ def assemble_slices(n: int | None, parts: Sequence[tuple[int, int | None, Any]])
                 owner[at] = k
         out[start : start + len(data)] = data
     return bytes(out)
+
+
+_FIT_PROBE = 1 << 16
+"""``fit``: element offsets that never run out (a formula of ``$index``) are probed this far."""
+
+
+class _FitBlocks:
+    """``fit``: where each piece's block ends. The last piece (element k+1 has no offset: ``at
+    list[$index]`` past the end of the list, a RANGE error) takes the rest; any other piece ends at
+    the next higher element offset (blocks of out-of-order sectors end at the next sector up), or
+    takes the rest when no offset is higher. Element offsets are probed in order until one can't be
+    computed, or _FIT_PROBE of them (and past k)."""
+
+    def __init__(self, offset: Callable[[int], int]) -> None:
+        self.offset = offset
+        self.offs: list[int] = []
+        self.sorted: list[int] = []
+        self.done = False
+
+    def _probe(self, up_to: int) -> None:
+        while not self.done and len(self.offs) < up_to:
+            try:
+                self.offs.append(self.offset(len(self.offs)))
+            except YaffleError as e:
+                if e.code != "RANGE":
+                    raise
+                self.done = True
+        self.sorted = sorted(self.offs)
+
+    def end(self, k: int) -> int | None:
+        """Where piece k's block ends (None: the piece takes the rest)."""
+        if not self.done and len(self.offs) < k + 2:
+            self._probe(max(_FIT_PROBE, 2 * (k + 2)))
+        o = self.offset(k)
+        if self.done and k + 1 >= len(self.offs):
+            return None
+        i = bisect.bisect_right(self.sorted, o)
+        return self.sorted[i] if i < len(self.sorted) else None

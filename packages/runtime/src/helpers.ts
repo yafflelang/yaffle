@@ -296,23 +296,57 @@ function splitInto(
   });
 }
 
+/** `fit`: element offsets that never run out (a formula of `$index`) are probed this far. */
+const FIT_PROBE = 1 << 16;
+
 /**
- * `fit`: element k+1's offset, which bounds piece k. Infinity when there is none (`at
- * list[$index]` past the end of `list`: a RANGE error), so the last piece takes the rest.
+ * `fit`: where each piece's block ends. The last piece (element k+1 has no offset: `at
+ * list[$index]` past the end of `list`, a RANGE error) takes the rest; any other piece ends at the
+ * next higher element offset (blocks of out-of-order sectors end at the next sector up), or takes
+ * the rest when no offset is higher. Element offsets are probed in order until one can't be
+ * computed, or FIT_PROBE of them (and past k).
  */
-function nextOffset(offset: (k: number) => number, k: number): number {
-  try {
-    return offset(k + 1);
-  } catch (e) {
-    if (e instanceof YaffleError && e.code === "RANGE") return Infinity;
-    throw e;
+class FitBlocks {
+  private offs: number[] = [];
+  private sorted: number[] = [];
+  private done = false;
+  private readonly offset: (k: number) => number;
+  constructor(offset: (k: number) => number) {
+    this.offset = offset;
+  }
+
+  private probe(upTo: number): void {
+    while (!this.done && this.offs.length < upTo) {
+      try {
+        this.offs.push(this.offset(this.offs.length));
+      } catch (e) {
+        if (e instanceof YaffleError && e.code === "RANGE") this.done = true;
+        else throw e;
+      }
+    }
+    this.sorted = [...this.offs].sort((a, b) => a - b);
+  }
+
+  end(k: number): number {
+    if (!this.done && this.offs.length < k + 2) this.probe(Math.max(FIT_PROBE, 2 * (k + 2)));
+    const o = this.offset(k);
+    if (this.done && k + 1 >= this.offs.length) return Infinity;
+    // the first offset above o
+    let lo = 0;
+    let hi = this.sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.sorted[mid]! <= o) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < this.sorted.length ? this.sorted[lo]! : Infinity;
   }
 }
 
 /**
  * Write side of `T x from arr[*].field`: the encoded stream is split into the elements' `field`.
  * Piece sizes given in the input (`sizeField` of every element) win; otherwise the `fit` policy
- * picks, for element k, the longest piece whose encoded element fits before element k+1's offset
+ * picks, for element k, the longest piece whose encoded element fits before the next higher offset
  * (the pieces array may then be omitted from the input). Zero content gives zero pieces.
  */
 export function splitStream(
@@ -337,6 +371,7 @@ export function splitStream(
     return fail("INPUT", "cannot split the stream: give every piece's size in the input");
   }
   const out: Record<string, unknown>[] = [];
+  const blocks = "every" in fit ? undefined : new FitBlocks(fit.offset);
   let pos = 0;
   for (let k = 0; pos < data.length; k++) {
     const base: Record<string, unknown> = els && k < els.length ? { ...objectValue(els[k]) } : {};
@@ -349,7 +384,7 @@ export function splitStream(
       pos += n;
       continue;
     }
-    const cap = nextOffset(fit.offset, k) - fit.offset(k);
+    const cap = blocks!.end(k) - fit.offset(k);
     // A piece too large for one of the element's fields (a RANGE error) does not fit either.
     const fits = (n: number): boolean => {
       try {

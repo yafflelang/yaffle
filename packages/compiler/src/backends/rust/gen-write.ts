@@ -655,7 +655,7 @@ export class WriteGen {
       const off = asInt(compile(ctx, at.elementPlacement));
       fit = [
         `{ let __si0 = w.index; let __r = yr::split_fit(&${sx},`,
-        `    |__k: usize| -> yr::Result<(u64, u64)> { w.index = Some(__k); let __s = yr::int::to::<u64>(${off})?; w.index = Some(__k + 1); let __l = match (|| -> yr::Result<u64> { yr::int::to::<u64>(${off}) })() { Ok(__x) => __x, Err(__e) if __e.code == yr::ErrorCode::Range => u64::MAX, Err(__e) => return Err(__e) }; Ok((__s, __l)) },`,
+        `    |__k: usize| -> yr::Result<u64> { w.index = Some(__k); yr::int::to::<u64>(${off}) },`,
         `    |__k: usize, __piece: &[u8]| -> yr::Result<usize> { let __tt: ${elemTy} = ${template("__k")}; let __ar = yr::Arena::new(); let mut __w2 = yr::Writer::with_arena(&__ar); __w2.begin_space(); __w2.push_pieces(${id}, vec![__piece.to_vec()]); ${elemTy}::write_body(&mut __w2, &__tt${args.map(a => ", " + a).join("")})?; Ok(__w2.end_base()?.len()) });`,
         `  w.index = __si0; __r? }`
       ].join("\n");

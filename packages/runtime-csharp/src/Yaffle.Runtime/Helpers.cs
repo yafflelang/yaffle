@@ -117,6 +117,49 @@ public static class StreamSplit
     /// fits before element k+1's offset. A piece equal to the element's original keeps that array,
     /// so codec reuse still recognizes it.
     /// </summary>
+    /// <summary>
+    /// <c>fit</c>: where each piece's block ends. The last piece (element k+1 has no offset:
+    /// <c>at list[$index]</c> past the end of the list, a RANGE error) takes the rest; any other
+    /// piece ends at the next higher element offset (blocks of out-of-order sectors end at the next
+    /// sector up), or takes the rest when no offset is higher. Element offsets are probed in order
+    /// until one can't be computed, or <see cref="Probe"/> of them (and past k).
+    /// </summary>
+    private sealed class FitBlocks(Func<long, long> offset)
+    {
+        /// <summary>Element offsets that never run out (a formula of <c>$index</c>) are probed this far.</summary>
+        private const int Probe = 1 << 16;
+        private readonly List<long> offs = new();
+        private long[] sorted = Array.Empty<long>();
+        private bool done;
+
+        private void Extend(int upTo)
+        {
+            while (!done && offs.Count < upTo)
+            {
+                try { offs.Add(offset(offs.Count)); }
+                catch (YaffleException e) when (e.Code == ErrorCode.RANGE) { done = true; }
+            }
+            sorted = offs.ToArray();
+            Array.Sort(sorted);
+        }
+
+        /// <summary>Piece k's room: up to where its block ends, unbounded when it takes the rest.</summary>
+        public long Capacity(int k)
+        {
+            if (!done && offs.Count < k + 2) Extend(Math.Max(Probe, 2 * (k + 2)));
+            long o = offset(k);
+            if (done && k + 1 >= offs.Count) return long.MaxValue;
+            int lo = 0, hi = sorted.Length;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >>> 1;
+                if (sorted[mid] <= o) lo = mid + 1;
+                else hi = mid;
+            }
+            return lo < sorted.Length ? sorted[lo] - o : long.MaxValue;
+        }
+    }
+
     public static List<T> Split<T>(
         IReadOnlyList<T>? elements,
         byte[] data,
@@ -140,6 +183,7 @@ public static class StreamSplit
         }
         if (!fit) throw new YaffleException(ErrorCode.INPUT, "cannot split the stream: give every piece's size in the input");
         var out_ = new List<T>();
+        var blocks = every > 0 ? null : new FitBlocks(fitOffset!);
         int pos = 0;
         for (int k = 0; pos < data.Length; k++)
         {
@@ -150,15 +194,7 @@ public static class StreamSplit
                 return b;
             }
             int left = data.Length - pos;
-            // no next offset (`at list[$index]` past the end of list: RANGE): the piece takes the rest
-            static long Capacity(Func<long, long> offset, int k)
-            {
-                long next;
-                try { next = offset(k + 1); }
-                catch (YaffleException e) when (e.Code == ErrorCode.RANGE) { return long.MaxValue; }
-                return next - offset(k);
-            }
-            long cap = every > 0 ? every : Capacity(fitOffset!, k);
+            long cap = every > 0 ? every : blocks!.Capacity(k);
             bool Fits(int n)
             {
                 try

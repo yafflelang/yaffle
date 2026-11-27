@@ -2,6 +2,10 @@
 // write-side validation, bitfields, LEB128 built-ins and virtual-stream splitting.
 #pragma once
 
+#include <algorithm>
+#include <functional>
+#include <limits>
+
 #include "codec.hpp"
 #include "core.hpp"
 #include "json.hpp"
@@ -205,10 +209,48 @@ struct FitPolicy {
   std::int64_t every = 0;
 };
 
+/// `fit`: where each piece's block ends. The last piece (element k+1 has no offset: `at
+/// list[$index]` past the end of the list, a Range error) takes the rest; any other piece ends at
+/// the next higher element offset (blocks of out-of-order sectors end at the next sector up), or
+/// takes the rest when no offset is higher. Element offsets are probed in order until one can't be
+/// computed, or `probe_limit` of them (and past k).
+class FitBlocks {
+ public:
+  /// Element offsets that never run out (a formula of `$index`) are probed this far.
+  static constexpr std::int64_t probe_limit = 1 << 16;
+  explicit FitBlocks(std::function<std::int64_t(std::int64_t)> offset) : offset_(std::move(offset)) {}
+
+  /// Piece k's room: up to where its block ends (max: it takes the rest).
+  std::int64_t capacity(std::int64_t k) {
+    if (!done_ && static_cast<std::int64_t>(offs_.size()) < k + 2) probe(std::max(probe_limit, 2 * (k + 2)));
+    std::int64_t o = offset_(k);
+    if (done_ && k + 1 >= static_cast<std::int64_t>(offs_.size())) return std::numeric_limits<std::int64_t>::max();
+    auto it = std::upper_bound(sorted_.begin(), sorted_.end(), o);
+    return it == sorted_.end() ? std::numeric_limits<std::int64_t>::max() : *it - o;
+  }
+
+ private:
+  void probe(std::int64_t up_to) {
+    while (!done_ && static_cast<std::int64_t>(offs_.size()) < up_to) {
+      try {
+        offs_.push_back(offset_(static_cast<std::int64_t>(offs_.size())));
+      } catch (const Error& e) {
+        if (e.code != ErrorCode::Range) throw;
+        done_ = true;
+      }
+    }
+    sorted_ = offs_;
+    std::sort(sorted_.begin(), sorted_.end());
+  }
+  std::function<std::int64_t(std::int64_t)> offset_;
+  std::vector<std::int64_t> offs_, sorted_;
+  bool done_ = false;
+};
+
 /// Write side of `T x from arr[*].piece`: splits the encoded stream into the elements' pieces.
 /// Piece sizes given in the input (every element's size field) win, and an element whose piece is
 /// unchanged is kept as it is (codec reuse still recognizes it); otherwise `fit` picks, for element
-/// k, the longest piece whose encoded element fits before element k+1's block.
+/// k, the longest piece whose encoded element fits its block (see FitBlocks).
 ///
 /// `given_size(e)`: the element's size field if given. `piece(e)`: its current piece.
 /// `with_piece(e, bytes, clear_size)`: a copy with the piece replaced.
@@ -247,6 +289,8 @@ std::vector<E> split_stream(const std::vector<E>& els, BytesView data, bool has_
   }
   if (!fit) fail(ErrorCode::Input, "cannot split the stream: give every piece's size in the input");
   std::vector<E> out;
+  std::optional<FitBlocks> blocks;
+  if (fit->every <= 0) blocks.emplace(fit->offset);
   std::size_t pos = 0;
   for (std::int64_t k = 0; pos < data.size(); k++) {
     E base = static_cast<std::size_t>(k) < els.size() ? els[static_cast<std::size_t>(k)] : E{};
@@ -257,14 +301,7 @@ std::vector<E> split_stream(const std::vector<E>& els, BytesView data, bool has_
       pos += n;
       continue;
     }
-    // no next offset (`at list[$index]` past the end of list: a Range error): the piece takes the rest
-    std::int64_t cap = std::numeric_limits<std::int64_t>::max();
-    try {
-      std::int64_t next = fit->offset(k + 1);
-      cap = next - fit->offset(k);
-    } catch (const Error& e) {
-      if (e.code != ErrorCode::Range) throw;
-    }
+    std::int64_t cap = blocks->capacity(k);
     std::size_t left = data.size() - pos;
     auto fits = [&](std::size_t n) {
       E probe = with_piece(base, Bytes(data.begin() + static_cast<std::ptrdiff_t>(pos),

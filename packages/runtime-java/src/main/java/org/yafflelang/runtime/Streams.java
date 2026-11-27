@@ -14,16 +14,56 @@ import java.util.function.ToIntFunction;
 public final class Streams {
   private Streams() {}
 
-  /** Piece k's room: up to element k+1's offset, unbounded when there is none (RANGE). */
-  private static int capacity(Fit<?> fit, int k) {
-    int next;
-    try {
-      next = fit.offset().applyAsInt(k + 1);
-    } catch (YaffleException e) {
-      if (e.code() != ErrorCode.RANGE) throw e;
-      return Integer.MAX_VALUE;
+  /** {@code fit}: element offsets that never run out (a formula of {@code $index}) are probed this far. */
+  private static final int FIT_PROBE = 1 << 16;
+
+  /**
+   * {@code fit}: where each piece's block ends. The last piece (element k+1 has no offset: {@code
+   * at list[$index]} past the end of the list, a RANGE error) takes the rest; any other piece ends
+   * at the next higher element offset (blocks of out-of-order sectors end at the next sector up),
+   * or takes the rest when no offset is higher. Element offsets are probed in order until one
+   * can't be computed, or FIT_PROBE of them (and past k).
+   */
+  private static final class FitBlocks {
+    private final IntUnaryOperator offset;
+    private int[] offs = new int[0];
+    private int n;
+    private int[] sorted = new int[0];
+    private boolean done;
+
+    FitBlocks(IntUnaryOperator offset) {
+      this.offset = offset;
     }
-    return next - fit.offset().applyAsInt(k);
+
+    private void probe(int upTo) {
+      if (offs.length < upTo) offs = Arrays.copyOf(offs, upTo);
+      while (!done && n < upTo) {
+        try {
+          offs[n] = offset.applyAsInt(n);
+          n++;
+        } catch (YaffleException e) {
+          if (e.code() != ErrorCode.RANGE) throw e;
+          done = true;
+        }
+      }
+      sorted = Arrays.copyOf(offs, n);
+      Arrays.sort(sorted);
+    }
+
+    /** Piece k's room: up to where its block ends, unbounded when it takes the rest. */
+    int capacity(int k) {
+      if (!done && n < k + 2) probe(Math.max(FIT_PROBE, 2 * (k + 2)));
+      int o = offset.applyAsInt(k);
+      if (done && k + 1 >= n) return Integer.MAX_VALUE;
+      int lo = 0;
+      int hi = sorted.length;
+      while (lo < hi) {
+        int mid = (lo + hi) >>> 1;
+        if (sorted[mid] <= o) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo < sorted.length ? sorted[lo] - o : Integer.MAX_VALUE;
+    }
   }
 
   /** Access to the pieces of a joined stream ({@code T x from arr[*].piece}) in generated code. */
@@ -131,6 +171,7 @@ public final class Streams {
           ErrorCode.INPUT, "cannot split the stream: give every piece's size in the input");
     }
     List<E> out = new ArrayList<>();
+    FitBlocks blocks = fit.every() > 0 ? null : new FitBlocks(fit.offset());
     int pos = 0;
     for (int k = 0; pos < data.length; k++) {
       E base = els != null && k < els.size() ? els.get(k) : null;
@@ -140,8 +181,7 @@ public final class Streams {
         pos += n;
         continue;
       }
-      // no next offset (`at list[$index]` past the end of list: RANGE): the piece takes the rest
-      final int cap = capacity(fit, k);
+      final int cap = blocks.capacity(k);
       int at = pos;
       IntPredicate fits =
           n -> {

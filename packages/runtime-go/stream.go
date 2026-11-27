@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/list"
 	"math"
+	"sort"
 )
 
 // Streams (`T x from …`): on read, the bytes a `from` field is read from; on write, the
@@ -213,6 +214,10 @@ func SplitStream[E any](els []E, data []byte, spec SplitSpec[E]) []E {
 		Fail(INPUT, "cannot split the stream: give every piece's size in the input")
 	}
 	var out []E
+	var blocks *fitBlocks
+	if spec.Every == 0 {
+		blocks = &fitBlocks{offset: spec.Offset}
+	}
 	pos := 0
 	for k := 0; pos < len(data); k++ {
 		var base E
@@ -231,18 +236,9 @@ func SplitStream[E any](els []E, data []byte, spec SplitSpec[E]) []E {
 			pos += n
 			continue
 		}
-		// no next offset (`at list[$index]` past the end of list: RANGE): the piece takes the rest
-		next := 0
-		last := false
-		if e := Try(nil, func() { next = spec.Offset(k + 1) }); e != nil {
-			if e.Code != RANGE {
-				panic(e)
-			}
-			last = true
-		}
-		capacity := next - spec.Offset(k)
-		if last {
-			capacity = math.MaxInt
+		capacity := math.MaxInt
+		if end, ok := blocks.end(k); ok {
+			capacity = end - spec.Offset(k)
 		}
 		fits := func(n int) bool {
 			ok := false
@@ -530,4 +526,51 @@ func (s *RangedStore) Window(pos, n int) []byte {
 		out = append(out, b[from:to]...)
 	}
 	return out
+}
+
+// fitProbe: element offsets that never run out (a formula of $index) are probed this far.
+const fitProbe = 1 << 16
+
+// fitBlocks finds where each piece's block ends (fit). The last piece (element k+1 has no offset:
+// `at list[$index]` past the end of list, a RANGE error) takes the rest; any other piece ends at
+// the next higher element offset (blocks of out-of-order sectors end at the next sector up), or
+// takes the rest when no offset is higher. Element offsets are probed in order until one can't be
+// computed, or fitProbe of them (and past k).
+type fitBlocks struct {
+	offset func(k int) int
+	offs   []int
+	sorted []int
+	done   bool
+}
+
+func (b *fitBlocks) probe(upTo int) {
+	for !b.done && len(b.offs) < upTo {
+		o := 0
+		if e := Try(nil, func() { o = b.offset(len(b.offs)) }); e != nil {
+			if e.Code != RANGE {
+				panic(e)
+			}
+			b.done = true
+			break
+		}
+		b.offs = append(b.offs, o)
+	}
+	b.sorted = append(b.sorted[:0], b.offs...)
+	sort.Ints(b.sorted)
+}
+
+// end is where piece k's block ends (ok=false: the piece takes the rest).
+func (b *fitBlocks) end(k int) (int, bool) {
+	if !b.done && len(b.offs) < k+2 {
+		b.probe(max(fitProbe, 2*(k+2)))
+	}
+	o := b.offset(k)
+	if b.done && k+1 >= len(b.offs) {
+		return 0, false
+	}
+	i := sort.SearchInts(b.sorted, o+1)
+	if i == len(b.sorted) {
+		return 0, false
+	}
+	return b.sorted[i], true
 }

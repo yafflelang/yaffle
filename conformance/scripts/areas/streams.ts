@@ -255,6 +255,29 @@ add(
     "ListFrag",
     { sectors: "0103", content: "0102030405060708090a" },
     "02 0103 00 07 01020304050607 03 08090a"
+  ),
+  // I2: out of order, a piece's block ends at the next higher offset (piece 0 at 8 ends at 16,
+  // piece 1 at 4 at 8); the last piece takes the rest
+  parse(
+    "pieces at out-of-order offsets",
+    "ListFrag",
+    "03 020104 03 08090a 07 01020304050607 02 0b0c",
+    {
+      count: 3,
+      sectors: "020104",
+      pieces: [
+        { n: 7, data: "01020304050607" },
+        { n: 3, data: "08090a" },
+        { n: 2, data: "0b0c" }
+      ],
+      content: "0102030405060708090a0b0c"
+    }
+  ),
+  ser(
+    "pieces at out-of-order offsets split by fit, up to the next higher offset",
+    "ListFrag",
+    { sectors: "020104", content: "0102030405060708090a0b0c" },
+    "03 020104 03 08090a 07 01020304050607 02 0b0c"
   )
 );
 

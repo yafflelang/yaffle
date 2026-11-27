@@ -205,22 +205,49 @@ pub fn split_sizes(data: &[u8], sizes: &[usize]) -> Result<Vec<Vec<u8>>> {
         .collect())
 }
 
+/// `fit`: element offsets that never run out (a formula of `$index`) are probed this far.
+const FIT_PROBE: usize = 1 << 16;
+
 /// Splits a stream's bytes by the `@split(fit)` policy: piece `k` is the longest prefix
 /// of the remaining content whose encoded element (`size(k, piece)` bytes), placed at
-/// `bounds(k).0`, ends at or before the next element's offset `bounds(k).1`. Encoded sizes are
-/// assumed to grow with the piece (a binary search). No content gives no pieces; a piece that
-/// can't take even one byte is an `OVERLAP` error.
+/// `offset(k)`, ends at or before its block's end: the next higher element offset (the last
+/// piece, and one with no higher offset, take the rest). Encoded sizes are assumed to grow with
+/// the piece (a binary search). No content gives no pieces; a piece that can't take even one byte
+/// is an `OVERLAP` error.
 pub fn split_fit(
     data: &[u8],
-    mut bounds: impl FnMut(usize) -> Result<(u64, u64)>,
+    mut offset: impl FnMut(usize) -> Result<u64>,
     mut size: impl FnMut(usize, &[u8]) -> Result<usize>,
 ) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     let mut rest = data;
+    // element offsets, probed in order until one can't be computed (a Range error: past the end
+    // of an offset list), or FIT_PROBE of them (and past k)
+    let (mut offs, mut sorted, mut done) = (Vec::<u64>::new(), Vec::<u64>::new(), false);
     while !rest.is_empty() {
         let k = out.len();
-        let (start, limit) = bounds(k)?;
-        let room = limit.saturating_sub(start);
+        if !done && offs.len() < k + 2 {
+            let up_to = FIT_PROBE.max(2 * (k + 2));
+            while !done && offs.len() < up_to {
+                match offset(offs.len()) {
+                    Ok(o) => offs.push(o),
+                    Err(e) if e.code == ErrorCode::Range => done = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            sorted = offs.clone();
+            sorted.sort_unstable();
+        }
+        let start = offset(k)?;
+        // the last piece (element k+1 has no offset) takes the rest; any other piece ends at the
+        // next higher element offset (blocks of out-of-order sectors end at the next sector up),
+        // or takes the rest when no offset is higher
+        let room = if done && k + 1 >= offs.len() {
+            u64::MAX
+        } else {
+            let i = sorted.partition_point(|&x| x <= start);
+            sorted.get(i).map_or(u64::MAX, |&next| next - start)
+        };
         let mut fits = |n: usize| -> Result<bool> { Ok(size(k, &rest[..n])? as u64 <= room) };
         let best = if fits(rest.len())? {
             rest.len()
@@ -348,13 +375,18 @@ mod tests {
     #[test]
     fn fit_splitting() {
         // Blocks of 4 bytes, an element is a 1-byte header plus the piece.
-        let bounds = |k: usize| Ok(((k * 4) as u64, ((k + 1) * 4) as u64));
+        let offset = |k: usize| Ok((k * 4) as u64);
         let size = |_: usize, p: &[u8]| Ok(1 + p.len());
-        let r = split_fit(b"abcdefg", bounds, size).unwrap();
+        let r = split_fit(b"abcdefg", offset, size).unwrap();
         assert_eq!(r, vec![b"abc".to_vec(), b"def".to_vec(), b"g".to_vec()]);
-        assert!(split_fit(b"", bounds, size).unwrap().is_empty());
+        assert!(split_fit(b"", offset, size).unwrap().is_empty());
         let big = |_: usize, p: &[u8]| Ok(5 + p.len());
-        assert_eq!(split_fit(b"a", bounds, big).unwrap_err().code, ErrorCode::Overlap);
+        assert_eq!(split_fit(b"a", offset, big).unwrap_err().code, ErrorCode::Overlap);
+        // out-of-order offsets from a list: a block ends at the next higher offset, the last
+        // piece takes the rest
+        let listed = |k: usize| [8u64, 4, 16].get(k).copied().ok_or_else(|| YaffleError::range("past the list"));
+        let r = split_fit(b"abcdefghijkl", listed, size).unwrap();
+        assert_eq!(r, vec![b"abcdefg".to_vec(), b"hij".to_vec(), b"kl".to_vec()]);
         assert_eq!(split_sizes(b"abc", &[1, 2]).unwrap(), vec![b"a".to_vec(), b"bc".to_vec()]);
         assert_eq!(split_sizes(b"abc", &[1]).unwrap_err().code, ErrorCode::Derive);
     }

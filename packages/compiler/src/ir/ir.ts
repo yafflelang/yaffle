@@ -529,7 +529,8 @@ export interface IrFrom {
   /**
    * How the writer splits the encoded value into pieces when the stream joins several:
    * - "sizes": use the pieces' size fields from the input (each piece's `derive` is then optional).
-   * - "fit":   largest piece whose encoded (outer) form fits the space before the next piece's placement.
+   * - "fit":   largest piece whose encoded (outer) form fits its block, which ends at the next higher
+   *            element offset (the last piece, and one with no higher offset, take the rest).
    * - "every": pieces of `every` decoded bytes (the last one shorter), as many as the stream needs.
    * Size fields given in the input win under every policy.
    * Present only when the stream joins several pieces.

@@ -261,6 +261,27 @@
       "root": "ListFrag",
       "input": { "sectors": "0103", "content": "0102030405060708090a" },
       "bytes": "02 0103 00 07 01020304050607 03 08090a"
+    },
+    {
+      "name": "pieces at out-of-order offsets",
+      "root": "ListFrag",
+      "bytes": "03 020104 03 08090a 07 01020304050607 02 0b0c",
+      "json": {
+        "count": 3,
+        "sectors": "020104",
+        "pieces": [
+          { "n": 7, "data": "01020304050607" },
+          { "n": 3, "data": "08090a" },
+          { "n": 2, "data": "0b0c" }
+        ],
+        "content": "0102030405060708090a0b0c"
+      }
+    },
+    {
+      "name": "pieces at out-of-order offsets split by fit, up to the next higher offset",
+      "root": "ListFrag",
+      "input": { "sectors": "020104", "content": "0102030405060708090a0b0c" },
+      "bytes": "03 020104 03 08090a 07 01020304050607 02 0b0c"
     }
   ]
 }

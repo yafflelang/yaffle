@@ -299,7 +299,10 @@ strings, array elements, bytes rebuilt on write from the fields read `from` them
 - **`from arr[*].piece`:** in the element struct of `arr`, `piece` is `input: "absent"` (its
   content comes from the stream), and fields whose `derive` measures it (`encodedSize(piece, i)`)
   are `input: "optional"`: split points, used when given for byte-exact rebuilds, otherwise
-  `from.split` decides.
+  `from.split` decides. With `fit`, piece k's block ends at the next higher offset among the
+  elements' offsets (probed in order until one is a `RANGE` error, the end of an offset list), not at
+  element k+1's: pieces at out-of-order offsets fit. The last piece (element k+1 has no offset), and
+  a piece with no higher offset, take the rest.
 - **Slice carriers** (`carrier: "slices"`): a bytes field read only through `from` slices of
   itself (`T x from raw[a..b]`) is `input: "absent"`. On write it is a zero-filled buffer of the
   field's own length (or, for `rest` lengths, the largest slice end) with every slice field's
