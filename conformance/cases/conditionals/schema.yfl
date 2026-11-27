@@ -138,3 +138,5 @@ export struct ImpliedGuard {
   if (version >= 3) { u8 y = x }
   u8 z = version == 7 ? x : 0
 }
+// `$offset` on write inside a target the layout places: not known while encoding (M2)
+export struct OffsetInLaidOutTarget { u8 end  u8 o  OfsMid(end) m at o }

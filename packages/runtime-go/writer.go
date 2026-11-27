@@ -84,11 +84,11 @@ func (w *Writer) Offset() int { return w.B.Size }
 func (w *Writer) Position() int {
 	p := w.B.Pos
 	if p < 0 {
-		// a fixed placement's start is known before layout
-		p = 0
-		if w.B.hasFixedAt {
-			p = w.B.fixedAt
+		// a fixed placement's start is known before layout; a laid-out target's isn't (M2)
+		if !w.B.hasFixedAt {
+			Fail(DERIVE, "$offset depends on the layout and is not known while encoding")
 		}
+		p = w.B.fixedAt
 	}
 	return p + w.B.Size
 }

@@ -211,6 +211,27 @@ add(
   ser("field under an implied guard on write", "ImpliedGuard", { version: 7, x: 9 }, "07 09 09 09")
 );
 
+// M2: `$offset` inside a target the layout places is a DERIVE error on write (it reads fine)
+add(
+  parse(
+    "`$offset` in a laid-out target reads",
+    "OffsetInLaidOutTarget",
+    "04 02 aabb",
+    {
+      end: 4,
+      o: 2,
+      m: { x: 0xaa, s: { a: 0xbb } }
+    },
+    { roundtrip: false }
+  ),
+  serr(
+    "`$offset` in a laid-out target on write",
+    "OffsetInLaidOutTarget",
+    { end: 4, m: { x: 0xaa, s: { a: 0xbb } } },
+    "DERIVE"
+  )
+);
+
 export default area(
   "conditionals",
   "if/else, if without else, nested ifs, switch (strings, integers, multi-value cases, default), unions.",

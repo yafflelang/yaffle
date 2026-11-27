@@ -340,7 +340,11 @@ class Writer {
   std::int64_t offset() const { return b->size(); }
   /// `$offset` on write: the base-relative position (exact in a region's own block).
   /// `$offset`: exact in a region's own block and in a fixed placement (known before layout).
-  std::int64_t position() const { return (b->pos >= 0 ? b->pos : b->fixed_at.value_or(0)) + b->size(); }
+  std::int64_t position() const {
+    // a target the layout places: its start isn't known while it is encoded (M2)
+    if (b->pos < 0 && !b->fixed_at) fail(ErrorCode::Derive, "$offset depends on the layout and is not known while encoding");
+    return (b->pos >= 0 ? b->pos : *b->fixed_at) + b->size();
+  }
   Mark mark() const { return Mark{b, b->size()}; }
 
   ExtentPtr extent() { return std::make_shared<Extent>(b, b->size()); }

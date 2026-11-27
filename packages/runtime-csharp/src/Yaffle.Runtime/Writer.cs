@@ -74,7 +74,8 @@ public sealed class Writer
 
     /// <summary><c>$offset</c> on write: the base-relative position (exact in a region's own block).</summary>
     /// <summary><c>$offset</c>: exact in a region's own block and in a fixed placement (known before layout).</summary>
-    public long Position => (B.Pos >= 0 ? B.Pos : B.FixedAt ?? 0) + B.Size;
+    public long Position =>
+        (B.Pos >= 0 ? B.Pos : B.FixedAt ?? throw new YaffleException(ErrorCode.DERIVE, "$offset depends on the layout and is not known while encoding")) + B.Size;
 
     public Mark Mark() => new(B, B.Size);
 

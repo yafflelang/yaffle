@@ -415,6 +415,19 @@
       "root": "ImpliedGuard",
       "input": { "version": 7, "x": 9 },
       "bytes": "07 09 09 09"
+    },
+    {
+      "name": "`$offset` in a laid-out target reads",
+      "root": "OffsetInLaidOutTarget",
+      "roundtrip": false,
+      "bytes": "04 02 aabb",
+      "json": { "end": 4, "o": 2, "m": { "x": 170, "s": { "a": 187 } } }
+    },
+    {
+      "name": "`$offset` in a laid-out target on write",
+      "root": "OffsetInLaidOutTarget",
+      "input": { "end": 4, "m": { "x": 170, "s": { "a": 187 } } },
+      "error": { "phase": "serialize", "code": "DERIVE" }
     }
   ]
 }

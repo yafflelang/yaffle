@@ -679,7 +679,7 @@ function reportLayoutCycles(
       ctx,
       f.sym.nameSpan,
       "layout-cycle",
-      `'${f.sym.name}' goes through a codec, so its encoded size depends on its value, which measures ${later.startsWith("$") || later === "this" ? later : `'${later}'`} (not written yet). Compute it from earlier fields, or make it an input.`
+      `'${f.sym.name}' goes through a codec, so its encoded size depends on its value, which measures ${later.startsWith("$") || later === "this" ? later : `'${later}'`} (not written yet). Use `.length` of the data (known before it is written), compute it from earlier fields, or make it an input.`
     );
   }
   for (const f of fields) {

@@ -208,6 +208,9 @@ struct Node {
 - **Content shorter than its `@size` is padded with zeros**, unless it reads to the end of the
   window (`u8 data[]`, or a struct ending in such a field): the padding would read back as
   content, so a size that isn't derived (a struct argument, say) must then match it exactly.
+- **A computed or derived value behind a codec** can't measure data written after it
+  (`u8 cs = sizeof(data) @via(vli)  u8 data[2]`): its encoded size depends on its value. That is
+  a compile error (`layout-cycle`); use the data's `.length`, or earlier fields.
 - **`async codec`** makes every schema containing it async.
 - **`@ranged`:** lazy views decode only what they read. Other codecs decode the whole region once.
 - **Stable re-encoding:** a codec is re-run only if its decoded content changed.
@@ -436,6 +439,8 @@ struct Asset @base {                      // offsets inside count from the start
   in the input too, when nothing else reads them: given, each element goes exactly at its offset;
   left out, the elements are laid out in order and `offsets` is derived from where they went.
 - **An empty `at` array** is placed at the current position, whatever its offset expression.
+- **`$offset` while writing a target:** known inside a fixed placement (its offset); inside a
+  target the layout places, a condition or length using it is a `DERIVE` error.
 - **Targets and `@size` windows.** A target past the `@size` window of the struct holding it
   (where the writer lays it out, after the base's inline bytes) is read up to the end of the file;
   a target inside the window is bounded by it.

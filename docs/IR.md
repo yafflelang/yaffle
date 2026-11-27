@@ -219,7 +219,8 @@ consumed by a stream and slice carriers are `input: "absent"` without a `derive`
   one using `bytesof`), and a backend records each carrier it writes by the value's identity.
 - `$offset` in a condition or length (evaluated while writing) is the position from the base. It is
   exact in the base's own inline bytes and inside a `fixed` placement (whose start is its offset,
-  known before layout); a `derive` using it is computed after layout.
+  known before layout); inside a target the layout places it is a `DERIVE` error ("$offset depends
+  on the layout"). A `derive` using it is computed after layout.
 - `$end` is the end of the enclosing `@size` window or region once it is written, so expressions
   using it are evaluated after layout. A block condition using `$end` takes the branch whose input
   fields are given (the then-branch when any of its input fields is present), and must agree once
@@ -414,6 +415,11 @@ export const VarInt = {
   write(value: bigint, maxBytes: number): Uint8Array,
 };
 ```
+
+Arguments and results use the target's value types (the same as in the generated API, see each
+target's page). In particular an **enum argument** arrives as the target's enum value: in TS the
+member name (a string; a number for an unknown value of an open enum), in Go, C#, Java, Python, Rust
+and C++ their generated enum type.
 
 Built-in extern types: `uleb128` (value `u64`) and `sleb128` (value `i64`) have `builtin: true`,
 `module: ""` and exactly those ids. Every runtime implements them; they need no `externs` entry.

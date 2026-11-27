@@ -536,7 +536,10 @@ class Writer:
         """``$offset`` on write: the base-relative position (exact in a region's own block and in a
         fixed placement, whose start is known before layout)."""
         b = self.b
-        start = b.pos if b.pos >= 0 else (b.fixed_at if b.fixed_at is not None else 0)
+        if b.pos < 0 and b.fixed_at is None:
+            # a target the layout places: its start isn't known while it is encoded (M2)
+            fail("DERIVE", "$offset depends on the layout and is not known while encoding")
+        start = b.pos if b.pos >= 0 else b.fixed_at
         return start + len(b.data)
 
     def mark(self) -> Mark:

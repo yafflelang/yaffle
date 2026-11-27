@@ -104,7 +104,9 @@ public final class Writer {
   /** {@code $offset} on write: the base-relative position (exact in a region's own block). */
   public long position() {
     // exact in a fixed placement too: its start is known before layout
-    long start = b.pos >= 0 ? b.pos : (b.fixedAt != null ? b.fixedAt : 0);
+    // a target the layout places: its start isn't known while it is encoded (M2)
+    if (b.pos < 0 && b.fixedAt == null) throw new YaffleException(ErrorCode.DERIVE, "$offset depends on the layout and is not known while encoding");
+    long start = b.pos >= 0 ? b.pos : b.fixedAt;
     return start + (long) b.size;
   }
 

@@ -651,7 +651,9 @@ export class Writer {
    */
   get position(): number {
     const b = this.b;
-    return (b.pos >= 0 ? b.pos : (b.fixedAt ?? 0)) + b.size;
+    // a target the layout places: its start isn't known while it is encoded (M2)
+    if (b.pos < 0 && b.fixedAt === undefined) fail("DERIVE", "$offset depends on the layout and is not known while encoding");
+    return (b.pos >= 0 ? b.pos : b.fixedAt!) + b.size;
   }
 
   mark(): Mark {
