@@ -8,7 +8,7 @@
     "typecheck": "tsc -p . --noEmit"
   },
   "dependencies": {
-    "yaffle": "0.0.3",
-    "@yafflelang/runtime": "0.0.3"
+    "yaffle": "0.0.4",
+    "@yafflelang/runtime": "0.0.4"
   }
 }
