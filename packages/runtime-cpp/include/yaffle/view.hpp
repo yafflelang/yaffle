@@ -475,6 +475,17 @@ class MatCtx {
  public:
   explicit MatCtx(Doc* doc = nullptr) : doc_(doc) {}
 
+  /// A byte array a pointer targets at `addr` (of this view's byte space): every pointer to it
+  /// shares one object, as in a parse (D3: `$ref`s in JSON).
+  std::shared_ptr<Bytes> shared_bytes(std::int64_t addr, std::shared_ptr<Bytes> v) {
+    if (!v || addr < 0) return v;
+    std::string key = "bytes:" + std::to_string(addr) + ":" + std::to_string(v->size());
+    auto it = objs_.find(key);
+    if (it != objs_.end()) return std::static_pointer_cast<Bytes>(it->second.obj);
+    objs_[key] = Entry{v, false};
+    return v;
+  }
+
   template <class T, class F>
   std::shared_ptr<T> shared(const Kid& k, F&& build) {
     std::string key = std::to_string(k.loc.space) + ":" + std::to_string(k.loc.pos) + ":" + k.key;

@@ -671,6 +671,26 @@ add(
   )
 );
 
+// D3: a byte array two pointers share is a `$ref` in JSON, so a round trip keeps the sharing
+add(
+  parse("shared byte target becomes a $ref", "SharedBytePtrs", "02 03 03 aabb", {
+    n: 2,
+    a: "aabb",
+    b: { $ref: "/a" }
+  }),
+  ser(
+    "$ref to a byte target writes it once",
+    "SharedBytePtrs",
+    { a: "aabb", b: { $ref: "/a" } },
+    "02 03 03 aabb"
+  ),
+  parse("equal byte targets without sharing stay apart", "SharedBytePtrs", "02 03 05 aabb aabb", {
+    n: 2,
+    a: "aabb",
+    b: "aabb"
+  })
+);
+
 export default area(
   "pointers",
   "Owned/@relative/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

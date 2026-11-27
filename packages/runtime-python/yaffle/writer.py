@@ -298,8 +298,12 @@ class RefUse:
 
 
 def _shareable(v: Any) -> bool:
-    """Values that are objects with identity (structs, arrays): shared by reference on write."""
-    return not (v is None or isinstance(v, (bool, int, float, str, bytes, bytearray, memoryview)))
+    """Values that are objects with identity (structs, arrays, byte arrays a pointer targets):
+    shared by reference on write. Bytes of length 0 and 1 are shared singletons in CPython, so they
+    are values."""
+    if isinstance(v, (bytes, bytearray)):
+        return len(v) > 1
+    return not (v is None or isinstance(v, (bool, int, float, str, memoryview)))
 
 
 class Region:

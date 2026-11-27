@@ -279,6 +279,18 @@ func (c *FromJSON) Deref(j any) (any, bool) {
 	return v, true
 }
 
+// BytesRef converts a byte array a pointer targets, or a `$ref` to one (D3: shared byte targets).
+func BytesRef(c *FromJSON, j any, p string, f func(j any) []byte) []byte {
+	if v, ok := DerefAs[[]byte](c, j); ok {
+		return v
+	}
+	b := f(j)
+	if len(b) > 0 {
+		c.Register(p, b)
+	}
+	return b
+}
+
 // DerefAs is Deref with the expected Go type.
 func DerefAs[T any](c *FromJSON, j any) (T, bool) {
 	v, ok := c.Deref(j)

@@ -41,7 +41,12 @@ export class JsonEmitter {
       case "array":
         return true;
       case "pointer":
-        return this.needsPath(t.target) || t.target.kind === "array";
+        // a shared byte array target is a `$ref` too (D3)
+        return (
+          this.needsPath(t.target) ||
+          t.target.kind === "array" ||
+          stripLayers(t.target).kind === "bytes"
+        );
       case "union":
         return true;
       case "transform":
@@ -325,6 +330,13 @@ export class JsonEmitter {
           ]);
           return;
         }
+        if (stripLayers(t.target).kind === "bytes") {
+          // a shared byte array target is a `$ref` (D3)
+          c.block(`if !j.Ref(yaffle.SliceID(${v}), ${path})`, () =>
+            this.toJSON(c, t.target, v, path)
+          );
+          return;
+        }
         this.toJSON(c, t.target, v, path);
         return;
       }
@@ -461,7 +473,14 @@ export class JsonEmitter {
       case "enum":
         return `fromJSON${this.model.enumName(t.enum)}(${j})`;
       case "pointer": {
-        const inner = this.fromJSON(t.target, "jj", path);
+        let inner = this.fromJSON(t.target, "jj", path);
+        // a shared byte array target may be a `$ref` (D3)
+        if (stripLayers(t.target).kind === "bytes") {
+          const outer = this.fromJSON(t.target, "jb", path);
+          inner = `yaffle.BytesRef(c, jj, ${path}, func(jb any) []byte { return ${outer} })`;
+          if (t.nullValue === undefined || t.emptyIsNull)
+            return `yaffle.BytesRef(c, ${j}, ${path}, func(jb any) []byte { return ${outer} })`;
+        }
         if (t.nullValue !== undefined && !t.emptyIsNull) {
           const goT = this.model.goType(t);
           const targetGo = this.model.goType(t.target);

@@ -286,6 +286,10 @@ export class JsonEmitter {
   private toJson(t: IrType, v: string, path: string): string {
     if (t.kind === "extern" && this.model.extern(t.extern).kind !== "type")
       return `Rt.Json.Any(${v})`;
+    // a shared byte array target is a `$ref` too (D3)
+    const st = stripLayers(t);
+    if (st.kind === "pointer" && stripLayers(st.target).kind === "bytes")
+      return `(__c.RefBytes(${v}, ${path}) ?? ${this.valueToJson(valueTypeOf(this.model, t), v, path)})`;
     return this.valueToJson(valueTypeOf(this.model, t), v, path);
   }
 
@@ -345,7 +349,10 @@ export class JsonEmitter {
         return `__c.Arr<${elemCs}>(${j}, ${path}, (${e}, ${p}) => ${this.fromJson(t.element, e, p)})`;
       }
       case "pointer": {
-        const inner = this.fromJson(t.target, j, path);
+        let inner = this.fromJson(t.target, j, path);
+        // a shared byte array target may be a `$ref` (D3)
+        if (stripLayers(t.target).kind === "bytes")
+          inner = `__c.BytesRef(${j}, ${path}, __jb => ${this.fromJson(t.target, "__jb", path)})`;
         if (t.nullValue === undefined || t.emptyIsNull) return inner;
         return `(${j} is null ? default(${this.types.nonNull(this.types.type(t.target))}?) : ${inner})`;
       }

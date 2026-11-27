@@ -128,6 +128,17 @@ class ToJsonCtx:
         self.seen[id(v)] = path
         return None
 
+    def ref_bytes(self, v: Any, path: str) -> dict[str, str] | None:
+        """``ref`` for a byte array a pointer targets (D3). Bytes of length 0 and 1 are shared
+        singletons in CPython: never ``$ref``s."""
+        if not isinstance(v, (bytes, bytearray)) or len(v) < 2:
+            return None
+        prev = self.seen.get(id(v))
+        if prev is not None:
+            return {"$ref": prev}
+        self.seen[id(v)] = path
+        return None
+
     def obj(self, v: Any, path: str, fn: Callable[[Any, ToJsonCtx, str], Any]) -> Any:
         """A struct value: a ``$ref`` if already written, else ``fn(v, ctx, path)``."""
         r = self.ref(v, path)

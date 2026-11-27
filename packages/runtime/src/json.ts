@@ -99,6 +99,15 @@ export class ToJsonCtx {
     this.seen.set(v, path);
     return undefined;
   }
+
+  /** `ref` for a byte array a pointer targets (D3): shared byte targets are `$ref`s too. */
+  refBytes(v: unknown, path: string): { $ref: string } | undefined {
+    if (!(v instanceof Uint8Array) || v.length === 0) return undefined;
+    const prev = this.seen.get(v);
+    if (prev !== undefined) return { $ref: prev };
+    this.seen.set(v, path);
+    return undefined;
+  }
 }
 
 /** State for `fromJson`: values by JSON pointer, to restore identity from `$ref`s. */

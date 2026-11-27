@@ -292,7 +292,11 @@ export class JsonEmitter {
       case "enum":
         return this.enumToJson(t.enum, v);
       case "pointer": {
-        const inner = this.toJson(t.target, v, path);
+        // a shared byte array target is a `$ref` too (D3)
+        const inner =
+          unlayer(t.target).kind === "bytes"
+            ? `$c.bytesOrRef(${v}, ${path})`
+            : this.toJson(t.target, v, path);
         return t.nullValue !== undefined && !t.emptyIsNull
           ? `${v} == null ? null : ${inner}`
           : inner;

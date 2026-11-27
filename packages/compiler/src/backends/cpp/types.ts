@@ -72,19 +72,23 @@ export class TypeMapper {
     }
   }
 
-  /** Pointer targets: shared for struct/array/union targets (identity), values otherwise. */
+  /** Pointer targets: shared for struct/array/union/byte array targets (identity), values otherwise. */
   pointerType(t: Extract<IrType, { kind: "pointer" }>): string {
     const x = stripLayers(t.target);
     if (x.kind === "struct") return `std::shared_ptr<${this.model.structName(x.struct)}>`;
-    if (x.kind === "array" || x.kind === "union") return `std::shared_ptr<${this.type(x)}>`;
+    if (x.kind === "array" || x.kind === "union" || x.kind === "bytes")
+      return `std::shared_ptr<${this.type(x)}>`;
     const v = this.type(t.target);
     return t.nullValue !== undefined && !t.emptyIsNull ? `std::optional<${v}>` : v;
   }
 
-  /** True if pointers to this target type hold a shared object (null = nullptr). */
+  /**
+   * True if pointers to this target type hold a shared object (null = nullptr). Byte arrays too:
+   * two pointers to one are one object, a `$ref` in JSON (D3).
+   */
   sharedTarget(target: IrType): boolean {
     const x = stripLayers(target);
-    return x.kind === "struct" || x.kind === "array" || x.kind === "union";
+    return x.kind === "struct" || x.kind === "array" || x.kind === "union" || x.kind === "bytes";
   }
 
   /** The alias of the `std::variant` of these variant types (declared once per program). */

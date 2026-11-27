@@ -61,6 +61,15 @@ public sealed class ToJsonCtx
         return null;
     }
 
+    /// <summary><see cref="Ref"/> for a byte array a pointer targets (D3: shared byte targets).</summary>
+    public JsonNode? RefBytes(byte[]? v, JPath path)
+    {
+        if (v is null || v.Length == 0) return null;
+        if (seen.TryGetValue(v, out var prev)) return new JsonObject { ["$ref"] = prev.ToString() };
+        seen[v] = path;
+        return null;
+    }
+
     /// <summary>An array (a <c>$ref</c> when it was written before).</summary>
     public JsonNode Arr<T>(List<T>? list, JPath path, Func<T, JPath, JsonNode?> f)
     {
@@ -125,6 +134,14 @@ public sealed class FromJsonCtx
     {
         if (HasRefs && v is not null) byPath[path.ToString()] = v;
         return v;
+    }
+
+    /// <summary>A byte array a pointer targets, or a <c>$ref</c> to one (D3: shared byte targets).</summary>
+    public byte[] BytesRef(JsonNode? j, JPath path, Func<JsonNode?, byte[]> f)
+    {
+        if (Deref(j, out var d)) return d as byte[] ?? throw new YaffleException(ErrorCode.INPUT, "$ref points at a value of another type");
+        var b = f(j);
+        return b.Length > 0 ? Register(path, b) : b;
     }
 
     /// <summary>An array (or a <c>$ref</c> to one). Element errors get the index in their path.</summary>

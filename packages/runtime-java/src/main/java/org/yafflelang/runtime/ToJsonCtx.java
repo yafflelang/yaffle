@@ -23,6 +23,19 @@ public final class ToJsonCtx {
     return null;
   }
 
+  /**
+   * A byte array a pointer targets: a {@code $ref} if the same array was written before (D3:
+   * shared byte targets), else its hex.
+   */
+  public Object bytesOrRef(byte[] v, String path) {
+    if (v != null && v.length > 0) {
+      String prev = seen.get(v);
+      if (prev != null) return Map.of("$ref", prev);
+      seen.put(v, path);
+    }
+    return Hex.encode(v);
+  }
+
   /** A struct or union value: a {@code $ref} if already written, else {@code f(v, path)}. */
   public <T> Object obj(T v, String path, java.util.function.BiFunction<T, String, Object> f) {
     if (v == null) {

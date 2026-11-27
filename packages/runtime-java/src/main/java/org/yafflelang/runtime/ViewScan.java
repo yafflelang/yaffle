@@ -178,7 +178,8 @@ public final class ViewScan {
             throw e.prefixAll(p).seal();
           }
           if (tracked) owner.targets.put(field, new int[] {(int) addr, r2.pos - (int) addr});
-          if (v instanceof ListView<?>) root.lists.put(cacheKey, v);
+          // list views and byte arrays of shared targets are one object (D3: `$ref`s in JSON)
+          if (v instanceof ListView<?> || v instanceof byte[]) root.lists.put(cacheKey, v);
           return v;
         },
         space);

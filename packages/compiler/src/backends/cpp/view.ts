@@ -295,11 +295,25 @@ export class ViewEmitter {
         assign(`(*out_.${m})`);
       });
     } else if (vk) assign(`out_.${m}`);
-    else code.line(`out_.${m} = ${meth}();`);
+    else if (this.bytesTarget(fr)) {
+      // a byte array two pointers share is one object (D3)
+      const fi = this.reader.fieldIndex(s, fr.slot);
+      code.line(`out_.${m} = mc_.shared_bytes(ns_.fields[${fi}].target, ${meth}());`);
+    } else code.line(`out_.${m} = ${meth}();`);
     if (fr.field && isOneWay(fr.field.type)) {
       const raw = this.reader.names.rawMember(s, fr.slot);
       code.line(`out_.${raw} = ns_.v.${raw};`);
     }
+  }
+
+  /** A pointer field whose target is a byte array (not in a space of its own). */
+  private bytesTarget(fr: SlotRef): boolean {
+    const t = fr.field && stripLayers(fr.field.type);
+    return (
+      t?.kind === "pointer" &&
+      stripLayers(t.target).kind === "bytes" &&
+      (t.nullValue === undefined || t.emptyIsNull === true)
+    );
   }
 
   /** Fields with a setter: inputs that are not one-way transforms. */

@@ -930,7 +930,8 @@ export class WriteEmitter extends Emitter<WCtx> {
   private identity(t: IrType, value: string): string {
     const g = this.model.goType(t);
     if (g.startsWith("*")) return value;
-    if (g.startsWith("[]") && g !== "[]byte") return `yaffle.SliceID(${value})`;
+    // byte arrays too: two pointers to one byte array are one target (D3)
+    if (g.startsWith("[]")) return `yaffle.SliceID(${value})`;
     return "nil";
   }
 

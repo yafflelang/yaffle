@@ -54,6 +54,9 @@ export function toJson(m: Model, place: string, s: Shape): string {
     case "rc":
       if (objectLike(s.inner))
         return `j.shared(&${place}, ${strLit(m.rustType(s.inner))}, |j| ${toJson(m, `(*${place})`, s.inner)})`;
+      // a byte array two pointers share is a `$ref` too (D3); empty ones are values
+      if (s.inner.k === "bytes")
+        return `if ${place}.is_empty() { ${toJson(m, `(*${place})`, s.inner)} } else { j.shared(&${place}, "bytes", |j| { let _ = &j; ${toJson(m, `(*${place})`, s.inner)} }) }`;
       return toJson(m, `(*${place})`, s.inner);
     case "option": {
       const o = tmp("o");

@@ -907,6 +907,24 @@
       "root": "PtrArgNullable",
       "input": { "n": 2, "b": { "d": "aabb" } },
       "bytes": "02 02 aabb"
+    },
+    {
+      "name": "shared byte target becomes a $ref",
+      "root": "SharedBytePtrs",
+      "bytes": "02 03 03 aabb",
+      "json": { "n": 2, "a": "aabb", "b": { "$ref": "/a" } }
+    },
+    {
+      "name": "$ref to a byte target writes it once",
+      "root": "SharedBytePtrs",
+      "input": { "a": "aabb", "b": { "$ref": "/a" } },
+      "bytes": "02 03 03 aabb"
+    },
+    {
+      "name": "equal byte targets without sharing stay apart",
+      "root": "SharedBytePtrs",
+      "bytes": "02 03 05 aabb aabb",
+      "json": { "n": 2, "a": "aabb", "b": "aabb" }
     }
   ]
 }

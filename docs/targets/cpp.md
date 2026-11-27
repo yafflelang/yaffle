@@ -55,7 +55,7 @@ functions above. Errors are `yaffle::Error` exceptions with a `code` (`yaffle::c
 | enums                                          | `enum class E : storage`                                                                  |
 | unions                                         | `std::variant<…>` (aliases `Union1`, `Union2`, …)                                         |
 | structs                                        | by value; `std::shared_ptr` when pointers or `at` can target them, or on a by-value cycle |
-| pointers to structs, arrays, unions            | `std::shared_ptr` (shared targets keep their identity)                                    |
+| pointers to structs, arrays, unions, bytes     | `std::shared_ptr` (shared targets keep their identity)                                    |
 | pointers to scalars and strings                | the value (`std::optional` when nullable)                                                 |
 | conditional and switch fields, optional inputs | `std::optional`                                                                           |
 

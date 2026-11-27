@@ -5,7 +5,7 @@ import type { IrStruct, IrType, IrValueType } from "../../ir/index.ts";
 import { isNullablePointer, isOneWay } from "./analysis.ts";
 import { paren, pyBool, pyStr, type Code } from "./code.ts";
 import { ExprCompiler, detachedCtx, type ExprCtx } from "./expr.ts";
-import { unlayer, type FieldRef, type Frame, type Model } from "./model.ts";
+import { stripType, unlayer, type FieldRef, type Frame, type Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 import type { Names } from "./names.ts";
 
@@ -277,7 +277,10 @@ export class JsonEmitter {
       case "enum":
         return this.enumToJson(t.enum, v);
       case "pointer": {
-        const inner = this.toJson(t.target, v, path);
+        let inner = this.toJson(t.target, v, path);
+        // a shared byte array target is a `$ref` too (D3)
+        if (stripType(t.target).kind === "bytes")
+          inner = `(_c.ref_bytes(${v}, ${path}) or ${inner})`;
         return isNullablePointer(t) ? `(None if ${v} is None else ${inner})` : inner;
       }
       case "extern": {
