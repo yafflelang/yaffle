@@ -726,6 +726,32 @@ function markFixedPlacements(
     });
     return hit;
   };
+  // A field the writer computes after layout: its formula measures sizes, positions or content
+  // (directly or through other such fields). An offset using one can't be evaluated before the
+  // layout, so its target is laid out and the offset checked afterwards.
+  const afterLayout = new Map<string, boolean>();
+  const isAfterLayout = (name: string): boolean => {
+    const hit = afterLayout.get(name);
+    if (hit !== undefined) return hit;
+    afterLayout.set(name, false);
+    const derives: IrExpr[] = [];
+    for (const r of byName.get(name) ?? [])
+      if (r.ir.derive && r.ir.input !== "required") derives.push(r.ir.derive);
+    for (const p of ptrSlots) if (p.ir.name === name && p.ir.derive) derives.push(p.ir.derive);
+    const dep = derives.some(d => {
+      let hit = false;
+      walkExpr(d, x => {
+        if (x.kind === "call" && x.callee.kind === "builtin" && !x.argType) {
+          if (LAYOUT_BUILTINS.has(x.callee.name)) hit = true;
+        } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end")) {
+          hit = true;
+        } else if (x.kind === "field" && x.name !== name && isAfterLayout(x.name)) hit = true;
+      });
+      return hit;
+    });
+    afterLayout.set(name, dep);
+    return dep;
+  };
   const candidates: IrField[] = [];
   for (const f of fields) if (isIrField(f.ir)) candidates.push(f.ir);
   for (const p of ptrSlots) candidates.push(p.ir);
@@ -761,9 +787,20 @@ function markFixedPlacements(
         )
       );
     });
-    ir.placement.fixed = !hasDerivedOffset;
+    ir.placement.fixed = !hasDerivedOffset && ![...refs].some(isAfterLayout);
   }
 }
+
+/** Builtins whose value is known only once the layout is done. */
+const LAYOUT_BUILTINS = new Set([
+  "sizeof",
+  "encodedSize",
+  "offsetof",
+  "offsets",
+  "bytesof",
+  "encode",
+  "written"
+]);
 
 /** A variable-size derived value that depends on a position would move what it points at. */
 function reportLayoutCycles(

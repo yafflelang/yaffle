@@ -214,6 +214,16 @@ describe("placements and derivations", () => {
     expect(field(struct(p, "S"), "p").placement).toMatchObject({ fixed: false });
   });
 
+  it("offsets from layout-derived fields keep placements movable", () => {
+    const p = ok(
+      "export struct S @base { u8 ofs  u8 size  u8 d[] @size(size) at ofs  u8 t[2] at ofs + size }"
+    );
+    expect(field(struct(p, "S"), "t").placement).toMatchObject({ fixed: false });
+    // a field derived from a value, not from the layout: the target goes exactly there
+    const q = ok("export struct S @base { u8 n  u8 d[n]  u8 t[2] at n + 2 }");
+    expect(field(struct(q, "S"), "t").placement).toMatchObject({ fixed: true });
+  });
+
   it("derives through shifts and subtraction", () => {
     expect(
       printIrExpr(field(struct(ok("export struct S { u8 n  u8 d[n << 2] }"), "S"), "n").derive!)

@@ -202,6 +202,14 @@ export class WriteGen {
         l.add("all");
         this.measured.set(z.name, l);
       }
+    // A laid-out target's position is checked against its offset expression after layout.
+    for (const f of allFields(sm.ir.members)) {
+      const pl = f.placement;
+      if (!pl || pl.fixed || pl.trailer || pl.ownership === "ref") continue;
+      const l = this.measured.get(f.name) ?? new Set<Level>();
+      l.add("all");
+      this.measured.set(f.name, l);
+    }
     for (const [f, levels] of this.measured) {
       for (const l of levels) this.slotVars.set(`${f}|${l}`, `m_${sanitize(f)}_${l}`);
     }

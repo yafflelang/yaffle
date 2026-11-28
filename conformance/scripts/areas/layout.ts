@@ -438,6 +438,43 @@ add(
   })
 );
 
+// An offset made of layout-derived fields: the target is laid out where the offset says, also in
+// a length; a layout that disagrees is a DERIVE error.
+add(
+  parse("offset where a block ends", "AfterBlock", "02 03 aabbcc 1122", {
+    ofs: 2,
+    size: 3,
+    data: "aabbcc",
+    tail: "1122"
+  }),
+  ser(
+    "offset where a block ends, from its input",
+    "AfterBlock",
+    { data: "aa", tail: "1122" },
+    "02 01 aa 1122"
+  ),
+  parse("length and offset from where a block ends", "PadToTotal", "07 03 02 aabb 0000", {
+    total: 7,
+    ofs: 3,
+    size: 2,
+    data: "aabb",
+    pad: "0000"
+  }),
+  ser(
+    "length and offset from where a block ends, from its input",
+    "PadToTotal",
+    { data: "aabbcc", pad: "00" },
+    "07 03 03 aabbcc 00"
+  ),
+  serr(
+    "layout that disagrees with an offset",
+    "AfterBlockMisplaced",
+    { data: "aa", tail: "bb" },
+    "DERIVE",
+    ["tail"]
+  )
+);
+
 export default area(
   "layout",
   "layout items, this, leftovers, pulling out, item alignment, constraints, @ref pools and a miniature container format.",

@@ -352,8 +352,13 @@ are not owned placeables (`hasPlaceables` is false), while a placed pointer slot
 registers in the struct's layout map `$L` under `<name>` so `layout { <name> }` orders the pointer
 table cleanly.
 
-A placement is `fixed: false` exactly when its offset expression only uses fields that the writer
-computes (derived or computed fields); constants, parameters and input fields make it `fixed`.
+A placement is `fixed: false` when its offset expression uses a field derived from the target's
+own position (`offsetof(target)`), or a field the writer computes only after layout (its formula
+measures sizes, positions or content, directly or through other fields: `at ofs + size` where
+`ofs` and `size` describe another target). The layout places such a target, and the writer then
+checks that the offset expression gives its position (`DERIVE` otherwise). Constants, parameters,
+inputs and fields derived from values (`at n + 2` with `n` derived from `d.length`) make it
+`fixed`.
 `trailer` (`at $end - K`) places the target at the trailing end of the region after all laid-out
 placeables (moving forward cleanly with alignment/constraints).
 `constraint` comes from derived linear offsets (`at sector * 0x800` → modulus 2048, remainder 0).

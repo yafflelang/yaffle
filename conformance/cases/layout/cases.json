@@ -458,6 +458,36 @@
         "a": { "type": "RefLeaf", "value": { "v": 7, "n": 0 } },
         "q": { "pos": 0, "t": { "$ref": "/a/value" } }
       }
+    },
+    {
+      "name": "offset where a block ends",
+      "root": "AfterBlock",
+      "bytes": "02 03 aabbcc 1122",
+      "json": { "ofs": 2, "size": 3, "data": "aabbcc", "tail": "1122" }
+    },
+    {
+      "name": "offset where a block ends, from its input",
+      "root": "AfterBlock",
+      "input": { "data": "aa", "tail": "1122" },
+      "bytes": "02 01 aa 1122"
+    },
+    {
+      "name": "length and offset from where a block ends",
+      "root": "PadToTotal",
+      "bytes": "07 03 02 aabb 0000",
+      "json": { "total": 7, "ofs": 3, "size": 2, "data": "aabb", "pad": "0000" }
+    },
+    {
+      "name": "length and offset from where a block ends, from its input",
+      "root": "PadToTotal",
+      "input": { "data": "aabbcc", "pad": "00" },
+      "bytes": "07 03 03 aabbcc 00"
+    },
+    {
+      "name": "layout that disagrees with an offset",
+      "root": "AfterBlockMisplaced",
+      "input": { "data": "aa", "tail": "bb" },
+      "error": { "phase": "serialize", "code": "DERIVE", "path": ["tail"] }
     }
   ]
 }

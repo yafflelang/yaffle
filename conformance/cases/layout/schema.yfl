@@ -163,3 +163,30 @@ export struct RefIntoUnion @base { RefUnion a  RefHolder p }
 export struct RefIntoLaterUnion @base { RefHolder p  RefUnion a }
 struct AtHolder { u8 pos  RefLeaf t at pos }
 export struct AtIntoUnion @base { RefUnion a  AtHolder q }
+
+// An offset made of fields the writer derives from the layout (where a block ends, as in a
+// device tree's padding after its strings): the target is laid out, then its offset is checked.
+export struct AfterBlock @base {
+  u8 ofs
+  u8 size
+  u8 data[] @size(size) at ofs
+  u8 tail[2] at ofs + size
+}
+
+// The same in a length: `pad` fills the struct up to `total`.
+export struct PadToTotal @base {
+  u8 total = sizeof(this)
+  u8 ofs
+  u8 size
+  u8 data[] @size(size) at ofs
+  u8 pad[total - ofs - size] at ofs + size
+}
+
+// A layout that puts the target elsewhere than its offset says: DERIVE on write.
+export struct AfterBlockMisplaced @base {
+  u8 ofs
+  u8 size
+  u8 data[] @size(size) at ofs
+  u8 tail[1] at ofs + size
+  layout { tail, data }
+}
