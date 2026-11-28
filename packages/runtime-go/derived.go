@@ -6,11 +6,10 @@ import (
 	"math"
 	"math/big"
 	"reflect"
-	"slices"
 )
 
-// Derived arrays: map/filter/indicesWhere/sortedBy/unique/concat, used in write
-// formulas and checks, and value equality of composite values (docs/IR.md §6).
+// Derived arrays: map/filter/indicesWhere/isSorted/flatten/findIndex/contains/slice/concat,
+// used in write formulas and checks, and value equality of composite values (docs/IR.md §6).
 
 // Filter returns the elements for which keep holds, in order.
 func Filter[T any](s []T, keep func(T) bool) []T {
@@ -34,54 +33,131 @@ func IndicesWhere[T any](s []T, f func(T) bool) []int64 {
 	return out
 }
 
-// SortedBy is a stable sort by key (numbers, or strings by code points: UTF-8 bytes sort in code
-// point order).
-func SortedBy[T any, K cmp.Ordered](s []T, key func(T) K) []T {
-	return sortedBy(s, key, cmp.Compare[K])
-}
-
-// SortedByBytes is a stable sort by a byte key (lexicographic).
-func SortedByBytes[T any](s []T, key func(T) []byte) []T {
-	return sortedBy(s, key, bytes.Compare)
-}
-
-// SortedByBig is a stable sort by a big integer key.
-func SortedByBig[T any](s []T, key func(T) *big.Int) []T {
-	return sortedBy(s, key, func(a, b *big.Int) int { return a.Cmp(b) })
-}
-
-func sortedBy[T, K any](s []T, key func(T) K, compare func(a, b K) int) []T {
-	type pair struct {
-		k K
-		e T
+// IsSorted reports whether key(s[i]) <= key(s[i+1]) for all consecutive elements.
+func IsSorted[T any, K cmp.Ordered](s []T, key func(T) K) bool {
+	if len(s) < 2 {
+		return true
 	}
-	ps := make([]pair, len(s))
-	for i, e := range s {
-		ps[i] = pair{key(e), e}
+	prev := key(s[0])
+	for i := 1; i < len(s); i++ {
+		cur := key(s[i])
+		if cmp.Compare(prev, cur) > 0 {
+			return false
+		}
+		prev = cur
 	}
-	slices.SortStableFunc(ps, func(a, b pair) int { return compare(a.k, b.k) })
-	out := make([]T, len(s))
-	for i, p := range ps {
-		out[i] = p.e
+	return true
+}
+
+// IsSortedBytes reports whether key(s[i]) <= key(s[i+1]) lexicographically.
+func IsSortedBytes[T any](s []T, key func(T) []byte) bool {
+	if len(s) < 2 {
+		return true
+	}
+	prev := key(s[0])
+	for i := 1; i < len(s); i++ {
+		cur := key(s[i])
+		if bytes.Compare(prev, cur) > 0 {
+			return false
+		}
+		prev = cur
+	}
+	return true
+}
+
+// IsSortedBig reports whether key(s[i]) <= key(s[i+1]) for big integer keys.
+func IsSortedBig[T any](s []T, key func(T) *big.Int) bool {
+	if len(s) < 2 {
+		return true
+	}
+	prev := key(s[0])
+	for i := 1; i < len(s); i++ {
+		cur := key(s[i])
+		if prev.Cmp(cur) > 0 {
+			return false
+		}
+		prev = cur
+	}
+	return true
+}
+
+// Flatten flattens a slice of slices by one level.
+func Flatten[T any](s [][]T) []T {
+	n := 0
+	for _, sub := range s {
+		n += len(sub)
+	}
+	out := make([]T, 0, n)
+	for _, sub := range s {
+		out = append(out, sub...)
 	}
 	return out
 }
 
-// Unique returns the array without later duplicates (the first occurrence is kept; value
-// equality).
-func Unique[T any](s []T) []T {
-	out := make([]T, 0, len(s))
+// FlattenBytes concatenates byte slices into a single byte slice.
+func FlattenBytes(s [][]byte) []byte {
+	n := 0
+	for _, sub := range s {
+		n += len(sub)
+	}
+	out := make([]byte, 0, n)
+	for _, sub := range s {
+		out = append(out, sub...)
+	}
+	return out
+}
+
+// FindIndex returns the index of the first element satisfying pred, or -1 if none does.
+func FindIndex[T any](s []T, pred func(T) bool) int64 {
+	for i, e := range s {
+		if pred(e) {
+			return int64(i)
+		}
+	}
+	return -1
+}
+
+// Contains reports whether any element of s equals v using value equality.
+func Contains[T any](s []T, v any) bool {
 	for _, e := range s {
-		dup := false
-		for _, o := range out {
-			if Equal(e, o) {
-				dup = true
-				break
-			}
+		if Equal(e, v) {
+			return true
 		}
-		if !dup {
-			out = append(out, e)
-		}
+	}
+	return false
+}
+
+// SliceArr returns s[start:end] (or s[start:] when !hasEnd), checking bounds (RANGE).
+func SliceArr[T any](s []T, start int, hasEnd bool, end int) []T {
+	e := len(s)
+	if hasEnd {
+		e = end
+	}
+	if start < 0 || start > e || e > len(s) {
+		Fail(RANGE, "slice [%d, %d) out of bounds for length %d", start, e, len(s))
+	}
+	return s[start:e:e]
+}
+
+// SliceBytes returns b[start:end] (or b[start:] when !hasEnd), checking bounds (RANGE).
+func SliceBytes(b []byte, start int, hasEnd bool, end int) []byte {
+	e := len(b)
+	if hasEnd {
+		e = end
+	}
+	if start < 0 || start > e || e > len(b) {
+		Fail(RANGE, "slice [%d, %d) out of bounds for %d bytes", start, e, len(b))
+	}
+	return b[start:e:e]
+}
+
+// ZeroRanges returns a copy of b with each [start, end) byte range zeroed.
+func ZeroRanges(b []byte, ranges [][2]int) []byte {
+	out := append([]byte{}, b...)
+	for _, r := range ranges {
+		lo := max(0, r[0])
+		hi := min(len(out), r[1])
+		clear(out[lo:hi])
 	}
 	return out
 }

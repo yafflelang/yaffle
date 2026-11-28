@@ -8,9 +8,10 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
+import { someExpr } from "../../ir/walk.ts";
 import { Code, funcLit, goStr, local } from "./code.ts";
 import { formatInt, type CExpr, type ExprCompiler, type ExprCtx } from "./expr.ts";
-import { usesIndex } from "./irutil.ts";
+import { usesCount, usesIndex } from "./irutil.ts";
 import { BackendError, type Frame, type Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 
@@ -22,6 +23,10 @@ export interface EmitCtx {
   le: string;
   /** Go code of `$index`. */
   index: string;
+  /** Go code of `$count`. */
+  count?: string | undefined;
+  /** Array currently being read, when self-referenced (`arr[0..$index]`). */
+  selfArray?: { name: string; code: string; gt: string; elem: IrValueType } | undefined;
   /** Codec reuse slot of the value. */
   slot: string;
   /** Array index variables inside this struct (codec reuse keys of non-struct values). */
@@ -131,6 +136,12 @@ export abstract class Emitter<C extends EmitCtx> {
     return `byte(${this.x.asI64(c, true)})`;
   }
 
+  /** A code unit value (terminator). */
+  unitOf(c: CExpr): string {
+    if (c.gt === "untyped") return c.code;
+    return this.x.asU64(c, true);
+  }
+
   /** A padding fill: a byte, or a function of the byte's index. */
   fill(f: IrFill, ctx: C): string {
     if (f.kind === "byte")
@@ -153,13 +164,30 @@ export abstract class Emitter<C extends EmitCtx> {
     switch (t.kind) {
       case "struct":
         return usesIndex(this.model.struct(t.struct), layout);
+      case "dynInt":
+        return someExpr(t.width, x => x.kind === "builtinValue" && x.name === "index");
       case "layered":
       case "transform":
         return this.elementUsesIndex(t.inner, layout);
-      case "pointer":
-        return this.elementUsesIndex(t.target, layout);
       case "union":
         return t.variants.some(v => this.elementUsesIndex(v.type, layout));
+      default:
+        return false;
+    }
+  }
+
+  /** True if elements of type t read `$count` (directly or in nested structs). */
+  elementUsesCount(t: IrType): boolean {
+    switch (t.kind) {
+      case "struct":
+        return usesCount(this.model.struct(t.struct));
+      case "dynInt":
+        return someExpr(t.width, x => x.kind === "builtinValue" && x.name === "count");
+      case "layered":
+      case "transform":
+        return this.elementUsesCount(t.inner);
+      case "union":
+        return t.variants.some(v => this.elementUsesCount(v.type));
       default:
         return false;
     }

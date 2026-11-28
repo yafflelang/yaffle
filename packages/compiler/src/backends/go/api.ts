@@ -86,7 +86,7 @@ export class ApiEmitter {
 
   emitRoot(code: Code, root: IrRoot, names: RootNames): void {
     const s = this.model.struct(root.struct);
-    const params = s.params.filter(p => p.origin !== "endian" && p.origin !== "outer");
+    const params = s.params.filter(p => p.origin !== "endian");
     const optNames = new NameSet(["Endian", "Strict"]);
     const fieldOf = new Map<string, string>();
     for (const p of params) fieldOf.set(p.name, optNames.take(exported(p.boundName ?? p.name)));

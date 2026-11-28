@@ -112,6 +112,8 @@ export function generateGoWithInfo(
     const api = new ApiEmitter(model, ctx, reader, writer, json);
     const viewer = new ViewEmitter(model, writer);
     reader.views = views;
+    reader.exprEncoder = (valCode, t, plain, rctx) =>
+      writer.encodeReadExpr(valCode, t, plain, rctx);
     api.views = views;
     viewer.materialize = materialize;
     const body = new Code();

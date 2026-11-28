@@ -30,23 +30,20 @@ const (
 	LAlignEnd
 )
 
-// LayoutLayer is a layer of a layout item. Alignments put (position + Offset) on a multiple of
-// N, the position counted from the base or, with File, from the start of the byte space.
+// LayoutLayer is a layer of a layout item. Alignments put position on a multiple of N,
+// counted from the base or, with File, from the start of the byte space.
 type LayoutLayer struct {
-	Kind   LayerKind
-	N      int
-	Offset int
-	File   bool
+	Kind LayerKind
+	N    int
+	File bool
 }
 
 // LayoutItem is one `layout { … }` item: "this" (This) or a path of field names with "*" for
-// `[*]`. With Group, Path names an array, and for each of its elements the Group items (paths
-// relative to the element) are placed in order.
+// `[*]`.
 type LayoutItem struct {
 	This   bool
 	Path   []string
 	Layers []LayoutLayer
-	Group  []LayoutItem
 }
 
 // InstanceLayout checks the layout of one struct instance whose item arguments read fields
@@ -62,7 +59,6 @@ func InstanceLayout(items []LayoutItem) []LayoutItem {
 				Fail(RANGE, "the padding of layout item %s is %d", itemName(it), l.N)
 			}
 		}
-		InstanceLayout(it.Group)
 	}
 	return items
 }
@@ -180,30 +176,36 @@ type lrange struct {
 }
 
 type engine struct {
-	cursor   int
-	reserved []lrange
-	region   *Region
-	claimed  map[*Placeable]bool
-	visiting map[*Placeable]bool
-	onPlace  func(p *Placeable, cs []congr)
+	cursor      int
+	reserved    []lrange
+	region      *Region
+	claimed     map[*Placeable]bool
+	visiting    map[*Placeable]bool
+	trailerReqs map[*Placeable][]congr
+	onPlace     func(p *Placeable, cs []congr)
 }
 
 func newEngine(r *Region) *engine {
-	e := &engine{cursor: r.Root.Size, region: r, claimed: map[*Placeable]bool{}, visiting: map[*Placeable]bool{}}
+	e := &engine{
+		cursor:      r.Root.Size,
+		region:      r,
+		claimed:     map[*Placeable]bool{},
+		visiting:    map[*Placeable]bool{},
+		trailerReqs: map[*Placeable][]congr{},
+	}
 	if r.Root.Size > 0 {
 		e.reserved = append(e.reserved, lrange{0, r.Root.Size, "base"})
 	}
 	return e
 }
 
-// layerOffset is the offset an item layer aligns with: its own, plus the base's position in the
-// byte space for file alignment.
+// layerOffset is the base offset an item layer aligns with (the base's position in the byte
+// space for file alignment).
 func (e *engine) layerOffset(l LayoutLayer) int {
-	off := l.Offset
 	if l.File && l.N > 0 {
-		off += fileStart(e.region.Root, l.N)
+		return fileStart(e.region.Root, l.N)
 	}
-	return off
+	return 0
 }
 
 // congrs are the requirements of placing p with item layers: its block's own alignment, the
@@ -270,6 +272,12 @@ func (e *engine) findPos(p *Placeable, cs []congr, from int) int {
 }
 
 func (e *engine) placeBlock(p *Placeable, layers []LayoutLayer) {
+	if p.Opts.HasTrailer {
+		if _, ok := e.trailerReqs[p]; !ok {
+			e.trailerReqs[p] = e.congrs(p, layers)
+		}
+		return
+	}
 	cs := e.congrs(p, layers)
 	if e.onPlace != nil {
 		e.onPlace(p, cs)
@@ -346,7 +354,7 @@ type claims struct {
 }
 
 func (e *engine) claim(c *claims, p *Placeable) {
-	if !e.claimed[p] && !p.placed() {
+	if !e.claimed[p] && !p.placed() && !p.Opts.HasTrailer {
 		e.claimed[p] = true
 		c.mine = append(c.mine, p)
 		c.isMine[p] = true
@@ -358,13 +366,6 @@ func (e *engine) claimItems(c *claims, base LEntry, self *Placeable, items []Lay
 		if item.This {
 			if self != nil {
 				e.claim(c, self)
-			}
-			continue
-		}
-		if item.Group != nil {
-			for _, el := range elementsOf(resolvePath(base, item.Path)) {
-				p, _ := el.(*Placeable)
-				e.claimItems(c, el, p, item.Group)
 			}
 			continue
 		}
@@ -386,22 +387,6 @@ func (e *engine) placeItems(c *claims, base LEntry, self *Placeable, items []Lay
 			if self != nil {
 				delete(e.claimed, self)
 				e.placeBlock(self, layers)
-			}
-			continue
-		}
-		if item.Group != nil {
-			// An element that is a target itself comes first, like `this` in a unit, unless the
-			// group names `this` (the TS runtime's unit rule).
-			namesThis := false
-			for _, g := range item.Group {
-				namesThis = namesThis || g.This
-			}
-			for _, el := range elementsOf(resolvePath(base, item.Path)) {
-				p, _ := el.(*Placeable)
-				if p != nil && !namesThis {
-					e.placeBlock(p, layers)
-				}
-				e.placeItems(c, el, p, item.Group, layers)
 			}
 			continue
 		}
@@ -481,23 +466,123 @@ func resolvePath(base LEntry, path []string) []LEntry {
 	return cur
 }
 
-// elementsOf returns the elements of the arrays a group path reached (elements that hold no
-// placeables are left out: there is nothing to place for them).
-func elementsOf(xs []LEntry) []LEntry {
-	var out []LEntry
-	for _, x := range xs {
-		if p, ok := x.(*Placeable); ok {
-			x = p.Content
+// placeTrailers places all trailer (`at $end - K`) placeables relative to the finished region end.
+func placeTrailers(r *Region, e *engine, policy *StickyPolicy) {
+	var trailers []*Placeable
+	for _, p := range r.placeables {
+		if p.Opts.HasTrailer {
+			trailers = append(trailers, p)
 		}
-		if a, ok := x.(*LArray); ok {
-			for _, it := range a.Items {
-				if it != nil {
-					out = append(out, it)
-				}
+	}
+	if len(trailers) == 0 {
+		return
+	}
+	for _, p := range trailers {
+		k := p.Opts.Trailer
+		if k < 0 {
+			Fail(RANGE, "invalid trailer offset $end - %d for %s", k, p.Name)
+		}
+		if p.Block.Size > k {
+			Fail(OVERLAP, "trailer %s encodes to %d bytes, exceeding $end - %d", p.Name, p.Block.Size, k)
+		}
+	}
+	for i, a := range trailers {
+		if a.Block.Size == 0 {
+			continue
+		}
+		aStart := -a.Opts.Trailer
+		aEnd := aStart + a.Block.Size
+		for _, b := range trailers[i+1:] {
+			if b.Block.Size == 0 {
+				continue
+			}
+			bStart := -b.Opts.Trailer
+			bEnd := bStart + b.Block.Size
+			if aStart < bEnd && bStart < aEnd {
+				Fail(OVERLAP, "trailers %s and %s overlap", a.Name, b.Name)
 			}
 		}
 	}
-	return out
+	var occupied []lrange
+	maxEnd := r.Root.Size
+	if r.Root.Size > 0 {
+		occupied = append(occupied, lrange{0, r.Root.Size, "base"})
+	}
+	for _, p := range r.placeables {
+		if p.Opts.HasTrailer || p.Block.Pos < 0 {
+			continue
+		}
+		if p.Block.Size > 0 || !p.Block.kept {
+			maxEnd = max(maxEnd, p.Block.Pos+p.Block.Size)
+		}
+		if p.Block.Size > 0 {
+			occupied = append(occupied, lrange{p.Block.Pos, p.Block.Pos + p.Block.Size, p.Name})
+		}
+	}
+	if policy != nil && policy.Grow != "splice" && policy.OrigSize >= 0 {
+		maxEnd = max(maxEnd, policy.OrigSize)
+	}
+	regionEnd := maxEnd
+	for _, p := range trailers {
+		k := p.Opts.Trailer
+		minOff := 0
+		if p.Opts.HasMin {
+			minOff = p.Opts.Min
+		}
+		regionEnd = max(regionEnd, k, minOff+k)
+		if r.Root.Size > 0 {
+			regionEnd = max(regionEnd, r.Root.Size+k)
+		}
+	}
+	for guard := 0; guard < 1<<16; guard++ {
+		regionEnd = alignRegionEndSize(r, regionEnd)
+		bumped := false
+		for _, p := range trailers {
+			k := p.Opts.Trailer
+			pos := regionEnd - k
+			minOff := 0
+			if p.Opts.HasMin {
+				minOff = p.Opts.Min
+			}
+			if pos < minOff {
+				regionEnd = minOff + k
+				bumped = true
+				break
+			}
+			if p.Block.Size > 0 {
+				end := pos + p.Block.Size
+				var hit *lrange
+				for i := range occupied {
+					if pos < occupied[i].end && occupied[i].start < end {
+						hit = &occupied[i]
+						break
+					}
+				}
+				if hit != nil {
+					regionEnd = max(regionEnd+1, hit.end+k)
+					bumped = true
+					break
+				}
+			}
+			cs, ok := e.trailerReqs[p]
+			if !ok {
+				cs = e.congrs(p, nil)
+			}
+			if !meets(pos, cs) {
+				regionEnd++
+				bumped = true
+				break
+			}
+		}
+		if !bumped {
+			for _, p := range trailers {
+				p.Block.Pos = regionEnd - p.Opts.Trailer
+			}
+			r.minSize = max(r.minSize, regionEnd)
+			return
+		}
+	}
+	Fail(DERIVE, "no region size satisfies all trailer alignments and constraints")
 }
 
 // rootItems are the layout items of the region's own struct.
@@ -518,11 +603,12 @@ func layoutRegion(r *Region) {
 	}
 	e := newEngine(r)
 	for _, p := range r.placeables {
-		if p.Opts.HasFixed {
+		if p.Opts.HasFixed && !p.Opts.HasTrailer {
 			e.placeFixed(p)
 		}
 	}
 	e.placeAll()
+	placeTrailers(r, e, nil)
 }
 
 // placeAll places everything in the default order: the root struct's layout items, then every
@@ -533,7 +619,7 @@ func (e *engine) placeAll() {
 		e.processStruct(r.LRoot, r.rootItems(), nil, nil)
 	}
 	for _, p := range r.placeables {
-		if !p.placed() {
+		if !p.Opts.HasTrailer && !p.placed() {
 			e.placeUnit(p, nil)
 		}
 	}
@@ -545,7 +631,7 @@ func defaultOrder(r *Region) ([]*Placeable, map[*Placeable][]congr) {
 	saved := make([]int, len(r.placeables))
 	for i, p := range r.placeables {
 		saved[i] = p.Block.Pos
-		if p.Opts.HasFixed {
+		if p.Opts.HasFixed && !p.Opts.HasTrailer {
 			p.Block.Pos = p.Opts.Fixed
 		} else {
 			p.Block.Pos = -1
@@ -576,7 +662,7 @@ func stickyLayout(r *Region, policy *StickyPolicy) {
 	}
 	e := newEngine(r)
 	for _, p := range r.placeables {
-		if p.Opts.HasFixed {
+		if p.Opts.HasFixed && !p.Opts.HasTrailer {
 			e.placeFixed(p)
 		}
 	}
@@ -586,7 +672,7 @@ func stickyLayout(r *Region, policy *StickyPolicy) {
 	}
 	var old []*Placeable
 	for _, p := range r.placeables {
-		if p.Orig >= 0 && !p.Opts.HasFixed {
+		if p.Orig >= 0 && !p.Opts.HasFixed && !p.Opts.HasTrailer {
 			old = append(old, p)
 		}
 	}
@@ -597,8 +683,11 @@ func stickyLayout(r *Region, policy *StickyPolicy) {
 	if policy.OrigSize >= 0 {
 		origEnd = policy.OrigSize
 	}
+	pastEnd := func(p *Placeable) bool { return p.OrigSize == 0 && p.Orig > origEnd }
 	for _, p := range old {
-		origEnd = max(origEnd, p.Orig+max(p.OrigSize, 0))
+		if !pastEnd(p) {
+			origEnd = max(origEnd, p.Orig+max(p.OrigSize, 0))
+		}
 	}
 	reqOf := func(p *Placeable) []congr {
 		if cs, ok := reqs[p]; ok {
@@ -617,6 +706,11 @@ func stickyLayout(r *Region, policy *StickyPolicy) {
 			Fail(DERIVE, "%s changed size from %d to %d (grow: \"error\")", p.Name, origSize, size)
 		}
 		cs := reqOf(p)
+		if size == 0 && origSize == 0 && policy.Grow != "splice" && meets(p.Orig, cs) {
+			p.Block.Pos = p.Orig
+			p.Block.kept = pastEnd(p)
+			continue
+		}
 		if grows && (policy.Grow == "default" || policy.Grow == "append" || policy.Grow == "") {
 			toEnd = append(toEnd, p)
 			origCursor = max(origCursor, p.Orig+origSize)
@@ -659,21 +753,22 @@ func stickyLayout(r *Region, policy *StickyPolicy) {
 		rest[p] = true
 	}
 	for _, p := range r.placeables {
-		if !p.placed() {
+		if !p.placed() && !p.Opts.HasTrailer {
 			rest[p] = true
 		}
 	}
 	for _, p := range order {
-		if !rest[p] || p.placed() {
+		if !rest[p] || p.placed() || p.Opts.HasTrailer {
 			continue
 		}
 		p.Block.Pos = e.findPos(p, reqOf(p), e.cursor)
 		e.cursor = p.Block.Pos + p.Block.Size
 	}
 	for _, p := range r.placeables {
-		if !p.placed() {
+		if !p.placed() && !p.Opts.HasTrailer {
 			p.Block.Pos = e.findPos(p, e.congrs(p, nil), e.cursor)
 			e.cursor = p.Block.Pos + p.Block.Size
 		}
 	}
+	placeTrailers(r, e, policy)
 }

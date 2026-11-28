@@ -1,6 +1,6 @@
 /**
- * Go backend: strict padding, alignment offsets, virtual fields, derived arrays, writable stream
- * slices, per-element layout groups and layout items that read fields. Most cases use hand-built
+ * Go backend: strict padding, alignment origins, virtual fields, derived arrays, element targets
+ * in layouts and layout items that read fields. Most cases use hand-built
  * IR (sources compiled by the frontend, then edited); the last group compiles them from source.
  * The cases run through the Go conformance adapter in parse and view mode.
  */
@@ -138,11 +138,11 @@ d("go: strict padding", () => {
     const p = compileOk(`
 export struct S {
   u8 a @padAfter(2)
-  u8 b @padUntil(3, 0xee)
+  u8 b @size(3, 0xee)
   u8 c @padAfter(1)
 }`);
     for (const l of layers(field(p, "S", "a"))) if (l.kind === "padAfter") l.strict = true;
-    for (const l of layers(field(p, "S", "b"))) if (l.kind === "padUntil") l.strict = true;
+    for (const l of layers(field(p, "S", "b"))) if (l.kind === "size") l.strict = true;
     await check("strict", p, [
       {
         name: "ok",
@@ -159,7 +159,7 @@ export struct S {
         error: { phase: "parse", code: "CHECK", path: ["a"] }
       },
       {
-        name: "bad padUntil fill",
+        name: "bad size fill",
         root: "S",
         bytes: "01 0000 02 ee00 03 00",
         error: { phase: "parse", code: "CHECK", path: ["b"] }
@@ -168,41 +168,9 @@ export struct S {
   }, 300_000);
 });
 
-// ── alignment offset and origin ──────────────────────────────────────────────
+// ── alignment origin ─────────────────────────────────────────────────────────
 
-d("go: alignment origin and offset", () => {
-  it("aligns with an offset, on read, write and in layout items", async () => {
-    const p = compileOk(`
-export struct S {
-  u8 a
-  u8 b @align(4)
-  u8 n
-  u8 ofs
-  u8 data[n] at ofs
-  layout { data @align(4) }
-}`);
-    const al = layers(field(p, "S", "b")).find(l => l.kind === "align")!;
-    if (al.kind === "align") al.offset = lit(1);
-    const item = struct(p, "S").layout![0]!;
-    const il = item.layers[0]!;
-    if (il.kind === "align") il.offset = lit(3);
-    // b at 3: (3 + 1) % 4 == 0. data after the 6 inline bytes, at 9: (9 + 3) % 4 == 0.
-    await check("align-offset", p, [
-      {
-        name: "parse",
-        root: "S",
-        bytes: "01 0000 02 02 09 000000 aabb",
-        json: { a: 1, b: 2, n: 2, ofs: 9, data: "aabb" }
-      },
-      {
-        name: "write",
-        root: "S",
-        input: { a: 1, b: 2, data: "aabb" },
-        bytes: "01 0000 02 02 09 000000 aabb"
-      }
-    ]);
-  }, 300_000);
-
+d("go: alignment origin", () => {
   it("aligns from the file start inside a @base", async () => {
     const p = compileOk(`
 struct Inner @base {
@@ -294,7 +262,7 @@ export struct S {
 // ── derived arrays and composite equality ────────────────────────────────────
 
 d("go: derived arrays", () => {
-  it("derives an index with indicesWhere and checks an order with sortedBy", async () => {
+  it("derives an index with indicesWhere and checks an order with isSorted", async () => {
     const p = compileOk(`
 struct Rec { u8 flag  u8 v }
 export struct S { u8 r  Rec recs[r]  u8 s  u8 idx[s] }`);
@@ -313,14 +281,10 @@ export struct S { u8 r  Rec recs[r]  u8 s  u8 idx[s] }`);
     idx.input = "absent";
     const recs = field(p, "S", "recs");
     recs.checks.push({
-      expr: bin(
-        "==",
-        { kind: "it", type: recsT },
-        builtin(
-          "sortedBy",
-          [{ kind: "it", type: recsT }, lambda("k", recT, member(lp("k", recT), "v", u8))],
-          recsT
-        )
+      expr: builtin(
+        "isSorted",
+        [{ kind: "it", type: recsT }, lambda("k", recT, member(lp("k", recT), "v", u8))],
+        bool
       ),
       message: "recs sorted by v",
       strictOnly: false
@@ -373,32 +337,26 @@ export struct S { u8 r  Rec recs[r]  u8 s  u8 idx[s] }`);
     ]);
   }, 300_000);
 
-  it("maps, filters, joins and dedups", async () => {
+  it("maps, filters and joins", async () => {
     const p = compileOk(`
 export struct S { u8 n  u8 a[n]  u8 m  u8 b[m] }`);
     const bytesT: IrValueType = { kind: "bytes" };
     const arrU8: IrValueType = { kind: "array", element: u8 };
     const b = field(p, "S", "b");
-    // b = unique(concat(filter(a, x => x > 1), map(a, x => x + 1)))
+    // b = concat(filter(a, x => x > 1), map(a, x => x + 1))
     b.derive = builtin(
-      "unique",
+      "concat",
       [
         builtin(
-          "concat",
+          "filter",
+          [fld("a", bytesT), lambda("x", u8, bin(">", conv(lp("x", u8)), lit(1)))],
+          arrU8
+        ),
+        builtin(
+          "map",
           [
-            builtin(
-              "filter",
-              [fld("a", bytesT), lambda("x", u8, bin(">", conv(lp("x", u8)), lit(1)))],
-              arrU8
-            ),
-            builtin(
-              "map",
-              [
-                fld("a", bytesT),
-                lambda("x", u8, bin("+", conv(lp("x", u8)), lit(1), { kind: "bigint" }))
-              ],
-              { kind: "array", element: { kind: "int", bits: 16, signed: false } }
-            )
+            fld("a", bytesT),
+            lambda("x", u8, bin("+", conv(lp("x", u8)), lit(1), { kind: "bigint" }))
           ],
           { kind: "array", element: { kind: "int", bits: 16, signed: false } }
         )
@@ -408,8 +366,8 @@ export struct S { u8 n  u8 a[n]  u8 m  u8 b[m] }`);
     b.deriveKind = "formula";
     b.input = "absent";
     await check("derived", p, [
-      // filter(a, > 1) = [3, 2]; map(a, + 1) = [2, 4, 3]; unique → [3, 2, 4]
-      { name: "write", root: "S", input: { a: "010302" }, bytes: "03 010302 03 030204" },
+      // filter(a, > 1) = [3, 2]; map(a, + 1) = [2, 4, 3]
+      { name: "write", root: "S", input: { a: "010302" }, bytes: "03 010302 05 0302020403" },
       {
         name: "out of range for u8",
         root: "S",
@@ -421,73 +379,10 @@ export struct S { u8 n  u8 a[n]  u8 m  u8 b[m] }`);
   }, 300_000);
 });
 
-// ── slice carriers ───────────────────────────────────────────────────────────
+// ── element targets in layouts ───────────────────────────────────────────────
 
-d("go: writable stream slices", () => {
-  it("assembles the sliced field from its slices", async () => {
-    const p = compileOk(`
-struct Inner { u16 a  u16 b }
-export struct Sliced {
-  u8    raw[8]
-  Inner first  from raw[0..4]
-  Inner second from raw[4..8]
-}`);
-    const raw = field(p, "Sliced", "raw");
-    raw.carrier = "slices";
-    raw.input = "absent";
-    raw.hidden = true;
-    raw.output = false;
-    await check("slices", p, [
-      {
-        name: "parse",
-        root: "Sliced",
-        bytes: "0100 0200 0300 0400",
-        json: { first: { a: 1, b: 2 }, second: { a: 3, b: 4 } }
-      },
-      {
-        name: "write",
-        root: "Sliced",
-        input: { first: { a: 5, b: 6 }, second: { a: 7, b: 8 } },
-        bytes: "0500 0600 0700 0800"
-      }
-    ]);
-  }, 300_000);
-
-  it("fails when overlapping slices disagree, and fills the rest with zeros", async () => {
-    const p = compileOk(`
-struct Inner { u16 a  u16 b }
-export struct Sliced {
-  u8    raw[10]
-  Inner first  from raw[0..4]
-  Inner second from raw[2..6]
-}`);
-    const raw = field(p, "Sliced", "raw");
-    raw.carrier = "slices";
-    raw.input = "absent";
-    raw.hidden = true;
-    raw.output = false;
-    await check("slices-overlap", p, [
-      {
-        name: "agree",
-        root: "Sliced",
-        input: { first: { a: 1, b: 2 }, second: { a: 2, b: 3 } },
-        bytes: "0100 0200 0300 00000000"
-      },
-      {
-        name: "disagree",
-        root: "Sliced",
-        input: { first: { a: 1, b: 2 }, second: { a: 9, b: 3 } },
-        bytes: "",
-        error: { phase: "serialize", code: "DERIVE" }
-      }
-    ]);
-  }, 300_000);
-});
-
-// ── per-element layout groups ────────────────────────────────────────────────
-
-d("go: per-element layout groups", () => {
-  it("places each element's targets together", async () => {
+d("go: element targets in layouts", () => {
+  it("pulls every element's targets out, or keeps each element's together", async () => {
     const p = compileOk(`
 struct Vol {
   u8 n
@@ -516,20 +411,9 @@ export struct S {
     await check("groups-pullout", p, [
       { name: "write", root: "S", input, bytes: "02 02 01080b 02090c aa cccc bb dddd" }
     ]);
-    struct(p, "S").layout = [
-      { path: [{ kind: "field", name: "vols" }], layers: [] },
-      {
-        path: [{ kind: "field", name: "vols" }],
-        layers: [],
-        group: {
-          items: [
-            { path: [{ kind: "field", name: "p" }], layers: [] },
-            { path: [{ kind: "field", name: "q" }], layers: [] }
-          ]
-        }
-      }
-    ];
-    await check("groups", p, [
+    // By default each target's unit holds its own targets: p and q of one element together.
+    delete struct(p, "S").layout;
+    await check("element-units", p, [
       { name: "write", root: "S", input, bytes: "02 02 010809 020a0c aa bb cccc dddd" },
       {
         name: "parse",
@@ -571,7 +455,7 @@ export struct S {
     ]);
   }, 300_000);
 
-  it("reads $index, parameters, defaults, and works in @base structs, groups and paths", async () => {
+  it("reads $index, parameters, defaults, and works in @base structs and paths", async () => {
     const p = compileOk(`
 struct E { u8 n  u8 o  u8 d[n] at o  layout { d @align($index + 1) } }
 export struct Idx { u8 c  E es[c] }
@@ -585,21 +469,20 @@ struct B @base { u8 a  u8 n  u8 o  u8 d[n] at o  layout { d @align(a) } }
 export struct Bas { u8 c  B bs[c] }
 
 struct V { u8 n  u8 po  u8 qo  u8 p[n] at po  u8 q[n] at qo }
-export struct Grp { u8 a  u8 c  V vs[c]  layout { vs[*] { q @align(a)  p @align(a * 2) } } }
-
-export struct Off { u8 a  i8 k  u8 n  u8 o  u8 d[n] at o  layout { d @align(a, offset: k) } }
+export struct Grp { u8 a  u8 c  V vs[c]  layout { vs[*].q @align(a)  vs[*].p @align(a * 2) } }
 
 export struct Neg { i8 a  u8 n  u8 o  u8 d[n] at o  layout { d @align(a) } }
 
 struct Rec { u8 n  u8 ofs  u8 body[n] at ofs }
 export struct Records { u8 count  Rec recs[count]  layout { recs[*].body @align(count * 2) } }
 `);
+    // every q aligned to a, then every p to a * 2
     const grp = {
       a: 2,
       c: 2,
       vs: [
         { n: 1, po: 12, qo: 8, p: "01", q: "02" },
-        { n: 1, po: 16, qo: 14, p: "03", q: "04" }
+        { n: 1, po: 16, qo: 10, p: "03", q: "04" }
       ]
     };
     await check("dynamic-layout-more", p, [
@@ -645,13 +528,13 @@ export struct Records { u8 count  Rec recs[count]  layout { recs[*].body @align(
         error: { phase: "serialize", code: "RANGE", path: ["bs", 1] }
       },
       {
-        name: "a group's items read the container's field",
+        name: "element paths read the container's field",
         root: "Grp",
-        bytes: "0202 010c08 01100e 02 000000 01 00 04 00 03",
+        bytes: "0202 010c08 01100a 02 00 04 00 01 000000 03",
         json: grp
       },
       {
-        name: "a group on write",
+        name: "element paths on write",
         root: "Grp",
         input: {
           a: 2,
@@ -660,13 +543,7 @@ export struct Records { u8 count  Rec recs[count]  layout { recs[*].body @align(
             { p: "03", q: "04" }
           ]
         },
-        bytes: "0202 010c08 01100e 02 000000 01 00 04 00 03"
-      },
-      {
-        name: "an alignment offset read from a field",
-        root: "Off",
-        input: { a: 4, k: 1, d: "07" },
-        bytes: "04 01 01 07 000000 07"
+        bytes: "0202 010c08 01100a 02 00 04 00 01 000000 03"
       },
       {
         name: "a negative alignment",
@@ -720,7 +597,7 @@ export struct Pack {
 struct Key { u8 name  u8 v }
 export struct Keys {
   u8  n
-  Key keys[n] where it == sortedBy(it, k => k.name)
+  Key keys[n] where isSorted(it, k => k.name)
 }
 
 export struct Node {
@@ -729,18 +606,10 @@ export struct Node {
   virtual u40 size = (sizeHigh << 32) | sizeLow
 }
 
-struct Header { u16 a  u16 b }
-struct Footer { u16 c  u16 d }
-export struct Overlay {
-  u8     raw[8] @hidden
-  Header hdr  from raw[0..4]
-  Footer foot from raw[4..8]
-}
-
 export struct Pads {
   u8 a
-  @padUntil(4, strict) { u8 b }
-  u8 head[3] @align(4, offset: 1)
+  @size(4, strict) { u8 b }
+  u8 head[3] @align(4)
 }
 
 struct Vol {
@@ -754,10 +623,6 @@ export struct Vols {
   u8  c
   u8  vOfs
   Vol vols[c] at vOfs
-  layout {
-    vols
-    vols[*] { p  q }
-  }
 }
 `;
 
@@ -816,25 +681,19 @@ d("go: features from source", () => {
       },
       { name: "virtual write", root: "Node", input: { size: 4294967298 }, bytes: "01 02000000" },
       {
-        name: "slices",
-        root: "Overlay",
-        bytes: "0100 0200 0300 0400",
-        json: { hdr: { a: 1, b: 2 }, foot: { c: 3, d: 4 } }
-      },
-      {
-        name: "strict fill and offset alignment",
+        name: "strict fill and alignment",
         root: "Pads",
-        bytes: "01 02 000000 0000 aabbcc",
+        bytes: "01 02 000000 000000 aabbcc",
         json: { a: 1, b: 2, head: "aabbcc" }
       },
       {
         name: "strict fill violated",
         root: "Pads",
-        bytes: "01 02 000100 0000 aabbcc",
+        bytes: "01 02 000100 000000 aabbcc",
         error: { phase: "parse", code: "CHECK" }
       },
       {
-        name: "layout group",
+        name: "each element's targets together",
         root: "Vols",
         input: {
           vols: [

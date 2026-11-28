@@ -148,6 +148,21 @@ func EncodeString(s string, enc Encoding, le bool) []byte {
 	return encodeString(s, enc, le, false)
 }
 
+// EncodeStringOpts encodes text, optionally permitting NUL code units.
+func EncodeStringOpts(s string, enc Encoding, le bool, allowNul bool) []byte {
+	return encodeString(s, enc, le, allowNul)
+}
+
+// CheckStringDelim fails INPUT if any unit in encoded bytes b equals term.
+func CheckStringDelim(b []byte, unit int, le bool, term uint64) {
+	n := len(b) / unit
+	for i := 0; i < n; i++ {
+		if GetUint(b[i*unit:], unit, le) == term {
+			Fail(INPUT, "string contains delimiter 0x%x", term)
+		}
+	}
+}
+
 // encodeString is EncodeString; allowNul writes NULs as is (exact counted strings).
 func encodeString(s string, enc Encoding, le bool, allowNul bool) []byte {
 	if !utf8.ValidString(s) {

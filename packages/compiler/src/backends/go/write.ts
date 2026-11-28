@@ -10,28 +10,31 @@ import type {
   IrBitField,
   IrBits,
   IrCheck,
+  IrElementPlacement,
   IrExpr,
   IrField,
   IrFrom,
   IrLayer,
   IrLayoutItem,
-  IrLiteral,
   IrMember,
   IrStreamExpr,
   IrStruct,
+  IrSwitchCaseValue,
   IrType,
   IrValueType
 } from "../../ir/index.ts";
 import { Code, fixUnused, funcLit, goStr, mentions, stripParens } from "./code.ts";
 import { Emitter, inBranch, paramList, structCtx, type EmitCtx } from "./emitter.ts";
-import { encConst, formatInt, type CExpr, type ExprCtx } from "./expr.ts";
+import { encConst, type CExpr, type ExprCtx } from "./expr.ts";
 import {
+  arraySelfRefs,
   dynamicLayout,
   innerSizeField,
   leafMembers,
   literalInt,
   patchableType,
   stripLayers,
+  usesCount,
   usesIndex,
   writeSideExtents
 } from "./irutil.ts";
@@ -40,11 +43,13 @@ import {
   boundStructLayers,
   containsIt,
   flatFields,
+  someExpr,
   visitStruct,
   walkExpr
 } from "../../ir/walk.ts";
 import {
   BackendError,
+  fieldValueTypeOf,
   isNilable,
   primConst,
   primGo,
@@ -63,18 +68,37 @@ interface WCtx extends EmitCtx {
   inCodec?: boolean | undefined;
   /** Code of the value inside the current layers when it is a struct (codec reuse). */
   reuse?: string | undefined;
-  /** Inside an array: targets have no owner field. */
-  inArray: boolean;
   /** `$offset` and `$end` in a check that runs after layout. */
   offsetCode?: string | undefined;
   endCode?: string | undefined;
+  /** Encoding an expression's value on its own (`sizeof(expr)`): no codec reuse through `v`. */
+  noReuse?: boolean | undefined;
 }
 
-/** What a derived value depends on: values only, or sizes, positions or encoded content. */
-type DeriveClass = "value" | "size" | "position" | "content";
+/**
+ * What a derived value depends on: values only, sizes, positions, the positions of `@ref`
+ * targets (resolved after layout) or encoded content.
+ */
+type DeriveClass = "value" | "size" | "position" | "ref" | "content";
 
-/** A stream with its slices peeled off: a carrier field or the pieces of an array. */
-type RootStream = Exclude<IrStreamExpr, { kind: "slice" }>;
+const RANK: Record<DeriveClass, number> = { value: 0, size: 1, position: 2, ref: 3, content: 4 };
+
+/** The fixup phase of a value of a class: positions, then `@ref` targets, then content. */
+function phaseOf(cls: DeriveClass): number {
+  return cls === "content" ? 2 : cls === "ref" ? 1 : 0;
+}
+
+/** A member encoded ahead of time (`preEncode`), written later from its bytes. */
+interface PreEncoded {
+  /** The local holding the bytes. */
+  data: string;
+  /** Trailing `@size` layers whose sizes are only known later: written around the bytes. */
+  outerSizes: IrLayer[];
+  /** A conditional block: the local holding whether its branch is taken. */
+  cond?: string | undefined;
+  /** Extents of the block's fields, shifted to where the bytes land. */
+  innerExtents?: string[] | undefined;
+}
 
 interface StructState {
   /** Fields with extents (sizeof/offsetof/…), in the order of their extent variables. */
@@ -87,6 +111,8 @@ interface StructState {
   inlining: string[];
   /** Fields whose value is given (stream sources: the stream's encoding). */
   overrides: Map<string, CExpr>;
+  /** Members encoded ahead of time (`preEncode`). */
+  preEncoded: Map<IrMember, PreEncoded>;
 }
 
 function emptyState(): StructState {
@@ -95,12 +121,13 @@ function emptyState(): StructState {
     extentRead: new Set(),
     offsetLists: new Set(),
     inlining: [],
-    overrides: new Map()
+    overrides: new Map(),
+    preEncoded: new Map()
   };
 }
 
 function writeCtx(s: IrStruct, index: string, slot: string, fieldName = ""): WCtx {
-  return { ...structCtx(s, index, slot), fieldName, inArray: false };
+  return { ...structCtx(s, index, slot), fieldName };
 }
 
 export class WriteEmitter extends Emitter<WCtx> {
@@ -140,8 +167,7 @@ export class WriteEmitter extends Emitter<WCtx> {
   encoderBody(s: IrStruct, fr: FieldRef): string | undefined {
     const name = fr.name;
     const f = fr.field;
-    if (f && (f.placement || f.from || f.virtual || f.carrier || !patchableType(f.type)))
-      return undefined;
+    if (f && (f.placement || f.from || f.virtual || !patchableType(f.type))) return undefined;
     const savedCode = this.code;
     const savedSt = this.st;
     this.st = emptyState();
@@ -152,7 +178,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       scope: fr.frames
     };
     try {
-      body.line(`w.Field(fr, ${goStr(name)})`);
+      body.line(`w.Field(fr, ${goStr(pathName(name))})`);
       if (f) {
         const checks = f.deriveKind === "constant" ? [] : f.checks.filter(ch => !ch.strictOnly);
         const val = this.inputValue(this.model.goFieldOf(s, fr));
@@ -180,13 +206,53 @@ export class WriteEmitter extends Emitter<WCtx> {
     }
   }
 
+  /** `sizeof(expr)`/`bytesof(expr)`/`encode(expr)` in a reader: the value encoded on its own. */
+  encodeReadExpr(valCode: string, t: IrType, plain: boolean, ctx: EmitCtx): string {
+    return this.encodeValue(valCode, t, plain, ctx);
+  }
+
+  /**
+   * Go code of the bytes of a value of type t encoded on its own (in a fresh writer), plain: its
+   * innermost encoding (without its layers).
+   */
+  private encodeValue(valCode: string, t: IrType, plain: boolean, from: EmitCtx): string {
+    const target = plain ? stripLayers(t) : t;
+    const savedCode = this.code;
+    const savedSt = this.st;
+    this.st = emptyState();
+    const inner = savedCode ? savedCode.child() : new Code();
+    this.code = inner;
+    const ev = inner.fresh("ev");
+    const ctx: WCtx = {
+      ...writeCtx(from.s, "-1", "", ""),
+      endian: from.endian,
+      le: from.le,
+      lambdas: from.lambdas,
+      scope: from.scope,
+      noReuse: true
+    };
+    try {
+      this.write(target, ev, ctx);
+    } finally {
+      this.code = savedCode;
+      this.st = savedSt;
+    }
+    const body = new Code();
+    body.block(`func(${ev} ${this.model.goType(target)}) []byte`, () => {
+      body.line("return yaffle.EncodeWith(func(w *yaffle.Writer) {");
+      body.indent(() => body.append(inner));
+      body.line("})");
+    });
+    return `${body.toString()}(${valCode})`;
+  }
+
   emitStruct(out: Code, s: IrStruct): void {
     const name = this.model.structName(s.id);
     this.st = { ...emptyState(), extents: writeSideExtents(s), offsetLists: offsetLists(s) };
     const hasL = this.model.membersHavePlaceables(s.members);
     const body = new Code();
     this.code = body;
-    const ctx = writeCtx(s, "index", name);
+    const ctx: WCtx = { ...writeCtx(s, "index", name), count: "count" };
     this.emitStreamPrepass(s, ctx);
     this.emitMembers(s.members, ctx, hasL ? "L" : undefined);
     const returns = this.model.structHasPlaceables(s.id);
@@ -197,6 +263,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         fn.block("if v == nil", () => fn.line(`yaffle.Fail(yaffle.INPUT, "missing value")`));
         fn.declareLe(body.toString());
         if (usesIndex(s, true)) fn.line(`index := w.Index`);
+        if (usesCount(s)) fn.line(`count := w.Count`);
         const emitBody = (): void => {
           fn.line(`fr := w.Enter()`);
           this.emitNeeds(fn, s, s.members, false);
@@ -312,7 +379,7 @@ export class WriteEmitter extends Emitter<WCtx> {
   /** `yaffle.Need` for each required field of a member list (missing values are INPUT). */
   private emitNeeds(c: Code, s: IrStruct, ms: readonly IrMember[], conditional: boolean): void {
     for (const g of this.requiredFields(s, ms, conditional))
-      c.line(`yaffle.Need(w.PS, fr, v.${g.go} == nil, ${goStr(g.name)})`);
+      c.line(`yaffle.Need(w.PS, fr, v.${g.go} == nil, ${goStr(pathName(g.name))})`);
   }
 
   /** Required nilable input fields of the unconditional part of a member list. */
@@ -323,9 +390,8 @@ export class WriteEmitter extends Emitter<WCtx> {
         if (m.input !== "required" || m.hidden || m.from || this.st.overrides.has(m.name)) continue;
         const g = this.model.goFieldOfDecl(s, m);
         if (!isNilable(g.type)) continue;
-        // A nullable pointer's nil is null, not missing.
-        const t = stripLayers(m.type);
-        if (t.kind === "pointer" && t.nullValue !== undefined && !g.ptr) continue;
+        // A nullable placement's nil is null, not missing.
+        if (m.placement?.nullWhen && !m.placement.emptyIsNull && !g.ptr) continue;
         if (g.nilAbsent || (!conditional && g.type.startsWith("*"))) out.push(g);
       } else if (m.kind === "bits") {
         for (const b of m.fields) {
@@ -348,15 +414,26 @@ export class WriteEmitter extends Emitter<WCtx> {
     scope: readonly Frame[] = []
   ): DeriveClass {
     let cls: DeriveClass = "value";
-    const rank = { value: 0, size: 1, position: 2, content: 3 };
     const bump = (c: DeriveClass): void => {
-      if (rank[c] > rank[cls]) cls = c;
+      if (RANK[c] > RANK[cls]) cls = c;
     };
+    // a `@ref` target (or array of them): its position is known once refs are resolved
+    const isRefField = (name: string): boolean =>
+      this.model.fieldsNamed(s, name, scope).some(f => {
+        if (f.field?.placement?.ownership === "ref") return true;
+        const t = f.field && stripLayers(f.field.type);
+        return t?.kind === "array" && t.elementPlacement?.ownership === "ref";
+      });
     walkExpr(e, x => {
       if (x.kind === "call" && x.callee.kind === "builtin") {
+        // `sizeof(expr)`, `bytesof(expr)`: the value encoded on its own
+        if (x.argType) return;
         const n = x.callee.name;
         if (n === "sizeof" || n === "encodedSize") bump("size");
-        else if (n === "offsetof" || n === "offsets") bump("position");
+        else if (n === "offsetof" || n === "offsets") {
+          const a = x.args[0];
+          bump(a?.kind === "field" && isRefField(a.name) ? "ref" : "position");
+        }
         // `written(p.d)`: known once that value is written (it may come later)
         else if (n === "bytesof" || n === "encode" || n === "written") bump("content");
       } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end"))
@@ -389,7 +466,17 @@ export class WriteEmitter extends Emitter<WCtx> {
     return {
       ...this.commonExprCtx(ctx),
       mode: "write",
-      field: (name, type) => this.fieldRef(name, type, ctx),
+      field: (name, type) => {
+        // the array being written, inside its own elements (`arr[0..$index]`)
+        if (ctx.selfArray?.name === name)
+          return {
+            code: ctx.selfArray.code,
+            gt: ctx.selfArray.gt,
+            kind: this.x.kindOf(type),
+            safe: true
+          };
+        return this.fieldRef(name, type, ctx);
+      },
       given: name => {
         const f = this.model.field(ctx.s, name, ctx.scope ?? []);
         const g = f && this.model.goFieldOf(ctx.s, f);
@@ -400,14 +487,16 @@ export class WriteEmitter extends Emitter<WCtx> {
         if (name === "offset") return ctx.offsetCode ?? "w.Position()";
         if (name === "end")
           return ctx.endCode ?? `yaffle.FailInt(yaffle.DERIVE, "$end is not available on write")`;
+        if (name === "count") return ctx.count ?? "w.Count";
         return ctx.index;
       },
+      encodeExpr: (valCode, t, plain) => this.encodeValue(valCode, t, plain, ctx),
       sizeof: f => `${this.extentVar(f)}.Size()`,
       offsetof: f => `${this.extentVar(f)}.Pos()`,
       encodedSize: (f, k) => `${this.extentVar(f)}.StageSize(${k})`,
       bytesof: f => `${this.extentVar(f)}.Bytes()`,
       encode: f => `${this.extentVar(f)}.PlainBytes()`,
-      offsets: f => `yaffle.Offsets(${offsetsVar(f)})`
+      offsets: f => offsetsVar(f)
     };
   }
 
@@ -471,6 +560,7 @@ export class WriteEmitter extends Emitter<WCtx> {
   // ── members ───────────────────────────────────────────────────────────────
 
   private emitMembers(ms: readonly IrMember[], ctx: WCtx, L: string | undefined): void {
+    this.preEncodeMembers(ms, ctx, L);
     for (const m of ms) {
       if (m.kind === "field") this.emitField(m, ctx, L);
       else if (m.kind === "bits") this.emitBits(m, ctx);
@@ -485,12 +575,171 @@ export class WriteEmitter extends Emitter<WCtx> {
     this.emitMembers(ms, ctx, L);
   }
 
+  /**
+   * The condition of a conditional block. One on `$end` is only known once the region is
+   * written: the input's fields choose the branch, and the condition must agree once it is known.
+   */
+  private blockCondExpr(m: Extract<IrMember, { kind: "block" }>, ctx: WCtx): string {
+    const c = this.code;
+    if (!usesEnd(m.condition!)) return stripParens(this.expr(m.condition!, ctx).code);
+    const taken = c.fresh("tk");
+    c.line(`${taken} := ${this.branchPresence(ctx.s, m)}`);
+    const d = this.deferredCtx(ctx);
+    const cond = d.used(this.expr(m.condition!, d.ctx).code);
+    const msg = goStr("a condition on $end disagrees with the fields given");
+    c.line("w.DeferCheck(0, func() {");
+    c.indent(() =>
+      c.block(`if ${wrapP(cond)} != ${taken}`, () =>
+        c.line(`yaffle.FailMsg(yaffle.DERIVE, ${msg})`)
+      )
+    );
+    c.line("})");
+    return taken;
+  }
+
+  /** Trailing `@size` layers whose size is only known later (measured by an earlier field). */
+  private splitTrailingSizes(
+    layers: readonly IrLayer[],
+    ctx: WCtx
+  ): { inner: IrLayer[]; outer: IrLayer[] } {
+    let cut = layers.length;
+    while (cut > 0) {
+      const l = layers[cut - 1]!;
+      if (l.kind !== "size" || this.deriveClass(ctx.s, l.size, [], ctx.scope) === "value") break;
+      cut--;
+    }
+    return { inner: layers.slice(0, cut), outer: layers.slice(cut) };
+  }
+
+  /**
+   * Encodes the fields and blocks marked `preEncode` (measured by an earlier variable-width
+   * field, such as a `uleb128` `@size` length) ahead of time, so their sizes are known when that
+   * earlier field is written; they are written later from these bytes.
+   */
+  private preEncodeMembers(ms: readonly IrMember[], ctx: WCtx, L: string | undefined): void {
+    const c = this.code;
+    for (const m of ms) {
+      if (m.kind === "field" && m.preEncode && !m.from && !m.virtual) {
+        const fctx: WCtx = { ...ctx, slot: `${ctx.s.id}.${m.name}`, fieldName: m.name };
+        const g = this.model.goFieldOfDecl(ctx.s, m);
+        const vt = valueTypeOf(this.model, m.type);
+        const toVt = (d: CExpr): string => this.x.to(d, vt, this.exprCtx(fctx), pathName(m.name));
+        c.line(`w.Field(fr, ${goStr(pathName(m.name))})`);
+        let value: string;
+        const override = this.st.overrides.get(m.name);
+        if (override) value = override.code;
+        else if (m.input === "required" && !m.hidden) {
+          if (g.raw)
+            value = g.ptr ? `yaffle.Get(v.${g.raw.go}, ${goStr(m.name)})` : `v.${g.raw.go}`;
+          else
+            value =
+              m.derive && containsIt(m.derive)
+                ? toVt(this.fieldRef(m.name, vt, fctx))
+                : this.inputValue(g);
+        } else if (m.derive) value = toVt(this.fieldRef(m.name, vt, fctx));
+        else value = this.inputValue(g);
+        const checks = m.deriveKind === "constant" ? [] : m.checks.filter(ch => !ch.strictOnly);
+        if (checks.length || !/^[A-Za-z0-9_.()*]+$/.test(value)) {
+          const tmp = c.fresh("val");
+          c.line(`${tmp} := ${value}`);
+          value = tmp;
+          this.emitWriteChecks(
+            checks,
+            this.x.typed(tmp, vt),
+            fctx,
+            m.input !== "absent" ? "CHECK" : "DERIVE"
+          );
+        }
+        let inner = m.type;
+        let outer: IrLayer[] = [];
+        if (m.type.kind === "layered") {
+          const split = this.splitTrailingSizes(m.type.layers, fctx);
+          outer = split.outer;
+          inner = split.inner.length
+            ? { kind: "layered", inner: m.type.inner, layers: split.inner }
+            : m.type.inner;
+        }
+        const ext = this.st.extents.has(m.name) ? this.extentName(m.name) : undefined;
+        if (ext) c.line(`${ext} = w.Extent()`);
+        const body = this.entryClosure(() => this.write(inner, value, { ...fctx, extent: ext }));
+        const pre = c.fresh("pre");
+        c.line(`${pre} := w.EncodeAlone(${body})`);
+        if (ext) c.line(`w.SetPreEncoded(${ext}, ${pre})`);
+        this.st.preEncoded.set(m, { data: pre, outerSizes: outer });
+      } else if (m.kind === "block" && m.preEncode) {
+        const { inner, outer } = this.splitTrailingSizes(m.layers, ctx);
+        const pre = c.fresh("pre");
+        const cond = m.condition ? this.blockCondExpr(m, ctx) : undefined;
+        const bctx = m.condition ? inBranch(ctx, m, 0) : ctx;
+        const innerExtents = new Set<string>();
+        for (const sub of leafMembers(m.members))
+          if (sub.kind === "field" && this.st.extents.has(sub.name))
+            innerExtents.add(this.extentName(sub.name));
+        const encode = (): string =>
+          `w.EncodeAlone(${this.entryClosure(() =>
+            this.emitLayers(inner, inner.length - 1, bctx, `${ctx.slot}.block`, undefined, x => {
+              this.emitMembers(m.members, x, L);
+              return null;
+            })
+          )})`;
+        let condVar: string | undefined;
+        if (cond !== undefined) {
+          condVar = c.fresh("tk");
+          c.line(`${condVar} := ${cond}`);
+          c.line(`var ${pre} []byte`);
+          c.block(`if ${condVar}`, () => {
+            this.emitNeeds(c, ctx.s, m.members, true);
+            c.line(`${pre} = ${encode()}`);
+          });
+        } else c.line(`${pre} := ${encode()}`);
+        this.st.preEncoded.set(m, {
+          data: pre,
+          outerSizes: outer,
+          cond: condVar,
+          innerExtents: [...innerExtents]
+        });
+      }
+    }
+  }
+
   private emitBlock(
     m: Extract<IrMember, { kind: "block" }>,
     ctx: WCtx,
     L: string | undefined
   ): void {
     const c = this.code;
+    const pe = this.st.preEncoded.get(m);
+    if (pe) {
+      // encoded ahead of time: its bytes, shifting the extents of its fields to where they land
+      const emitPre = (bctx: WCtx): void => {
+        const run = (): null => {
+          const ps = c.fresh("ps");
+          c.line(`${ps} := w.Offset()`);
+          c.line(`w.Bytes(${pe.data})`);
+          for (const ex of pe.innerExtents ?? []) c.line(`w.ShiftExtent(${ex}, ${ps})`);
+          return null;
+        };
+        if (pe.outerSizes.length)
+          this.emitLayers(
+            pe.outerSizes,
+            pe.outerSizes.length - 1,
+            bctx,
+            `${ctx.slot}.block`,
+            undefined,
+            run
+          );
+        else run();
+      };
+      if (pe.cond) {
+        const parts: [string, () => void][] = [
+          [`if ${pe.cond}`, () => emitPre(inBranch(ctx, m, 0))]
+        ];
+        const els = m.else;
+        if (els) parts.push(["else", () => this.emitBranch(els, inBranch(ctx, m, 1), L)]);
+        c.chain(parts);
+      } else c.block("", () => emitPre(ctx));
+      return;
+    }
     const body = (bctx: WCtx): void => {
       this.emitLayers(
         m.layers,
@@ -504,37 +753,10 @@ export class WriteEmitter extends Emitter<WCtx> {
         }
       );
     };
-    if (m.condition && usesEnd(m.condition)) {
-      // `$end` is only known once the region is written: the input's fields choose the branch,
-      // and the condition must agree once it is known.
-      const taken = c.fresh("tk");
-      c.line(`${taken} := ${this.branchPresence(ctx.s, m)}`);
-      const d = this.deferredCtx(ctx);
-      const cond = d.used(this.expr(m.condition, d.ctx).code);
-      const msg = goStr("a condition on $end disagrees with the fields given");
-      c.line("w.DeferCheck(0, func() {");
-      c.indent(() =>
-        c.block(`if ${wrapP(cond)} != ${taken}`, () =>
-          c.line(`yaffle.FailMsg(yaffle.DERIVE, ${msg})`)
-        )
-      );
-      c.line("})");
+    if (m.condition) {
       const parts: [string, () => void][] = [
         [
-          `if ${taken}`,
-          () => {
-            this.emitNeeds(c, ctx.s, m.members, true);
-            body(inBranch(ctx, m, 0));
-          }
-        ]
-      ];
-      const els = m.else;
-      if (els) parts.push(["else", () => this.emitBranch(els, inBranch(ctx, m, 1), L)]);
-      c.chain(parts);
-    } else if (m.condition) {
-      const parts: [string, () => void][] = [
-        [
-          `if ${stripParens(this.expr(m.condition, ctx).code)}`,
+          `if ${this.blockCondExpr(m, ctx)}`,
           () => {
             this.emitNeeds(c, ctx.s, m.members, true);
             body(inBranch(ctx, m, 0));
@@ -559,14 +781,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     c.line(`${d} := ${disc.code}`);
     const parts: [string, () => void][] = m.cases.map((cs, i) => {
       const conds = cs.values.map(v =>
-        stripParens(
-          this.x.equality(
-            "==",
-            { ...disc, code: d },
-            this.x.literal(v, this.exprCtx(ctx)),
-            this.exprCtx(ctx)
-          )
-        )
+        stripParens(this.x.switchCaseCond({ ...disc, code: d }, v, this.exprCtx(ctx)))
       );
       const cond = conds.length > 1 ? conds.map(x => `(${x})`).join(" || ") : conds[0];
       return [
@@ -584,23 +799,38 @@ export class WriteEmitter extends Emitter<WCtx> {
 
   /** The Go value of an input field (dereferenced). */
   private inputValue(g: GoField): string {
-    return g.ptr ? `yaffle.Get(v.${g.go}, ${goStr(g.name)})` : `v.${g.go}`;
+    return g.ptr ? `yaffle.Get(v.${g.go}, ${goStr(pathName(g.name))})` : `v.${g.go}`;
   }
 
   /** The value written for a field: input, or derive (immediately or as a fixup). */
   private emitField(f: IrField, ctx: WCtx, L: string | undefined): void {
     const c = this.code;
     if (f.from) return;
-    c.line(`w.Field(fr, ${goStr(f.name)})`);
+    c.line(`w.Field(fr, ${goStr(pathName(f.name))})`);
     const g = this.model.goFieldOfDecl(ctx.s, f);
     const fctx: WCtx = { ...ctx, slot: `${ctx.s.id}.${f.name}`, fieldName: f.name };
+    const ext = this.st.extents.has(f.name) ? this.extentName(f.name) : undefined;
+    const pe = this.st.preEncoded.get(f);
+    if (pe) {
+      // encoded ahead of time (preEncodeMembers): its bytes, inside the layers measured later
+      const rs = ext ? c.fresh("ps") : undefined;
+      if (rs) c.line(`${rs} := w.Offset()`);
+      const run = (): null => {
+        c.line(`w.Bytes(${pe.data})`);
+        return null;
+      };
+      if (pe.outerSizes.length)
+        this.emitLayers(pe.outerSizes, pe.outerSizes.length - 1, fctx, fctx.slot, ext, run);
+      else run();
+      if (ext && rs) c.line(`w.RebindExtent(${ext}, ${rs})`);
+      return;
+    }
     if (f.virtual) {
       this.emitVirtual(f, fctx);
       return;
     }
-    const ext = this.st.extents.has(f.name) ? this.extentName(f.name) : undefined;
-    const vt = valueTypeOf(this.model, f.type);
-    const toVt = (d: CExpr): string => this.x.to(d, vt, this.exprCtx(fctx), f.name);
+    const vt = fieldValueTypeOf(this.model, f);
+    const toVt = (d: CExpr): string => this.x.to(d, vt, this.exprCtx(fctx), pathName(f.name));
     let value: string;
     let cls: DeriveClass = "value";
     const override = this.st.overrides.get(f.name);
@@ -613,10 +843,12 @@ export class WriteEmitter extends Emitter<WCtx> {
             ? toVt(this.fieldRef(f.name, vt, fctx))
             : this.inputValue(g);
       // A normalizing formula that measures sizes, positions or content is computed after layout.
-      if (!g.raw && f.derive && containsIt(f.derive))
+      // (A value of variable size can't wait for layout: it is computed where it is written.)
+      if (!g.raw && f.derive && containsIt(f.derive) && this.deferrable(f.type, f.derive))
         cls = this.fieldClass(ctx.s, this.model.refOf(ctx.s, f));
     } else if (f.derive) {
-      cls = this.fieldClass(ctx.s, this.model.refOf(ctx.s, f));
+      const fc = this.fieldClass(ctx.s, this.model.refOf(ctx.s, f));
+      cls = this.deferrable(f.type, f.derive) ? fc : "value";
       if (f.input === "optional" && cls !== "value" && g.nilAbsent) {
         // A given value is written as is; otherwise the derive runs after layout.
         c.chain([
@@ -657,16 +889,15 @@ export class WriteEmitter extends Emitter<WCtx> {
   private emitVirtual(f: IrField, ctx: WCtx): void {
     // derived from a size or position (`virtual u8 next = nextHigh * 4` used `at next`): the
     // value and its checks come after layout
-    if (
-      f.derive &&
-      f.input === "absent" &&
-      this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!) !== "value"
-    ) {
-      const { inner } = this.capture(() => this.emitVirtualChecks(f, ctx, true));
-      this.code.line("w.DeferCheck(0, func() {");
-      this.code.indent(() => this.code.append(inner));
-      this.code.line("})");
-      return;
+    if (f.derive && f.input === "absent") {
+      const cls = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
+      if (cls !== "value") {
+        const { inner } = this.capture(() => this.emitVirtualChecks(f, ctx, true));
+        this.code.line(`w.DeferCheck(${phaseOf(cls)}, func() {`);
+        this.code.indent(() => this.code.append(inner));
+        this.code.line("})");
+        return;
+      }
     }
     this.emitVirtualChecks(f, ctx, false);
   }
@@ -682,10 +913,11 @@ export class WriteEmitter extends Emitter<WCtx> {
     const back = this.expr(f.virtual!.read, ctx);
     const eq = this.x.equality("!=", this.x.typed(tmp, vt), back, this.exprCtx(ctx));
     const fail = `yaffle.FailMsg(yaffle.DERIVE, ${goStr(`${f.name} does not read back from the fields it is made of`)})`;
-    if (late || this.deriveClass(ctx.s, f.virtual!.read, [], ctx.scope) === "value") {
+    const cls = late ? "value" : this.deriveClass(ctx.s, f.virtual!.read, [], ctx.scope);
+    if (cls === "value") {
       c.block(`if ${stripParens(eq)}`, () => c.line(fail));
     } else {
-      c.line(`w.DeferCheck(0, func() {`);
+      c.line(`w.DeferCheck(${phaseOf(cls)}, func() {`);
       c.indent(() => c.block(`if ${stripParens(eq)}`, () => c.line(fail)));
       c.line("})");
     }
@@ -702,31 +934,39 @@ export class WriteEmitter extends Emitter<WCtx> {
     const c = this.code;
     const deferred = cls !== "value";
     const checks = f.deriveKind === "constant" ? [] : f.checks.filter(ch => !ch.strictOnly);
+    // self-zeroing checksums (`bytesof(this)`) are filled in order, after the other content
+    const phase = f.zeroSelf !== undefined ? 2 + f.zeroSelf : phaseOf(cls);
     let v = value;
-    if (!deferred && (checks.length || !/^[A-Za-z0-9_.()*]+$/.test(value))) {
+    if (
+      !deferred &&
+      (checks.length || f.placement?.nullWhen || !/^[A-Za-z0-9_.()*]+$/.test(value))
+    ) {
       v = c.fresh("val");
       c.line(`${v} := ${value}`);
-      const vt = valueTypeOf(this.model, f.type);
       this.emitWriteChecks(
         checks,
-        this.x.typed(v, vt),
+        this.x.typed(v, fieldValueTypeOf(this.model, f)),
         ctx,
         f.input !== "absent" ? "CHECK" : "DERIVE"
       );
     }
     if (f.placement) {
-      this.emitPlaced(f, v, ctx, L, ext, deferred ? { value, cls, checks } : undefined);
+      this.emitPlaced(f, v, ctx, L, ext, deferred ? { value, phase, checks } : undefined);
       return;
     }
     if (ext) c.line(`${ext} = w.Extent()`);
     const entry = deferred
-      ? this.writeDeferred(f.type, value, { ...ctx, extent: ext }, cls, checks)
+      ? this.writeDeferred(f.type, value, { ...ctx, extent: ext }, phase, checks, f.derive)
       : this.write(f.type, v, { ...ctx, extent: ext });
     if (ext) c.line(`w.Close(${ext})`);
     if (entry && L) c.line(`${L}.Set(${goStr(f.name)}, ${entry})`);
   }
 
-  /** An `at` field: a placeable at its offset (fixed, or checked against where it lands). */
+  /**
+   * An `at` field (or a pointer's target): a placeable at its offset (fixed, a trailer at the
+   * region's end, or laid out and checked against where it lands), or with `@ref` an equal value
+   * placed elsewhere. A nullable one places nothing when the value is null.
+   */
   private emitPlaced(
     f: IrField,
     v: string,
@@ -734,62 +974,122 @@ export class WriteEmitter extends Emitter<WCtx> {
     L: string | undefined,
     ext: string | undefined,
     /** A value computed after layout (`u8 h[16] = md5(bytesof(t)) at pos`): reserved, filled then. */
-    deferred?: { value: string; cls: DeriveClass; checks: readonly IrCheck[] }
+    deferred?: { value: string; phase: number; checks: readonly IrCheck[] }
   ): void {
     const c = this.code;
-    const placement = f.placement!;
-    const P = c.fresh("pl");
-    const opts: string[] = [];
-    if (placement.fixed) opts.push(`Fixed: ${this.num(placement.offset, ctx)}`, "HasFixed: true");
-    if (placement.constraint)
-      opts.push(
-        `Modulus: ${placement.constraint.modulus}`,
-        `Remainder: ${placement.constraint.remainder}`
-      );
-    let optsCode = `yaffle.PlaceOpts{${opts.join(", ")}}`;
-    if (!placement.fixed && (placement.givenBy || placement.min)) {
-      const po = c.fresh("po");
-      c.line(`${po} := ${optsCode}`);
-      if (placement.min) c.line(`${po}.Min, ${po}.HasMin = ${this.num(placement.min, ctx)}, true`);
-      if (placement.givenBy) {
-        // optional offset fields: exactly at the offset when the input gives them
-        const given = placement.givenBy
-          .map(
-            n =>
-              `v.${this.model.goFieldOf(ctx.s, this.model.field(ctx.s, n, ctx.scope ?? [])!).go} != nil`
-          )
-          .join(" && ");
-        c.block(`if ${given}`, () =>
-          c.line(`${po}.Fixed, ${po}.HasFixed = ${this.num(placement.offset, ctx)}, true`)
-        );
+    const pl = f.placement!;
+    const name = goStr(pathName(f.name));
+    const key = goStr(this.model.typeKey(f.type));
+    // a nullable value of a non-nilable Go type is a pointer to it
+    const nullable = Boolean(pl.nullWhen && !pl.emptyIsNull);
+    const typedV = nullable && !isNilable(this.model.goType(f.type)) ? `(*${v})` : v;
+    const isNull =
+      pl.nullWhen && !deferred ? (pl.emptyIsNull ? `len(${v}) == 0` : `${v} == nil`) : undefined;
+    let optsCode = "yaffle.PlaceOpts{}";
+    if (pl.ownership !== "ref") {
+      const opts: string[] = [];
+      if (pl.trailer) opts.push(`Trailer: ${this.len(pl.trailer, ctx)}`, "HasTrailer: true");
+      else if (pl.fixed) opts.push(`Fixed: ${this.num(pl.offset, ctx)}`, "HasFixed: true");
+      if (pl.constraint)
+        opts.push(`Modulus: ${pl.constraint.modulus}`, `Remainder: ${pl.constraint.remainder}`);
+      optsCode = `yaffle.PlaceOpts{${opts.join(", ")}}`;
+      if (!pl.fixed && !pl.trailer && (pl.givenBy || pl.min)) {
+        const po = c.fresh("po");
+        c.line(`${po} := ${optsCode}`);
+        if (pl.min) c.line(`${po}.Min, ${po}.HasMin = ${this.num(pl.min, ctx)}, true`);
+        if (pl.givenBy) {
+          // optional offset fields: exactly at the offset when the input gives them
+          const given = pl.givenBy
+            .map(n => `v.${this.model.goField(ctx.s, n, ctx.scope).go} != nil`)
+            .join(" && ");
+          c.block(`if ${given}`, () =>
+            c.line(`${po}.Fixed, ${po}.HasFixed = ${this.num(pl.offset, ctx)}, true`)
+          );
+        }
+        optsCode = po;
       }
-      optsCode = po;
     }
+    const place = (): string => {
+      const wctx: WCtx = { ...ctx, extent: ext };
+      if (pl.ownership === "ref") {
+        // `@ref`: the offset of an equal value placed in this base or an enclosing one
+        const enc = this.entryClosure(() => this.write(f.type, typedV, wctx));
+        return `w.RefTarget(${this.identity(f.type, typedV)}, ${key}, ${name}, ${funcLit("func() []byte", `w.EncodeAlone(${enc})`)})`;
+      }
+      const body = this.entryClosure(() => {
+        // the extent starts in the placeable's block (its own size layers measure it while written)
+        if (ext) this.code.line(`w.AnchorExtent(${ext})`);
+        return deferred
+          ? this.writeDeferred(
+              f.type,
+              deferred.value,
+              wctx,
+              deferred.phase,
+              deferred.checks,
+              f.derive
+            )
+          : this.write(f.type, typedV, wctx);
+      });
+      // The same object placed twice (shared identity on read) is one target. (A value computed
+      // after layout isn't known yet: no sharing by value.)
+      const id = deferred ? "nil" : this.identity(f.type, typedV);
+      return `w.PlaceShared(${name}, ${id}, ${key}, ${body}, ${optsCode}, v)`;
+    };
     if (ext) c.line(`${ext} = w.Extent()`);
-    const body = this.entryClosure(() => {
-      // the extent starts in the placeable's block (its own size layers measure it while written)
-      if (ext) this.code.line(`w.AnchorExtent(${ext})`);
-      const wctx = { ...ctx, extent: ext };
-      return deferred
-        ? this.writeDeferred(f.type, deferred.value, wctx, deferred.cls, deferred.checks)
-        : this.write(f.type, v, wctx);
-    });
-    // The same object placed twice (shared identity on read) is one target. (A value computed
-    // after layout isn't known yet: no sharing by value.)
-    const id = deferred ? "nil" : this.identity(f.type, v);
-    c.line(
-      `${P} := w.PlaceShared(${goStr(f.name)}, ${id}, ${goStr(this.model.typeKey(f.type))}, ${body}, ${optsCode}, v)`
-    );
-    if (ext) c.line(`w.BindExtent(${ext}, ${P}, ${placement.emptyIsNull === true})`);
-    if (L) c.line(`${L}.Set(${goStr(f.name)}, ${P})`);
-    if (!placement.fixed) {
-      const offCode = this.num(placement.offset, ctx);
-      if (!(ext && offCode === `${ext}.Pos()`)) {
-        c.line(
-          `w.DeferCheck(0, func() { yaffle.CheckPlacement(${offCode}, ${P}, ${goStr(f.name)}) })`
-        );
-      }
+    const placed = (): void => {
+      const P = c.fresh("pl");
+      c.line(`${P} := ${place()}`);
+      if (ext) c.line(`w.BindExtent(${ext}, ${P}, ${pl.emptyIsNull === true})`);
+      if (pl.ownership === "ref") return;
+      if (L) c.line(`${L}.Set(${goStr(this.layoutKey(f, ctx))}, ${P})`);
+      if (pl.fixed || pl.trailer) return;
+      const plain = this.num(pl.offset, ctx);
+      if (ext && plain === `${ext}.Pos()`) return;
+      // the offset as it is here, evaluated after layout
+      const cls = this.deriveClass(ctx.s, pl.offset, [], ctx.scope);
+      const d = this.deferredCtx(ctx);
+      const off = d.used(this.num(pl.offset, d.ctx));
+      c.line(
+        `w.DeferCheck(${phaseOf(cls)}, func() { yaffle.CheckPlacement(${off}, ${P}, ${name}) })`
+      );
+    };
+    if (!isNull) {
+      placed();
+      return;
     }
+    if (ext) {
+      c.chain([
+        [`if ${isNull}`, () => c.line(`w.Close(${ext})`)],
+        ["else", placed]
+      ]);
+    } else c.block(`if !(${isNull})`, placed);
+    // the offset field's null value must agree with the value's
+    const isN = c.fresh("isn");
+    c.line(`${isN} := ${isNull}`);
+    const d = this.deferredCtx(ctx);
+    const nullCond = d.used(this.expr(pl.nullWhen!, d.ctx).code);
+    c.line(`w.DeferCheck(${pl.ownership === "ref" ? 1 : 0}, func() {`);
+    c.indent(() =>
+      c.block(`if ${wrapP(nullCond)} != ${isN}`, () =>
+        c.line(`yaffle.FailMsg(yaffle.DERIVE, "nullable offset disagrees with target value")`)
+      )
+    );
+    c.line("})");
+  }
+
+  /**
+   * The key of a placed field in its struct's layout: a placed table of `@ref` pointers
+   * (`_ptr_<name>`) goes by the pointers' name (`layout { <name> }`).
+   */
+  private layoutKey(f: IrField, ctx: WCtx): string {
+    if (!f.name.startsWith("_ptr_")) return f.name;
+    const base = pathName(f.name);
+    const bf = this.model.field(ctx.s, base, ctx.scope ?? [])?.field;
+    const bt = bf && stripLayers(bf.type);
+    return bf?.placement?.ownership === "ref" ||
+      (bt?.kind === "array" && bt.elementPlacement?.ownership === "ref")
+      ? base
+      : f.name;
   }
 
   private emitWriteChecks(
@@ -801,11 +1101,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     for (const ch of checks) {
       // `@verify` holds: the writer stores the formula
       if (ch.deferred) continue;
-      let usesEnd = false;
-      walkExpr(ch.expr, e => {
-        if (e.kind === "builtinValue" && e.name === "end") usesEnd = true;
-      });
-      if (!usesEnd) this.emitCheck(this.code, ch, value, ctx, code);
+      if (!usesEnd(ch.expr)) this.emitCheck(this.code, ch, value, ctx, code);
     }
   }
 
@@ -823,25 +1119,69 @@ export class WriteEmitter extends Emitter<WCtx> {
     );
   }
 
+  /** Whether a value of type t can be written as a fixup (its size known without its value). */
+  private deferrable(t: IrType, derive?: IrExpr): boolean {
+    const x = stripLayers(t);
+    switch (x.kind) {
+      case "transform":
+        return this.deferrable(x.inner, derive);
+      case "prim":
+      case "bool":
+      case "enum":
+        return true;
+      case "dynInt":
+        return literalInt(x.width) !== undefined;
+      case "extern": {
+        const ex = this.model.extern(x.extern);
+        return ex.kind === "type" && ex.fixedSize !== undefined;
+      }
+      case "array":
+      case "bytes":
+        if (x.kind === "array" && !this.deferrable(x.element)) return false;
+        if (x.length.kind === "count") return true;
+        // `u32 ptrs[] = offsets(items)`: as many as items has
+        return (
+          (x.length.kind === "rest" || x.length.kind === "until") &&
+          offsetsSource(derive) !== undefined
+        );
+      case "string":
+        return this.model.staticSize(x) !== undefined;
+      default:
+        return false;
+    }
+  }
+
   /** Writes a derived value whose computation needs sizes/positions/content (a fixup). */
   private writeDeferred(
     t: IrType,
     value: string,
     ctx: WCtx,
-    cls: DeriveClass,
-    checks: readonly IrCheck[]
+    phase: number,
+    checks: readonly IrCheck[],
+    derive: IrExpr | undefined
   ): string | null {
-    const phase = cls === "content" ? 2 : 0;
     const vt = valueTypeOf(this.model, t);
-    const compute = (raw: string, retType: string): string => {
-      if (!checks.length) return `func() ${retType} { return ${raw} }`;
+    // `@verify` holds: the writer stores the formula
+    const live = checks.filter(ch => !ch.deferred);
+    /** A func literal computing the value (checked), converted by conv. */
+    const compute = (raw: string, retType: string, conv = (x: string): string => x): string => {
+      if (!live.length) return funcLit(`func() ${retType}`, conv(raw));
       const body = new Code();
       body.block(`func() ${retType}`, () => {
         body.line(`it := ${raw}`);
-        for (const ch of checks) this.emitCheck(body, ch, this.x.typed("it", vt), ctx, "DERIVE");
-        body.line("return it");
+        for (const ch of live) this.emitCheck(body, ch, this.x.typed("it", vt), ctx, "DERIVE");
+        body.line(`return ${conv("it")}`);
       });
       return body.toString();
+    };
+    // the length of an array derived as `offsets(items)` (rest or until): that of items
+    const offsetsLen = (lctx: WCtx): string => {
+      const src = offsetsSource(derive);
+      const sf = src !== undefined ? this.model.field(ctx.s, src, ctx.scope ?? []) : undefined;
+      const st = sf?.field?.type;
+      if (!src || !st)
+        throw new BackendError("cannot write a deferred array whose length is not known");
+      return `len(${this.fieldRef(src, valueTypeOf(this.model, st), lctx).code})`;
     };
     const leaf = (tt: IrType, raw: string, lctx: WCtx): string | null => {
       const c = this.code;
@@ -854,9 +1194,26 @@ export class WriteEmitter extends Emitter<WCtx> {
           );
           return null;
         }
+        case "dynInt": {
+          const gt = tt.signed ? "int64" : "uint64";
+          c.line(
+            `w.DeferDynInt${tt.signed ? "I" : "U"}(${this.len(tt.width, lctx)}, ${this.leOf(tt.endian, lctx)}, ${phase}, ${compute(raw, gt)})`
+          );
+          return null;
+        }
         case "bool":
           c.line(`w.DeferPrim(yaffle.U8, true, ${phase}, ${compute(raw, "any")})`);
           return null;
+        case "extern": {
+          const x = this.model.extern(tt.extern);
+          if (x.kind !== "type" || x.fixedSize === undefined) break;
+          const gt = this.model.goValueType(x.valueType);
+          const args = this.args(tt.args, x.params, lctx);
+          c.line(
+            `yaffle.DeferExtern[${gt}](w, ${this.mod.extern(tt.extern)}, []any{${args.join(", ")}}, ${x.fixedSize}, ${phase}, ${compute(raw, gt)})`
+          );
+          return null;
+        }
         case "transform": {
           if (!tt.write) return leaf(tt.inner, raw, lctx);
           const w = this.expr(tt.write, {
@@ -877,38 +1234,76 @@ export class WriteEmitter extends Emitter<WCtx> {
           );
         case "array": {
           // `u32 offsets[n] = offsets(items)`: n known now, the elements after layout
+          if (tt.length.kind !== "count" && tt.length.kind !== "rest" && tt.length.kind !== "until")
+            break;
           const el = stripLayers(tt.element);
-          if (tt.length.kind !== "count" || el.kind !== "prim") break;
+          const n = c.fresh("n");
+          c.line(
+            `${n} := ${tt.length.kind === "count" ? this.len(tt.length.expr, lctx) : offsetsLen(lctx)}`
+          );
           const get = c.fresh("dv");
           const k = c.fresh("k");
           c.line(`${get} := yaffle.Memo(${compute(raw, this.model.goType(tt))})`);
-          c.block(`for ${k} := 0; ${k} < ${this.len(tt.length.expr, lctx)}; ${k}++`, () => {
+          c.block(`for ${k} := 0; ${k} < ${n}; ${k}++`, () => {
             c.line(`${k} := ${k}`);
-            c.line(
-              `w.DeferPrim(${primConst(el.prim)}, ${this.leOf(el.endian, lctx)}, ${phase}, func() any { return ${get}()[${k}] })`
-            );
+            const at = `${get}()[${k}]`;
+            if (el.kind === "prim")
+              c.line(
+                `w.DeferPrim(${primConst(el.prim)}, ${this.leOf(el.endian, lctx)}, ${phase}, func() any { return ${at} })`
+              );
+            else if (el.kind === "enum")
+              c.line(
+                `w.DeferPrim(${primConst(this.model.enum(el.enum).storage)}, ${this.leOf(el.endian, lctx)}, ${phase}, func() any { return ${at} })`
+              );
+            else if (el.kind === "dynInt") {
+              const gt = el.signed ? "int64" : "uint64";
+              c.line(
+                `w.DeferDynInt${el.signed ? "I" : "U"}(${this.len(el.width, lctx)}, ${this.leOf(el.endian, lctx)}, ${phase}, func() ${gt} { return ${gt}(${at}) })`
+              );
+            } else if (el.kind === "extern") {
+              const x = this.model.extern(el.extern);
+              if (x.kind !== "type" || x.fixedSize === undefined)
+                throw new BackendError(`cannot write a deferred array of extern ${x.name}`);
+              const gt = this.model.goValueType(x.valueType);
+              const args = this.args(el.args, x.params, lctx);
+              c.line(
+                `yaffle.DeferExtern[${gt}](w, ${this.mod.extern(el.extern)}, []any{${args.join(", ")}}, ${x.fixedSize}, ${phase}, func() ${gt} { return ${at} })`
+              );
+            } else
+              throw new BackendError(
+                `cannot write a deferred array of elements of type ${el.kind}`
+              );
           });
+          if (tt.length.kind === "until") {
+            const term = this.expr(tt.length.terminator, lctx);
+            const elemVt = valueTypeOf(this.model, tt.element);
+            this.write(tt.element, this.x.to(term, elemVt, this.exprCtx(lctx)), lctx);
+          }
           return null;
         }
         case "bytes":
         case "string": {
-          if (
-            tt.kind === "bytes" &&
-            tt.length.kind === "count" &&
-            this.model.staticSize(tt) === undefined
-          ) {
-            c.line(
-              `w.DeferBytes(${this.len(tt.length.expr, lctx)}, ${phase}, ${compute(raw, "[]byte")})`
-            );
+          if (tt.kind === "bytes" && this.model.staticSize(tt) === undefined) {
+            if (
+              tt.length.kind !== "count" &&
+              tt.length.kind !== "rest" &&
+              tt.length.kind !== "until"
+            )
+              break;
+            const n =
+              tt.length.kind === "count" ? this.len(tt.length.expr, lctx) : offsetsLen(lctx);
+            c.line(`w.DeferBytes(${n}, ${phase}, ${compute(raw, "[]byte")})`);
+            if (tt.length.kind === "until")
+              c.line(`w.U8(${this.byteOf(this.expr(tt.length.terminator, lctx))})`);
             return null;
           }
           const n = this.model.staticSize(tt);
           if (n === undefined) break;
-          const conv =
+          const conv = (x: string): string =>
             tt.kind === "string"
-              ? `yaffle.EncodeFixedString(${raw}, ${n}, ${encConst(tt.encoding)}, ${tt.unit === 1 ? "true" : this.leOf(tt.endian, lctx)})`
-              : raw;
-          c.line(`w.DeferBytes(${n}, ${phase}, ${compute(conv, "[]byte")})`);
+              ? `yaffle.EncodeFixedString(${x}, ${n}, ${encConst(tt.encoding)}, ${tt.unit === 1 ? "true" : this.leOf(tt.endian, lctx)})`
+              : x;
+          c.line(`w.DeferBytes(${n}, ${phase}, ${compute(raw, "[]byte", conv)})`);
           return null;
         }
       }
@@ -956,12 +1351,24 @@ export class WriteEmitter extends Emitter<WCtx> {
       case "prim":
         c.line(this.primWrite(t.prim, value, this.leOf(t.endian, ctx)));
         return null;
+      case "dynInt": {
+        const conv = t.signed ? `int64(${value})` : `uint64(${value})`;
+        c.line(
+          `w.DynInt${t.signed ? "I" : "U"}(${this.len(t.width, ctx)}, ${conv}, ${this.leOf(t.endian, ctx)})`
+        );
+        return null;
+      }
       case "bool":
         c.line(`w.Bool(${value})`);
         return null;
       case "string": {
         const le = t.unit === 1 ? "true" : this.leOf(t.endian, ctx);
-        const mode = t.length.kind === "count" ? "'c'" : t.length.kind === "until" ? "'u'" : "'r'";
+        if (t.length.kind === "until") {
+          const term = this.unitOf(this.expr(t.length.terminator, ctx));
+          c.line(`w.StrUntilTerm(${value}, ${t.unit}, ${encConst(t.encoding)}, ${le}, ${term})`);
+          return null;
+        }
+        const mode = t.length.kind === "count" ? "'c'" : "'r'";
         const n = t.length.kind === "count" ? this.len(t.length.expr, ctx) : "0";
         if (t.exact && t.length.kind === "count")
           c.line(`w.StrExact(${value}, ${t.unit}, ${encConst(t.encoding)}, ${le}, ${n})`);
@@ -975,7 +1382,28 @@ export class WriteEmitter extends Emitter<WCtx> {
         if (n !== undefined) c.line(`w.BytesN(${value}, ${n})`);
         else if (t.length.kind === "until")
           c.line(`w.BytesUntil(${value}, ${this.byteOf(this.expr(t.length.terminator, ctx))})`);
-        else c.line(`w.Bytes(${value})`);
+        else if (t.length.kind === "untilPredicate") {
+          // only the last byte may (and must) satisfy the predicate
+          const pred = t.length.predicate;
+          const b = c.fresh("b");
+          const k = c.fresh("k");
+          c.line(`${b} := ${value}`);
+          c.block(`if len(${b}) == 0`, () =>
+            c.line(
+              `yaffle.Fail(yaffle.CHECK, "until: the byte array needs an element that ends it")`
+            )
+          );
+          c.block(`for ${k} := range ${b}`, () => {
+            const it = this.x.typed(`${b}[${k}]`, { kind: "int", bits: 8, signed: false });
+            const cond = this.expr(pred, { ...ctx, it }).code;
+            c.block(`if ${wrapP(cond)} != (${k} == len(${b})-1)`, () =>
+              c.line(
+                `yaffle.Fail(yaffle.CHECK, "until: only the last byte may (and must) end the array")`
+              )
+            );
+          });
+          c.line(`w.Bytes(${b})`);
+        } else c.line(`w.Bytes(${value})`);
         return null;
       }
       case "array":
@@ -987,8 +1415,6 @@ export class WriteEmitter extends Emitter<WCtx> {
         c.line(this.primWrite(st, `${primGo(st)}(${value})`, this.leOf(t.endian, ctx)));
         return null;
       }
-      case "pointer":
-        return this.pointer(t, value, ctx);
       case "extern": {
         const x = this.model.extern(t.extern);
         if (x.kind !== "type") throw new BackendError(`extern ${x.name} is not a type`);
@@ -1228,48 +1654,69 @@ export class WriteEmitter extends Emitter<WCtx> {
     }
     const la = this.model.hasPlaceables(t) ? c.fresh("la") : undefined;
     if (la) c.line(`${la} := &yaffle.LArray{}`);
-    const setIndex = this.elementUsesIndex(t.element, true);
+    const ep = t.elementPlacement;
+    const setIndex =
+      this.elementUsesIndex(t.element, true) ||
+      (ep !== undefined &&
+        someExpr(ep.offset, x => x.kind === "builtinValue" && x.name === "index"));
+    const setCount = this.elementUsesCount(t.element);
     c.line(`${ix} := w.PushIndex()`);
     const saved = setIndex ? c.fresh("ri") : undefined;
     if (saved) c.line(`${saved} := w.Index`);
-    const ectx: WCtx = { ...ctx, index: i, inArray: true, extent: undefined, idx: [...ctx.idx, i] };
-    const elemVt = valueTypeOf(this.model, t.element);
-    const term =
-      t.length.kind === "until" || t.length.kind === "before"
-        ? this.expr(t.length.terminator, ctx)
-        : undefined;
+    const savedCount = setCount ? c.fresh("rc") : undefined;
+    if (savedCount) {
+      c.line(`${savedCount} := w.Count`);
+      c.line(`w.Count = len(${a})`);
+    }
+    const avt = valueTypeOf(this.model, t);
+    const elemVt = avt.kind === "array" ? avt.element : valueTypeOf(this.model, t.element);
+    // the array itself, inside its elements (`arr[0..$index]`)
+    const selfRef = !ctx.selfArray && arraySelfRefs(t, ctx.fieldName || undefined);
+    const ectx: WCtx = {
+      ...ctx,
+      index: i,
+      count: `len(${a})`,
+      extent: undefined,
+      idx: [...ctx.idx, i],
+      ...(selfRef
+        ? {
+            selfArray: { name: ctx.fieldName, code: a, gt: this.model.goType(t), elem: elemVt }
+          }
+        : {})
+    };
+    const term = t.length.kind === "until" ? this.expr(t.length.terminator, ctx) : undefined;
     const pred = t.length.kind === "untilPredicate" ? t.length.predicate : undefined;
+    // `[while cond]`: each element must satisfy it (unless it looks ahead or at `$end`)
+    const whileCond =
+      t.length.kind === "while" &&
+      !someExpr(
+        t.length.condition,
+        x => x.kind === "peek" || (x.kind === "builtinValue" && x.name === "end")
+      )
+        ? t.length.condition
+        : undefined;
+    const offsetList =
+      ctx.fieldName && this.st.offsetLists.has(ctx.fieldName)
+        ? offsetsVar(ctx.fieldName)
+        : undefined;
     c.block(`for ${i}, ${el} := range ${a}`, () => {
       c.line(`w.SetIndex(${ix}, ${i})`);
       if (saved) c.line(`w.Index = ${i}`);
       const elC = this.x.typed(el, elemVt);
+      if (whileCond) {
+        const cond = this.expr(whileCond, ectx).code;
+        c.block(`if !${wrapP(cond)}`, () =>
+          c.line(`yaffle.Fail(yaffle.CHECK, "while condition failed on write")`)
+        );
+      }
       if (term) {
         const eq = this.x.equality("==", elC, term, this.exprCtx(ctx));
         c.block(`if ${stripParens(eq)}`, () =>
           c.line(`yaffle.Fail(yaffle.INPUT, "an element equals the terminator")`)
         );
       }
-      if (t.elementPlacement) {
-        const opts = c.fresh("po");
-        c.line(`var ${opts} yaffle.PlaceOpts`);
-        // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
-        const given = (t.elementGivenBy ?? []).map(
-          n => `v.${this.model.goField(ctx.s, n).go} != nil`
-        );
-        c.block(given.length ? `if ${given.join(" && ")}` : "", () =>
-          c.line(
-            `${opts} = yaffle.PlaceOpts{Fixed: ${this.num(t.elementPlacement!, ectx)}, HasFixed: true}`
-          )
-        );
-        const body = this.entryClosure(() => this.write(t.element, el, ectx));
-        const P = c.fresh("pl");
-        c.line(
-          `${P} := w.Place(${goStr(`${ctx.fieldName}[]`)}, ${this.identity(t.element, el)}, ${body}, ${opts}, nil)`
-        );
-        if (la) c.line(`${la}.Push(${P})`);
-        if (ctx.fieldName && this.st.offsetLists.has(ctx.fieldName))
-          c.line(`${offsetsVar(ctx.fieldName)} = append(${offsetsVar(ctx.fieldName)}, ${P})`);
-      } else {
+      if (ep) this.placeElement(t, ep, el, ctx, ectx, la, offsetList);
+      else {
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}.Push(${e ?? "nil"})`);
       }
@@ -1288,63 +1735,95 @@ export class WriteEmitter extends Emitter<WCtx> {
       c.block(`if len(${a}) == 0`, () =>
         c.line(`yaffle.Fail(yaffle.CHECK, "until: the array needs an element that ends it")`)
       );
-    if (term && t.length.kind === "until") {
+    if (term) {
       c.line(`w.SetIndex(${ix}, len(${a}))`);
       if (saved) c.line(`w.Index = len(${a})`);
       const e = this.write(t.element, this.x.to(term, elemVt, this.exprCtx(ctx)), ectx);
       if (la && e) c.line(`${la}.Push(${e})`);
     }
+    if (savedCount) c.line(`w.Count = ${savedCount}`);
     if (saved) c.line(`w.Index = ${saved}`);
     c.line(`w.PopIndex(${ix})`);
     return la ?? null;
   }
 
-  private pointer(
-    t: Extract<IrType, { kind: "pointer" }>,
-    value: string,
-    ctx: WCtx
-  ): string | null {
+  /**
+   * An element of an array placed element-wise (`T items[n] at offs[$index]`, pointer tables):
+   * exactly at its offset when the offset is given, else laid out; with `@ref` an equal value
+   * placed elsewhere; nothing for a null element.
+   */
+  private placeElement(
+    t: Extract<IrType, { kind: "array" }>,
+    ep: IrElementPlacement,
+    el: string,
+    ctx: WCtx,
+    ectx: WCtx,
+    la: string | undefined,
+    offsetList: string | undefined
+  ): void {
     const c = this.code;
-    const tv = c.fresh("tv");
-    c.line(`${tv} := ${value}`);
-    const nv =
-      t.nullValue !== undefined
-        ? this.mod.hoist(
-            `yaffle.Ptr(uint64(${formatInt(BigInt.asUintN(64, BigInt(t.nullValue)))}))`,
-            "null"
-          )
-        : "nil";
-    const le = this.leOf(t.storageEndian, ctx);
-    const tctx: WCtx = { ...ctx, extent: undefined };
-    const isNull = t.emptyIsNull
-      ? `len(${tv}) == 0`
-      : t.nullValue !== undefined
-        ? `${tv} == nil`
-        : "false";
-    const targetValue = this.model.goType(t) !== this.model.goType(t.target) ? `(*${tv})` : tv;
-    const origin = t.origin ? funcLit("func() int", this.num(t.origin, ctx)) : "nil";
-    const prim = primConst(t.storage);
-    const target = (): string => this.entryClosure(() => this.write(t.target, targetValue, tctx));
-    if (t.ownership === "ref") {
-      const body = target();
-      const identity = this.identity(t.target, tv);
-      c.line(
-        `w.RefPointer(${prim}, ${le}, ${goStr(this.model.typeKey(t.target))}, ${isNull}, ${identity}, ${funcLit("func() []byte", `w.EncodeAlone(${body})`)}, ${t.relative}, ${nv}, ${origin})`
-      );
-      return null;
+    const nullable = Boolean(ep.nullWhen && !ep.emptyIsNull);
+    const typedEl = nullable && !isNilable(this.model.goType(t.element)) ? `(*${el})` : el;
+    const key = goStr(this.model.typeKey(t.element));
+    const name = goStr(`${pathName(ctx.fieldName)}[]`);
+    const offCls =
+      ep.ownership === "ref" ? "ref" : this.deriveClass(ctx.s, ep.offset, [], ctx.scope);
+    const place = (): string => {
+      const body = this.entryClosure(() => this.write(t.element, typedEl, ectx));
+      const id = this.identity(t.element, typedEl);
+      if (ep.ownership === "ref")
+        return `w.RefTarget(${id}, ${key}, ${name}, ${funcLit("func() []byte", `w.EncodeAlone(${body})`)})`;
+      const opts = c.fresh("po");
+      c.line(`var ${opts} yaffle.PlaceOpts`);
+      const fixed = (): string =>
+        `${opts} = yaffle.PlaceOpts{Fixed: ${this.num(ep.offset, ectx)}, HasFixed: true}`;
+      if (ep.givenBy?.length) {
+        // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
+        const given = ep.givenBy.map(n => `v.${this.model.goField(ctx.s, n, ctx.scope).go} != nil`);
+        c.block(`if ${given.join(" && ")}`, () => c.line(fixed()));
+      } else if (offCls === "value") c.line(fixed());
+      // laid out (the offsets derive from where the elements go): one object is one target
+      if (offCls !== "value" && !ep.givenBy?.length)
+        return `w.PlaceShared(${name}, ${id}, ${key}, ${body}, ${opts}, nil)`;
+      return `w.Place(${name}, ${id}, ${body}, ${opts}, nil)`;
+    };
+    const placed = (): void => {
+      const P = c.fresh("pl");
+      c.line(`${P} := ${place()}`);
+      if (la && ep.ownership !== "ref") c.line(`${la}.Push(${P})`);
+      if (offsetList) c.line(`${offsetList} = append(${offsetList}, ${P})`);
+    };
+    if (!ep.nullWhen) {
+      placed();
+      return;
     }
-    const P = c.fresh("pl");
-    const body = target();
-    const key = goStr(this.model.typeKey(t.target));
-    const owner = ctx.inArray ? "nil" : "v";
-    const call = `w.Target(${this.identity(t.target, targetValue)}, ${key}, ${goStr(ctx.fieldName)}, ${body}, yaffle.PlaceOpts{}, ${owner})`;
-    if (isNull === "false") c.line(`${P} := ${call}`);
-    else {
-      c.line(`var ${P} *yaffle.Placeable`);
-      c.block(`if !(${isNull})`, () => c.line(`${P} = ${call}`));
-    }
-    c.line(`w.Pointer(${prim}, ${le}, ${P}, ${t.relative}, ${nv}, ${origin})`);
-    return P;
+    const isNull = ep.emptyIsNull ? `len(${el}) == 0` : `${el} == nil`;
+    if (la || offsetList)
+      c.chain([
+        [
+          `if ${isNull}`,
+          () => {
+            if (la) c.line(`${la}.Push(nil)`);
+            if (offsetList) c.line(`${offsetList} = append(${offsetList}, nil)`);
+          }
+        ],
+        ["else", placed]
+      ]);
+    else c.block(`if !(${isNull})`, placed);
+    // the offset's null value must agree with the element's
+    const isN = c.fresh("isn");
+    c.line(`${isN} := ${isNull}`);
+    const k = c.fresh("k");
+    c.line(`${k} := ${ectx.index}`);
+    const d = this.deferredCtx({ ...ectx, index: k });
+    const cond = d.used(this.expr(ep.nullWhen, d.ctx).code);
+    c.line(`w.DeferCheck(${ep.ownership === "ref" ? 1 : 0}, func() {`);
+    c.indent(() =>
+      c.block(`if ${wrapP(cond)} != ${isN}`, () =>
+        c.line(`yaffle.FailMsg(yaffle.DERIVE, "nullable element offset disagrees with value")`)
+      )
+    );
+    c.line("})");
   }
 
   // ── bits ──────────────────────────────────────────────────────────────────
@@ -1353,12 +1832,11 @@ export class WriteEmitter extends Emitter<WCtx> {
     // A bit field derived from a size, position or content (`u8 n:4` with `B body @size(n)`):
     // the whole unit is computed after layout.
     let cls: DeriveClass = "value";
-    const rank = { value: 0, size: 1, position: 2, content: 3 };
     for (const f of b.fields) {
       if (f.name === null || !f.derive || (f.input === "required" && !containsIt(f.derive)))
         continue;
       const fc = this.fieldClass(ctx.s, this.model.refOf(ctx.s, f));
-      if (rank[fc] > rank[cls]) cls = fc;
+      if (RANK[fc] > RANK[cls]) cls = fc;
     }
     const unit = (): string => {
       const c = this.code;
@@ -1384,7 +1862,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       body.line(`return ${value}`);
     });
     this.code.line(
-      `w.DeferPrim(${primConst(b.storage)}, ${le}, ${cls === "content" ? 2 : 0}, ${body.toString()})`
+      `w.DeferPrim(${primConst(b.storage)}, ${le}, ${phaseOf(cls)}, ${body.toString()})`
     );
   }
 
@@ -1483,8 +1961,6 @@ export class WriteEmitter extends Emitter<WCtx> {
         c.line(`w.Pad(${this.len(l.count, ctx)}, ${this.fill(l.fill, ctx)})`);
         return e;
       }
-      case "padUntil":
-        return around(s => `w.PadUntil(${s}, ${this.len(l.size, ctx)}, ${this.fill(l.fill, ctx)})`);
       case "alignEnd": {
         const e = next(ctx);
         c.line(this.alignCall(l, ctx));
@@ -1495,6 +1971,13 @@ export class WriteEmitter extends Emitter<WCtx> {
         const win = c.fresh("win");
         c.line(`${win} := w.OpenWindow()`);
         // content that reads to the window's end can't be padded (it would read back longer)
+        if (l.fill && !(l.fill.kind === "byte" && l.fill.value === 0)) {
+          const fill = l.fill;
+          return around(
+            s =>
+              `w.SizeWindowFill(${s}, ${this.len(l.size, ctx)}, ${win}, ${Boolean(l.fills)}, ${this.fill(fill, ctx)})`
+          );
+        }
         const fn = l.fills ? "SizeWindowFilled" : "SizeWindow";
         return around(s => `w.${fn}(${s}, ${this.len(l.size, ctx)}, ${win})`);
       }
@@ -1547,6 +2030,12 @@ export class WriteEmitter extends Emitter<WCtx> {
         break;
       }
     }
+    const encode = `yaffle.Encode(${this.mod.extern(l.codec)}, ${goStr(codec.name)}, ${plain}, &yaffle.CodecCtx{Context: w.Ctx, Args: []any{${args.join(", ")}}, OutputSize: ${outSize}})`;
+    if (ctx.noReuse) {
+      // a value encoded on its own (`sizeof(expr)`): nothing was read to reuse
+      c.line(`w.Bytes(${encode})`);
+      return;
+    }
     const slotKey = `${slot}#${idx}`;
     const meta = ctx.reuse ? `${ctx.reuse}.yfl` : "v.yfl";
     // reuse keys name the codec's arguments: content encoded with other ones isn't reused
@@ -1554,66 +2043,44 @@ export class WriteEmitter extends Emitter<WCtx> {
     const slotCode = args.length ? `yaffle.CodecSlot(${base}, ${args.join(", ")})` : base;
     const enc = c.fresh("enc");
     c.line(`${enc} := ${meta}.ReuseCodec(${slotCode}, ${plain})`);
-    c.block(`if ${enc} == nil`, () =>
-      c.line(
-        `${enc} = yaffle.Encode(${this.mod.extern(l.codec)}, ${goStr(codec.name)}, ${plain}, &yaffle.CodecCtx{Context: w.Ctx, Args: []any{${args.join(", ")}}, OutputSize: ${outSize}})`
-      )
-    );
+    c.block(`if ${enc} == nil`, () => c.line(`${enc} = ${encode}`));
     c.line(`w.Bytes(${enc})`);
   }
 
-  /** An `align`/`alignEnd` layer on write: from the base or the file, with an offset. */
+  /** An `align`/`alignEnd` layer on write: from the base or the file. */
   private alignCall(l: Extract<IrLayer, { kind: "align" | "alignEnd" }>, ctx: WCtx): string {
     const to = this.num(l.to, ctx);
     const fill = this.fill(l.fill, ctx);
-    if (l.from === "file" || l.offset) {
-      const off = l.offset ? this.num(l.offset, ctx) : "0";
-      return `w.AlignAt(${to}, ${off}, ${l.from === "file"}, ${fill})`;
-    }
+    if (l.from === "file") return `w.AlignAt(${to}, true, ${fill})`;
     return `w.Align(${to}, ${fill})`;
   }
 
   /** A base struct's `@alignEnd`: the size of its whole region. */
   private alignEnd(l: Extract<IrLayer, { kind: "alignEnd" }>, ctx: WCtx): string {
     const to = this.num(l.to, ctx);
-    if (l.from === "file" || l.offset) {
-      const off = l.offset ? this.num(l.offset, ctx) : "0";
-      return `w.Region.AlignEndAt(${to}, ${off}, ${l.from === "file"})`;
-    }
+    if (l.from === "file") return `w.Region.AlignEndAt(${to}, true)`;
     return `w.Region.AlignEnd = yaffle.Lcm(w.Region.AlignEnd, ${to})`;
   }
 
   // ── streams ───────────────────────────────────────────────────────────────
 
-  /**
-   * `from` fields: encode the value, then hand the bytes to the stream's source fields. Slices of
-   * one stream are assembled into it: zero-filled, each slice's encoding at its start, overlapping
-   * slices agreeing.
-   */
+  /** `from` fields: encode the value, then hand the bytes to the stream's source fields. */
   private emitStreamPrepass(s: IrStruct, ctx: WCtx): void {
     const c = this.code;
-    interface Part {
-      enc: string;
-      /** Set when the `from` field is in a conditional branch: whether it was taken. */
-      ok: string | undefined;
-      start: string;
-      end: string;
-      policy: IrFrom["split"];
-    }
-    const roots = new Map<string, { stream: RootStream; parts: Part[]; sliced: boolean }>();
-    for (const f of this.model.fields(s)) {
-      const fld = f.field;
-      if (!fld?.from) continue;
+    const froms = this.model.fields(s).filter(f => f.field?.from);
+    // Later `from` fields first: a stream's source may itself be a `from` field, whose value is
+    // only known once its own readers are encoded.
+    for (let k = froms.length - 1; k >= 0; k--) {
+      const f = froms[k]!;
+      const fld = f.field!;
+      const from = fld.from!;
       const g = this.model.goFieldOf(s, f);
       const enc = c.fresh("str");
       // the `@endian` of the blocks the field sits in
       const gctx = this.blockEndian(blocksAround(s.members, fld) ?? [], ctx);
+      const value = this.st.overrides.get(fld.name)?.code ?? this.inputValue(g);
       const body = this.entryClosure(() =>
-        this.write(fld.type, this.inputValue(g), {
-          ...gctx,
-          fieldName: fld.name,
-          slot: `${s.id}.${fld.name}`
-        })
+        this.write(fld.type, value, { ...gctx, fieldName: fld.name, slot: `${s.id}.${fld.name}` })
       );
       // A `from` field in a conditional branch is encoded only when its branch is taken.
       const cond = this.branchCondition(f.frames, ctx);
@@ -1630,79 +2097,14 @@ export class WriteEmitter extends Emitter<WCtx> {
           c.line(`${enc} = w.EncodeAlone(${body})`);
         });
       }
-      // Peel slices: the part's offsets within the root stream.
-      let st = fld.from.stream;
-      const slices: Extract<IrStreamExpr, { kind: "slice" }>[] = [];
-      while (st.kind === "slice") {
-        slices.unshift(st);
-        st = st.stream;
+      const st = from.stream;
+      // where the consumer isn't taken, the stream's source is the input's value
+      if (ok && st.kind === "field") {
+        const source =
+          this.st.overrides.get(st.field)?.code ?? this.inputValue(this.model.goField(s, st.field));
+        c.block(`if !${ok}`, () => c.line(`${enc} = ${source}`));
       }
-      const starts: string[] = [];
-      let end = "-1";
-      for (const sl of slices) {
-        const base = starts.length ? starts.join(" + ") : "0";
-        if (sl.end) {
-          const e = this.num(sl.end, ctx);
-          end = base === "0" ? e : `${base} + ${e}`;
-        }
-        starts.push(this.num(sl.start, ctx));
-      }
-      const key = st.kind === "field" ? `f:${st.field}` : `e:${st.array}.${st.field}`;
-      let root = roots.get(key);
-      if (!root) roots.set(key, (root = { stream: st, parts: [], sliced: false }));
-      if (slices.length) root.sliced = true;
-      root.parts.push({
-        enc,
-        ok,
-        start: starts.length ? starts.join(" + ") : "0",
-        end,
-        policy: fld.from.split
-      });
-    }
-    for (const { stream, parts, sliced } of roots.values()) {
-      // slices of a field that stays an input (it is also read directly): written as given
-      if (sliced && stream.kind === "field") {
-        const carrier = this.model.field(s, stream.field)?.field;
-        if (carrier && carrier.input === "required") continue;
-      }
-      // where no consumer is taken, the stream's source is the input's value
-      const conditional = parts.some(p => p.ok !== undefined);
-      const source =
-        conditional && stream.kind === "field"
-          ? this.inputValue(this.model.goField(s, stream.field))
-          : undefined;
-      if (!sliced && parts.length === 1) {
-        const p = parts[0]!;
-        if (p.ok && source) c.block(`if !${p.ok}`, () => c.line(`${p.enc} = ${source}`));
-        this.streamTargets(stream, p.enc, s, ctx, p.policy);
-        continue;
-      }
-      const buf = c.fresh("asm");
-      const part = (p: Part): string => `{Start: ${p.start}, End: ${p.end}, Data: ${p.enc}}`;
-      const size = this.carrierSize(s, stream, ctx);
-      if (!conditional) {
-        c.line(
-          `${buf} := yaffle.AssembleSlices(${size}, []yaffle.SlicePart{${parts.map(part).join(", ")}})`
-        );
-      } else {
-        const list = c.fresh("parts");
-        const always = parts.filter(p => !p.ok).map(part);
-        c.line(`${list} := []yaffle.SlicePart{${always.join(", ")}}`);
-        for (const p of parts)
-          if (p.ok)
-            c.block(`if ${p.ok}`, () =>
-              c.line(`${list} = append(${list}, yaffle.SlicePart${part(p)})`)
-            );
-        const assemble = `yaffle.AssembleSlices(${size}, ${list})`;
-        if (source) {
-          c.line(`var ${buf} []byte`);
-          c.chain([
-            [`if len(${list}) > 0`, () => c.line(`${buf} = ${assemble}`)],
-            ["else", () => c.line(`${buf} = ${source}`)]
-          ]);
-        } else c.line(`${buf} := ${assemble}`);
-      }
-      this.streamTargets(stream, buf, s, ctx, parts.find(p => p.policy)?.policy);
+      this.streamTargets(st, enc, s, ctx, from.split, ok);
     }
   }
 
@@ -1743,8 +2145,8 @@ export class WriteEmitter extends Emitter<WCtx> {
         if (m.kind !== "switch") throw new BackendError("internal: a frame that is not a branch");
         const d = this.expr(m.discriminant, fctx);
         const ectx = this.exprCtx(fctx);
-        const eq = (vals: readonly IrLiteral[]): string[] =>
-          vals.map(v => stripParens(this.x.equality("==", d, this.x.literal(v, ectx), ectx)));
+        const eq = (vals: readonly IrSwitchCaseValue[]): string[] =>
+          vals.map(v => stripParens(this.x.switchCaseCond(d, v, ectx)));
         if (fr.branch < m.cases.length) {
           const conds = eq(m.cases[fr.branch]!.values);
           return conds.length ? `(${conds.join(" || ")})` : "false";
@@ -1755,30 +2157,17 @@ export class WriteEmitter extends Emitter<WCtx> {
       .join(" && ");
   }
 
-  /** The carrier's own length when it is known up front, else -1 (the largest slice end). */
-  private carrierSize(s: IrStruct, stream: RootStream, ctx: WCtx): string {
-    if (stream.kind !== "field") return "-1";
-    const carrier = this.model.field(s, stream.field)?.field;
-    const t = carrier && stripLayers(carrier.type);
-    if (!t || t.kind !== "bytes" || t.length.kind !== "count") return "-1";
-    const n = t.length.expr;
-    let known = literalInt(n) !== undefined;
-    let x = n;
-    while (x.kind === "convert") x = x.operand;
-    if (x.kind === "field") {
-      const lf = this.model.field(s, x.name);
-      known = (lf?.field?.input ?? lf?.bit?.input) === "required";
-    } else if (x.kind === "param") known = true;
-    return known ? this.len(n, ctx) : "-1";
-  }
-
-  /** Hands a stream's encoding to its source: the carrier field, or the pieces of an array. */
+  /**
+   * Hands a stream's encoding to its source: the carrier field, or the pieces of an array. `ok`:
+   * whether the consumer's branch was taken (else the pieces are the input's).
+   */
   private streamTargets(
-    st: RootStream,
+    st: IrStreamExpr,
     bytes: string,
     s: IrStruct,
     ctx: WCtx,
-    policy: IrFrom["split"]
+    policy: IrFrom["split"],
+    ok: string | undefined
   ): void {
     const c = this.code;
     if (st.kind === "field") {
@@ -1821,7 +2210,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     }
     if (policy?.policy === "every") spec.push(["Every", String(policy.every)]);
     if (policy?.policy === "fit" && at.elementPlacement) {
-      const off = this.num(at.elementPlacement, { ...ctx, index: "k" });
+      const off = this.num(at.elementPlacement.offset, { ...ctx, index: "k" });
       const call = this.entryClosure(() =>
         this.write(at.element, "e", { ...ctx, index: "-1", fieldName: st.array, idx: [] })
       );
@@ -1832,7 +2221,16 @@ export class WriteEmitter extends Emitter<WCtx> {
     const spv = c.fresh("sp");
     c.line(`${spv} := yaffle.SplitSpec[*${en}]{}`);
     for (const [k, fn] of spec) c.line(`${spv}.${k} = ${fn}`);
-    c.line(`${els} := yaffle.SplitStream(v.${ag.go}, ${bytes}, ${spv})`);
+    const split = `yaffle.SplitStream(v.${ag.go}, ${bytes}, ${spv})`;
+    if (ok) {
+      // a consumer in a branch not taken: the pieces are the input's
+      const fallback = this.st.overrides.get(st.array)?.code ?? `v.${ag.go}`;
+      c.line(`var ${els} []*${en}`);
+      c.chain([
+        [`if ${ok}`, () => c.line(`${els} = ${split}`)],
+        ["else", () => c.line(`${els} = ${fallback}`)]
+      ]);
+    } else c.line(`${els} := ${split}`);
     this.st.overrides.set(st.array, { code: els, gt: `[]*${en}`, kind: "other", safe: true });
   }
 }
@@ -1861,7 +2259,6 @@ export function layoutLiteral(
       if (l.kind === "align" || l.kind === "alignEnd") {
         const kind = l.kind === "align" ? "yaffle.LAlign" : "yaffle.LAlignEnd";
         const extra: string[] = [];
-        if (l.offset) extra.push(`Offset: ${n(l.offset, "alignment offset")}`);
         if (l.from === "file") extra.push("File: true");
         layers.push(`{${[`Kind: ${kind}`, `N: ${n(l.to)}`, ...extra].join(", ")}}`);
       } else if (l.kind === "padBefore" || l.kind === "padAfter") {
@@ -1870,7 +2267,6 @@ export function layoutLiteral(
       }
     }
     if (layers.length) fields.push(`Layers: []yaffle.LayoutLayer{${layers.join(", ")}}`);
-    if (it.group) fields.push(`Group: ${layoutLiteral(it.group.items, num)}`);
     return `{${fields.join(", ")}}`;
   });
   return `[]yaffle.LayoutItem{${parts.join(", ")}}`;
@@ -1891,7 +2287,21 @@ function usesEnd(e: IrExpr): boolean {
   return found;
 }
 
-/** `offsets(items)`: the list of `items`' element placeables. */
+/** A field's name in error paths: a pointer's hidden slot `_ptr_<name>` goes by `<name>`. */
+function pathName(name: string): string {
+  return name.startsWith("_ptr_") ? name.slice(5) : name;
+}
+
+/** The array a value derived as `offsets(items)` measures (its length is that of items). */
+function offsetsSource(derive: IrExpr | undefined): string | undefined {
+  while (derive?.kind === "convert") derive = derive.operand;
+  if (derive?.kind !== "call" || derive.callee.kind !== "builtin") return undefined;
+  if (derive.callee.name !== "offsets") return undefined;
+  const a = derive.args[0];
+  return a?.kind === "field" ? a.name : undefined;
+}
+
+/** `offsets(items)`: the list of `items`' element placeables (nil for a null element). */
 function offsetsVar(field: string): string {
   return `ol_${field.replace(/[^A-Za-z0-9_]/g, "_")}`;
 }

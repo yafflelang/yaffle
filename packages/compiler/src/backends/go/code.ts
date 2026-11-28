@@ -105,7 +105,7 @@ const PREDECLARED = new Set(
 const TEMP = /^[a-z]{1,4}\d+$/;
 
 /** Locals every generated function may use. */
-const LOCALS = new Set("r w v j c o p fr le endian index L u e x ix i n s".split(" "));
+const LOCALS = new Set("r w v j c o p fr le endian index count L u e x ix i n s".split(" "));
 
 function sanitize(name: string): string {
   let s = name.replace(/[^A-Za-z0-9_]/g, "_");
@@ -224,28 +224,50 @@ export function alignRows(rows: string[][]): string[] {
 }
 
 /**
- * Generated functions declare temporaries that may end up unused (Go rejects them). Rewrites
- * `name := expr` of temps (names like `t12`) that are never mentioned again to `_ = expr`, and
- * drops `var name T` lines of unused temps.
+ * Generated functions declare temporaries that may end up unused (Go rejects them, also when
+ * they are only assigned). For temps (names like `t12`) that are never read, rewrites
+ * `name := expr` and `name = expr` to `_ = expr` (dropping them when expr is a plain read), and
+ * drops `var name T` lines; until no more temps become unused.
  */
 export function fixUnused(fn: string): string {
-  const noStrings = withoutStrings(fn);
-  const counts = new Map<string, number>();
-  for (const m of noStrings.matchAll(/\b([a-z]{1,4}\d+)\b/g)) {
-    counts.set(m[1]!, (counts.get(m[1]!) ?? 0) + 1);
-  }
-  const lines = fn.split("\n");
-  const out: string[] = [];
-  for (const l of lines) {
-    const decl = /^(\s*)([a-z]{1,4}\d+) := (.*)$/.exec(l);
-    if (decl && (counts.get(decl[2]!) ?? 0) <= 1) {
-      // A plain read (`r.Pos`) has no effect: drop it. Anything else keeps its side effects.
-      if (!/^[A-Za-z0-9_.]+$/.test(decl[3]!)) out.push(`${decl[1]}_ = ${decl[3]}`);
-      continue;
+  // temps, and the `index` and `count` locals of readers and writers
+  const temp = /(?<![A-Za-z0-9_.])([a-z]{1,4}\d+|index|count)(?![A-Za-z0-9_])/g;
+  let lines = fn.split("\n");
+  for (;;) {
+    const reads = new Map<string, number>();
+    for (const l of lines) {
+      const code = withoutStrings(l);
+      // the temp a line declares or assigns is not read there
+      const target =
+        /^\s*var ([a-z]{1,4}\d+)\b/.exec(code)?.[1] ??
+        /^\s*([a-z]{1,4}\d+|index|count) :?= /.exec(code)?.[1];
+      let skipped = false;
+      for (const m of code.matchAll(temp)) {
+        if (!skipped && m[1] === target) {
+          skipped = true;
+          continue;
+        }
+        reads.set(m[1]!, (reads.get(m[1]!) ?? 0) + 1);
+      }
     }
-    const v = /^\s*var ([a-z]{1,4}\d+) [^=]*$/.exec(l);
-    if (v && (counts.get(v[1]!) ?? 0) <= 1) continue;
-    out.push(l);
+    let changed = false;
+    const out: string[] = [];
+    for (const l of lines) {
+      const decl = /^(\s*)([a-z]{1,4}\d+|index|count) :?= (.*)$/.exec(l);
+      if (decl && !reads.get(decl[2]!)) {
+        changed = true;
+        // A plain read (`r.Pos`) has no effect: drop it. Anything else keeps its side effects.
+        if (!/^[A-Za-z0-9_.]+$/.test(decl[3]!)) out.push(`${decl[1]}_ = ${decl[3]}`);
+        continue;
+      }
+      const v = /^\s*var ([a-z]{1,4}\d+) [^=]*$/.exec(l);
+      if (v && !reads.get(v[1]!)) {
+        changed = true;
+        continue;
+      }
+      out.push(l);
+    }
+    lines = out;
+    if (!changed) return lines.join("\n");
   }
-  return out.join("\n");
 }

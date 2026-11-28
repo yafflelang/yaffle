@@ -1,5 +1,5 @@
 /** Canonical JSON emitter (docs/CONFORMANCE.md §3): `toJSONX` / `fromJSONX` per struct. */
-import type { IrLiteral, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
+import type { IrSwitchCaseValue, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
 import { Code, fixUnused, goStr, stripParens } from "./code.ts";
 import { formatInt, type ExprCompiler, type ExprCtx } from "./expr.ts";
 import { stripLayers } from "./irutil.ts";
@@ -40,13 +40,6 @@ export class JsonEmitter {
         return this.structNeedsPath(t.struct);
       case "array":
         return true;
-      case "pointer":
-        // a shared byte array target is a `$ref` too (D3)
-        return (
-          this.needsPath(t.target) ||
-          t.target.kind === "array" ||
-          stripLayers(t.target).kind === "bytes"
-        );
       case "union":
         return true;
       case "transform":
@@ -65,7 +58,12 @@ export class JsonEmitter {
     let v = this.model.identityStructs.has(id);
     if (!v) {
       for (const f of this.model.fields(s)) {
-        if (f.field && f.field.output && this.needsPath(f.field.type)) {
+        if (
+          f.field &&
+          f.field.output &&
+          (this.needsPath(f.field.type) ||
+            (f.field.placement !== undefined && stripLayers(f.field.type).kind === "bytes"))
+        ) {
           v = true;
           break;
         }
@@ -121,8 +119,8 @@ export class JsonEmitter {
         }
         if (m.kind !== "switch") return fail();
         const d = x.compile(m.discriminant, ctx);
-        const eq = (vals: readonly IrLiteral[]): string[] =>
-          vals.map(v => x.equality("==", d, x.literal(v, ctx), ctx));
+        const eq = (vals: readonly IrSwitchCaseValue[]): string[] =>
+          vals.map(v => x.switchCaseCond(d, v, ctx));
         if (fr.branch < m.cases.length) {
           const conds = eq(m.cases[fr.branch]!.values);
           return conds.length ? `(${conds.map(stripParens).join(" || ")})` : "false";
@@ -141,7 +139,40 @@ export class JsonEmitter {
   private fieldToJSON(c: Code, g: GoField, f: FieldRef): void {
     const { go, type } = jsonValue(g, f);
     c.line(`j.Key(${goStr(f.name)})`);
-    this.toJSON(c, type, g.ptr ? `(*v.${go})` : `v.${go}`, `yaffle.JPtr(p, ${goStr(f.name)})`);
+    const pl = f.field?.placement;
+    const nullable = Boolean(pl?.nullWhen && !pl.emptyIsNull);
+    const path = `yaffle.JPtr(p, ${goStr(f.name)})`;
+    const val = g.ptr ? `(*v.${go})` : `v.${go}`;
+    if (nullable) {
+      const baseGo = this.model.goType(type);
+      const nilWrap = !isNilable(baseGo);
+      const innerVal = nilWrap ? `(*${val})` : val;
+      if (!nilWrap && baseGo.startsWith("*")) {
+        this.toJSON(c, type, innerVal, path);
+        return;
+      }
+      c.chain([
+        [`if ${val} == nil`, () => c.line("j.Null()")],
+        [
+          "else",
+          () => {
+            if (pl && stripLayers(type).kind === "bytes") {
+              c.block(`if !j.Ref(yaffle.SliceID(${innerVal}), ${path})`, () =>
+                this.toJSON(c, type, innerVal, path)
+              );
+            } else {
+              this.toJSON(c, type, innerVal, path);
+            }
+          }
+        ]
+      ]);
+      return;
+    }
+    if (pl && stripLayers(type).kind === "bytes") {
+      c.block(`if !j.Ref(yaffle.SliceID(${val}), ${path})`, () => this.toJSON(c, type, val, path));
+      return;
+    }
+    this.toJSON(c, type, val, path);
   }
 
   emitStruct(code: Code, s: IrStruct): void {
@@ -218,7 +249,29 @@ export class JsonEmitter {
         const assigns = all.map(d => {
           const dg = this.model.goFieldOf(s, d);
           const { go, type } = jsonValue(dg, d);
-          const conv = this.fromJSON(type, x, `yaffle.JPtr(p, ${goStr(g.name)})`);
+          const pl = d.field?.placement;
+          const nullable = Boolean(pl?.nullWhen && !pl.emptyIsNull);
+          const elemPath = `yaffle.JPtr(p, ${goStr(g.name)})`;
+          let conv: string;
+          if (pl && stripLayers(type).kind === "bytes") {
+            const outer = this.fromJSON(type, "jb", elemPath);
+            if (nullable) {
+              const inner = `yaffle.BytesRef(c, jj, ${elemPath}, func(jb any) []byte { return ${outer} })`;
+              conv = `yaffle.JNullable(${x}, func(jj any) []byte { return ${inner} })`;
+            } else {
+              conv = `yaffle.BytesRef(c, ${x}, ${elemPath}, func(jb any) []byte { return ${outer} })`;
+            }
+          } else if (nullable) {
+            const baseGo = this.model.goType(type);
+            const inner = this.fromJSON(type, "jj", elemPath);
+            if (!isNilable(baseGo)) {
+              conv = `yaffle.JNullablePtr(${x}, func(jj any) ${baseGo} { return ${inner} })`;
+            } else {
+              conv = `yaffle.JNullable(${x}, func(jj any) ${baseGo} { return ${inner} })`;
+            }
+          } else {
+            conv = this.fromJSON(type, x, elemPath);
+          }
           return dg.ptr ? `v.${go} = yaffle.Ptr(${conv})` : `v.${go} = ${conv}`;
         });
         const body = (): void => {
@@ -273,6 +326,9 @@ export class JsonEmitter {
       case "prim":
         c.line(this.primToJSON(t.prim, v));
         return;
+      case "dynInt":
+        c.line(t.signed ? `j.IntStr(${v})` : `j.UintStr(${v})`);
+        return;
       case "bool":
         c.line(`j.Bool(${v})`);
         return;
@@ -285,12 +341,34 @@ export class JsonEmitter {
       case "array": {
         const e = this.v("e");
         const i = this.v("i");
-        const pp = this.needsPath(t.element) ? this.v("q") : undefined;
+        const nullable = Boolean(t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull);
+        const bytesRef = Boolean(t.elementPlacement && stripLayers(t.element).kind === "bytes");
+        const pp = this.needsPath(t.element) || bytesRef ? this.v("q") : undefined;
         const body = (): void => {
           c.line("j.BeginArray()");
           c.block(`for ${pp ? i : "_"}, ${e} := range ${v}`, () => {
             if (pp) c.line(`${pp} := yaffle.JPtrI(${path}, ${i})`);
-            this.toJSON(c, t.element, e, pp ?? `""`);
+            const ep = pp ?? `""`;
+            const baseGo = this.model.goType(t.element);
+            const nilWrap = nullable && !isNilable(baseGo);
+            const innerVal = nilWrap ? `(*${e})` : e;
+            const emitElem = (): void => {
+              if (bytesRef) {
+                c.block(`if !j.Ref(yaffle.SliceID(${innerVal}), ${ep})`, () =>
+                  this.toJSON(c, t.element, innerVal, ep)
+                );
+              } else {
+                this.toJSON(c, t.element, innerVal, ep);
+              }
+            };
+            if (nullable && (nilWrap || !baseGo.startsWith("*"))) {
+              c.chain([
+                [`if ${e} == nil`, () => c.line("j.Null()")],
+                ["else", emitElem]
+              ]);
+            } else {
+              emitElem();
+            }
           });
           c.line("j.EndArray()");
         };
@@ -315,31 +393,6 @@ export class JsonEmitter {
       case "enum":
         c.line(`toJSON${this.model.enumName(t.enum)}(j, ${v})`);
         return;
-      case "pointer": {
-        const goT = this.model.goType(t);
-        const targetGo = this.model.goType(t.target);
-        if (t.nullValue !== undefined && !t.emptyIsNull) {
-          const inner = goT !== targetGo ? `(*${v})` : v;
-          if (isNilable(targetGo) && targetGo.startsWith("*")) {
-            this.toJSON(c, t.target, inner, path);
-            return;
-          }
-          c.chain([
-            [`if ${v} == nil`, () => c.line("j.Null()")],
-            ["else", () => this.toJSON(c, t.target, inner, path)]
-          ]);
-          return;
-        }
-        if (stripLayers(t.target).kind === "bytes") {
-          // a shared byte array target is a `$ref` (D3)
-          c.block(`if !j.Ref(yaffle.SliceID(${v}), ${path})`, () =>
-            this.toJSON(c, t.target, v, path)
-          );
-          return;
-        }
-        this.toJSON(c, t.target, v, path);
-        return;
-      }
       case "extern": {
         const x = this.model.extern(t.extern);
         if (x.kind !== "type") throw new BackendError("extern value of a non-type");
@@ -456,6 +509,10 @@ export class JsonEmitter {
     switch (t.kind) {
       case "prim":
         return this.primFromJSON(t.prim, j);
+      case "dynInt":
+        return t.signed
+          ? `yaffle.JInt(${j}, -9223372036854775808, 9223372036854775807, true, "int")`
+          : `yaffle.JUint(${j}, 18446744073709551615, true, "uint")`;
       case "bool":
         return `yaffle.JBool(${j})`;
       case "string":
@@ -465,31 +522,33 @@ export class JsonEmitter {
       case "array": {
         const e = this.v("e");
         const q = this.v("q");
-        const elemGo = this.model.goType(t.element);
-        return `yaffle.Arr(c, ${j}, ${path}, func(${e} any, ${q} string) ${elemGo} { return ${this.fromJSON(t.element, e, q)} })`;
+        const nullable = Boolean(t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull);
+        const bytesRef = Boolean(t.elementPlacement && stripLayers(t.element).kind === "bytes");
+        const baseGo = this.model.goType(t.element);
+        const elemGo = nullable && !isNilable(baseGo) ? `*${baseGo}` : baseGo;
+        let bodyExpr: string;
+        if (bytesRef) {
+          const outer = this.fromJSON(t.element, "jb", q);
+          if (nullable) {
+            const inner = `yaffle.BytesRef(c, jj, ${q}, func(jb any) []byte { return ${outer} })`;
+            bodyExpr = `yaffle.JNullable(${e}, func(jj any) []byte { return ${inner} })`;
+          } else {
+            bodyExpr = `yaffle.BytesRef(c, ${e}, ${q}, func(jb any) []byte { return ${outer} })`;
+          }
+        } else if (nullable) {
+          const inner = this.fromJSON(t.element, "jj", q);
+          bodyExpr = !isNilable(baseGo)
+            ? `yaffle.JNullablePtr(${e}, func(jj any) ${baseGo} { return ${inner} })`
+            : `yaffle.JNullable(${e}, func(jj any) ${baseGo} { return ${inner} })`;
+        } else {
+          bodyExpr = this.fromJSON(t.element, e, q);
+        }
+        return `yaffle.Arr(c, ${j}, ${path}, func(${e} any, ${q} string) ${elemGo} { return ${bodyExpr} })`;
       }
       case "struct":
         return `yaffle.Obj(c, ${j}, ${path}, fromJSON${this.model.structName(t.struct)})`;
       case "enum":
         return `fromJSON${this.model.enumName(t.enum)}(${j})`;
-      case "pointer": {
-        let inner = this.fromJSON(t.target, "jj", path);
-        // a shared byte array target may be a `$ref` (D3)
-        if (stripLayers(t.target).kind === "bytes") {
-          const outer = this.fromJSON(t.target, "jb", path);
-          inner = `yaffle.BytesRef(c, jj, ${path}, func(jb any) []byte { return ${outer} })`;
-          if (t.nullValue === undefined || t.emptyIsNull)
-            return `yaffle.BytesRef(c, ${j}, ${path}, func(jb any) []byte { return ${outer} })`;
-        }
-        if (t.nullValue !== undefined && !t.emptyIsNull) {
-          const goT = this.model.goType(t);
-          const targetGo = this.model.goType(t.target);
-          if (goT !== targetGo)
-            return `yaffle.JNullablePtr(${j}, func(jj any) ${targetGo} { return ${inner} })`;
-          return `yaffle.JNullable(${j}, func(jj any) ${targetGo} { return ${inner} })`;
-        }
-        return this.fromJSON(t.target, j, path);
-      }
       case "extern": {
         const x = this.model.extern(t.extern);
         if (x.kind !== "type") throw new BackendError("extern value of a non-type");

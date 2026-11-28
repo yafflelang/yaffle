@@ -55,9 +55,8 @@ export function isDeferred(model: Model, s: IrStruct, name: string): boolean {
  */
 function shallowComplete(model: Model, t: IrType, seen = new Set<string>()): boolean {
   switch (t.kind) {
-    case "pointer":
-      return false;
     case "array":
+      if (t.elementPlacement !== undefined) return false;
       return shallowComplete(model, t.element, seen);
     case "struct": {
       if (seen.has(t.struct)) return true;
@@ -92,9 +91,8 @@ function shallowComplete(model: Model, t: IrType, seen = new Set<string>()): boo
  */
 export function gettableFromScan(model: Model, t: IrType, seen = new Set<string>()): boolean {
   switch (t.kind) {
-    case "pointer":
-      return false;
     case "array":
+      if (t.elementPlacement !== undefined) return false;
       return gettableFromScan(model, t.element, seen);
     case "struct": {
       if (seen.has(t.struct)) return true;
@@ -192,6 +190,7 @@ function lazyViaFields(model: Model, s: IrStruct, structural: Set<string>): Set<
   for (const f of model.fields(s)) {
     const fld = f.field;
     if (!fld || fld.placement || fld.from || fld.checks.length) continue;
+    if (!fld.output && f.name.startsWith("_ptr_")) continue;
     if (structural.has(f.name) || model.streamSources.has(`${s.id}.${f.name}`)) continue;
     if (model.streamPieces.has(`${s.id}.${f.name}`)) continue;
     let t: IrType = fld.type;
@@ -216,6 +215,7 @@ function lazyPieceFields(model: Model, s: IrStruct, structural: Set<string>): Se
   for (const f of model.fields(s)) {
     const fld = f.field;
     if (!fld || fld.placement || fld.from || fld.virtual || fld.checks.length) continue;
+    if (!fld.output && f.name.startsWith("_ptr_")) continue;
     if (!model.streamPieces.has(`${s.id}.${f.name}`) || structural.has(f.name)) continue;
     if (fld.type.kind === "layered" && fld.type.layers.some(l => l.kind === "via")) out.add(f.name);
   }
@@ -232,6 +232,7 @@ function deferredFromFields(model: Model, s: IrStruct, structural: Set<string>):
   for (const f of model.fields(s)) {
     const fld = f.field;
     if (!fld?.from || fld.checks.length || fld.bind) continue;
+    if (!fld.output && f.name.startsWith("_ptr_")) continue;
     if (structural.has(f.name) || extents.has(f.name)) continue;
     if (model.streamSources.has(`${s.id}.${f.name}`)) continue;
     out.add(f.name);
@@ -258,7 +259,8 @@ export function childSafe(s: IrStruct): boolean {
   let safe = true;
   const scan = (e: IrExpr): void =>
     walkExpr(e, x => {
-      if (x.kind === "member" || x.kind === "index" || x.kind === "map") safe = false;
+      if (x.kind === "member" || x.kind === "index" || x.kind === "slice" || x.kind === "map")
+        safe = false;
       if (x.kind === "call") {
         if (x.callee.kind === "extern") safe = false;
         else if (["bytesof", "encode", "crc32", "adler32"].includes(x.callee.name)) safe = false;

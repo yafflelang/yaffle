@@ -26,6 +26,8 @@ type Writer struct {
 	Region *Region
 	// Index is the current array element index ($index).
 	Index int
+	// Count is the current enclosing array length ($count).
+	Count int
 	// PS is the path stack.
 	PS *PathStack
 	// Ctx is passed to codecs.
@@ -48,7 +50,7 @@ type Writer struct {
 func NewWriter(layout []LayoutItem) *Writer {
 	r := newRegion()
 	r.Layout = layout
-	w := &Writer{B: r.Root, Region: r, Index: -1, PS: &PathStack{}, Ctx: context.Background()}
+	w := &Writer{B: r.Root, Region: r, Index: -1, Count: -1, PS: &PathStack{}, Ctx: context.Background()}
 	w.rootRg = r
 	return w
 }
@@ -135,6 +137,28 @@ func (w *Writer) BindExtent(e *Extent, p *Placeable, emptyIsNull bool) {
 	e.start = 0
 	e.end = p.Block.Size
 	e.emptyNull = emptyIsNull
+}
+
+// SetPreEncoded attaches pre-encoded bytes to e before emission (preEncode).
+func (w *Writer) SetPreEncoded(e *Extent, b []byte) { e.preEncoded = b }
+
+// RebindExtent rebinds a pre-encoded extent to where its bytes land in the current block.
+func (w *Writer) RebindExtent(e *Extent, start int) {
+	e.block = w.B
+	e.start = start
+	e.end = w.B.Size
+	e.preEncoded = nil
+}
+
+// ShiftExtent rebinds a pre-encoded sub-extent from its temporary block into the current block at base.
+func (w *Writer) ShiftExtent(e *Extent, base int) {
+	if e == nil || e.placeable != nil {
+		return
+	}
+	e.block = w.B
+	e.start += base
+	e.end += base
+	e.preEncoded = nil
 }
 
 // ── primitives ──────────────────────────────────────────────────────────────
@@ -236,6 +260,18 @@ func (w *Writer) Str(v string, unit int, enc Encoding, le bool, mode byte, n int
 	}
 }
 
+// StrUntilTerm writes text followed by delimiter code unit term (0 = NUL unit).
+func (w *Writer) StrUntilTerm(v string, unit int, enc Encoding, le bool, term uint64) {
+	if term == 0 {
+		w.Str(v, unit, enc, le, 'u', 0)
+		return
+	}
+	b := EncodeStringOpts(v, enc, le, true)
+	CheckStringDelim(b, unit, le, term)
+	w.B.bytes(b)
+	PutUint(w.B.grow(unit), unit, term, le)
+}
+
 // StrExact writes a counted string of n units whose length is derived from it: NULs are written
 // as is, the rest padded with NUL units (longer is INPUT).
 // StrRestExact writes text to the end of its region keeping its NULs (a rest string whose
@@ -264,12 +300,12 @@ func (w *Writer) Pad(n int, f Fill) {
 }
 
 // Align pads until the base-relative position is a multiple of to.
-func (w *Writer) Align(to int, f Fill) { w.AlignAt(to, 0, false, f) }
+func (w *Writer) Align(to int, f Fill) { w.AlignAt(to, false, f) }
 
-// AlignAt pads until (position + offset) is a multiple of to, the position counted from the base
-// or, with file, from the start of the byte space. A block whose position is only known
-// after layout is placed at a multiple of to, and aligns as if it started there.
-func (w *Writer) AlignAt(to, offset int, file bool, f Fill) {
+// AlignAt pads until position is a multiple of to, the position counted from the base or, with
+// file, from the start of the byte space. A block whose position is only known after layout is
+// placed at a multiple of to, and aligns as if it started there.
+func (w *Writer) AlignAt(to int, file bool, f Fill) {
 	if to <= 0 {
 		Fail(RANGE, "invalid alignment %d", to)
 	}
@@ -284,26 +320,26 @@ func (w *Writer) AlignAt(to, offset int, file bool, f Fill) {
 	if file {
 		known = fileStart(w.B, to)
 	}
-	w.B.fill(mod(-(known+w.B.Size+offset), to), f)
-}
-
-// PadUntil pads content that started at start (block offset) to size bytes (INPUT if larger).
-func (w *Writer) PadUntil(start, size int, f Fill) {
-	used := w.B.Size - start
-	if used > size {
-		Fail(INPUT, "content of %d bytes exceeds padUntil(%d)", used, size)
-	}
-	w.B.fill(size-used, f)
+	w.B.fill(mod(-(known+w.B.Size), to), f)
 }
 
 // SizeWindow closes a size(n) window opened at start: longer content is DERIVE, shorter is padded.
-func (w *Writer) SizeWindow(start, n int, win *SizeWin) { w.sizeWindow(start, n, win, false) }
+func (w *Writer) SizeWindow(start, n int, win *SizeWin) {
+	w.sizeWindow(start, n, win, false, Fill{})
+}
 
 // SizeWindowFilled closes a size(n) window whose content reads to its end: padding would read
 // back as content, so shorter content is DERIVE too.
-func (w *Writer) SizeWindowFilled(start, n int, win *SizeWin) { w.sizeWindow(start, n, win, true) }
+func (w *Writer) SizeWindowFilled(start, n int, win *SizeWin) {
+	w.sizeWindow(start, n, win, true, Fill{})
+}
 
-func (w *Writer) sizeWindow(start, n int, win *SizeWin, fills bool) {
+// SizeWindowFill closes a size(n) window with an explicit padding fill byte/function.
+func (w *Writer) SizeWindowFill(start, n int, win *SizeWin, fills bool, fill Fill) {
+	w.sizeWindow(start, n, win, fills, fill)
+}
+
+func (w *Writer) sizeWindow(start, n int, win *SizeWin, fills bool, fill Fill) {
 	if win != nil {
 		win.size = n
 		w.window = win.outer
@@ -318,7 +354,23 @@ func (w *Writer) sizeWindow(start, n int, win *SizeWin, fills bool) {
 	if fills && used < n {
 		Fail(DERIVE, "content of %d bytes reads to the end of its window: shorter than size %d", used, n)
 	}
-	w.B.fill(n-used, Fill{})
+	w.B.fill(n-used, fill)
+}
+
+// DynIntU writes a validated dynamic-width unsigned integer (0..8 bytes).
+func (w *Writer) DynIntU(width int, v uint64, le bool) {
+	CheckDynIntU(width, v)
+	if width > 0 {
+		PutUint(w.B.grow(width), width, v, le)
+	}
+}
+
+// DynIntI writes a validated dynamic-width signed integer (0..8 bytes).
+func (w *Writer) DynIntI(width int, v int64, le bool) {
+	CheckDynIntI(width, v)
+	if width > 0 {
+		PutUint(w.B.grow(width), width, uint64(v), le)
+	}
 }
 
 // ── fixups ──────────────────────────────────────────────────────────────────
@@ -335,6 +387,28 @@ func (w *Writer) addFixup(at, n, phase int, run func(out []byte, abs int)) {
 func (w *Writer) DeferPrim(p Prim, le bool, phase int, compute func() any) {
 	w.addFixup(w.B.Size, p.Size(), phase, func(out []byte, abs int) {
 		putPrim(out[abs:], p, compute(), le)
+	})
+}
+
+// DeferDynIntU reserves a dynamic-width unsigned integer whose value is computed after layout.
+func (w *Writer) DeferDynIntU(width int, le bool, phase int, compute func() uint64) {
+	CheckDynIntWidth(width)
+	w.addFixup(w.B.Size, width, phase, func(out []byte, abs int) {
+		v := CheckDynIntU(width, compute())
+		if width > 0 {
+			PutUint(out[abs:], width, v, le)
+		}
+	})
+}
+
+// DeferDynIntI reserves a dynamic-width signed integer whose value is computed after layout.
+func (w *Writer) DeferDynIntI(width int, le bool, phase int, compute func() int64) {
+	CheckDynIntWidth(width)
+	w.addFixup(w.B.Size, width, phase, func(out []byte, abs int) {
+		v := CheckDynIntI(width, compute())
+		if width > 0 {
+			PutUint(out[abs:], width, uint64(v), le)
+		}
 	})
 }
 
@@ -452,8 +526,22 @@ func CheckLength(actual, expected int) {
 // CheckPlacement fails with DERIVE when a placed field's offset expression disagrees with where it
 // was placed. An empty target reads back the same wherever its offset points.
 func CheckPlacement(offset int, p *Placeable, name string) {
-	if p.Block.Size > 0 && offset != p.Block.Pos {
-		Fail(DERIVE, "%s was placed at %d but its offset expression gives %d", name, p.Block.Pos, offset)
+	if p.Size() > 0 && offset != p.pos() {
+		Fail(DERIVE, "%s was placed at %d but its offset expression gives %d", name, p.pos(), offset)
+	}
+}
+
+// CheckNotNullSentinel fails DERIVE when a signed derived offset equals its null sentinel.
+func CheckNotNullSentinel(v, nullVal int64) {
+	if v == nullVal {
+		Fail(DERIVE, "pointer offset %d equals the null value", v)
+	}
+}
+
+// CheckNotNullSentinelU fails DERIVE when an unsigned derived offset equals its null sentinel.
+func CheckNotNullSentinelU(v, nullVal uint64) {
+	if v == nullVal {
+		Fail(DERIVE, "pointer offset %d equals the null value", v)
 	}
 }
 
@@ -623,10 +711,11 @@ func (w *Writer) PlaceShared(name string, identity any, key string, write func()
 func (w *Writer) fillPlaceable(p *Placeable, write func() LEntry, value, owner any) {
 	w.noteOrigin(p, value, owner)
 	w.Region.placeables = append(w.Region.placeables, p)
-	saveB, saveIndex := w.B, w.Index
+	saveB, saveIndex, saveCount := w.B, w.Index, w.Count
 	w.B = p.Block
 	w.Index = -1
-	defer func() { w.B, w.Index = saveB, saveIndex }()
+	w.Count = -1
+	defer func() { w.B, w.Index, w.Count = saveB, saveIndex, saveCount }()
 	if e := write(); e != nil && !isNilEntry(e) {
 		p.Content = e
 	}
@@ -645,7 +734,7 @@ func (w *Writer) Pointer(kind Prim, le bool, p *Placeable, relative bool, nullVa
 		return
 	}
 	w.addFixup(w.B.Size, kind.Size(), 0, func(out []byte, abs int) {
-		if p.pos() < 0 {
+		if !p.placed() {
 			Fail(DERIVE, "target %s was not placed", p.Name)
 		}
 		o := 0
@@ -660,35 +749,45 @@ func (w *Writer) Pointer(kind Prim, le bool, p *Placeable, relative bool, nullVa
 	})
 }
 
-// RefPointer writes a @ref pointer: resolved after layout to the first placed value in this base
-// (or an enclosing one) with the same identity, or else an equal encoding of type key.
-// identity is the object (nil for scalars); isNull writes the null value.
-func (w *Writer) RefPointer(kind Prim, le bool, key string, isNull bool, identity any, encode func() []byte, relative bool, nullVal *uint64, origin func() int) {
-	if isNull {
-		w.Pointer(kind, le, nil, relative, nullVal, nil)
-		return
-	}
-	mark := w.Mark()
-	w.B.fill(kind.Size(), Fill{})
-	u := refUse{key: key, path: w.PS.Snapshot(), value: identity, origin: origin, mark: mark, kind: kind, le: le, relative: relative, nullVal: nullVal}
+// RefTarget creates a `@ref` placement target resolved after layout to the first placed value
+// in this base (or an enclosing one) with matching identity or encoded bytes.
+func (w *Writer) RefTarget(identity any, key, name string, encode func() []byte) *Placeable {
+	t := &Placeable{Block: newBlock(w.Region), Name: name, Orig: -1, OrigSize: -1, isRef: true, escalate: w.Region.escalate}
+	u := refResolve{target: t, key: key, path: w.PS.Snapshot(), value: identity}
 	if identity != nil {
 		u.encode = encode
 	} else {
 		u.encoding = encode()
 	}
-	w.Region.refUses = append(w.Region.refUses, u)
+	w.Region.refResolves = append(w.Region.refResolves, u)
+	return t
 }
 
 func (w *Writer) adoptRefs(nested *Region, block *Block, at int) {
-	for _, u := range nested.unresolved {
+	for _, u := range nested.unresolvedRefs {
 		inner := 0
 		if u.base != nil {
 			inner = u.base.Abs()
 		}
+		u.target.escalate = w.Region.escalate
 		nu := u
-		nu.mark = Mark{block, at + u.mark.Abs()}
 		nu.base = &Mark{block, at + inner}
-		w.Region.refUses = append(w.Region.refUses, nu)
+		w.Region.refResolves = append(w.Region.refResolves, nu)
+	}
+	for _, f := range nested.unresolvedFixups {
+		phase := f.phase
+		if phase < 2 {
+			phase = 1
+		}
+		w.Region.fixups = append(w.Region.fixups, &fixup{
+			block: block,
+			at:    at + f.block.Pos + f.at,
+			width: f.width,
+			phase: phase,
+			depth: f.depth,
+			path:  f.path,
+			run:   f.run,
+		})
 	}
 }
 
@@ -706,12 +805,12 @@ func (w *Writer) inRegion(layout []LayoutItem, value any, init func(*Region), wr
 	region := newRegion()
 	region.Layout = layout
 	leaveCommit := w.commitEnterRegion(region, value)
-	saveB, saveR, saveIndex, saveWin := w.B, w.Region, w.Index, w.window
+	saveB, saveR, saveIndex, saveCount, saveWin := w.B, w.Region, w.Index, w.Count, w.window
 	defer func() {
-		w.Region, w.B, w.Index, w.window = saveR, saveB, saveIndex, saveWin
+		w.Region, w.B, w.Index, w.Count, w.window = saveR, saveB, saveIndex, saveCount, saveWin
 		leaveCommit()
 	}()
-	w.Region, w.B, w.window = region, region.Root, nil
+	w.Region, w.B, w.Index, w.Count, w.window = region, region.Root, -1, -1, nil
 	if init != nil {
 		init(region)
 	}

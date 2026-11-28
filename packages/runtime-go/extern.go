@@ -113,6 +113,22 @@ func WriteExtern[T any](w *Writer, host ExternType[T], v T, args []any, fixed in
 	w.B.bytes(out)
 }
 
+// DeferExtern reserves fixed bytes for a fixed-size extern type whose value is computed after layout.
+func DeferExtern[T any](w *Writer, host ExternType[T], args []any, fixed int, phase int, compute func() T) {
+	w.DeferBytes(fixed, phase, func() []byte {
+		v := compute()
+		var out []byte
+		callHost("extern type write()", -1, func() (err error) {
+			out, err = host.Write(v, args)
+			return
+		})
+		if len(out) != fixed {
+			Fail(DERIVE, "extern type wrote %d bytes, its fixed size is %d", len(out), fixed)
+		}
+		return out
+	})
+}
+
 // HostEnum checks an enum value a host returned (an extern fn's result, an extern type's value):
 // an unknown value is a CODEC error for a closed enum and passes through for an open one.
 func HostEnum[E interface{ IsKnown() bool }](v E, open bool, name string) E {

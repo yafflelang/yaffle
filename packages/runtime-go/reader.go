@@ -31,12 +31,13 @@ type identKey struct {
 // region end, array index and strict flag over a byte slice. Positions are absolute within the
 // slice; Base and End are absolute too.
 type Reader struct {
-	buf    []byte
-	Pos    int
-	Base   int
-	End    int
-	Index  int
-	Strict bool
+	buf        []byte
+	Pos        int
+	Base       int
+	End        int
+	Index      int
+	ArrayCount int
+	Strict     bool
 	// MaxEnd is the furthest position read inside the current base (inline and targets): a base
 	// struct consumes it all.
 	MaxEnd int
@@ -79,7 +80,7 @@ type inlineRead struct {
 // NewReader reads data from offset 0 (base 0, end len(data)).
 func NewReader(data []byte, strict bool) *Reader {
 	return &Reader{
-		buf: data, End: len(data), Index: -1, Strict: strict, PS: &PathStack{},
+		buf: data, End: len(data), Index: -1, ArrayCount: -1, Strict: strict, PS: &PathStack{},
 		Ctx: context.Background(), outer: -1, size: len(data),
 	}
 }
@@ -91,7 +92,7 @@ func (r *Reader) child(data []byte, at int) *Reader {
 		at = r.outer
 	}
 	c := &Reader{
-		buf: data, End: len(data), Index: -1, Strict: r.Strict, PS: r.PS, Ctx: r.Ctx,
+		buf: data, End: len(data), Index: -1, ArrayCount: -1, Strict: r.Strict, PS: r.PS, Ctx: r.Ctx,
 		outer: at, copyBytes: r.copyBytes, size: len(data), space: r.space, into: r.into,
 	}
 	r.into = nil
@@ -186,6 +187,15 @@ func (r *Reader) Field(f Frame, name string) {
 	}
 }
 
+// FieldNamed is Field for a field whose error paths name another one: a pointer's hidden slot
+// `_ptr_x` reports as x, while a view scan records it on its own.
+func (r *Reader) FieldNamed(f Frame, path, name string) {
+	r.PS.Field(f, path)
+	if r.sc != nil {
+		r.sc.field(r, name)
+	}
+}
+
 // Leave pops a struct frame.
 func (r *Reader) Leave(f Frame) {
 	r.PS.Leave(f)
@@ -251,10 +261,10 @@ func (r *Reader) Window(n int) int {
 	return saved
 }
 
-// CloseWindow skips the rest of the window (padding; zero in strict mode) and restores the end.
-func (r *Reader) CloseWindow(saved int, strict bool) {
+// CloseWindow skips the rest of the window (padding; matching fill in strict mode) and restores the end.
+func (r *Reader) CloseWindow(saved int, strict bool, fill Fill) {
 	if left := r.End - r.Pos; left > 0 {
-		r.Pad(left, Fill{}, strict)
+		r.Pad(left, fill, strict)
 	}
 	r.End = saved
 }
@@ -297,6 +307,24 @@ func (r *Reader) UN(n int, le bool) uint64 { return GetUint(r.take(n), n, le) }
 
 // IN reads a signed integer of n bytes (i24, i40, i48, i56).
 func (r *Reader) IN(n int, le bool) int64 { return SignExtend(r.UN(n, le), n*8) }
+
+// DynIntU reads a dynamic-width unsigned integer of width bytes (0..8).
+func (r *Reader) DynIntU(width int, le bool) uint64 {
+	CheckDynIntWidth(width)
+	if width == 0 {
+		return 0
+	}
+	return GetDynIntU(r.take(width), width, le)
+}
+
+// DynIntI reads a dynamic-width signed integer of width bytes (0..8).
+func (r *Reader) DynIntI(width int, le bool) int64 {
+	CheckDynIntWidth(width)
+	if width == 0 {
+		return 0
+	}
+	return GetDynIntI(r.take(width), width, le)
+}
 
 // F16 reads a half-precision float.
 func (r *Reader) F16(le bool) float32 { return HalfToFloat(r.U16(le)) }
@@ -364,25 +392,34 @@ func (r *Reader) Bytes(n int) []byte {
 
 // BytesUntil reads bytes up to a terminator byte (consumed, not part of the value).
 func (r *Reader) BytesUntil(term byte) []byte {
-	i := r.findUnit(1, func(u uint64) bool { return u == uint64(term) })
+	i := r.findUnit(1, func(u uint64) bool { return u == uint64(term) }, false)
 	out := r.Bytes(i)
 	r.Pos++
 	return out
 }
 
 // BytesRest reads to the end of the region.
-func (r *Reader) BytesRest() []byte { return r.Bytes(r.End - r.Pos) }
+func (r *Reader) BytesRest() []byte { return r.BytesRestReserve(0) }
 
-// findUnit returns the index of the first unit (big-endian value of unit bytes) for which pred
+// BytesRestReserve reads to the end of the region, leaving reserveEnd trailing bytes untouched.
+func (r *Reader) BytesRestReserve(reserveEnd int) []byte {
+	avail := r.End - r.Pos
+	if avail < reserveEnd {
+		r.Fail(EOF, "need %d trailing bytes at 0x%x, only %d left", reserveEnd, r.Pos, avail)
+	}
+	return r.Bytes(avail - reserveEnd)
+}
+
+// findUnit returns the index of the first unit (value of unit bytes in le order) for which pred
 // holds, counted in units from Pos (EOF if none does before the region end).
-func (r *Reader) findUnit(unit int, pred func(uint64) bool) int {
+func (r *Reader) findUnit(unit int, pred func(uint64) bool, le bool) int {
 	avail := (r.End - r.Pos) / unit
 	for i := 0; i < avail; i++ {
 		p := r.Pos + i*unit
 		if r.src != nil {
 			r.fetch(p, unit)
 		}
-		if pred(GetUint(r.buf[p-r.off:], unit, false)) {
+		if pred(GetUint(r.buf[p-r.off:], unit, le)) {
 			return i
 		}
 	}
@@ -410,15 +447,38 @@ func (r *Reader) StrExact(n, unit int, enc Encoding, le bool) string {
 
 // StrUntil reads units up to a NUL unit (consumed).
 func (r *Reader) StrUntil(unit int, enc Encoding, le bool) string {
-	i := r.findUnit(unit, func(u uint64) bool { return u == 0 })
-	s := r.Str(i, unit, enc, le)
+	return r.StrUntilTerm(unit, enc, le, 0)
+}
+
+// StrUntilTerm reads units up to code unit term (consumed); NULs inside are kept when term != 0.
+func (r *Reader) StrUntilTerm(unit int, enc Encoding, le bool, term uint64) string {
+	i := r.findUnit(unit, func(u uint64) bool { return u == term }, le)
+	var s string
+	if term != 0 {
+		s = r.StrExact(i, unit, enc, le)
+	} else {
+		s = r.Str(i, unit, enc, le)
+	}
 	r.Pos += unit
 	return s
 }
 
 // StrRest reads to the end of the region (the value stops at the first NUL unit).
 func (r *Reader) StrRest(unit int, enc Encoding, le bool) string {
-	return r.Str((r.End-r.Pos)/unit, unit, enc, le)
+	return r.StrRestOpts(unit, enc, le, 0, false)
+}
+
+// StrRestOpts reads to the end of the region, leaving reserveEnd trailing bytes untouched.
+func (r *Reader) StrRestOpts(unit int, enc Encoding, le bool, reserveEnd int, exact bool) string {
+	avail := r.End - r.Pos
+	if avail < reserveEnd {
+		r.Fail(EOF, "need %d trailing bytes at 0x%x, only %d left", reserveEnd, r.Pos, avail)
+	}
+	n := (avail - reserveEnd) / unit
+	if exact {
+		return r.StrExact(n, unit, enc, le)
+	}
+	return r.Str(n, unit, enc, le)
 }
 
 // ── padding ─────────────────────────────────────────────────────────────────
@@ -442,29 +502,19 @@ func (r *Reader) Pad(n int, fill Fill, strict bool) {
 }
 
 // Align pads until (Pos - Base) % to == 0.
-func (r *Reader) Align(to int, fill Fill, strict bool) { r.AlignAt(to, 0, false, fill, strict) }
+func (r *Reader) Align(to int, fill Fill, strict bool) { r.AlignAt(to, false, fill, strict) }
 
-// AlignAt pads until (position + offset) % to == 0, the position counted from the base or, with
-// file, from the start of the byte space being read (the source, a decoded region, a virtual
-// stream).
-func (r *Reader) AlignAt(to, offset int, file bool, fill Fill, strict bool) {
+// AlignAt pads until position % to == 0, the position counted from the base or, with file,
+// from the start of the byte space being read (the source, a decoded region, a virtual stream).
+func (r *Reader) AlignAt(to int, file bool, fill Fill, strict bool) {
 	if to <= 0 {
 		r.Fail(RANGE, "invalid alignment %d", to)
 	}
-	rel := r.Pos + offset
+	rel := r.Pos
 	if !file {
 		rel -= r.Base
 	}
 	r.Pad(mod(-rel, to), fill, strict)
-}
-
-// PadUntil pads after content that started at start until it occupies size bytes.
-func (r *Reader) PadUntil(start, size int, fill Fill, strict bool) {
-	used := r.Pos - start
-	if used > size {
-		r.FailAt(CHECK, start, "content of %d bytes exceeds padUntil(%d)", used, size)
-	}
-	r.Pad(size-used, fill, strict)
 }
 
 // ── targets ─────────────────────────────────────────────────────────────────
@@ -472,12 +522,21 @@ func (r *Reader) PadUntil(start, size int, fill Fill, strict bool) {
 // Target reads a pointer or `at` target at absolute addr without moving Pos. The same address and
 // type key give the same value within this region.
 func Target[T any](r *Reader, addr int, key string, read func() T) T {
+	return target(r, addr, key, false, read)
+}
+
+// TargetRef reads a `@ref` target at absolute addr without expanding MaxEnd.
+func TargetRef[T any](r *Reader, addr int, key string, read func() T) T {
+	return target(r, addr, key, true, read)
+}
+
+func target[T any](r *Reader, addr int, key string, ref bool, read func() T) T {
 	var zero T
-	if r.skipTarget(addr, key, func() any { return Target(r, addr, key, read) }, func() any { return read() }) {
+	if r.skipTarget(addr, key, func() any { return target(r, addr, key, ref, read) }, func() any { return read() }) {
 		return zero
 	}
 	k := identKey{addr, key}
-	if v, ok := r.cachedTarget(k); ok {
+	if v, ok := r.cachedTarget(k, ref); ok {
 		return v.(T)
 	}
 	if r.inProgress[k] {
@@ -485,7 +544,7 @@ func Target[T any](r *Reader, addr int, key string, read func() T) T {
 	}
 	r.inProgress[k] = true
 	defer delete(r.inProgress, k)
-	v := follow(r, k, read)
+	v := follow(r, k, ref, read)
 	r.ident[k] = v
 	return v
 }
@@ -493,11 +552,20 @@ func Target[T any](r *Reader, addr int, key string, read func() T) T {
 // TargetStruct reads a struct target: the object is registered under (address, type) before its
 // contents are read, so pointers back to it (cycles) get the same object.
 func TargetStruct[T any](r *Reader, addr int, key string, read func() *T) *T {
-	if r.skipTarget(addr, key, func() any { return TargetStruct(r, addr, key, read) }, func() any { return read() }) {
+	return targetStruct(r, addr, key, false, read)
+}
+
+// TargetStructRef reads a `@ref` struct target without expanding MaxEnd.
+func TargetStructRef[T any](r *Reader, addr int, key string, read func() *T) *T {
+	return targetStruct(r, addr, key, true, read)
+}
+
+func targetStruct[T any](r *Reader, addr int, key string, ref bool, read func() *T) *T {
+	if r.skipTarget(addr, key, func() any { return targetStruct(r, addr, key, ref, read) }, func() any { return read() }) {
 		return nil
 	}
 	k := identKey{addr, key}
-	if v, ok := r.cachedTarget(k); ok {
+	if v, ok := r.cachedTarget(k, ref); ok {
 		return v.(*T)
 	}
 	obj := new(T)
@@ -511,7 +579,7 @@ func TargetStruct[T any](r *Reader, addr int, key string, read func() *T) *T {
 			delete(r.identEnd, k)
 		}
 	}()
-	v := follow(r, k, read)
+	v := follow(r, k, ref, read)
 	done = true
 	return v
 }
@@ -527,7 +595,7 @@ func (r *Reader) skipTarget(addr int, key string, follow, inner func() any) bool
 }
 
 // cachedTarget returns the value already read at k, if any. On a miss the address is checked.
-func (r *Reader) cachedTarget(k identKey) (any, bool) {
+func (r *Reader) cachedTarget(k identKey, ref bool) (any, bool) {
 	r.identMaps()
 	v, ok := r.ident[k]
 	if !ok {
@@ -540,6 +608,9 @@ func (r *Reader) cachedTarget(k identKey) (any, bool) {
 	r.LastTargetEnd = k.addr
 	if end, ok := r.identEnd[k]; ok {
 		r.LastTargetEnd = end
+	}
+	if !ref {
+		r.MaxEnd = max(r.MaxEnd, r.LastTargetEnd)
 	}
 	if r.sc != nil {
 		r.sc.origin(r, v, k.addr, r.LastTargetEnd)
@@ -555,11 +626,16 @@ func (r *Reader) identMaps() {
 	}
 }
 
-// follow runs read at the target's address (no array index), records where the target ends, and
-// restores Pos and Index.
-func follow[T any](r *Reader, k identKey, read func() T) T {
-	savePos, saveIndex, saveEnd := r.Pos, r.Index, r.End
-	defer func() { r.Pos, r.Index, r.End = savePos, saveIndex, saveEnd }()
+// follow runs read at the target's address (no array index or count), records where the target ends,
+// and restores Pos, Index, ArrayCount, and End (plus MaxEnd for `@ref` targets).
+func follow[T any](r *Reader, k identKey, ref bool, read func() T) T {
+	savePos, saveIndex, saveCount, saveEnd, saveMax := r.Pos, r.Index, r.ArrayCount, r.End, r.MaxEnd
+	defer func() {
+		r.Pos, r.Index, r.ArrayCount, r.End = savePos, saveIndex, saveCount, saveEnd
+		if ref {
+			r.MaxEnd = saveMax
+		}
+	}()
 	r.End = r.TargetEnd(k.addr)
 	if k.addr > r.size {
 		// only an empty target may sit past the end: an EOF inside is the target's own error
@@ -573,11 +649,13 @@ func follow[T any](r *Reader, k identKey, read func() T) T {
 			}
 		}()
 	}
-	r.Pos, r.Index = k.addr, -1
+	r.Pos, r.Index, r.ArrayCount = k.addr, -1, -1
 	v := read()
 	r.identEnd[k] = r.Pos
 	r.LastTargetEnd = r.Pos
-	r.MaxEnd = max(r.MaxEnd, r.Pos)
+	if !ref {
+		r.MaxEnd = max(r.MaxEnd, r.Pos)
+	}
 	if r.sc != nil {
 		r.sc.origin(r, v, k.addr, r.Pos)
 	}
@@ -623,13 +701,42 @@ func (r *Reader) TargetEnd(addr int) int {
 	return r.End
 }
 
+// Peek reads at Pos + delta without advancing Pos or expanding MaxEnd.
+func Peek[T any](r *Reader, delta int, read func() T) T {
+	savePos, saveEnd, saveSc := r.Pos, r.End, r.sc
+	target := savePos + delta
+	if target < 0 || target > r.size {
+		r.FailAt(EOF, savePos, "peek offset 0x%x is outside the region", target)
+	}
+	r.Pos = target
+	r.sc = nil
+	defer func() { r.Pos, r.End, r.sc = savePos, saveEnd, saveSc }()
+	return read()
+}
+
 // PeekAt runs read at absolute addr and restores Pos (no identity tracking).
 func PeekAt[T any](r *Reader, addr int, read func() T) T {
-	savePos, saveEnd := r.Pos, r.End
+	return peekAt(r, addr, false, read)
+}
+
+// PeekAtRef runs read at absolute addr for a `@ref` target without expanding MaxEnd.
+func PeekAtRef[T any](r *Reader, addr int, read func() T) T {
+	return peekAt(r, addr, true, read)
+}
+
+func peekAt[T any](r *Reader, addr int, ref bool, read func() T) T {
+	savePos, saveEnd, saveMax := r.Pos, r.End, r.MaxEnd
 	r.Pos, r.End = addr, r.TargetEnd(addr)
-	defer func() { r.Pos, r.End = savePos, saveEnd }()
+	defer func() {
+		r.Pos, r.End = savePos, saveEnd
+		if ref {
+			r.MaxEnd = saveMax
+		}
+	}()
 	v := read()
-	r.MaxEnd = max(r.MaxEnd, r.Pos)
+	if !ref {
+		r.MaxEnd = max(r.MaxEnd, r.Pos)
+	}
 	return v
 }
 
@@ -637,7 +744,7 @@ func PeekAt[T any](r *Reader, addr int, read func() T) T {
 // wins and its index is returned. Failed variants restore the reader. No match is a UNION error
 // listing every variant's error.
 func (r *Reader) Union(names []string, try func(i int)) int {
-	start, saveEnd, saveBase, saveMax, saveIndex, saveStrict := r.Pos, r.End, r.Base, r.MaxEnd, r.Index, r.Strict
+	start, saveEnd, saveBase, saveMax, saveIndex, saveCount, saveStrict := r.Pos, r.End, r.Base, r.MaxEnd, r.Index, r.ArrayCount, r.Strict
 	scDepth, scShallow := 0, false
 	if r.sc != nil {
 		scDepth, scShallow = len(r.sc.frames), r.sc.shallow
@@ -668,7 +775,7 @@ func (r *Reader) Union(names []string, try func(i int)) int {
 		}
 		e.Path = append([]any{name}, e.Path...)
 		errs = append(errs, e)
-		r.Pos, r.End, r.Base, r.MaxEnd, r.Index, r.Strict = start, saveEnd, saveBase, saveMax, saveIndex, saveStrict
+		r.Pos, r.End, r.Base, r.MaxEnd, r.Index, r.ArrayCount, r.Strict = start, saveEnd, saveBase, saveMax, saveIndex, saveCount, saveStrict
 		r.into = nil
 		if r.sc != nil {
 			r.sc.frames = r.sc.frames[:scDepth]

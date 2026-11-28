@@ -128,18 +128,20 @@ export class Model {
       if (x.kind === "struct") this.identityStructs.add(x.struct);
       else if (x.kind === "array") noteTarget(x.element);
     };
+    const notePlacement = (t: IrType, ownership?: "owned" | "ref"): void => {
+      if (ownership === "ref") this.refTargetKeys.add(this.typeKey(t));
+      noteTarget(t);
+    };
     for (const s of program.structs) {
       this.walkTypes(s.members, t => {
-        if (t.kind === "pointer") {
-          if (t.ownership === "ref") this.refTargetKeys.add(this.typeKey(t.target));
-          noteTarget(t.target);
+        if (t.kind === "array" && t.elementPlacement) {
+          notePlacement(t.element, t.elementPlacement.ownership);
         }
       });
       for (const m of leafMembers(s.members))
-        if (m.kind === "field" && m.placement) noteTarget(m.type);
+        if (m.kind === "field" && m.placement) notePlacement(m.type, m.placement.ownership);
       for (const f of this.fields(s)) {
-        let st = f.field?.from?.stream;
-        while (st && st.kind === "slice") st = st.stream;
+        const st = f.field?.from?.stream;
         if (st?.kind === "field") this.streamSources.add(`${s.id}.${st.field}`);
         if (st?.kind === "each") {
           this.streamSources.add(`${s.id}.${st.array}`);
@@ -233,7 +235,9 @@ export class Model {
       const t = f.field ? f.field.type : f.bit!.type;
       const hidden = f.field ? !f.field.output : !f.bit!.output;
       const optionalInput = (f.field?.input ?? f.bit?.input) === "optional";
-      const valueType = this.goType(t);
+      const nullablePlace = Boolean(f.field?.placement?.nullWhen && !f.field.placement.emptyIsNull);
+      const baseType = this.goType(t);
+      const valueType = nullablePlace && !isNilable(baseType) ? `*${baseType}` : baseType;
       const tt = stripLayers(t);
       const rawType = tt.kind === "transform" && !tt.write && !hidden ? tt.inner : undefined;
       const key = `${f.name}:${valueType}:${rawType ? this.goType(rawType) : ""}`;
@@ -259,7 +263,8 @@ export class Model {
         decls: [f]
       };
       if (rawType) {
-        const rv = this.goType(rawType);
+        const rvBase = this.goType(rawType);
+        const rv = nullablePlace && !isNilable(rvBase) ? `*${rvBase}` : rvBase;
         g.raw = { go: names.take(go + "Raw"), valueType: rv, type: wrap ? `*${rv}` : rv };
       }
       byKey.set(key, g);
@@ -300,23 +305,25 @@ export class Model {
     switch (t.kind) {
       case "prim":
         return primGo(t.prim);
+      case "dynInt":
+        return t.signed ? "int64" : "uint64";
       case "bool":
         return "bool";
       case "string":
         return "string";
       case "bytes":
         return "[]byte";
-      case "array":
-        return `[]${this.goType(t.element)}`;
+      case "array": {
+        let elem = this.goType(t.element);
+        if (t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull && !isNilable(elem)) {
+          elem = `*${elem}`;
+        }
+        return `[]${elem}`;
+      }
       case "struct":
         return `*${this.structName(t.struct)}`;
       case "enum":
         return this.enumName(t.enum);
-      case "pointer": {
-        const target = this.goType(t.target);
-        if (t.nullValue !== undefined && !t.emptyIsNull && !isNilable(target)) return `*${target}`;
-        return target;
-      }
       case "extern": {
         const x = this.extern(t.extern);
         return x.kind === "type" ? this.goValueType(x.valueType) : "[]byte";
@@ -422,9 +429,6 @@ export class Model {
         case "array":
           visit(t.element);
           break;
-        case "pointer":
-          visit(t.target);
-          break;
         case "union":
           for (const v of t.variants) visit(v.type);
           break;
@@ -501,11 +505,10 @@ export class Model {
 
   hasPlaceables(t: IrType): boolean {
     switch (t.kind) {
-      case "pointer":
-        return t.ownership === "owned";
       case "struct":
         return this.structHasPlaceables(t.struct);
       case "array":
+        if (t.elementPlacement?.ownership === "ref") return false;
         return t.elementPlacement !== undefined || this.hasPlaceables(t.element);
       case "union":
         return t.variants.some(v => this.hasPlaceables(v.type));
@@ -531,7 +534,10 @@ export class Model {
 
   membersHavePlaceables(ms: readonly IrMember[]): boolean {
     return leafMembers(ms).some(
-      m => m.kind === "field" && (!!m.placement || (!m.from && this.hasPlaceables(m.type)))
+      m =>
+        m.kind === "field" &&
+        ((!!m.placement && m.placement.ownership !== "ref") ||
+          (!m.from && this.hasPlaceables(m.type)))
     );
   }
 
@@ -541,12 +547,14 @@ export class Model {
     switch (t.kind) {
       case "prim":
         return primSize(t.prim);
+      case "dynInt": {
+        const w = literalInt(t.width);
+        return w !== undefined && w >= 0 && w <= 8 ? w : undefined;
+      }
       case "bool":
         return 1;
       case "enum":
         return primSize(this.enum(t.enum).storage);
-      case "pointer":
-        return primSize(t.storage);
       case "string": {
         const n = t.length.kind === "count" ? literalInt(t.length.expr) : undefined;
         return n === undefined ? undefined : n * t.unit;
@@ -609,10 +617,7 @@ export class Model {
     for (const l of layers) {
       if (size === undefined) return undefined;
       if (l.kind === "size") size = literalInt(l.size);
-      else if (l.kind === "padUntil") {
-        const n = literalInt(l.size);
-        size = n === undefined ? undefined : Math.max(n, size);
-      } else if (l.kind === "padBefore" || l.kind === "padAfter") {
+      else if (l.kind === "padBefore" || l.kind === "padAfter") {
         const n = literalInt(l.count);
         size = n === undefined ? undefined : size + n;
       } else if (l.kind !== "endian" && l.kind !== "strict") return undefined;
@@ -627,6 +632,8 @@ export class Model {
     switch (t.kind) {
       case "prim":
         return t.prim + (t.endian === "inherit" ? "" : t.endian);
+      case "dynInt":
+        return `dynInt:${t.signed ? "i" : "u"}`;
       case "bool":
         return "bool";
       case "string":
@@ -639,8 +646,6 @@ export class Model {
         return this.struct(t.struct).name;
       case "enum":
         return `enum:${t.enum}`;
-      case "pointer":
-        return `*${this.typeKey(t.target)}`;
       case "extern":
         return `extern:${t.extern}`;
       case "union":
@@ -680,6 +685,12 @@ export function primConst(p: string): string {
   return `yaffle.${p.toUpperCase()}`;
 }
 
+/** The value type a field produces (nullable when `placement.nullWhen` is set). */
+export function fieldValueTypeOf(model: Model, f: IrField): IrValueType {
+  const inner = valueTypeOf(model, f.type);
+  return f.placement?.nullWhen && !f.placement.emptyIsNull ? { kind: "nullable", inner } : inner;
+}
+
 /** The value type a read of t produces (for `it` and comparisons). */
 export function valueTypeOf(model: Model, t: IrType): IrValueType {
   switch (t.kind) {
@@ -691,22 +702,26 @@ export function valueTypeOf(model: Model, t: IrType): IrValueType {
         bits: Number(t.prim.slice(1)) as 8 | 16 | 24 | 32 | 40 | 48 | 56 | 64,
         signed: t.prim[0] === "i"
       };
+    case "dynInt":
+      return { kind: "int", bits: 64, signed: t.signed };
     case "bool":
       return { kind: "bool" };
     case "string":
       return { kind: "string" };
     case "bytes":
       return { kind: "bytes" };
-    case "array":
-      return { kind: "array", element: valueTypeOf(model, t.element) };
+    case "array": {
+      const inner = valueTypeOf(model, t.element);
+      const element =
+        t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull
+          ? ({ kind: "nullable", inner } as const)
+          : inner;
+      return { kind: "array", element };
+    }
     case "struct":
       return { kind: "struct", struct: t.struct };
     case "enum":
       return { kind: "enum", enum: t.enum };
-    case "pointer": {
-      const inner = valueTypeOf(model, t.target);
-      return t.nullValue !== undefined && !t.emptyIsNull ? { kind: "nullable", inner } : inner;
-    }
     case "extern": {
       const x = model.extern(t.extern);
       return x.kind === "type" ? x.valueType : { kind: "bytes" };

@@ -4,7 +4,7 @@
  */
 import type { IrField, IrStruct, IrType } from "../../ir/index.ts";
 import { Code, NameSet, goStr, local, mentions } from "./code.ts";
-import { stripType } from "./irutil.ts";
+import { pointerArray, stripType, usesCount, usesIndex } from "./irutil.ts";
 import type { GoField, Model } from "./model.ts";
 import { gettableFromScan, isDeferred, scanFacts, unpatchableFields } from "./viewinfo.ts";
 import type { WriteEmitter } from "./write.ts";
@@ -181,7 +181,7 @@ export class ViewEmitter {
     }
     // A pointer or `at` target: the scan recorded where it is; read it alone.
     const st = strip(t);
-    const target = f.placement ? t : st.kind === "pointer" ? st.target : undefined;
+    const target = f.placement ? t : undefined;
     if (target) {
       const targetGo = this.model.goType(target);
       const wrap = g.type !== targetGo && g.type === `*${targetGo}`;
@@ -189,7 +189,7 @@ export class ViewEmitter {
         code.block(`func (x *${vn}) ${getter}() (out ${g.type}, err error)`, () => {
           code.line(`val, ok, err := yaffle.ReadTarget[${targetGo}](x.Node, ${goStr(fname)}, 0)`);
           if (wrap) code.block("if ok", () => code.line("out = &val"));
-          else if (st.kind === "pointer" && st.emptyIsNull) {
+          else if (f.placement?.emptyIsNull) {
             code.chain([
               ["if ok", () => code.line("out = val")],
               ["else if err == nil", () => code.line(`out = ${g.type}{}`)]
@@ -200,6 +200,7 @@ export class ViewEmitter {
         return;
       }
     }
+    void st;
     this.valueGetter(v, getter, g.type, "Full", g.go);
   }
 
@@ -289,6 +290,14 @@ export class ViewEmitter {
       const et = strip(t.element);
       if (et.kind === "struct") {
         if (!viewable(et.struct)) return undefined;
+        // an array of pointers: views of their targets (elements reading `$index` or `$count`
+        // are read in place, not as targets: their values come from the whole array); other
+        // placed elements are read in place
+        if (t.elementPlacement) {
+          const es = this.model.struct(et.struct);
+          if (!pointerArray(v.s, f.name) || usesIndex(es) || usesCount(es)) return undefined;
+          return { kind: "many", getter: this.targetViews(v, g, et.struct), sid: et.struct };
+        }
         const cv = this.model.viewName(et.struct);
         const getter = names.take(`${g.go}Views`);
         code.line("");
@@ -308,15 +317,10 @@ export class ViewEmitter {
         });
         return { kind: "many", getter, sid: et.struct };
       }
-      if (et.kind === "pointer") {
-        const tt = strip(et.target);
-        if (tt.kind !== "struct" || !viewable(tt.struct)) return undefined;
-        return { kind: "many", getter: this.targetViews(v, g, tt.struct), sid: tt.struct };
-      }
       return undefined;
     }
     // Pointer target or `at` field.
-    const target = f.placement ? f.type : t.kind === "pointer" ? t.target : undefined;
+    const target = f.placement ? f.type : undefined;
     if (!target) return undefined;
     const tt = strip(target);
     if (tt.kind === "struct") {
@@ -325,11 +329,11 @@ export class ViewEmitter {
     }
     if (tt.kind === "array") {
       const et = strip(tt.element);
-      if (et.kind === "pointer") {
-        // A placed array of pointers: views of the targets of its elements.
-        const pt = strip(et.target);
-        if (pt.kind !== "struct" || !viewable(pt.struct)) return undefined;
-        return { kind: "many", getter: this.elementTargetViews(v, g, pt.struct), sid: pt.struct };
+      if (tt.elementPlacement) {
+        if (et.kind !== "struct" || !viewable(et.struct)) return undefined;
+        const es = this.model.struct(et.struct);
+        if (usesIndex(es) || usesCount(es)) return undefined;
+        return { kind: "many", getter: this.elementTargetViews(v, g, et.struct), sid: et.struct };
       }
       if (et.kind === "struct" && viewable(et.struct))
         return { kind: "shared", getter: this.targetView(v, g, et.struct, true), sid: et.struct };

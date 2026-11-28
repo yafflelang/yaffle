@@ -6,7 +6,7 @@ const d = hasGo ? describe : describe.skip;
 
 const PACKED = `
 export struct Archive {
-  @padUntil(0x10) {
+  @size(0x10) {
     char tag[4] = "ARCV"
     u32  count
   }
@@ -159,7 +159,7 @@ d("go views: edits", () => {
 export struct A { u8 align  u8 n  u8 o  u8 d[n] at o  layout { d @align(align) } }
 
 struct V { u8 n  u8 po  u8 qo  u8 p[n] at po  u8 q[n] at qo }
-export struct Grp { u8 a  u8 c  V vs[c]  layout { vs[*] { q @align(a)  p @align(a * 2) } } }
+export struct Grp { u8 a  u8 c  V vs[c]  layout { vs[*].q @align(a)  vs[*].p @align(a * 2) } }
 `;
     const mod = makeModule("views-b12", compileOk(src), {
       files: {
@@ -196,11 +196,11 @@ export struct Grp { u8 a  u8 c  V vs[c]  layout { vs[*] { q @align(a)  p @align(
       "02010400aa", // still aligned: the data stays
       "0801080000000000aa", // no longer aligned: it moves
       "RANGE",
-      // sticky: q0 (8) and p1 (16) still meet the new alignments, p0 and q1 move to the end
-      "040201180801101c020000000000000003000000000000000100000004",
-      // splice lays everything out again, like a serialize
-      "04020110080118140200000000000000010000000400000003",
-      "04020110080118140200000000000000010000000400000003"
+      // sticky: q0 (8) and p1 (16) still meet the new alignments, q1 and p0 move to the end
+      "04020118080110140200000000000000030000000400000001",
+      // splice lays everything out again, like a serialize: every q, then every p
+      "040201100801180c0200000004000000010000000000000003",
+      "040201100801180c0200000004000000010000000000000003"
     ]);
   });
 

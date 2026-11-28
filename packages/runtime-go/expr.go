@@ -128,9 +128,6 @@ func BigNot(a *big.Int) *big.Int { return new(big.Int).Not(a) }
 // BigNeg returns -a.
 func BigNeg(a *big.Int) *big.Int { return new(big.Int).Neg(a) }
 
-// BigAbs returns |a|.
-func BigAbs(a *big.Int) *big.Int { return new(big.Int).Abs(a) }
-
 // BigCmp compares a and b (-1, 0, 1).
 func BigCmp(a, b *big.Int) int { return a.Cmp(b) }
 
@@ -246,19 +243,8 @@ func Trunc(x float64) int64 {
 	return int64(x)
 }
 
-// Abs64 returns |a| (a must not be MinInt64; the generator proves it).
-func Abs64(a int64) int64 {
-	if a < 0 {
-		return -a
-	}
-	return a
-}
-
 // FMod is the float remainder with the sign of the dividend.
 func FMod(a, b float64) float64 { return math.Mod(a, b) }
-
-// AbsF returns |x|.
-func AbsF(x float64) float64 { return math.Abs(x) }
 
 // If picks a or b (both already evaluated).
 func If[T any](c bool, a, b T) T {
@@ -446,12 +432,25 @@ func FormatInt(v int64) string { return strconv.FormatInt(v, 10) }
 // FormatUint renders an unsigned integer.
 func FormatUint(v uint64) string { return strconv.FormatUint(v, 10) }
 
-// Offsets returns the base-relative positions of placeables (after layout): `offsets(items)`
-// for an array placed element-wise.
-func Offsets(ps []*Placeable) []int64 {
+// Offsets returns the base-relative positions of placeables (after layout): `offsets(items[, origin[, nullVal]])`.
+func Offsets(ps []*Placeable, origin func(int) int64, hasNull bool, nullVal int64) []int64 {
 	out := make([]int64, len(ps))
 	for i, p := range ps {
-		out[i] = int64(p.pos())
+		if p == nil {
+			if hasNull {
+				out[i] = nullVal
+			}
+			continue
+		}
+		var orig int64
+		if origin != nil {
+			orig = origin(i)
+		}
+		v := int64(p.Pos()) - orig
+		if hasNull && v == nullVal {
+			Fail(DERIVE, "pointer offset %d equals the null value", v)
+		}
+		out[i] = v
 	}
 	return out
 }

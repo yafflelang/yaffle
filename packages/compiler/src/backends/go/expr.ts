@@ -6,10 +6,10 @@
  * with *big.Int (through yaffle.Big… helpers) otherwise. Every binary expression is emitted in
  * parentheses, which keeps the output stable under gofmt.
  */
-import type { IrExpr, IrLiteral, IrType, IrValueType } from "../../ir/index.ts";
+import type { IrExpr, IrLiteral, IrSwitchCaseValue, IrType, IrValueType } from "../../ir/index.ts";
 import { goStr, local, stripParens } from "./code.ts";
 import { stripType } from "./irutil.ts";
-import { BackendError, intGo, type Model } from "./model.ts";
+import { BackendError, intGo, valueTypeOf, type Model } from "./model.ts";
 
 export type Range = [bigint, bigint];
 export type Kind = "int" | "float" | "bool" | "str" | "bytes" | "enum" | "endian" | "other";
@@ -94,8 +94,12 @@ export interface ExprCtx {
   given?(name: string): string;
   /** Code of a lambda parameter (an `int`). */
   lambda(name: string): string;
-  /** `$offset`, `$end`, `$index` (Go `int` code). */
-  builtin(name: "offset" | "end" | "index"): string;
+  /** `$offset`, `$end`, `$index`, `$count` (Go `int` code). */
+  builtin(name: "offset" | "end" | "index" | "count"): string;
+  /** `peek<T>(delta)`: reads a value at `$offset + delta` without advancing. */
+  peek?(targetType: IrType, offset: IrExpr): string;
+  /** Generalized `sizeof`/`bytesof`/`encode` over a non-field expression. */
+  encodeExpr?: ((valCode: string, t: IrType, plain: boolean) => string) | undefined;
   sizeof(field: string): string;
   offsetof(field: string): string;
   /** `offsets(items)`: the element offsets of an array placed element-wise (write side). */
@@ -360,6 +364,32 @@ export class ExprCompiler {
         const i = this.compile(e.index, ctx);
         return this.typed(`yaffle.At(${o.code}, ${this.asI64(i, true)})`, e.type, false);
       }
+      case "slice": {
+        const o = this.compile(e.object, ctx);
+        const start = e.start ? this.asLen(this.compile(e.start, ctx), "slice start") : "0";
+        const hasEnd = e.end !== undefined;
+        const end = hasEnd ? this.asLen(this.compile(e.end!, ctx), "slice end") : "0";
+        if (e.type.kind === "bytes") {
+          return {
+            code: `yaffle.SliceBytes(${o.code}, ${start}, ${hasEnd}, ${end})`,
+            gt: "[]byte",
+            kind: "bytes"
+          };
+        }
+        return {
+          code: `yaffle.SliceArr(${o.code}, ${start}, ${hasEnd}, ${end})`,
+          gt: o.gt,
+          kind: o.kind
+        };
+      }
+      case "peek": {
+        if (!ctx.peek) throw new BackendError("peek() is not available here");
+        return this.typed(ctx.peek(e.targetType, e.offset), e.type, false);
+      }
+      case "isVariant": {
+        const v = this.compile(e.value, ctx);
+        return boolE(`(${v.code} != nil && ${v.code}.Type == ${goStr(e.variant)})`, v.safe);
+      }
       case "map": {
         const o = this.compile(e.array, ctx);
         const ev = e.array.type.kind === "array" ? e.array.type.element : undefined;
@@ -401,7 +431,7 @@ export class ExprCompiler {
       }
       case "lambda":
         throw new BackendError(
-          "a lambda is only valid as an argument of map/filter/indicesWhere/sortedBy"
+          "a lambda is only valid as an argument of map/filter/indicesWhere/findIndex/isSorted"
         );
       case "this":
         throw new BackendError(
@@ -525,6 +555,16 @@ export class ExprCompiler {
     )
       r.safe = true;
     return r;
+  }
+
+  /** Condition matching a switch case value (single literal or inclusive range). */
+  switchCaseCond(dExpr: CExpr, v: IrSwitchCaseValue, ctx: ExprCtx): string {
+    if (v.kind === "range") {
+      const lo = this.literal(v.low, ctx);
+      const hi = this.literal(v.high, ctx);
+      return `(${this.relational(">=", dExpr, lo, ctx)} && ${this.relational("<=", dExpr, hi, ctx)})`;
+    }
+    return this.equality("==", dExpr, this.literal(v, ctx), ctx);
   }
 
   equality(op: "==" | "!=", a: CExpr, b: CExpr, ctx: ExprCtx): string {
@@ -735,7 +775,7 @@ export class ExprCompiler {
     return out;
   }
 
-  /** map/filter/indicesWhere/sortedBy(array, x => …). */
+  /** map/filter/indicesWhere/findIndex/isSorted(array, x => …). */
   private derivedArray(name: string, e: Extract<IrExpr, { kind: "call" }>, ctx: ExprCtx): CExpr {
     const arr = this.compile(e.args[0]!, ctx);
     const at = e.args[0]!.type;
@@ -772,9 +812,15 @@ export class ExprCompiler {
             gt: "[]int64",
             kind: "other"
           };
+        case "findIndex":
+          return intE(
+            `yaffle.FindIndex(${arr.code}, func(${p} ${elemGo}) bool { return ${stripParens(b.code)} })`,
+            "int64",
+            [-1n, LEN_MAX]
+          );
         default: {
-          // sortedBy: numbers, strings (code points) or bytes (lexicographic).
-          let fn = "yaffle.SortedBy";
+          // isSorted: numbers, strings (code points) or bytes (lexicographic).
+          let fn = "yaffle.IsSorted";
           let K: string;
           let key: string;
           if (b.kind === "int" || b.kind === "enum") {
@@ -783,7 +829,7 @@ export class ExprCompiler {
                 ? { ...b, code: `int64(${b.code})`, gt: "int64", kind: "int", range: I64 }
                 : b;
             if (ki.gt === "big" || !(inI64(ki.range) || inU64(ki.range))) {
-              fn = "yaffle.SortedByBig";
+              fn = "yaffle.IsSortedBig";
               K = "*big.Int";
               key = this.asBig(ki, ctx);
               ctx.use("math/big");
@@ -801,15 +847,13 @@ export class ExprCompiler {
             K = "string";
             key = b.code;
           } else if (b.kind === "bytes") {
-            fn = "yaffle.SortedByBytes";
+            fn = "yaffle.IsSortedBytes";
             K = "[]byte";
             key = b.code;
-          } else throw new BackendError("sortedBy() keys must be numbers, strings or bytes");
-          return {
-            code: `${fn}(${arr.code}, func(${p} ${elemGo}) ${K} { return ${stripParens(key)} })`,
-            gt: arr.gt,
-            kind: arr.kind
-          };
+          } else throw new BackendError("isSorted() keys must be numbers, strings or bytes");
+          return boolE(
+            `${fn}(${arr.code}, func(${p} ${elemGo}) ${K} { return ${stripParens(key)} })`
+          );
         }
       }
     });
@@ -844,8 +888,20 @@ export class ExprCompiler {
     const oneArray =
       e.args.length === 1 && (e.args[0]!.type.kind === "array" || e.args[0]!.type.kind === "bytes");
     switch (name as string) {
-      case "sizeof":
+      case "sizeof": {
+        if (e.argType) {
+          const s = this.model.staticSize(e.argType);
+          if (s !== undefined) {
+            const b = BigInt(s);
+            return { ...intE(String(s), "untyped", [b, b], true), lit: b };
+          }
+          if (!ctx.encodeExpr) throw new BackendError("sizeof(expr) cannot encode this type here");
+          const val = this.compile(e.args[0]!, ctx);
+          const conv = this.to(val, valueTypeOf(this.model, e.argType), ctx);
+          return lenE(`len(${ctx.encodeExpr(conv, e.argType, false)})`);
+        }
         return lenE(ctx.sizeof(fieldArg()));
+      }
       case "offsetof":
         return lenE(ctx.offsetof(fieldArg()));
       case "encodedSize": {
@@ -855,9 +911,23 @@ export class ExprCompiler {
         return lenE(ctx.encodedSize(fieldArg(), layer));
       }
       case "bytesof":
-        return { code: ctx.bytesof(fieldArg()), gt: "[]byte", kind: "bytes" };
-      case "encode":
-        return { code: ctx.encode(fieldArg()), gt: "[]byte", kind: "bytes" };
+      case "encode": {
+        if (e.argType) {
+          if (!ctx.encodeExpr) throw new BackendError(`${name}(expr) cannot encode this type here`);
+          const val = this.compile(e.args[0]!, ctx);
+          const conv = this.to(val, valueTypeOf(this.model, e.argType), ctx);
+          return {
+            code: ctx.encodeExpr(conv, e.argType, name === "encode"),
+            gt: "[]byte",
+            kind: "bytes"
+          };
+        }
+        return {
+          code: name === "bytesof" ? ctx.bytesof(fieldArg()) : ctx.encode(fieldArg()),
+          gt: "[]byte",
+          kind: "bytes"
+        };
+      }
       case "crc32":
       case "adler32": {
         const a = this.compile(e.args[0]!, ctx);
@@ -877,8 +947,25 @@ export class ExprCompiler {
       case "map":
       case "filter":
       case "indicesWhere":
-      case "sortedBy":
+      case "findIndex":
+      case "isSorted":
         return this.derivedArray(name, e, ctx);
+      case "contains": {
+        const arr = this.compile(e.args[0]!, ctx);
+        const v = this.compile(e.args[1]!, ctx);
+        return boolE(`yaffle.Contains(${arr.code}, ${v.code})`);
+      }
+      case "flatten": {
+        const arr = this.compile(e.args[0]!, ctx);
+        if (e.type.kind === "bytes") {
+          return { code: `yaffle.FlattenBytes(${arr.code})`, gt: "[]byte", kind: "bytes" };
+        }
+        return {
+          code: `yaffle.Flatten(${arr.code})`,
+          gt: this.model.goValueType(e.type),
+          kind: "other"
+        };
+      }
       case "given": {
         const a = e.args[0];
         if (a?.kind !== "field" || !ctx.given)
@@ -907,10 +994,6 @@ export class ExprCompiler {
         const a = this.compile(e.args[0]!, ctx);
         return boolE(`(${a.code} == nil)`, a.safe);
       }
-      case "unique": {
-        const a = this.compile(e.args[0]!, ctx);
-        return { code: `yaffle.Unique(${a.code})`, gt: a.gt, kind: a.kind };
-      }
       case "concat": {
         const want = this.model.goValueType(e.type);
         const parts = e.args.map(x => {
@@ -929,7 +1012,27 @@ export class ExprCompiler {
       }
       case "offsets": {
         if (!ctx.offsets) throw new BackendError("offsets() is only known on write");
-        return { code: ctx.offsets(fieldArg()), gt: "[]int64", kind: "other" };
+        const list = ctx.offsets(fieldArg());
+        const origArg = e.args[1];
+        const nullArg = e.args[2];
+        let origFn = "nil";
+        if (origArg) {
+          const oi = `oi_${++this.lambdaCount}`;
+          const oc = this.compile(origArg, {
+            ...ctx,
+            builtin: n => (n === "index" ? oi : ctx.builtin(n))
+          });
+          origFn = `func(${oi} int) int64 { return ${this.intTo(oc, "int64", I64, ctx, "origin")} }`;
+        }
+        const hasNull = nullArg !== undefined;
+        const nv = hasNull
+          ? this.intTo(this.compile(nullArg, ctx), "int64", I64, ctx, "null value")
+          : "0";
+        return {
+          code: `yaffle.Offsets(${list}, ${origFn}, ${hasNull}, ${nv})`,
+          gt: "[]int64",
+          kind: "other"
+        };
       }
       case "min":
       case "max": {
@@ -957,15 +1060,6 @@ export class ExprCompiler {
         const allUntyped = xs.every(x => x.gt === "untyped");
         const args = xs.map((x, i) => this.operand(x, rep, allUntyped && i === 0));
         return intE(`${name}(${args.join(", ")})`, rep, range, safe);
-      }
-      case "abs": {
-        const x = this.compile(e.args[0]!, ctx);
-        if (x.kind === "float") return floatE(`yaffle.AbsF(${this.asFloat(x)})`);
-        const r = x.range ?? FULL;
-        const m = maxB(absB(r[0]), absB(r[1]));
-        if (inI64(r) && m <= I64[1])
-          return intE(`yaffle.Abs64(${this.asI64(x, true)})`, "int64", [0n, m]);
-        return intE(`yaffle.BigAbs(${this.asBig(x, ctx)})`, "big", [0n, m]);
       }
       case "round": {
         const x = this.compile(e.args[0]!, ctx);

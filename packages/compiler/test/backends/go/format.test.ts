@@ -111,7 +111,9 @@ d("go: generated code for every conformance schema", () => {
       "cases/layout-fields",
       "cases/streams",
       "cases/generics",
-      "cases/bitfields"
+      "cases/bitfields",
+      "cases/pointers",
+      "cases/v005"
     ]) {
       const dir = join(REPO, "conformance", area);
       const r = compile([join(dir, "schema.yfl")]);

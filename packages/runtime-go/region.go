@@ -75,7 +75,12 @@ type PlaceOpts struct {
 	// Min: laid out no lower than this base-relative offset (HasMin): `at base + start`.
 	Min    int
 	HasMin bool
+	// Trailer: placed at `$end - Trailer` (HasTrailer).
+	Trailer    int
+	HasTrailer bool
 }
+
+type unresolvedRef struct{}
 
 // Placeable is a pointer or `at` target: its block plus the structure of its content.
 type Placeable struct {
@@ -89,14 +94,34 @@ type Placeable struct {
 	extent *Extent
 	// An inline struct value a pointer or `at` field refers to: it sits where it was written.
 	anchor *Mark
+	// `@ref` target resolved after layout and block assembly.
+	isRef        bool
+	resolved     bool
+	resolvedPos  int
+	resolvedSize int
+	escalate     bool
 }
 
 func (*Placeable) isLEntry() {}
 
-func (p *Placeable) placed() bool { return p.anchor != nil || p.Block.Pos >= 0 }
+func (p *Placeable) placed() bool {
+	if p.isRef {
+		return p.resolved
+	}
+	return p.anchor != nil || p.Block.Pos >= 0
+}
 
 // pos is the base-relative position (after layout), -1 before.
 func (p *Placeable) pos() int {
+	if p.isRef {
+		if p.resolved {
+			return p.resolvedPos
+		}
+		if p.escalate {
+			panic(unresolvedRef{})
+		}
+		Fail(REF, "target %s was not resolved", p.Name)
+	}
 	if p.anchor != nil {
 		if p.anchor.Block.Pos < 0 {
 			return -1
@@ -106,9 +131,20 @@ func (p *Placeable) pos() int {
 	return p.Block.Pos
 }
 
+// Pos returns the base-relative position once laid out.
+func (p *Placeable) Pos() int { return p.pos() }
+
+// Size returns the encoded byte size of the placeable once filled or resolved.
+func (p *Placeable) Size() int {
+	if p.isRef {
+		return p.resolvedSize
+	}
+	return p.Block.Size
+}
+
 func newPlaceable(b *Block, name string, opts PlaceOpts) *Placeable {
 	p := &Placeable{Block: b, Name: name, Opts: opts, Orig: -1, OrigSize: -1}
-	if opts.HasFixed {
+	if opts.HasFixed && !opts.HasTrailer {
 		b.fixedAt = opts.Fixed
 		b.hasFixedAt = true
 	}
@@ -136,6 +172,7 @@ type Block struct {
 
 	fixedAt    int
 	hasFixedAt bool
+	kept       bool
 }
 
 func newBlock(r *Region) *Block { return &Block{align: 1, Pos: -1, region: r} }
@@ -219,11 +256,6 @@ func (r *Region) pending(block *Block, start, end int) bool {
 			return true
 		}
 	}
-	for _, u := range r.refUses {
-		if hits(u.mark.Block, u.mark.At, u.kind.Size()) {
-			return true
-		}
-	}
 	return false
 }
 
@@ -298,6 +330,7 @@ type Extent struct {
 	placeable  *Placeable
 	emptyNull  bool
 	plain      []byte
+	preEncoded []byte
 	regionSize func() int
 }
 
@@ -321,7 +354,13 @@ func (e *Extent) Size() int {
 	if e.regionSize != nil {
 		return e.regionSize()
 	}
+	if e.preEncoded != nil {
+		return len(e.preEncoded)
+	}
 	if e.placeable != nil {
+		if e.placeable.isRef {
+			return e.placeable.resolvedSize
+		}
 		return e.placeable.Block.Size
 	}
 	if e.end < 0 {
@@ -333,7 +372,7 @@ func (e *Extent) Size() int {
 // Pos is the base-relative position (offsetof; valid after layout).
 func (e *Extent) Pos() int {
 	if e.placeable != nil {
-		if e.emptyNull && e.placeable.Block.Size == 0 {
+		if e.emptyNull && e.Size() == 0 {
 			return 0
 		}
 		return e.placeable.pos()
@@ -349,7 +388,7 @@ func (e *Extent) StageSize(k int) int {
 	if v, ok := e.stages[k]; ok {
 		return v
 	}
-	if e.end >= 0 {
+	if e.end >= 0 || e.preEncoded != nil {
 		maxK := -1
 		for kk := range e.stages {
 			maxK = max(maxK, kk)
@@ -364,6 +403,9 @@ func (e *Extent) StageSize(k int) int {
 
 // Bytes is the field's bytes in the finished region (content-dependent fixups only).
 func (e *Extent) Bytes() []byte {
+	if e.preEncoded != nil {
+		return e.preEncoded
+	}
 	b := e.block
 	if e.placeable != nil {
 		b = e.placeable.Block
@@ -402,34 +444,31 @@ type refSite struct {
 	value      any
 }
 
-type refUse struct {
+type refResolve struct {
+	target   *Placeable
 	key      string
 	path     []any
 	value    any
 	encode   func() []byte
 	encoding []byte
-	origin   func() int
-	mark     Mark
 	base     *Mark
-	kind     Prim
-	le       bool
-	relative bool
-	nullVal  *uint64
 }
 
 // Region is a base region: the base's own block at offset 0, plus everything placed in it.
 type Region struct {
-	Root       *Block
-	blocks     []*Block
-	placeables []*Placeable
-	fixups     []*fixup
-	identity   map[any]map[string]*Placeable
-	refSites   []refSite
-	refUses    []refUse
-	LRoot      *LStruct
-	Layout     []LayoutItem
+	Root        *Block
+	blocks      []*Block
+	placeables  []*Placeable
+	fixups      []*fixup
+	identity    map[any]map[string]*Placeable
+	refSites    []refSite
+	refResolves []refResolve
+	LRoot       *LStruct
+	Layout      []LayoutItem
+	// minSize is the minimum region size (set by trailer placement).
+	minSize int
 	// AlignEnd pads the region's total size to a multiple (a base's @alignEnd); alignEnds are
-	// the ones with an offset or counted from the file.
+	// the ones counted from the file.
 	AlignEnd  int
 	alignEnds []alignEnd
 	// anchor is where a nested @base written inline lands in the enclosing region: anchorAt
@@ -437,10 +476,11 @@ type Region struct {
 	// codec's decoded side, a stream, a temporary encoding).
 	anchor   *Block
 	anchorAt int
-	// escalate: @ref pointers this region can't resolve are left in unresolved for the
+	// escalate: @ref targets this region can't resolve are left in unresolvedRefs for the
 	// enclosing region (a nested @base).
-	escalate   bool
-	unresolved []refUse
+	escalate         bool
+	unresolvedRefs   []refResolve
+	unresolvedFixups []*fixup
 	// Sticky is set in commit mode (views): keep unchanged placeables where they were.
 	Sticky *StickyPolicy
 	// Output holds the assembled bytes once the region is finished.
@@ -464,25 +504,15 @@ func (r *Region) newBlock() *Block {
 // finish lays out, assembles and runs the fixups. Returns the region's bytes.
 func (r *Region) finish() []byte {
 	layoutRegion(r)
-	size := 0
+	size := r.minSize
 	for _, b := range r.blocks {
-		if b.Pos >= 0 {
-			size = max(size, b.Pos+b.Size)
+		// an empty target kept at its stored offset (view commits) doesn't extend the region
+		if b.Pos < 0 || (b.Size == 0 && b.kept) {
+			continue
 		}
+		size = max(size, b.Pos+b.Size)
 	}
-	if len(r.alignEnds) > 0 {
-		cs := []congr{{max(r.AlignEnd, 1), 0, false}}
-		for _, a := range r.alignEnds {
-			start := 0
-			if a.file {
-				start = fileStart(r.Root, a.to)
-			}
-			cs = append(cs, congr{a.to, mod(-(start + a.offset), a.to), false})
-		}
-		size = satisfyAll(size, cs, "the region end")
-	} else {
-		size = alignUp(size, r.AlignEnd)
-	}
+	size = alignRegionEndSize(r, size)
 	out := make([]byte, size)
 	for _, b := range r.blocks {
 		if b.Pos >= 0 {
@@ -490,27 +520,44 @@ func (r *Region) finish() []byte {
 		}
 	}
 	r.Output = out
-	run := func(f *fixup) {
+	run := func(f *fixup, allowEscalate bool) {
 		defer func() {
 			if p := recover(); p != nil {
+				if _, ok := p.(unresolvedRef); ok && allowEscalate {
+					r.unresolvedFixups = append(r.unresolvedFixups, f)
+					return
+				}
 				sealWith(p, f.path)
 				panic(p)
 			}
 		}()
 		f.run(out, f.block.Pos+f.at)
 	}
-	var late []*fixup
 	for _, f := range r.fixups {
 		if f.phase == 0 {
-			run(f)
-		} else {
-			late = append(late, f)
+			run(f, false)
 		}
 	}
 	r.resolveRefs(out)
-	slices.SortStableFunc(late, func(x, y *fixup) int { return y.depth - x.depth })
+	for _, f := range r.fixups {
+		if f.phase == 1 {
+			run(f, r.escalate)
+		}
+	}
+	var late []*fixup
+	for _, f := range r.fixups {
+		if f.phase >= 2 {
+			late = append(late, f)
+		}
+	}
+	slices.SortStableFunc(late, func(x, y *fixup) int {
+		if x.phase != y.phase {
+			return x.phase - y.phase
+		}
+		return y.depth - x.depth
+	})
 	for _, f := range late {
-		run(f)
+		run(f, r.escalate)
 	}
 	return out
 }
@@ -520,11 +567,16 @@ type encKey struct {
 	enc string
 }
 
+type refHit struct {
+	abs int
+	len int
+}
+
 func (r *Region) resolveRefs(out []byte) {
-	if len(r.refUses) == 0 {
+	if len(r.refResolves) == 0 {
 		return
 	}
-	byIdentity := map[any]map[string]int{}
+	byIdentity := map[any]map[string]refHit{}
 	for _, s := range r.refSites {
 		if s.block.Pos < 0 || s.value == nil {
 			continue
@@ -532,32 +584,32 @@ func (r *Region) resolveRefs(out []byte) {
 		abs := s.block.Pos + s.start
 		m := byIdentity[s.value]
 		if m == nil {
-			m = map[string]int{}
+			m = map[string]refHit{}
 			byIdentity[s.value] = m
 		}
-		if prev, ok := m[s.key]; !ok || abs < prev {
-			m[s.key] = abs
+		if prev, ok := m[s.key]; !ok || abs < prev.abs {
+			m[s.key] = refHit{abs, s.end - s.start}
 		}
 	}
-	var byEncoding map[encKey]int
-	encodingIndex := func() map[encKey]int {
+	var byEncoding map[encKey]refHit
+	encodingIndex := func() map[encKey]refHit {
 		if byEncoding != nil {
 			return byEncoding
 		}
-		byEncoding = map[encKey]int{}
+		byEncoding = map[encKey]refHit{}
 		for _, s := range r.refSites {
 			if s.block.Pos < 0 {
 				continue
 			}
 			abs := s.block.Pos + s.start
 			k := encKey{s.key, string(out[abs : s.block.Pos+s.end])}
-			if prev, ok := byEncoding[k]; !ok || abs < prev {
-				byEncoding[k] = abs
+			if prev, ok := byEncoding[k]; !ok || abs < prev.abs {
+				byEncoding[k] = refHit{abs, s.end - s.start}
 			}
 		}
 		return byEncoding
 	}
-	for _, u := range r.refUses {
+	for _, u := range r.refResolves {
 		func() {
 			defer func() {
 				if p := recover(); p != nil {
@@ -565,39 +617,32 @@ func (r *Region) resolveRefs(out []byte) {
 					panic(p)
 				}
 			}()
-			target, found := 0, false
+			var hit refHit
+			found := false
 			if u.value != nil {
-				target, found = byIdentity[u.value][u.key]
+				hit, found = byIdentity[u.value][u.key]
 			}
 			if !found {
 				enc := u.encoding
 				if enc == nil {
 					enc = u.encode()
 				}
-				target, found = encodingIndex()[encKey{u.key, string(enc)}]
+				hit, found = encodingIndex()[encKey{u.key, string(enc)}]
 			}
 			if !found {
 				if r.escalate {
-					r.unresolved = append(r.unresolved, u)
+					r.unresolvedRefs = append(r.unresolvedRefs, u)
 					return
 				}
 				Fail(REF, "no equal value is placed in this base for a @ref pointer")
 			}
-			abs := u.mark.Abs()
 			base := 0
 			if u.base != nil {
 				base = u.base.Abs()
 			}
-			var v int
-			if u.relative {
-				v = target - abs
-			} else {
-				v = target - base
-			}
-			if u.origin != nil {
-				v -= u.origin()
-			}
-			writeOffset(out, abs, u.kind, u.le, v, u.nullVal)
+			u.target.resolved = true
+			u.target.resolvedPos = hit.abs - base
+			u.target.resolvedSize = hit.len
 		}()
 	}
 }
@@ -610,6 +655,34 @@ func writeOffset(out []byte, abs int, kind Prim, le bool, value int, nullVal *ui
 		Fail(RANGE, "negative offset %d for %s", value, kind)
 	}
 	PutUint(out[abs:], kind.Size(), intBits(kind, int64(value)), le)
+}
+
+func alignRegionEndSize(r *Region, size int) int {
+	size = alignUp(size, r.AlignEnd)
+	if len(r.alignEnds) == 0 {
+		return size
+	}
+	for guard := 0; guard < 64; guard++ {
+		changed := false
+		for _, a := range r.alignEnds {
+			start := 0
+			if a.file {
+				start = fileStart(r.Root, a.to)
+			}
+			if pad := mod(-(start + size), a.to); pad > 0 {
+				size += pad
+				changed = true
+			}
+		}
+		if r.AlignEnd > 1 && size%r.AlignEnd != 0 {
+			size = alignUp(size, r.AlignEnd)
+			changed = true
+		}
+		if !changed {
+			return size
+		}
+	}
+	return size
 }
 
 // anchors lists the output ranges copied unchanged from a view's document (once finished).
@@ -629,17 +702,17 @@ func (r *Region) anchors() []Anchor {
 }
 
 type alignEnd struct {
-	to, offset int
-	file       bool
+	to   int
+	file bool
 }
 
-// AlignEndAt makes the region's size satisfy (size + offset) % to == 0, the size counted from
-// the base or, with file, from the start of the byte space (a base's @alignEnd).
-func (r *Region) AlignEndAt(to, offset int, file bool) {
+// AlignEndAt makes the region's size satisfy size % to == 0, the size counted from the base or,
+// with file, from the start of the byte space (a base's @alignEnd).
+func (r *Region) AlignEndAt(to int, file bool) {
 	if to <= 0 {
 		Fail(RANGE, "invalid alignment %d", to)
 	}
-	r.alignEnds = append(r.alignEnds, alignEnd{to: to, offset: offset, file: file})
+	r.alignEnds = append(r.alignEnds, alignEnd{to: to, file: file})
 }
 
 // fileStart is where block b starts in its byte space, as far as it matters for alignment to

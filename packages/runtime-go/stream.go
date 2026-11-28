@@ -113,48 +113,6 @@ func PieceValue(b []byte, m *Meta, field string) (out []byte, err error) {
 
 // ── write side ──────────────────────────────────────────────────────────────
 
-// SlicePart is the encoding of a field read from a stream slice `raw[Start..End]` (End -1: to
-// the end of the stream).
-type SlicePart struct {
-	Start, End int
-	Data       []byte
-}
-
-// AssembleSlices builds a stream from the fields read through its slices: size bytes (-1: up to
-// the largest slice end), zero-filled, each part's encoding at its start. Overlapping parts must
-// agree, and a part must fit its slice (DERIVE otherwise).
-func AssembleSlices(size int, parts []SlicePart) []byte {
-	n := size
-	if n < 0 {
-		n = 0
-		for _, p := range parts {
-			n = max(n, p.Start+len(p.Data), p.End)
-		}
-	}
-	out := make([]byte, n)
-	covered := make([]bool, n)
-	for _, p := range parts {
-		if p.Start < 0 || (p.End >= 0 && p.End < p.Start) {
-			Fail(RANGE, "invalid stream slice [%d, %d)", p.Start, p.End)
-		}
-		if p.End >= 0 && p.Start+len(p.Data) > p.End {
-			Fail(DERIVE, "a field read from the slice [%d, %d) encodes to %d bytes", p.Start, p.End, len(p.Data))
-		}
-		if p.Start+len(p.Data) > n || p.End > n {
-			Fail(DERIVE, "a stream slice ends at %d, after the end of the stream (%d bytes)", max(p.Start+len(p.Data), p.End), n)
-		}
-		for i, b := range p.Data {
-			j := p.Start + i
-			if covered[j] && out[j] != b {
-				Fail(DERIVE, "overlapping stream slices disagree at byte %d", j)
-			}
-			out[j] = b
-			covered[j] = true
-		}
-	}
-	return out
-}
-
 // SplitSpec describes the elements of `T x from arr[*].piece` on the write side.
 type SplitSpec[E any] struct {
 	// Piece returns an element's piece bytes; SetPiece returns a copy of the element with them

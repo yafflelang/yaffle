@@ -297,3 +297,69 @@ func float64Bits(f float64) uint64 {
 	}
 	return math.Float64bits(f)
 }
+
+// CheckDynIntWidth validates a dynamic-width integer byte count (0..8).
+func CheckDynIntWidth(width int) int {
+	if width < 0 || width > 8 {
+		Fail(RANGE, "dynamic integer width %d must be in 0..8", width)
+	}
+	return width
+}
+
+// CheckDynIntU validates an unsigned value against a dynamic byte width (0..8).
+func CheckDynIntU(width int, v uint64) uint64 {
+	CheckDynIntWidth(width)
+	if width == 0 {
+		if v != 0 {
+			Fail(RANGE, "%d does not fit in 0 bytes", v)
+		}
+		return 0
+	}
+	if width < 8 {
+		hi := (uint64(1) << (width * 8)) - 1
+		if v > hi {
+			Fail(RANGE, "%d is out of range for uint(%d)", v, width)
+		}
+	}
+	return v
+}
+
+// CheckDynIntI validates a signed value against a dynamic byte width (0..8).
+func CheckDynIntI(width int, v int64) int64 {
+	CheckDynIntWidth(width)
+	if width == 0 {
+		if v != 0 {
+			Fail(RANGE, "%d does not fit in 0 bytes", v)
+		}
+		return 0
+	}
+	if width < 8 {
+		bits := width * 8
+		lo := -(int64(1) << (bits - 1))
+		hi := (int64(1) << (bits - 1)) - 1
+		if v < lo || v > hi {
+			Fail(RANGE, "%d is out of range for int(%d)", v, width)
+		}
+	}
+	return v
+}
+
+// GetDynIntU reads a validated dynamic-width unsigned integer from b.
+func GetDynIntU(b []byte, width int, le bool) uint64 {
+	if width == 0 {
+		return 0
+	}
+	return GetUint(b, width, le)
+}
+
+// GetDynIntI reads a validated dynamic-width signed integer from b.
+func GetDynIntI(b []byte, width int, le bool) int64 {
+	if width == 0 {
+		return 0
+	}
+	u := GetUint(b, width, le)
+	if width == 8 {
+		return int64(u)
+	}
+	return SignExtend(u, width*8)
+}

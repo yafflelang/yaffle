@@ -186,13 +186,18 @@ func TestReader(t *testing.T) {
 	r4 := NewReader([]byte{1, 0, 7, 2}, false)
 	w := r4.Window(3)
 	r4.U8()
-	wantCode(t, CHECK, func() { r4.CloseWindow(w, true) })
+	wantCode(t, CHECK, func() { r4.CloseWindow(w, true, Fill{}) })
 	r5 := NewReader([]byte{1, 0, 0, 2}, false)
 	w5 := r5.Window(3)
 	r5.U8()
-	r5.CloseWindow(w5, true)
+	r5.CloseWindow(w5, true, Fill{})
 	if r5.U8() != 2 {
 		t.Fatal("window")
+	}
+	// dynamic-width integers & peek
+	r6 := NewReader([]byte{0xff, 0xfe, 0x01, 0x02}, false)
+	if r6.DynIntI(2, true) != -257 || Peek(r6, 0, func() uint16 { return r6.U16(false) }) != 0x0102 || r6.Pos != 2 {
+		t.Fatal("dynint/peek")
 	}
 }
 
@@ -310,7 +315,7 @@ func TestWriterLayout(t *testing.T) {
 }
 
 func TestInstanceLayout(t *testing.T) {
-	// Layout items computed per instance: an alignment below 1 is RANGE, in groups too.
+	// Layout items computed per instance: an alignment below 1 is RANGE.
 	ok := []LayoutItem{{Path: []string{"d"}, Layers: []LayoutLayer{{Kind: LAlign, N: 1}}}}
 	if got := InstanceLayout(ok); len(got) != 1 || got[0].Layers[0].N != 1 {
 		t.Fatalf("%v", got)
@@ -322,9 +327,7 @@ func TestInstanceLayout(t *testing.T) {
 		t.Fatalf("detail %q", e.Detail)
 	}
 	e = wantCode(t, RANGE, func() {
-		InstanceLayout([]LayoutItem{{Path: []string{"vs"}, Group: []LayoutItem{
-			{Path: []string{"pieces", "*", "body"}, Layers: []LayoutLayer{{Kind: LAlign, N: -4, Offset: 1}}},
-		}}})
+		InstanceLayout([]LayoutItem{{Path: []string{"pieces", "*", "body"}, Layers: []LayoutLayer{{Kind: LAlign, N: -4}}}})
 	})
 	if !strings.Contains(e.Detail, "pieces[*].body is -4") {
 		t.Fatalf("detail %q", e.Detail)
@@ -349,18 +352,38 @@ func TestRefPointers(t *testing.T) {
 		s := w.Offset()
 		w.Str("ab", 1, UTF8, true, 'u', 0)
 		w.RefSite("str", s, nil)
-		w.RefPointer(U8, true, "str", false, nil, func() []byte { return []byte("ab\x00") }, false, nil, nil)
+		p := w.RefTarget(nil, "str", "ref", func() []byte { return []byte("ab\x00") })
+		w.DeferPrim(U8, true, 1, func() any { return p.Pos() })
 		return nil
 	})
 	if err != nil || !bytes.Equal(out, []byte{'a', 'b', 0, 0}) {
 		t.Fatalf("% x %v", out, err)
 	}
 	_, err = SerializeWith(nil, nil, func(w *Writer) LEntry {
-		w.RefPointer(U8, true, "str", false, nil, func() []byte { return []byte("zz\x00") }, false, nil, nil)
+		p := w.RefTarget(nil, "str", "ref", func() []byte { return []byte("zz\x00") })
+		w.DeferPrim(U8, true, 1, func() any { return p.Pos() })
 		return nil
 	})
 	if e, _ := AsError(err); e == nil || e.Code != REF {
 		t.Fatalf("ref: %v", err)
+	}
+}
+
+func TestDerivedV005(t *testing.T) {
+	if !IsSorted([]int{1, 2, 2, 3}, func(x int) int { return x }) || IsSorted([]int{3, 2}, func(x int) int { return x }) {
+		t.Fatal("IsSorted")
+	}
+	if !bytes.Equal(FlattenBytes([][]byte{{1, 2}, {3}}), []byte{1, 2, 3}) {
+		t.Fatal("FlattenBytes")
+	}
+	if FindIndex([]int{4, 5, 6}, func(x int) bool { return x == 5 }) != 1 || !Contains([]int64{1, 2}, uint8(2)) {
+		t.Fatal("FindIndex/Contains")
+	}
+	if !bytes.Equal(SliceBytes([]byte{1, 2, 3, 4}, 1, true, 3), []byte{2, 3}) {
+		t.Fatal("SliceBytes")
+	}
+	if !bytes.Equal(ZeroRanges([]byte{1, 2, 3, 4}, [][2]int{{1, 3}}), []byte{1, 0, 0, 4}) {
+		t.Fatal("ZeroRanges")
 	}
 }
 

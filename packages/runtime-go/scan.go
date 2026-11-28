@@ -36,7 +36,7 @@ type targetRec struct {
 // target was found in, with sc (nil: plain read) and path stack ps.
 func (t *targetRec) replay(sc *scanState, ps *PathStack, f func() any) any {
 	r := t.r
-	r.Pos, r.Base, r.End, r.Index, r.Strict = t.addr, t.base, t.end, -1, t.strict
+	r.Pos, r.Base, r.End, r.Index, r.ArrayCount, r.Strict = t.addr, t.base, t.end, -1, -1, t.strict
 	r.MaxEnd, r.sc, r.PS, r.into = t.addr, sc, ps, nil
 	r.ident, r.identEnd, r.inProgress = nil, nil, nil
 	return f()
