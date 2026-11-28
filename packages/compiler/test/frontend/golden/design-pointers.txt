@@ -12,7 +12,7 @@ struct Chunk [Chunk] (endian endian: endian = le)  {base usesEndian}
   _ptr_other: u32  = other == null ? 0xffffffff : offsetof(other) [auto]  input absent  hidden
   other: Extra($endian)  at _ptr_other nullable(_ptr_other == 0xffffffff)
   _ptr_recs: u64[count]  = offsets(recs) [auto]  input absent  hidden
-  recs: Record($endian)[count] at(_ptr_recs[$index])
+  recs: Record($endian)[count] at(_ptr_recs[$index]) laidOut
   tableOfs: u64  = offsetof(table) [auto]  input absent
   table: Record($endian)[count]  at tableOfs
   sector: u32  = offsetof(data) / 0x800 [auto]  input absent

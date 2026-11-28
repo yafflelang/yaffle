@@ -1581,8 +1581,6 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       ctx.fieldName && this.st.offsetLists.has(ctx.fieldName)
         ? offsetsVar(ctx.fieldName)
         : undefined;
-    const offCls =
-      ep.ownership === "ref" ? "ref" : this.deriveClass(ctx.s, ep.offset, [], ctx.scope);
     const target = (): string => {
       if (ep.ownership === "ref") {
         const body = this.closure(false, () => this.write(t.element, el, ectx));
@@ -1597,7 +1595,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
           .map(n => `getattr(_v, ${pyStr(this.attr(ctx.s, n))}, None) is not None`)
           .join(" and ");
         opts.push(`fixed=(${this.num(ep.offset, ectx)}) if ${given} else None`);
-      } else if (offCls === "value") opts.push(`fixed=${this.num(ep.offset, ectx)}`);
+      } else if (!ep.laidOut) opts.push(`fixed=${this.num(ep.offset, ectx)}`);
       else {
         // laid out: the same object placed twice is one target
         opts.push(`owner=${ctx.owner ?? "_v"}`);

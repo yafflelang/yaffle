@@ -1847,9 +1847,9 @@ export class WriteEmitter extends Emitter<WCtx> {
         c.line(`yaffle::PlaceOptions ${po};`);
         // exactly at the offset: given, or a plain value; else laid out (and shared by identity)
         if (given) c.line(`if (${given.given}) ${po}.fixed = ${given.off};`);
-        else if (offCls === "value")
+        else if (!ep.laidOut)
           c.line(`${po}.fixed = ${this.x.asOffset(this.expr(ep.offset, ectx))};`);
-        const share = offCls !== "value" && !given ? `, ${identity}, ${key}` : "";
+        const share = ep.laidOut ? `, ${identity}, ${key}` : "";
         c.line(`${P} = w.place(${name}, [&]() -> yaffle::LEntry ${body}, ${po}, self${share});`);
       }
     };
@@ -1869,7 +1869,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         `w.defer_check([=, &w, ${k} = static_cast<std::int64_t>(${i})]() { if (static_cast<bool>(${nullCond}) != ${n}) yaffle::fail(yaffle::ErrorCode::Derive, "nullable element offset disagrees with value"); }, ${ref ? 1 : 0});`
       );
     } else place();
-    if (!ref && offCls !== "value") {
+    if (!ref && (ep.laidOut || given)) {
       const off = this.expr(ep.offset, this.deferredCtx(ectx));
       const guard = given ? `if (!(${given.given}) && ${P})` : `if (${P})`;
       c.line(

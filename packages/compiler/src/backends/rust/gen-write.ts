@@ -2265,7 +2265,7 @@ export class WriteGen {
           return `${fieldAccess(gf, "v").code}.is_some()`;
         });
         fixed = `if ${given.join(" && ")} { Some(yr::int::to::<u64>(${asInt(compile(ectx, ep.offset))})?) } else { None }`;
-      } else if (!this.m.isLateExpr(this.sm, ep.offset, env.scope)) {
+      } else if (!ep.laidOut) {
         fixed = `Some(yr::int::to::<u64>(${asInt(compile(ectx, ep.offset))})?)`;
       } else if (val.input) {
         // laid out: the same object placed again is one target

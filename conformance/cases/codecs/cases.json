@@ -281,6 +281,18 @@
       "roundtrip": "value",
       "bytes": "04 0161 0261 ff",
       "json": { "n": 4, "raw": "01610261", "s": "aaa", "after": 255 }
+    },
+    {
+      "name": "elements at offsets after a codec region",
+      "root": "HeapAfterCodec",
+      "bytes": "02 0100 aabb 22 11",
+      "json": { "dirSize": 2, "offs": "0100", "dir": "ffee", "items": [{ "v": 17 }, { "v": 34 }] }
+    },
+    {
+      "name": "elements at offsets after a codec region, from the input",
+      "root": "HeapAfterCodec",
+      "input": { "offs": "0100", "dir": "ffee", "items": [{ "v": 17 }, { "v": 34 }] },
+      "bytes": "02 0100 aabb 22 11"
     }
   ]
 }

@@ -1807,8 +1807,6 @@ export class WriteEmitter extends Emitter<WCtx> {
       ctx.fieldName && this.st.offsetLists.has(ctx.fieldName)
         ? offsetsVar(ctx.fieldName)
         : undefined;
-    const offCls =
-      ep.ownership === "ref" ? "ref" : this.deriveClass(ctx.s, ep.offset, [], ctx.scope);
     const target = (): string => {
       const body = this.entryClosure(() => this.write(t.element, typedEl, ectx));
       if (ep.ownership === "ref") {
@@ -1822,7 +1820,7 @@ export class WriteEmitter extends Emitter<WCtx> {
           .map(n => `$v.${this.model.fieldInfo(ctx.s, n).java} != null`)
           .join(" && ");
         opts = `${given} ? ${Pl}.PlaceOptions.fixedAt(${this.num(ep.offset, ectx)}) : null`;
-      } else if (offCls === "value") {
+      } else if (!ep.laidOut) {
         opts = `${Pl}.PlaceOptions.fixedAt(${this.num(ep.offset, ectx)})`;
       } else share = key; // laid out: the same object placed twice is one target
       return `$w.place(${name}, ${typedEl}, () -> ${body}, ${opts}, null, ${share})`;

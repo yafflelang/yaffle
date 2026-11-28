@@ -471,6 +471,8 @@ class Validator {
         if (t.elementPlacement) {
           this.checkExpr(t.elementPlacement.offset, pc);
           if (t.elementPlacement.nullWhen) this.checkExpr(t.elementPlacement.nullWhen, pc);
+          if (t.elementPlacement.laidOut && t.elementPlacement.givenBy)
+            this.err(where, "laid-out elements have no givenBy");
         }
         break;
       case "struct": {

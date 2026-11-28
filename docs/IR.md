@@ -353,12 +353,14 @@ registers in the struct's layout map `$L` under `<name>` so `layout { <name> }` 
 table cleanly.
 
 A placement is `fixed: false` when its offset expression uses a field derived from the target's
-own position (`offsetof(target)`), or a field the writer computes only after layout (its formula
-measures sizes, positions or content, directly or through other fields: `at ofs + size` where
-`ofs` and `size` describe another target). The layout places such a target, and the writer then
-checks that the offset expression gives its position (`DERIVE` otherwise). Constants, parameters,
-inputs and fields derived from values (`at n + 2` with `n` derived from `d.length`) make it
-`fixed`.
+own position (`offsetof(target)`), or a field whose value is known only after layout: its formula
+(directly or through other fields) uses a position (`offsetof`, `offsets`, `$offset`), or the
+size or bytes of a placed target or of a field declared after the placement (`at ofs + size`
+where `ofs` and `size` describe another target). The layout places such a target, and the
+writer then checks that the offset expression gives its position (`DERIVE` otherwise).
+Constants, parameters, inputs and fields derived from values or from the sizes of earlier inline
+fields (`at n + 2` with `n` derived from `d.length`) make it `fixed`: the writer evaluates the
+offset where the placement is written.
 `trailer` (`at $end - K`) places the target at the trailing end of the region after all laid-out
 placeables (moving forward cleanly with alignment/constraints).
 `constraint` comes from derived linear offsets (`at sector * 0x800` → modulus 2048, remainder 0).
@@ -371,7 +373,9 @@ An array placed element-wise (`elementPlacement`) has one placeable per owned el
 are fixed at their offsets, unless `elementPlacement.givenBy` is set (`T items[n] at offsets[$index]`),
 where `offsets` is `input: "optional"` with `derive: offsets(items)`: when the input gives `offsets`,
 each element goes exactly at its offset; otherwise the elements are laid out in order and `offsets`
-is derived afterwards.
+is derived afterwards. `elementPlacement.laidOut` marks an offset known only after layout, by the
+rule above (a pointer array `Record *recs[n] : u64`, whose slots are `offsets(recs)`): the elements
+are laid out in order, and the same object placed twice is one target.
 
 ### 4.2 Base region
 

@@ -266,10 +266,11 @@ export function ptrArrayFields(
   );
   let offset: IrExpr = convert(index(fr(ptrName, vt.array(stVt)), $index, stVt), vt.big);
   if (opts.origin) offset = add(opts.origin, offset);
+  // the slots are derived from where the elements go: laid out
   const ep: IrElementPlacement = {
     offset,
-    fixed: false,
-    ownership: opts.ref ? "ref" : "owned"
+    ownership: opts.ref ? "ref" : "owned",
+    ...(opts.ref ? {} : { laidOut: true as const })
   };
   if (opts.nullable !== undefined && opts.nullable !== false) {
     const nv = opts.nullable === true ? "0" : opts.nullable;

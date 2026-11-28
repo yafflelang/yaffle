@@ -1728,8 +1728,6 @@ export class WriteEmitter {
         const typedEl = nullable
           ? `(${el} as ${/[|&]/.test(nonNullElemT) ? `(${nonNullElemT})` : nonNullElemT})`
           : el;
-        const offCls =
-          ep.ownership === "ref" ? "ref" : this.deriveClass(ctx.s, ep.offset, [], ctx.scope);
         const key = str(this.model.typeKey(t.element));
         const emitPlaceElem = (): string => {
           const body = this.inClosure(() => this.write(t.element, typedEl, ectx));
@@ -1740,10 +1738,10 @@ export class WriteEmitter {
           if (ep.givenBy?.length) {
             const given = ep.givenBy.map(n => `${prop("$v", n)} !== undefined`).join(" && ");
             opts = `{ fixed: ${given} ? ${this.num(ep.offset, ectx)} : undefined }`;
-          } else if (offCls === "value") {
+          } else if (!ep.laidOut) {
             opts = `{ fixed: ${this.num(ep.offset, ectx)} }`;
           }
-          const shareKey = offCls !== "value" && !ep.givenBy?.length ? `, $in, ${key}` : "";
+          const shareKey = ep.laidOut ? `, $in, ${key}` : "";
           return ctx.async
             ? `await $w.placeAsync(${str(`${ctx.fieldName}[]`)}, ${typedEl}, async () => ${body}, ${opts}${shareKey})`
             : `$w.place(${str(`${ctx.fieldName}[]`)}, ${typedEl}, () => ${body}, ${opts}${shareKey})`;

@@ -363,9 +363,17 @@ export interface IrElementPlacement {
    * optional in the input and derived as `offsets(items)`. When the input gives every one,
    * element i goes exactly at its offset (existing files keep their gaps); otherwise the elements
    * are laid out, in order, and the fields derived from where they went. Absent: every element
-   * goes exactly at its offset.
+   * goes exactly at its offset, unless `laidOut`.
    */
   givenBy?: string[];
+  /**
+   * The offset is known only after layout (like a placement that isn't `fixed`): it is derived
+   * from where the elements go (`Record *recs[n] : u64` → `offsets(recs)`), or uses positions or
+   * the size or bytes of a target placed later. The elements are laid out in order, and the same
+   * object placed twice is one target. Absent (and no `givenBy`): each element goes exactly at its
+   * offset, evaluated where the array is written.
+   */
+  laidOut?: true;
 }
 
 export interface IrArrayType {

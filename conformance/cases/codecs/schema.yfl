@@ -79,3 +79,13 @@ export struct ReuseHiddenCarrier {
   u8   after
 }
 export struct ReuseFromVia { u8 n  u8 raw[n]  char s[] from raw @via(rle)  u8 after }
+
+// Elements after a region behind a codec, at offsets using its size on disk (an archive's heap
+// after its compressed directory): each element goes exactly at its offset, in any order.
+struct HeapItem { u8 v }
+export struct HeapAfterCodec @base {
+  u8       dirSize
+  u8       offs[2]
+  u8       dir[] @via(xor(0x55)) @size(dirSize)
+  HeapItem items[2] at 3 + dirSize + (offs[$index] & 0x7f)
+}

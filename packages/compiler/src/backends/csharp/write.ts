@@ -1790,8 +1790,6 @@ export class WriteEmitter extends Emitter<WCtx> {
       ctx.fieldName && this.st.offsetLists.has(ctx.fieldName)
         ? offsetsVar(ctx.fieldName)
         : undefined;
-    const offCls =
-      ep.ownership === "ref" ? "ref" : this.deriveClass(ctx.s, ep.offset, [], ctx.scope);
     const nullable = ep.nullWhen !== undefined && !ep.emptyIsNull;
     const typedEl = nullable ? this.nonNullValue(t.element, el) : elementValue(t.element, el);
     const async = ctx.async && this.model.isAsyncType(t.element);
@@ -1813,7 +1811,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
         const given = ep.givenBy.map(n => this.given(ctx.s, n)).join(" && ");
         opts = `new Rt.PlaceOptions { Fixed = ${given} ? ${this.num(ep.offset, ectx)} : null }`;
-      } else if (offCls === "value") {
+      } else if (!ep.laidOut) {
         opts = `new Rt.PlaceOptions { Fixed = ${this.num(ep.offset, ectx)} }`;
       } else {
         // laid out: the same object placed twice is one target

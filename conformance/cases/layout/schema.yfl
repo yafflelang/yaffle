@@ -169,7 +169,7 @@ export struct AtIntoUnion @base { RefUnion a  AtHolder q }
 export struct AfterBlock @base {
   u8 ofs
   u8 size
-  u8 data[] @size(size) at ofs
+  u8 data[] at ofs @size(size)
   u8 tail[2] at ofs + size
 }
 
@@ -178,7 +178,7 @@ export struct PadToTotal @base {
   u8 total = sizeof(this)
   u8 ofs
   u8 size
-  u8 data[] @size(size) at ofs
+  u8 data[] at ofs @size(size)
   u8 pad[total - ofs - size] at ofs + size
 }
 
@@ -186,7 +186,7 @@ export struct PadToTotal @base {
 export struct AfterBlockMisplaced @base {
   u8 ofs
   u8 size
-  u8 data[] @size(size) at ofs
+  u8 data[] at ofs @size(size)
   u8 tail[1] at ofs + size
   layout { tail, data }
 }

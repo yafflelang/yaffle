@@ -109,7 +109,7 @@ function typeText(t: IrType): string {
       return `bytes${len(t.length)}`;
     case "array": {
       const ep = t.elementPlacement;
-      return `${typeText(t.element)}${len(t.length)}${ep ? ` at(${ex(ep.offset)})${ep.nullWhen ? ` nullable(${ex(ep.nullWhen)})` : ""}${ep.emptyIsNull ? " emptyIsNull" : ""}${ep.ownership === "ref" ? " ref" : ""}${ep.givenBy ? ` givenBy(${ep.givenBy.join(", ")})` : ""}` : ""}`;
+      return `${typeText(t.element)}${len(t.length)}${ep ? ` at(${ex(ep.offset)})${ep.nullWhen ? ` nullable(${ex(ep.nullWhen)})` : ""}${ep.emptyIsNull ? " emptyIsNull" : ""}${ep.ownership === "ref" ? " ref" : ""}${ep.givenBy ? ` givenBy(${ep.givenBy.join(", ")})` : ""}${ep.laidOut ? " laidOut" : ""}` : ""}`;
     }
     case "struct":
       return `${t.struct}(${t.args.map(ex).join(", ")})`;

@@ -286,6 +286,22 @@ add(
   )
 );
 
+// Element offsets using the size on disk of an earlier codec region: exactly there, in any order.
+add(
+  parse("elements at offsets after a codec region", "HeapAfterCodec", "02 0100 aabb 22 11", {
+    dirSize: 2,
+    offs: "0100",
+    dir: "ffee",
+    items: [{ v: 0x11 }, { v: 0x22 }]
+  }),
+  ser(
+    "elements at offsets after a codec region, from the input",
+    "HeapAfterCodec",
+    { offs: "0100", dir: "ffee", items: [{ v: 0x11 }, { v: 0x22 }] },
+    "02 0100 aabb 22 11"
+  )
+);
+
 export default area(
   "codecs",
   "@via codecs with arguments, layered @size, @streaming, async, chains, @ranged positions, failures, codec reuse.",

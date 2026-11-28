@@ -27,7 +27,7 @@ import type {
   IrType,
   IrValueType
 } from "../ir/index.ts";
-import { containsIt, fieldRefs, mapExpr, visitStruct, walkExpr } from "../ir/walk.ts";
+import { containsIt, fieldRefs, mapExpr, someExpr, visitStruct, walkExpr } from "../ir/walk.ts";
 import { evalIr, invertLinear, irEqual, linear } from "./invert.ts";
 import type { FieldResult, StructResult } from "./model.ts";
 import { printIrExpr } from "./printer.ts";
@@ -706,7 +706,10 @@ function deriveElementwise(
   }
 }
 
-/** A placement is `fixed` unless its offset uses only layout-derived fields (or optional `?= offsetof(...)` fields). */
+/**
+ * A placement is `fixed` unless its offset is derived from the target's own position, uses a value
+ * known only after layout, or has optional `?= offsetof(...)` fields (`givenBy`).
+ */
 function markFixedPlacements(
   fields: FieldResult[],
   ptrSlots: StructResult["ptrSlots"],
@@ -726,37 +729,58 @@ function markFixedPlacements(
     });
     return hit;
   };
-  // A field the writer computes after layout: its formula measures sizes, positions or content
-  // (directly or through other such fields). An offset using one can't be evaluated before the
-  // layout, so its target is laid out and the offset checked afterwards.
-  const afterLayout = new Map<string, boolean>();
-  const isAfterLayout = (name: string): boolean => {
-    const hit = afterLayout.get(name);
-    if (hit !== undefined) return hit;
-    afterLayout.set(name, false);
+  // Whether a field's value is known only after layout, for a placement declared at `order`:
+  // its formula uses a position (`offsetof`, `$offset`), or the size or bytes of a placed
+  // target or of a field written after the placement (directly or through other such fields).
+  // An offset using one can't be evaluated where the placement is written, so the target is laid
+  // out and the offset checked afterwards.
+  const placed = (r: FieldResult): boolean => {
+    if (!isIrField(r.ir)) return false;
+    if (r.ir.placement) return true;
+    const t = coreType(r.ir.type);
+    return t.kind === "array" && !!t.elementPlacement;
+  };
+  const measuredLate = (name: string, order: number): boolean =>
+    (byName.get(name) ?? []).some(r => placed(r) || r.sym.order >= order);
+  const isAfterLayout = (name: string, order: number, seen: Set<string>): boolean => {
+    if (seen.has(name)) return false;
+    seen.add(name);
     const derives: IrExpr[] = [];
     for (const r of byName.get(name) ?? [])
       if (r.ir.derive && r.ir.input !== "required") derives.push(r.ir.derive);
     for (const p of ptrSlots) if (p.ir.name === name && p.ir.derive) derives.push(p.ir.derive);
-    const dep = derives.some(d => {
+    return derives.some(d => {
       let hit = false;
       walkExpr(d, x => {
+        if (hit) return;
         if (x.kind === "call" && x.callee.kind === "builtin" && !x.argType) {
-          if (LAYOUT_BUILTINS.has(x.callee.name)) hit = true;
+          if (POSITION_BUILTINS.has(x.callee.name)) hit = true;
+          else if (EXTENT_BUILTINS.has(x.callee.name))
+            hit = x.args.some(
+              a =>
+                someExpr(a, y => y.kind === "this") ||
+                [...fieldRefs(a)].some(n => measuredLate(n, order))
+            );
         } else if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end")) {
           hit = true;
-        } else if (x.kind === "field" && x.name !== name && isAfterLayout(x.name)) hit = true;
+        } else if (x.kind === "field" && isAfterLayout(x.name, order, seen)) hit = true;
       });
       return hit;
     });
-    afterLayout.set(name, dep);
-    return dep;
   };
-  const candidates: IrField[] = [];
-  for (const f of fields) if (isIrField(f.ir)) candidates.push(f.ir);
-  for (const p of ptrSlots) candidates.push(p.ir);
+  const candidates: { ir: IrField; order: number }[] = [];
+  for (const f of fields) if (isIrField(f.ir)) candidates.push({ ir: f.ir, order: f.sym.order });
+  for (const p of ptrSlots) candidates.push({ ir: p.ir, order: p.owner.order });
 
-  for (const ir of candidates) {
+  for (const { ir, order } of candidates) {
+    // Elements placed one by one: laid out when their offset is known only after layout.
+    const arr = coreType(ir.type);
+    const ep = arr.kind === "array" ? arr.elementPlacement : undefined;
+    if (ep && !ep.givenBy && ep.ownership !== "ref") {
+      if ([...fieldRefs(ep.offset)].some(n => isAfterLayout(n, order, new Set())))
+        ep.laidOut = true;
+      else delete ep.laidOut;
+    }
     if (!ir.placement) continue;
     if (ir.placement.trailer) {
       ir.placement.fixed = false;
@@ -787,20 +811,15 @@ function markFixedPlacements(
         )
       );
     });
-    ir.placement.fixed = !hasDerivedOffset && ![...refs].some(isAfterLayout);
+    ir.placement.fixed =
+      !hasDerivedOffset && ![...refs].some(n => isAfterLayout(n, order, new Set()));
   }
 }
 
-/** Builtins whose value is known only once the layout is done. */
-const LAYOUT_BUILTINS = new Set([
-  "sizeof",
-  "encodedSize",
-  "offsetof",
-  "offsets",
-  "bytesof",
-  "encode",
-  "written"
-]);
+/** Builtins giving a position, known once the layout is done. */
+const POSITION_BUILTINS = new Set(["offsetof", "offsets"]);
+/** Builtins measuring a field's encoding, known once that field is written. */
+const EXTENT_BUILTINS = new Set(["sizeof", "encodedSize", "bytesof", "encode", "written"]);
 
 /** A variable-size derived value that depends on a position would move what it points at. */
 function reportLayoutCycles(

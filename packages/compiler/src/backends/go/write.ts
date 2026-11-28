@@ -1766,8 +1766,6 @@ export class WriteEmitter extends Emitter<WCtx> {
     const typedEl = nullable && !isNilable(this.model.goType(t.element)) ? `(*${el})` : el;
     const key = goStr(this.model.typeKey(t.element));
     const name = goStr(`${pathName(ctx.fieldName)}[]`);
-    const offCls =
-      ep.ownership === "ref" ? "ref" : this.deriveClass(ctx.s, ep.offset, [], ctx.scope);
     const place = (): string => {
       const body = this.entryClosure(() => this.write(t.element, typedEl, ectx));
       const id = this.identity(t.element, typedEl);
@@ -1781,10 +1779,9 @@ export class WriteEmitter extends Emitter<WCtx> {
         // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
         const given = ep.givenBy.map(n => `v.${this.model.goField(ctx.s, n, ctx.scope).go} != nil`);
         c.block(`if ${given.join(" && ")}`, () => c.line(fixed()));
-      } else if (offCls === "value") c.line(fixed());
-      // laid out (the offsets derive from where the elements go): one object is one target
-      if (offCls !== "value" && !ep.givenBy?.length)
-        return `w.PlaceShared(${name}, ${id}, ${key}, ${body}, ${opts}, nil)`;
+      } else if (!ep.laidOut) c.line(fixed());
+      // laid out (the offsets are known after layout): one object is one target
+      if (ep.laidOut) return `w.PlaceShared(${name}, ${id}, ${key}, ${body}, ${opts}, nil)`;
       return `w.Place(${name}, ${id}, ${body}, ${opts}, nil)`;
     };
     const placed = (): void => {

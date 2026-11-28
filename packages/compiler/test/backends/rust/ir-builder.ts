@@ -631,7 +631,12 @@ function lowerPointer(fld: IrField): IrField[] {
         kind: "array",
         element: ep!.target,
         length: arr!.length,
-        elementPlacement: { offset: at, ownership: ep!.ownership }
+        elementPlacement: {
+          offset: at,
+          ownership: ep!.ownership,
+          // the slots are derived from where the elements go: laid out
+          ...(ep!.ownership === "ref" ? {} : { laidOut: true as const })
+        }
       }
     }
   ];

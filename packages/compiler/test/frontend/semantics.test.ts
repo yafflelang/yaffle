@@ -224,6 +224,33 @@ describe("placements and derivations", () => {
     expect(field(struct(q, "S"), "t").placement).toMatchObject({ fixed: true });
   });
 
+  it("sizes known where a placement is written keep it fixed", () => {
+    const src = `struct H { u8 a  u8 b }
+struct R { u8 v }
+export struct S @base {
+  u8 hs
+  u8 n
+  u8 o
+  u8 offs[2]
+  H  h @size(hs)
+  u8 d[] at o @size(n)
+  u8 t[2] at hs + 8
+  u8 u[2] at n + 8
+  R  rs[2] at hs + offs[$index]
+  R  *ps[2] : u8
+}`;
+    const s = struct(ok(src), "S");
+    // the size of an earlier inline field: exactly there
+    expect(field(s, "t").placement).toMatchObject({ fixed: true });
+    // the size of a placed target: laid out, then checked
+    expect(field(s, "u").placement).toMatchObject({ fixed: false });
+    const elems = (name: string) =>
+      (field(s, name).type as { elementPlacement?: object }).elementPlacement;
+    expect(elems("rs")).not.toHaveProperty("laidOut");
+    // pointer slots are derived from where the elements go
+    expect(elems("ps")).toMatchObject({ laidOut: true });
+  });
+
   it("derives through shifts and subtraction", () => {
     expect(
       printIrExpr(field(struct(ok("export struct S { u8 n  u8 d[n << 2] }"), "S"), "n").derive!)
