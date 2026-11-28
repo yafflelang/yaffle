@@ -88,6 +88,11 @@ export interface ExprCtx {
   enumRef(id: string, what: "class" | "members" | "values"): string;
   /** Attribute name of a field of a struct. */
   attr(structId: string, name: string): string;
+  /**
+   * Read side: a field's attribute (`code`) as a value the read set, where its dataclass types it
+   * `X | None` (a conditional field, an optional input).
+   */
+  present?(structId: string, name: string, code: string): string;
   /** Python reference to an enum member (`Kind.Gpu`). */
   enumMember(id: string, member: string): string;
   /** Requests a module import (e.g. "re"). */
@@ -278,7 +283,11 @@ export class ExprCompiler {
         const ot = e.object.type;
         const attr =
           ot.kind === "struct" ? ctx.attr(ot.struct, e.name) : e.name.replace(/\W/g, "_");
-        return this.typed(`${paren(o.code)}.${attr}`, e.type);
+        const code = `${paren(o.code)}.${attr}`;
+        return this.typed(
+          ot.kind === "struct" && ctx.present ? ctx.present(ot.struct, e.name, code) : code,
+          e.type
+        );
       }
       case "index": {
         const o = this.compile(e.object, ctx);

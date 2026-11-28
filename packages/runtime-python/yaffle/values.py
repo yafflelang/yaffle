@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, TypeVar, cast
 
 from .errors import YaffleError, describe, fail
 from .reader import Reader
@@ -14,8 +14,8 @@ from .strings import encode_string
 __all__ = [
     "array_value", "bits_of", "bool_bit", "check_float_round_trip", "check_length",
     "check_not_null_sentinel", "check_placement", "check_round_trip", "encode_fixed_string",
-    "enum_read", "enum_value", "fill_each", "fill_member", "is_empty", "need", "required",
-    "sign_extend", "size_of", "union_value",
+    "enum_read", "enum_value", "fill_each", "fill_member", "is_empty", "need", "present",
+    "required", "sign_extend", "size_of", "union_value",
 ]  # fmt: skip
 
 # ── enums and bitfields ────────────────────────────────────────────────────────
@@ -114,6 +114,15 @@ def fill_each(v: Any, holder: str, name: str, values: Any) -> Any:
     v2 = copy.copy(v)
     setattr(v2, holder, out)
     return v2
+
+
+_T = TypeVar("_T")
+
+
+def present(v: _T | None) -> _T:
+    """A conditional field or an optional input as the reader sees it, once read: its value (typed
+    `X | None` in its dataclass, which the read side may only use where it was read)."""
+    return cast(_T, v)
 
 
 def required(v: Any, name: str) -> Any:

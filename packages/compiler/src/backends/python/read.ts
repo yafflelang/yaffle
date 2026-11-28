@@ -96,6 +96,8 @@ interface ReadState extends EmitState {
   deferredReads: string[][];
   /** Deferred `@verify` checks (run after deferred reads). */
   deferredChecks: string[][];
+  /** Flags set where a deferred check's field is read in a branch (the check runs if it was). */
+  verifyFlags: string[];
   /** Fields marked `zeroSelf` in this struct, sorted by ascending rank. */
   zeroFields: { name: string; rank: number }[];
 }
@@ -125,6 +127,7 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
       maxDepth: 0,
       deferredReads: [],
       deferredChecks: [],
+      verifyFlags: [],
       zeroFields: [],
       nonlocals: []
     };
@@ -187,6 +190,7 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
         if (usesIndex(s)) out.line(`_index = _r.index`);
         if (usesCount(s)) out.line(`_count = _r.array_count`);
         for (const local of this.st.hidden.values()) out.line(`${local}: _t.Any = None`);
+        for (const flag of this.st.verifyFlags) out.line(`${flag} = False`);
         for (const [n, e] of this.st.extents) {
           out.line(n === "this" ? `${e.start} = _r.pos` : `${e.start} = -1`);
           out.line(`${e.end} = -1`);
@@ -269,8 +273,18 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
         const hidden = decl && !(decl.field ?? decl.bit!).output && this.st.hidden.get(name);
         const ref = hidden || `_v.${this.attr(s, name)}`;
         const lazy = ctx.scan && this.lazyField(s, name, ctx.scope);
-        return this.x.typed(lazy ? `_rt.force(${ref})` : ref, type);
+        if (lazy) return this.x.typed(`_rt.force(${ref})`, type);
+        // a conditional field or an optional input (`X | None`) the read side may use: read
+        if (!hidden && !ctx.scan && this.types.readsPresent(s, name))
+          return this.x.typed(`_rt.present(${ref})`, type);
+        return this.x.typed(ref, type);
       },
+      ...(ctx.scan
+        ? {}
+        : {
+            present: (sid: string, name: string, code: string) =>
+              this.types.readsPresent(this.model.struct(sid), name) ? `_rt.present(${code})` : code
+          }),
       builtin: name => {
         if (name === "offset") return `(${r}.pos - ${r}.base)`;
         if (name === "end") return `(${r}.end - ${r}.base)`;
@@ -595,9 +609,25 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
       const cond = this.expr(ch.expr, ictx).code;
       const guard = ch.strictOnly ? `${this.strictCode(ctx)} and ` : "";
       const line = `if ${guard}not ${paren(cond)}: ${ctx.r}.check_fail(${pyStr(ch.message)}, ${start})`;
-      // `@verify`: once the members are read (the formula may read later fields)
-      if (ch.deferred) this.st.deferredChecks.push([`_p[0] = ${pyStr(field ?? "")}`, line]);
-      else this.code.line(line);
+      if (!ch.deferred) {
+        this.code.line(line);
+        continue;
+      }
+      // `@verify`: once the members are read (the formula may read later fields), and in a
+      // branch only if it was taken
+      let taken = "";
+      if (ctx.scope?.length) {
+        const flag = this.code.fresh("vf");
+        this.st.verifyFlags.push(flag);
+        this.code.line(`${flag} = True`);
+        taken = `${flag} and `;
+      }
+      this.st.deferredChecks.push([
+        `_p[0] = ${pyStr(field ?? "")}`,
+        taken
+          ? `if ${taken}${guard}not ${paren(cond)}: ${ctx.r}.check_fail(${pyStr(ch.message)}, ${start})`
+          : line
+      ]);
     }
   }
 

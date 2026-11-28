@@ -370,6 +370,7 @@ add(
     }),
     parse("verified field in a branch", "VerifiedCond", "01 01 02 03", { k: 1, a: 1, b: 2, s: 3 }),
     perr("verified field in a branch that differs", "VerifiedCond", "01 01 02 04", "CHECK", ["s"]),
+    parse("verified field in a branch not taken", "VerifiedCond", "00", { k: 0 }),
     parse("verified field rejects a union variant", "PickVerified", bad, {
       v: { type: "RawRest", value: { rest: bad.hex().replace(/ /g, "") } }
     })

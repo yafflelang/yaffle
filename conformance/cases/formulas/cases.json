@@ -480,6 +480,12 @@
       "error": { "phase": "parse", "code": "CHECK", "path": ["s"] }
     },
     {
+      "name": "verified field in a branch not taken",
+      "root": "VerifiedCond",
+      "bytes": "00",
+      "json": { "k": 0 }
+    },
+    {
       "name": "verified field rejects a union variant",
       "root": "PickVerified",
       "bytes": "02992c8249aabb",

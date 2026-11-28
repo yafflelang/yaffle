@@ -1870,7 +1870,8 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         const local = c.fresh("sf");
         // where no consumer is taken, the stream's source is the input's value
         const prev =
-          this.st.overrides.get(st.field) ?? `getattr(_v, ${pyStr(this.attr(s, st.field))}, None)`;
+          this.st.overrides.get(st.field) ??
+          `_t.cast(bytes, getattr(_v, ${pyStr(this.attr(s, st.field))}, None))`;
         c.line(
           taken
             ? `${local} = bytes(${enc}) if ${enc} is not None else ${prev}`

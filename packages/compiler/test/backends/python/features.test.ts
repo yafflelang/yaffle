@@ -3,10 +3,11 @@
  * and mypy --strict on generated code.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { runtimePackageRoot } from "../../../src/backends/python/index.ts";
+import { compile } from "../../../src/index.ts";
+import { generatePython, runtimePackageRoot } from "../../../src/backends/python/index.ts";
 import { cacheDir } from "../../../src/backends/python/python.ts";
 import { HAVE_PYTHON, PRELUDE, REPO, generate, program, py } from "./harness.ts";
 
@@ -202,5 +203,51 @@ describe.skipIf(!MYPY)("Python backend: mypy --strict", () => {
     });
     expect(out).toMatch(/Success/);
     expect(existsSync(join(gen.dir, gen.pkg, "schema.py"))).toBe(true);
+  }, 600_000);
+
+  it("the generated code of every conformance schema type-checks", () => {
+    const cases = join(REPO, "conformance/cases");
+    const dir = join(cacheDir(), "tests", "mypy_conformance");
+    rmSync(dir, { recursive: true, force: true });
+    const pkgs: string[] = [];
+    for (const area of readdirSync(cases).sort()) {
+      const caseDir = join(cases, area);
+      const r = compile([join(caseDir, "schema.yfl")]);
+      expect(r.program, area).toBeDefined();
+      // the conformance externs, as the conformance runner passes them
+      const cfg = join(caseDir, "yaffle.json");
+      const mapped: Record<string, string> = existsSync(cfg)
+        ? ((
+            JSON.parse(readFileSync(cfg, "utf8")) as {
+              targets?: { python?: { externs?: Record<string, string> } };
+            }
+          ).targets?.python?.externs ?? {})
+        : {};
+      const externs = Object.fromEntries(
+        Object.entries(mapped).map(([k, v]) => [k, resolve(caseDir, v)])
+      );
+      const pkg = `yfl_${area.replace(/\W/g, "_")}`;
+      for (const f of generatePython(r.program!, { externs })) {
+        const path = join(dir, pkg, f.path);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, f.contents);
+      }
+      pkgs.push(pkg);
+    }
+    const [cmd, ...args] = MYPY!;
+    const out = execFileSync(
+      cmd!,
+      [...args, "--strict", ...pkgs.flatMap(p => ["-p", p]), "-p", "yaffle"],
+      {
+        cwd: dir,
+        env: {
+          ...process.env,
+          MYPYPATH: runtimePackageRoot(),
+          MYPY_CACHE_DIR: join(cacheDir(), "mypy")
+        },
+        encoding: "utf8"
+      }
+    );
+    expect(out).toMatch(/Success/);
   }, 600_000);
 });

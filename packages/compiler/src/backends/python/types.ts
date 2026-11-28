@@ -7,7 +7,7 @@
  */
 import type { IrField, IrLiteral, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
 import { pyBool, pyBytes, pyFloat, pyInt, pyStr, type Code } from "./code.ts";
-import type { FieldRef, Model } from "./model.ts";
+import { stripType, type FieldRef, type Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 import type { Names } from "./names.ts";
 
@@ -143,6 +143,25 @@ export class TypeEmitter {
     const zero = ZERO[hint];
     if (zero !== undefined) return { hint, dflt: zero };
     if (hint.startsWith("list[")) return { hint, dflt: "_field(default_factory=list)" };
+    return optional;
+  }
+
+  /**
+   * Whether a field's attribute is typed `X | None` although a parse always sets it where the read
+   * side uses it: a conditional field or an optional input (not a nullable pointer, which reads as
+   * None).
+   */
+  readsPresent(s: IrStruct, name: string): boolean {
+    let optional = false;
+    for (const fr of this.model.fields(s)) {
+      if (fr.name !== name || !(fr.field ?? fr.bit!).output) continue;
+      const pl = fr.field?.placement;
+      if (pl?.nullWhen && !pl.emptyIsNull) return false;
+      const t = fr.field && stripType(fr.field.type);
+      if (t?.kind === "array" && t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull)
+        return false;
+      if (this.fieldDefault(fr).dflt === "None") optional = true;
+    }
     return optional;
   }
 
