@@ -28,9 +28,6 @@ Both sides must follow it.
 - **Normalized expressions.**
   - Constants are folded where the operands are literals, including enum and const references and
     `sizeof(Type)` of fixed-size types.
-  - A character code assigned to or compared with an integer whose endianness is inherited lowers
-    to `cond($endian == be, <big-endian value>, <little-endian value>)`. With fixed endianness it
-    is a literal. Such a field is still `deriveKind: "constant"`, with a check `it == <same expr>`.
   - Arithmetic (`+ - * / % << >> & | ^`, unary `-` and `~`) always has type `bigint` or `float`
     (f64), and both operands have exactly the result type: the frontend inserts `convert` on
     integer fields. Comparisons don't convert when both sides already have the same type. An
@@ -321,7 +318,7 @@ The origin of a region is remembered by the struct holding the field, keyed by t
 the layer and the indices of the arrays between the struct and the region (a struct inside the
 region may also remember it itself). So content without an identity of its own is reused too:
 strings, array elements, bytes rebuilt on write from the fields read `from` them (a carrier,
-`@hidden` or not), and the encodings of `from` fields and slices through a codec.
+`@hidden` or not), and the encodings of `from` fields through a codec.
 
 ### 3.7 Streams on write
 

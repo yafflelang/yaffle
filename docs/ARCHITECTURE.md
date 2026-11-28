@@ -12,8 +12,8 @@
   generics and comparisons, C declarators like `T *name[n] : u64`), which suits a hand-written
   parser with full control over recovery and ranges. See [compiler.md](compiler.md).
 - **IR** (`packages/compiler/src/ir`, [IR.md](IR.md)): a JSON-serializable, language-neutral
-  program. Generics are monomorphized and aliases inlined. Bound `$values` and references to
-  enclosing structs' fields become implicit parameters passed at every use site, and every value
+  program. Generics are monomorphized and aliases inlined. Bound `$values` become implicit
+  parameters passed at every use site, and every value
   the writer computes (derived, computed and constant fields) is an explicit `derive` expression.
   Every semantic question is answered here; backends only translate.
 - **Backends** (`packages/compiler/src/backends/<target>`): `generate(program, options)` returns

@@ -78,17 +78,17 @@ which keeps the author's column alignment and is idempotent).
 `assembleProgram` instantiates every struct reachable from the export roots (plus any extra roots
 a tool asks for), then runs the requirements analysis:
 
-- Each instance's direct needs are the bound values (`$version`), enclosing structs' fields and
-  `$index` it reads. Needs propagate along uses to a fixpoint, unless the use site binds the value
-  itself or sits inside an array.
+- Each instance's direct needs are the bound values (`$version`) and `$index` it reads. Needs
+  propagate along uses to a fixpoint, unless the use site binds the value itself or sits inside an
+  array.
 - A need that reaches an export root is a diagnostic with the full path
   (`R → records (Record) → m (Motion)`) and a quick fix that adds a root parameter.
 - Implicit parameters are appended in the order IR.md §1 specifies, implicit arguments are filled
-  at every recorded use site, and the provisional names used during lowering (`\0b:version`,
-  `\0o:Owner.field`) are renamed in place.
+  at every recorded use site, and the provisional names used during lowering (`\0b:version`) are
+  renamed in place.
 - Finally it reports inline recursion, marks the pieces of `from arr[*].piece` streams, computes
   `async` and `usesEndian`, and collects the enums, externs and exported constants the structs
-  use. Struct ids are qualified names (`Asset.Record`), module-prefixed only when two modules
+  use. Struct ids are the declared names (`Record`), module-prefixed only when two modules
   declare the same name; generic instances are `Span<Point>`.
 
 ### IR utilities

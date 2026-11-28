@@ -121,7 +121,7 @@ all), with the implementations in `src/`:
 | `prim.hpp`    | integer and float encodings                                      |
 | `strings.hpp` | text encodings                                                   |
 | `json.hpp`    | the `Json` value and canonical JSON conversions                  |
-| `codec.hpp`   | codec calls, codec reuse (`Meta`), stream slices                 |
+| `codec.hpp`   | codec calls, extern calls, codec reuse (`Meta`), piece sizes     |
 | `helpers.hpp` | small helpers of generated code, LEB128, stream splitting        |
 | `arrays.hpp`  | derived arrays and value equality                                |
 | `store.hpp`   | byte stores                                                      |

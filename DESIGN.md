@@ -8,9 +8,8 @@ description says enough. `docs/IR.md` is normative for the precise semantics, an
 ## 1. Principles
 
 1. **Read-side expressions see only earlier fields.** Lengths, `at`, conditions and attribute
-   arguments may refer to fields declared before them, parameters, enclosing structs (lexical
-   nesting) and bound `$values`. This one rule also explains endianness switches and every other
-   scoping question.
+   arguments may refer to fields declared before them, parameters and bound `$values`. This one
+   rule also explains endianness switches and every other scoping question.
 2. **Computed fields (`= expr`) see every field**, because the whole value is known at write time.
 3. **Bytes that would read back differently are never written.** A contradiction between a formula
    and a read-side expression is a compile error when provable, otherwise a write error.
@@ -499,8 +498,8 @@ struct Asset @base {                      // offsets inside count from the start
   values; with the same size, one.
 - **`at` offsets that aren't derivable** stay inputs: the target goes exactly there, and overlaps
   are `OVERLAP` errors. Alternatively, compute it: `= offsetof(t) - base`.
-- **An offset relative to a parameter** (`at base + start`, `base` an argument, an outer field or a
-  bound value) is optional in the input: given, the target goes exactly there (existing files
+- **An offset relative to a parameter** (`at base + start`, `base` an argument or a bound value)
+  is optional in the input: given, the target goes exactly there (existing files
   keep their gaps); left out, `start` is derived and the target is laid out, no lower than `base`.
 - **Element-wise offsets** (`u32 offsets[n]  Entry items[n] at offsets[$index]`) are optional
   in the input too, when nothing else reads them: given, each element goes exactly at its offset;
@@ -677,8 +676,7 @@ to `Blob(n)` whose `u8 data[n]` measures it derives `n` from the target (`T(n) *
 - **What makes a field derived:** the first read-side use that is linear in the field (a length,
   an `@size` layer (also on a block of plain fields: the sum of their sizes), an `at` offset, with placement constraints, or a struct argument: `Blob(len) c`
   derives `len` from `Blob`'s own derivation, also through a pointer that can't be null and
-  element-wise (`Blob(lens[$index]) bs[n]` derives `lens`), and a field read by a nested struct is
-  derived the same way through the nested struct's value). Later uses are consistency checks.
+  element-wise (`Blob(lens[$index]) bs[n]` derives `lens`)). Later uses are consistency checks.
 
 ## 9. Extensibility
 
