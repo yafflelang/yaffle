@@ -92,16 +92,21 @@ public sealed class PlaceOptions
 
     /// <summary>Laid out no lower than this base-relative offset (<c>at base + start</c>).</summary>
     public long? Min { get; init; }
+
+    /// <summary>Trailer placement (<c>at $end - K</c>): placed K bytes before the finished region's end.</summary>
+    public long? Trailer { get; init; }
 }
 
 /// <summary>A pointer or <c>at</c> target: its block plus the structure of its content.</summary>
-public sealed class Placeable : LEntry
+public class Placeable : LEntry
 {
     public readonly Block Block;
     public LEntry? Content;
     public (long Modulus, long Remainder)? Constraint;
     public long? Fixed;
     public long? Min;
+    /// <summary>Trailer placement (<c>at $end - K</c>): bytes before the finished region's end.</summary>
+    public long? Trailer;
     /// <summary>Commit mode: original position and size (from a view).</summary>
     public long? Orig;
     public long? OrigSize;
@@ -116,6 +121,7 @@ public sealed class Placeable : LEntry
         Constraint = opts?.Constraint;
         Fixed = opts?.Fixed;
         Min = opts?.Min;
+        Trailer = opts?.Trailer;
         // A fixed placement's position is known before its content is written: inner alignment is
         // computed from it instead of constraining the block's start.
         if (opts?.Fixed is long f) block.FixedAt = f;
@@ -127,10 +133,10 @@ public sealed class Placeable : LEntry
     /// </summary>
     public Mark? Anchor;
 
-    public bool Placed => Anchor is not null || Block.Pos >= 0;
+    public virtual bool Placed => Anchor is not null || Block.Pos >= 0;
 
     /// <summary>Base-relative position (after layout), -1 before.</summary>
-    public long Pos => Anchor is Mark m ? (m.Block.Pos < 0 ? -1 : m.Block.Pos + m.At) : Block.Pos;
+    public virtual long Pos => Anchor is Mark m ? (m.Block.Pos < 0 ? -1 : m.Block.Pos + m.At) : Block.Pos;
 }
 
 /// <summary>Provenance of a part copied unchanged from a source (views and codec reuse).</summary>
@@ -195,6 +201,12 @@ public sealed class Block
             s[le ? i : size - 1 - i] = (byte)bits;
             bits >>= 8;
         }
+    }
+
+    /// <summary>Writes a validated dynamic-width integer (0..8 bytes).</summary>
+    public void DynInt(int width, Int128 v, bool le)
+    {
+        if (width > 0) Int((ulong)v, width, le);
     }
 
     public void F32(float v, bool le)
@@ -282,6 +294,31 @@ public sealed class Fixup
     public required Action<byte[], int> Run;
 }
 
+/// <summary>Thrown internally when a <c>@ref</c> target must escalate to an enclosing <c>@base</c> region.</summary>
+internal sealed class UnresolvedRefException : ControlSignal
+{
+    public UnresolvedRefException() : base("unresolved @ref target") { }
+}
+
+/// <summary>Pseudo-placeable representing a <c>@ref</c> pointer resolved after layout and block assembly.</summary>
+public sealed class RefTarget : Placeable
+{
+    public bool Resolved;
+    public long ResolvedPos;
+    public long ResolvedSize;
+    public bool Escalate;
+
+    public RefTarget(Region region, string name, bool escalate) : base(new Block(region), name) =>
+        Escalate = escalate;
+
+    public override bool Placed => Resolved;
+
+    public override long Pos =>
+        Resolved ? ResolvedPos
+        : Escalate ? throw new UnresolvedRefException()
+        : throw new YaffleException(ErrorCode.REF, $"target {Name} was not resolved");
+}
+
 /// <summary>A position inside a block (absolute = block.Pos + At once laid out).</summary>
 public readonly record struct Mark(Block Block, int At)
 {
@@ -302,6 +339,8 @@ public class Extent
     public bool EmptyIsNull;
     /// <summary>The plain encoding (before any codec), if a via layer recorded it.</summary>
     public byte[]? Plain;
+    /// <summary>Pre-encoded bytes before emission (for variable-width <c>@size</c> lengths).</summary>
+    public byte[]? PreEncoded;
 
     public Extent(Block block, int start)
     {
@@ -313,6 +352,13 @@ public class Extent
     {
         get
         {
+            if (PreEncoded is not null) return PreEncoded.Length;
+            if (Placeable is RefTarget rt)
+            {
+                return rt.Resolved ? rt.ResolvedSize
+                    : rt.Escalate ? throw new UnresolvedRefException()
+                    : throw new YaffleException(ErrorCode.REF, $"target {rt.Name} was not resolved");
+            }
             if (Placeable is not null) return Placeable.Block.Size;
             // While the field is still being written (its own size layer asks), the bytes so far.
             if (End < 0) return Block.Size - Start;
@@ -342,13 +388,14 @@ public class Extent
     public long Stage(int k)
     {
         if (k < Stages.Count && Stages[k] >= 0) return Stages[k];
-        if (k >= Stages.Count && End >= 0) return Size;
+        if (k >= Stages.Count && (End >= 0 || PreEncoded is not null)) return Size;
         throw new YaffleException(ErrorCode.DERIVE, $"encoded size at layer {k} is not available yet");
     }
 
     /// <summary>The field's bytes in the finished region (content-dependent fixups only).</summary>
     public byte[] Bytes()
     {
+        if (PreEncoded is not null) return PreEncoded;
         var b = Placeable is not null ? Placeable.Block : Block;
         // An inline field already written: its bytes are final unless a value in them is still to
         // be filled in (`B(f(bytesof(hdr))) b`: an argument reading an earlier field).
@@ -390,25 +437,19 @@ public sealed class Region
         public object? Value;
     }
 
-    internal sealed class RefUse
+    internal sealed class RefResolve
     {
+        public required RefTarget Target;
         public required string Key;
         public required IReadOnlyList<object> Path;
         public object? Value;
         public Func<byte[]>? Encode;
         public byte[]? Encoding;
-        public Func<long>? Origin;
-        public required Mark Mark;
         public Mark? Base;
-        public required Prim Kind;
-        public required bool Le;
-        public required bool Relative;
-        public Int128? NullValue;
 
-        public RefUse With(Mark mark, Mark? @base) => new()
+        public RefResolve WithBase(Mark @base) => new()
         {
-            Key = Key, Path = Path, Value = Value, Encode = Encode, Encoding = Encoding, Origin = Origin,
-            Mark = mark, Base = @base, Kind = Kind, Le = Le, Relative = Relative, NullValue = NullValue
+            Target = Target, Key = Key, Path = Path, Value = Value, Encode = Encode, Encoding = Encoding, Base = @base
         };
     }
 
@@ -418,26 +459,28 @@ public sealed class Region
     public readonly List<Fixup> Fixups = new();
     internal readonly Dictionary<object, Dictionary<string, Placeable>> Identity = new(ReferenceEqualityComparer.Instance);
     internal readonly List<RefSite> RefSites = new();
-    internal readonly List<RefUse> RefUses = new();
+    internal readonly List<RefResolve> RefResolves = new();
     public LStruct? LRoot;
     public LayoutItem[]? Layout;
+    /// <summary>Minimum total region size (set by trailer layout).</summary>
+    public long MinSize;
     /// <summary>The region's total size is padded to a multiple of this (a base's <c>@alignEnd</c>).</summary>
     public long AlignEnd = 1;
     /// <summary>
-    /// A base's <c>@alignEnd</c> with an origin or offset: the total size is padded
-    /// until <c>(start + size + offset) % to == 0</c>, start being 0 (from the base) or the region's
-    /// start in its byte space (<c>from: file</c>).
+    /// A base's <c>@alignEnd</c> with <c>from: file</c>: total size is padded until
+    /// <c>(start + size) % to == 0</c>.
     /// </summary>
-    internal readonly List<(long To, bool File, long Offset)> AlignEnds = new();
+    internal readonly List<(long To, bool File)> AlignEnds = new();
     /// <summary>
     /// Where this region's bytes go in the enclosing region, when it is a nested <c>@base</c> written
     /// inline: <c>At</c> bytes into <c>Block</c>. Null for a region that starts its own byte space
     /// (the root, a codec's decoded side, a stream, a temporary encoding).
     /// </summary>
     public (Block Block, int At)? Anchor;
-    /// <summary>A nested @base struct's region: unresolved @ref pointers go to the enclosing base.</summary>
+    /// <summary>A nested @base struct's region: unresolved @ref targets and dependent fixups go to the enclosing base.</summary>
     public bool Escalate;
-    internal readonly List<RefUse> Unresolved = new();
+    internal readonly List<RefResolve> UnresolvedRefs = new();
+    internal readonly List<Fixup> UnresolvedFixups = new();
     /// <summary>Commit mode (views): keep unchanged placeables where they were.</summary>
     public StickyPolicy? Sticky;
     /// <summary>After finish: the assembled bytes.</summary>
@@ -463,42 +506,47 @@ public sealed class Region
         bool Hits(Block b, int at, int width) => b == block && at < end && at + width > start;
         foreach (var f in Fixups)
             if (Hits(f.Block, f.At, f.Width)) return true;
-        foreach (var u in RefUses)
-            if (Hits(u.Mark.Block, u.Mark.At, Prims.Size(u.Kind))) return true;
         return false;
     }
 
-    /// <summary>Lays out, assembles and runs the fixups. Returns the region's bytes.</summary>
-    public byte[] Finish()
+    /// <summary>Rounds <paramref name="size"/> up to satisfy the region's <c>@alignEnd</c> rules.</summary>
+    internal static long AlignEndSize(Region region, long size)
     {
-        LayoutEngine.LayoutRegion(this);
-        long size = 0;
-        foreach (var b in Blocks)
-        {
-            // an empty target kept at its stored offset (view commits) doesn't extend the region
-            if (b.Pos < 0 || (b.Size == 0 && b.Kept)) continue;
-            size = Math.Max(size, b.Pos + b.Size);
-        }
-        size = Layouts.AlignUp(size, AlignEnd);
-        for (bool changed = AlignEnds.Count > 0; changed;)
+        size = Layouts.AlignUp(size, region.AlignEnd);
+        for (bool changed = region.AlignEnds.Count > 0; changed;)
         {
             changed = false;
-            foreach (var (to, file, offset) in AlignEnds)
+            foreach (var (to, file) in region.AlignEnds)
             {
-                long start = file ? Writer.FileStart(Root, to) : 0;
-                long pad = Layouts.Mod(-(start + size + offset), to);
+                long start = file ? Writer.FileStart(region.Root, to) : 0;
+                long pad = Layouts.Mod(-(start + size), to);
                 if (pad != 0)
                 {
                     size += pad;
                     changed = true;
                 }
             }
-            if (AlignEnd > 1 && size % AlignEnd != 0)
+            if (region.AlignEnd > 1 && size % region.AlignEnd != 0)
             {
-                size = Layouts.AlignUp(size, AlignEnd);
+                size = Layouts.AlignUp(size, region.AlignEnd);
                 changed = true;
             }
         }
+        return size;
+    }
+
+    /// <summary>Lays out, assembles and runs the fixups. Returns the region's bytes.</summary>
+    public byte[] Finish()
+    {
+        LayoutEngine.LayoutRegion(this);
+        long size = MinSize;
+        foreach (var b in Blocks)
+        {
+            // an empty target kept at its stored offset (view commits) doesn't extend the region
+            if (b.Pos < 0 || (b.Size == 0 && b.Kept)) continue;
+            size = Math.Max(size, b.Pos + b.Size);
+        }
+        size = AlignEndSize(this, size);
         if (size > int.MaxValue) throw new YaffleException(ErrorCode.RANGE, $"output of {size} bytes is too large");
         var out_ = new byte[size];
         foreach (var b in Blocks)
@@ -511,76 +559,82 @@ public sealed class Region
             }
         }
         Output = out_;
-        foreach (var f in Fixups) if (f.Phase == 0) Run(f, out_);
+        void RunFixup(Fixup f, bool allowEscalate = false)
+        {
+            try
+            {
+                f.Run(out_, (int)(f.Block.Pos + f.At));
+            }
+            catch (UnresolvedRefException) when (allowEscalate)
+            {
+                UnresolvedFixups.Add(f);
+            }
+            catch (YaffleException e)
+            {
+                e.SealWith(f.Path);
+                throw;
+            }
+        }
+        foreach (var f in Fixups) if (f.Phase == 0) RunFixup(f);
         ResolveRefs(out_);
-        var content = Fixups.FindAll(x => x.Phase == 2);
-        content.Sort((a, b) => b.Depth.CompareTo(a.Depth));
-        foreach (var f in content) Run(f, out_);
+        foreach (var f in Fixups) if (f.Phase == 1) RunFixup(f, Escalate);
+        var content = Fixups.FindAll(x => x.Phase >= 2);
+        content.Sort((a, b) => a.Phase != b.Phase ? a.Phase.CompareTo(b.Phase) : b.Depth.CompareTo(a.Depth));
+        foreach (var f in content) RunFixup(f, Escalate);
         return out_;
-    }
-
-    private static void Run(Fixup f, byte[] out_)
-    {
-        try
-        {
-            f.Run(out_, (int)(f.Block.Pos + f.At));
-        }
-        catch (YaffleException e)
-        {
-            e.SealWith(f.Path);
-            throw;
-        }
     }
 
     private void ResolveRefs(byte[] out_)
     {
-        if (RefUses.Count == 0) return;
-        Dictionary<string, long>? byEncoding = null;
-        var byIdentity = new Dictionary<object, Dictionary<string, long>>(ReferenceEqualityComparer.Instance);
+        if (RefResolves.Count == 0) return;
+        Dictionary<string, (long Abs, int Len)>? byEncoding = null;
+        var byIdentity = new Dictionary<object, Dictionary<string, (long Abs, int Len)>>(ReferenceEqualityComparer.Instance);
         foreach (var s in RefSites)
         {
             if (s.Block.Pos < 0 || s.Value is null) continue;
             long abs = s.Block.Pos + s.Start;
-            if (!byIdentity.TryGetValue(s.Value, out var m)) byIdentity[s.Value] = m = new Dictionary<string, long>();
-            if (!m.TryGetValue(s.Key, out var prev) || abs < prev) m[s.Key] = abs;
+            int len = s.End - s.Start;
+            if (!byIdentity.TryGetValue(s.Value, out var m)) byIdentity[s.Value] = m = new Dictionary<string, (long, int)>();
+            if (!m.TryGetValue(s.Key, out var prev) || abs < prev.Abs) m[s.Key] = (abs, len);
         }
-        Dictionary<string, long> EncodingIndex()
+        Dictionary<string, (long Abs, int Len)> EncodingIndex()
         {
             if (byEncoding is not null) return byEncoding;
-            byEncoding = new Dictionary<string, long>();
+            byEncoding = new Dictionary<string, (long, int)>();
             foreach (var s in RefSites)
             {
                 if (s.Block.Pos < 0) continue;
                 long abs = s.Block.Pos + s.Start;
-                var key = s.Key + "|" + Hex.Encode(out_.AsSpan((int)abs, (int)(s.Block.Pos + s.End - abs)));
-                if (!byEncoding.TryGetValue(key, out var prev) || abs < prev) byEncoding[key] = abs;
+                int len = s.End - s.Start;
+                var key = s.Key + "|" + Hex.Encode(out_.AsSpan((int)abs, len));
+                if (!byEncoding.TryGetValue(key, out var prev) || abs < prev.Abs) byEncoding[key] = (abs, len);
             }
             return byEncoding;
         }
-        foreach (var u in RefUses)
+        foreach (var u in RefResolves)
         {
             try
             {
-                long? target = null;
-                if (u.Value is not null && byIdentity.TryGetValue(u.Value, out var m) && m.TryGetValue(u.Key, out var t)) target = t;
-                if (target is null)
+                (long Abs, int Len)? hit = null;
+                if (u.Value is not null && byIdentity.TryGetValue(u.Value, out var m) && m.TryGetValue(u.Key, out var t)) hit = t;
+                if (hit is null)
                 {
                     var enc = u.Encoding ?? u.Encode!();
-                    if (EncodingIndex().TryGetValue(u.Key + "|" + Hex.Encode(enc), out var t2)) target = t2;
+                    if (EncodingIndex().TryGetValue(u.Key + "|" + Hex.Encode(enc), out var t2)) hit = t2;
                 }
-                if (target is null)
+                if (hit is null)
                 {
                     if (Escalate)
                     {
-                        Unresolved.Add(u);
+                        UnresolvedRefs.Add(u);
                         continue;
                     }
                     throw new YaffleException(ErrorCode.REF, "no equal value is placed in this base for a @ref pointer");
                 }
-                long abs = u.Mark.Abs;
                 long @base = u.Base is Mark bm ? bm.Abs : 0;
-                long value = (u.Relative ? target.Value - abs : target.Value - @base) - (u.Origin?.Invoke() ?? 0);
-                Writer.WriteOffset(out_, (int)abs, u.Kind, u.Le, value, u.NullValue);
+                u.Target.Resolved = true;
+                u.Target.ResolvedPos = hit.Value.Abs - @base;
+                u.Target.ResolvedSize = hit.Value.Len;
             }
             catch (YaffleException e)
             {

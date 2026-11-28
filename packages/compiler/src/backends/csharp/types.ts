@@ -98,27 +98,29 @@ export class Types {
     }
   }
 
-  /** C# type of a value read with IR type `t` (pointers: nullable target type when nullable). */
+  /** C# type of a value read with IR type `t`. */
   type(t: IrType): string {
     switch (t.kind) {
       case "prim":
         return this.primType(t.prim);
+      case "dynInt":
+        return t.signed ? "long" : "ulong";
       case "bool":
         return "bool";
       case "string":
         return "string";
       case "bytes":
         return "byte[]";
-      case "array":
-        return `List<${this.type(t.element)}>`;
+      case "array": {
+        const raw = this.type(t.element);
+        const nullableEl = t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull;
+        const el = nullableEl ? `${this.nonNull(raw)}?` : raw;
+        return `List<${el}>`;
+      }
       case "struct":
         return this.model.className(t.struct);
       case "enum":
         return this.model.enumName(t.enum);
-      case "pointer": {
-        const target = this.type(t.target);
-        return t.nullValue !== undefined && !t.emptyIsNull ? `${target}?` : target;
-      }
       case "extern": {
         const x = this.model.extern(t.extern);
         return x.kind === "type" ? this.valueType(x.valueType) : "object";
@@ -152,8 +154,10 @@ export class Types {
         .some(d => d.name === f.name && this.nonNull(this.type((d.field ?? d.bit!).type)) !== base)
     )
       return { member, type: "object?", base: "object", nullable: true, valueType: false };
+    const plNullable = f.field?.placement?.nullWhen !== undefined && !f.field.placement.emptyIsNull;
     const nullable =
       cs !== base ||
+      plNullable ||
       multi ||
       f.conditional ||
       decl.input === "optional" ||

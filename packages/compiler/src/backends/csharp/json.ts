@@ -1,5 +1,5 @@
 /** Canonical JSON emitter (docs/CONFORMANCE.md §3): `ToJson_X` / `FromJson_X` per struct. */
-import type { IrStruct, IrType, IrValueType } from "../../ir/index.ts";
+import type { IrField, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
 import { stripLayers, valueTypeOf } from "./analysis.ts";
 import { Code, str } from "./code.ts";
 import { ExprCompiler, ckName, paren, type ExprCtx } from "./expr.ts";
@@ -70,7 +70,7 @@ export class JsonEmitter {
         if (m.kind !== "switch") return fail();
         const d = x.compile(m.discriminant, ctx);
         const eq = (vals: (typeof m.cases)[number]["values"]): string =>
-          vals.map(v => x.equality("==", d, x.literal(v, m.discriminant.type, ctx))).join(" || ");
+          vals.map(v => x.switchCaseCond(d, v, m.discriminant.type, ctx)).join(" || ");
         if (fr.branch < m.cases.length) return `(${eq(m.cases[fr.branch]!.values) || "false"})`;
         const all = eq(m.cases.flatMap(c => c.values));
         return all ? `!(${all})` : "true";
@@ -132,7 +132,7 @@ export class JsonEmitter {
             const key = str(d.name);
             const cs = this.types.nonNull(this.types.type(t));
             const x = this.fresh("x");
-            const conv = this.toJson(t, x, `__p.Field(${key})`);
+            const conv = this.toJson(t, x, `__p.Field(${key})`, !!d.field?.placement);
             if (info.base === "object")
               code.line(
                 `if (${value} is not null && ${test}) { var ${x} = Rt.Values.As<${cs}>(${value}); __o[${key}] = ${conv}; }`
@@ -155,13 +155,15 @@ export class JsonEmitter {
               if (seen.has(cs)) continue;
               seen.add(cs);
               const x = this.fresh("x");
-              parts.push(`if (${value} is ${cs} ${x}) __o[${key}] = ${this.toJson(ot, x, path)};`);
+              parts.push(
+                `if (${value} is ${cs} ${x}) __o[${key}] = ${this.toJson(ot, x, path, !!o.field?.placement)};`
+              );
             }
             parts.push(`if (${value} is not null) __o[${key}] = Rt.Json.Any(${value});`);
             code.line(parts.join(" else "));
             continue;
           }
-          const emit = (v: string): string => this.toJson(t, v, path);
+          const emit = (v: string): string => this.toJson(t, v, path, !!f.field?.placement);
           const oneWay = f.field ? this.types.oneWay(f.field) : undefined;
           if (oneWay) {
             // One-way transforms: the raw value, when the value came from a parse.
@@ -182,9 +184,9 @@ export class JsonEmitter {
           }
           const x = this.fresh("x");
           code.line(`if (${value} is ${info.base} ${x}) __o[${key}] = ${emit(x)};`);
-          // A null pointer (not a field of an untaken branch) is JSON null.
+          // A null nullable-placement field (not a field of an untaken branch) is JSON null.
           const optional = f.field?.input === "optional";
-          if (!f.conditional && !optional && isNullablePointer(t))
+          if (!f.conditional && !optional && isNullablePlacement(f.field))
             code.line(`else __o[${key}] = null;`);
         }
         code.line("return __o;");
@@ -198,8 +200,7 @@ export class JsonEmitter {
     // Fields a stream writes (their content comes from the `from` field): not required.
     const streamSources = new Set<string>();
     for (const f of this.model.fields(s)) {
-      let st = f.field?.from?.stream;
-      while (st && st.kind === "slice") st = st.stream;
+      const st = f.field?.from?.stream;
       if (st?.kind === "field") streamSources.add(st.field);
       else if (st?.kind === "each") streamSources.add(st.array);
     }
@@ -225,21 +226,23 @@ export class JsonEmitter {
                 code.line(`if (__s.TryGetPropertyValue(${key}, out var ${j}))`);
                 code.block("", () => {
                   const oneWay = f.field ? this.types.oneWay(f.field) : undefined;
+                  const fromField = (fr: FieldRef): string => {
+                    const ft = (fr.field ?? fr.bit!).type;
+                    const placed = !!fr.field?.placement;
+                    const inner = this.fromJson(ft, j, path, placed);
+                    if (!isNullablePlacement(fr.field)) return inner;
+                    const cs = this.types.nonNull(this.types.type(ft));
+                    return `(${j} is null ? default(${cs}?) : ${inner})`;
+                  };
                   // A name declared in exclusive branches: converted as the branch the earlier
                   // fields select.
                   const branches = this.branchDecls(s, f.name, "__o");
                   if (branches) {
                     const parts: [string, () => void][] = branches.map((b, i) => [
                       `${i ? "else if" : "if"} (${b.test})`,
-                      () =>
-                        code.line(
-                          `__o.${info.member} = ${this.fromJson((b.f.field ?? b.f.bit!).type, j, path)};`
-                        )
+                      () => code.line(`__o.${info.member} = ${fromField(b.f)};`)
                     ]);
-                    const fallback =
-                      info.base === "object"
-                        ? `Rt.Json.Any(${j})`
-                        : this.fromJson(decl.type, j, path);
+                    const fallback = info.base === "object" ? `Rt.Json.Any(${j})` : fromField(f);
                     code.chain([
                       ...parts,
                       ["else", () => code.line(`__o.${info.member} = ${fallback};`)]
@@ -255,7 +258,7 @@ export class JsonEmitter {
                       )
                     );
                     code.line(`catch (Rt.YaffleException) { }`);
-                  } else code.line(`__o.${info.member} = ${this.fromJson(decl.type, j, path)};`);
+                  } else code.line(`__o.${info.member} = ${fromField(f)};`);
                 });
                 const hidden = f.field?.hidden ?? false;
                 if (
@@ -283,13 +286,28 @@ export class JsonEmitter {
   }
 
   /** Canonical JSON of a value of IR type `t` (code of `v`). */
-  private toJson(t: IrType, v: string, path: string): string {
+  private toJson(t: IrType, v: string, path: string, placed = false): string {
     if (t.kind === "extern" && this.model.extern(t.extern).kind !== "type")
       return `Rt.Json.Any(${v})`;
     // a shared byte array target is a `$ref` too (D3)
     const st = stripLayers(t);
-    if (st.kind === "pointer" && stripLayers(st.target).kind === "bytes")
+    if (placed && st.kind === "bytes")
       return `(__c.RefBytes(${v}, ${path}) ?? ${this.valueToJson(valueTypeOf(this.model, t), v, path)})`;
+    if (st.kind === "array" && st.elementPlacement) {
+      const nullable = st.elementPlacement.nullWhen && !st.elementPlacement.emptyIsNull;
+      const baseCs = this.types.nonNull(this.types.type(st.element));
+      const elCs = nullable ? `${baseCs}?` : baseCs;
+      const e = this.fresh("e");
+      const p = this.fresh("q");
+      let inner: string;
+      if (nullable) {
+        const x = this.fresh("x");
+        inner = `(${e} is ${baseCs} ${x} ? ${this.toJson(st.element, x, p, true)} : null)`;
+      } else {
+        inner = this.toJson(st.element, e, p, true);
+      }
+      return `__c.Arr<${elCs}>(${v}, ${path}, (${e}, ${p}) => ${inner})`;
+    }
     return this.valueToJson(valueTypeOf(this.model, t), v, path);
   }
 
@@ -337,24 +355,28 @@ export class JsonEmitter {
   }
 
   /**
-   * A value of IR type `t` from JSON node `j`. One-way transforms (also nested in arrays, pointers
-   * and unions) take their raw value.
+   * A value of IR type `t` from JSON node `j`. One-way transforms (also nested in arrays, placed
+   * fields and unions) take their raw value.
    */
-  private fromJson(t: IrType, j: string, path: string): string {
+  private fromJson(t: IrType, j: string, path: string, placed = false): string {
+    const inner = this.fromJsonCore(t, j, path);
+    if (placed && stripLayers(t).kind === "bytes") {
+      return `__c.BytesRef(${j}, ${path}, __jb => ${this.fromJsonCore(t, "__jb", path)})`;
+    }
+    return inner;
+  }
+
+  private fromJsonCore(t: IrType, j: string, path: string): string {
     switch (t.kind) {
       case "array": {
         const e = this.fresh("e");
         const p = this.fresh("q");
-        const elemCs = this.types.type(t.element);
-        return `__c.Arr<${elemCs}>(${j}, ${path}, (${e}, ${p}) => ${this.fromJson(t.element, e, p)})`;
-      }
-      case "pointer": {
-        let inner = this.fromJson(t.target, j, path);
-        // a shared byte array target may be a `$ref` (D3)
-        if (stripLayers(t.target).kind === "bytes")
-          inner = `__c.BytesRef(${j}, ${path}, __jb => ${this.fromJson(t.target, "__jb", path)})`;
-        if (t.nullValue === undefined || t.emptyIsNull) return inner;
-        return `(${j} is null ? default(${this.types.nonNull(this.types.type(t.target))}?) : ${inner})`;
+        const baseCs = this.types.nonNull(this.types.type(t.element));
+        const nullable = t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull;
+        const elemCs = nullable ? `${baseCs}?` : this.types.type(t.element);
+        const conv = this.fromJson(t.element, e, p, !!t.elementPlacement);
+        const body = nullable ? `(${e} is null ? default(${baseCs}?) : ${conv})` : conv;
+        return `__c.Arr<${elemCs}>(${j}, ${path}, (${e}, ${p}) => ${body})`;
       }
       case "extern": {
         const x = this.model.extern(t.extern);
@@ -365,7 +387,7 @@ export class JsonEmitter {
       case "transform":
         return t.write ? this.valueFromJson(t.valueType, j, path) : this.fromJson(t.inner, j, path);
       case "layered":
-        return this.fromJson(t.inner, j, path);
+        return this.fromJsonCore(t.inner, j, path);
       default:
         return this.valueFromJson(valueTypeOf(this.model, t), j, path);
     }
@@ -435,7 +457,7 @@ export class JsonEmitter {
   }
 }
 
-function isNullablePointer(t: IrType): boolean {
-  const x = stripLayers(t);
-  return x.kind === "pointer" && x.nullValue !== undefined && !x.emptyIsNull;
+function isNullablePlacement(f: IrField | undefined): boolean {
+  const pl = f?.placement;
+  return pl?.nullWhen !== undefined && !pl.emptyIsNull;
 }

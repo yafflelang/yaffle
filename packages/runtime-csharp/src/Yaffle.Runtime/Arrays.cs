@@ -44,20 +44,19 @@ public static class Arrays
         return out_;
     }
 
-    /// <summary><c>sortedBy(arr, x => key)</c>: a stable sort by key (<see cref="CompareKeys"/>).</summary>
-    public static List<T> SortedBy<T, TKey>(IReadOnlyList<T>? xs, Func<T, TKey> key)
+    /// <summary><c>isSorted(arr, x => key)</c>: true if every consecutive pair satisfies <c>key(a[i]) &lt;= key(a[i+1])</c>.</summary>
+    public static bool IsSorted<T, TKey>(IReadOnlyList<T>? xs, Func<T, TKey> key)
     {
         var a = Items(xs);
-        var keyed = new List<(TKey Key, int Index, T Value)>(a.Count);
-        for (int i = 0; i < a.Count; i++) keyed.Add((key(a[i]), i, a[i]));
-        keyed.Sort((x, y) =>
+        if (a.Count < 2) return true;
+        var prev = key(a[0]);
+        for (int i = 1; i < a.Count; i++)
         {
-            int c = CompareKeys(x.Key, y.Key);
-            return c != 0 ? c : x.Index.CompareTo(y.Index);
-        });
-        var out_ = new List<T>(a.Count);
-        foreach (var k in keyed) out_.Add(k.Value);
-        return out_;
+            var cur = key(a[i]);
+            if (CompareKeys(prev, cur) > 0) return false;
+            prev = cur;
+        }
+        return true;
     }
 
     /// <summary>
@@ -88,30 +87,72 @@ public static class Arrays
         }
     }
 
-    /// <summary><c>unique(arr)</c>: without later duplicates (value equality; the first occurrence is kept).</summary>
-    public static List<T> Unique<T>(IReadOnlyList<T>? xs)
+    /// <summary><c>flatten(arr)</c>: flattens an array of arrays by one level.</summary>
+    public static List<T> Flatten<T>(IEnumerable<IReadOnlyList<T>>? xs)
+    {
+        if (xs is null) throw new YaffleException(ErrorCode.INPUT, "expected an array, got null");
+        var out_ = new List<T>();
+        foreach (var sub in xs) out_.AddRange(Items(sub));
+        return out_;
+    }
+
+    /// <summary><c>flatten(arr)</c> on <c>array&lt;bytes&gt;</c>: concatenates byte chunks into one <c>byte[]</c>.</summary>
+    public static byte[] FlattenBytes(IEnumerable<byte[]>? xs)
+    {
+        if (xs is null) throw new YaffleException(ErrorCode.INPUT, "expected an array, got null");
+        var chunks = new List<byte[]>();
+        long total = 0;
+        foreach (var sub in xs)
+        {
+            if (sub is null) throw new YaffleException(ErrorCode.INPUT, "expected a byte array, got null");
+            chunks.Add(sub);
+            total += sub.Length;
+        }
+        var out_ = new byte[total];
+        int off = 0;
+        foreach (var chunk in chunks)
+        {
+            chunk.CopyTo(out_, off);
+            off += chunk.Length;
+        }
+        return out_;
+    }
+
+    /// <summary><c>findIndex(arr, x => pred)</c>: first index where <paramref name="pred"/> holds, or -1 if none.</summary>
+    public static long FindIndex<T>(IReadOnlyList<T>? xs, Func<T, bool> pred)
     {
         var a = Items(xs);
-        var out_ = new List<T>();
-        HashSet<T>? seen = typeof(T).IsValueType || typeof(T) == typeof(string) ? new HashSet<T>() : null;
-        foreach (var x in a)
-        {
-            if (seen is not null)
-            {
-                if (seen.Add(x)) out_.Add(x);
-                continue;
-            }
-            bool dup = false;
-            foreach (var y in out_)
-            {
-                if (Values.Eq(x, y))
-                {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) out_.Add(x);
-        }
+        for (int i = 0; i < a.Count; i++) if (pred(a[i])) return i;
+        return -1L;
+    }
+
+    /// <summary><c>contains(arr, value)</c>: true if any element equals <paramref name="value"/>.</summary>
+    public static bool Contains<T>(IReadOnlyList<T>? xs, object? value)
+    {
+        var a = Items(xs);
+        for (int i = 0; i < a.Count; i++) if (Values.Eq(a[i], value)) return true;
+        return false;
+    }
+
+    /// <summary><c>bytes[start..end]</c>: slice of a <c>byte[]</c> (RANGE if bounds are invalid).</summary>
+    public static byte[] SliceBytes(byte[]? b, long start, long? end = null)
+    {
+        if (b is null) throw new YaffleException(ErrorCode.INPUT, "expected bytes, got null");
+        long e = end ?? b.Length;
+        if (start < 0 || start > e || e > b.Length)
+            throw new YaffleException(ErrorCode.RANGE, $"slice [{start}, {e}) out of bounds for {b.Length} bytes");
+        return b.AsSpan((int)start, (int)(e - start)).ToArray();
+    }
+
+    /// <summary><c>arr[start..end]</c>: slice of an array (RANGE if bounds are invalid).</summary>
+    public static List<T> SliceArr<T>(IReadOnlyList<T>? xs, long start, long? end = null)
+    {
+        var a = Items(xs);
+        long e = end ?? a.Count;
+        if (start < 0 || start > e || e > a.Count)
+            throw new YaffleException(ErrorCode.RANGE, $"slice [{start}, {e}) out of bounds for length {a.Count}");
+        var out_ = new List<T>((int)(e - start));
+        for (int i = (int)start; i < (int)e; i++) out_.Add(a[i]);
         return out_;
     }
 

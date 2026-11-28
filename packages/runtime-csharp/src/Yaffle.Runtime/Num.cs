@@ -175,6 +175,32 @@ public static class Ck
         return v;
     }
 
+    /// <summary>Validates an integer for a dynamic-width integer (<c>0..8</c> bytes) and returns it.</summary>
+    public static Int128 DynInt<T>(T v, long width, bool signed, string what = "integer") where T : IBinaryInteger<T>
+    {
+        if (width < 0 || width > 8)
+            throw new YaffleException(ErrorCode.RANGE, $"dynamic integer width {width} must be in 0..8");
+        var x = Int128.CreateSaturating(v);
+        if (width == 0)
+        {
+            if (x != 0) throw new YaffleException(ErrorCode.RANGE, $"{what} {v} does not fit in 0 bytes");
+            return 0;
+        }
+        int bits = (int)(width * 8);
+        Int128 lo = signed ? -(Int128.One << (bits - 1)) : Int128.Zero;
+        Int128 hi = signed ? (Int128.One << (bits - 1)) - 1 : (Int128.One << bits) - 1;
+        if (x < lo || x > hi)
+            throw new YaffleException(ErrorCode.RANGE, $"{what} {v} is out of range for {width}-byte {(signed ? "signed" : "unsigned")} integer");
+        return x;
+    }
+
+    /// <summary>Checks that a derived pointer offset does not equal its <c>@nullable</c> sentinel.</summary>
+    public static void NotNullSentinel(Int128 v, Int128 nullVal)
+    {
+        if (v == nullVal)
+            throw new YaffleException(ErrorCode.DERIVE, $"pointer offset {v} equals the null value");
+    }
+
     /// <summary>A bitfield value as unsigned bits of <paramref name="width"/> (signed values in two's complement).</summary>
     public static ulong Bits(Int128 v, int width, bool signed)
     {
@@ -271,8 +297,28 @@ public static class Values
         return m;
     }
 
-    /// <summary><c>offsets(items)</c>: the base-relative positions of an array's element placeables (after layout).</summary>
-    public static List<long> Offsets(List<Placeable> ps) => ps.ConvertAll(p => p.Pos);
+    /// <summary>
+    /// <c>offsets(items[, origin[, nullVal]])</c>: the base-relative positions of an array's element
+    /// placeables (after layout), less <paramref name="origin"/>; a null element gives <paramref name="nullVal"/>.
+    /// </summary>
+    public static List<Int128> Offsets(IReadOnlyList<Placeable?> ps, Func<int, long>? origin = null, Int128? nullVal = null)
+    {
+        var out_ = new List<Int128>(ps.Count);
+        for (int i = 0; i < ps.Count; i++)
+        {
+            var p = ps[i];
+            if (p is null)
+            {
+                out_.Add(nullVal ?? 0);
+                continue;
+            }
+            Int128 v = (Int128)p.Pos - (origin?.Invoke(i) ?? 0);
+            if (nullVal is Int128 nv && v == nv)
+                throw new YaffleException(ErrorCode.DERIVE, $"pointer offset {v} equals the null value");
+            out_.Add(v);
+        }
+        return out_;
+    }
 
     /// <summary>A function that computes <paramref name="f"/> once (a derived array written element by element after layout).</summary>
     public static Func<T> Memo<T>(Func<T> f)
@@ -406,7 +452,11 @@ public static class Values
     {
         if (ReferenceEquals(a, b)) return true;
         if (a is null || b is null) return false;
-        if (IsInt(a) && IsInt(b)) return ToInt128(a) == ToInt128(b);
+        if (IsInt(a) && IsInt(b))
+        {
+            if (a is BigInteger || b is BigInteger) return ToBigInteger(a) == ToBigInteger(b);
+            return ToInt128(a) == ToInt128(b);
+        }
         if (a is double da && b is double db) return da.Equals(db);
         if (a is float fa && b is float fb) return fa.Equals(fb);
         if (a is byte[] ba && b is byte[] bb) return BytesEq(ba, bb);
@@ -422,7 +472,14 @@ public static class Values
     }
 
     private static bool IsInt(object o) =>
-        o is byte or sbyte or ushort or short or uint or int or ulong or long or Int128 or Enum;
+        o is byte or sbyte or ushort or short or uint or int or ulong or long or Int128 or BigInteger or Enum;
+
+    private static BigInteger ToBigInteger(object o) => o switch
+    {
+        BigInteger b => b,
+        Int128 i => (BigInteger)i,
+        _ => (BigInteger)ToInt128(o)
+    };
 
     private static Int128 ToInt128(object o) => o switch
     {

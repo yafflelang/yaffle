@@ -82,17 +82,22 @@ public class ReaderTests
     }
 
     [Fact]
-    public void WindowsAndPadUntil()
+    public void WindowsAndDynamicIntsAndPeek()
     {
-        var r = R("0102000003");
+        var r = R("0102aaaa03");
         int saved = r.Window(4);
         Assert.Equal((ushort)0x0201, r.U16(true));
-        r.CloseWindow(saved, true);
+        r.CloseWindow(saved, true, Fill.Of(0xaa));
         Assert.Equal((byte)3, r.U8());
-        r = R("010203");
-        int start = r.Pos;
-        r.U16(true);
-        Assert.Equal(ErrorCode.CHECK, Assert.Throws<YaffleException>(() => r.PadUntil(start, 1, Fill.Zero, false)).Code);
+        r = R("feff05");
+        Assert.Equal(-2L, r.DynIntI(2, true));
+        Assert.Equal(5UL, r.Peek(0, () => (ulong)r.U8()));
+        Assert.Equal(0UL, r.DynIntU(0, true));
+        Assert.Equal(-2, r.Peek(-2, () => r.I8()));
+        Assert.Equal(ErrorCode.RANGE, Assert.Throws<YaffleException>(() => r.DynIntU(9, true)).Code);
+        Assert.Equal(ErrorCode.EOF, Assert.Throws<YaffleException>(() => r.BytesRest(5)).Code);
+        Assert.Equal("ab", R("6162ff").StrUntil(1, TextEncoding.Latin1, true, 0xff));
+        Assert.Equal(new byte[] { 0x01, 0, 0, 0x04 }, Reader.ZeroRanges(new byte[] { 1, 2, 3, 4 }, (1, 3)));
     }
 
     private sealed class Node
@@ -163,6 +168,52 @@ public class WriterTests
     }
 
     [Fact]
+    public void EncodesAValueOnItsOwn()
+    {
+        // sizeof/bytesof/encode of an expression: the value is passed in, the writer is fresh
+        var b = Writer.EncodeWith(new List<ushort> { 1, 2 }, (w, v) =>
+        {
+            foreach (var x in v) w.U16(x, true);
+        });
+        Assert.Equal("01000200", Convert.ToHexStringLower(b));
+    }
+
+    [Fact]
+    public void PreEncodedBlockExtentsMoveWithTheBlock()
+    {
+        Extent? a = null;
+        Extent? skipped = null;
+        long size = -1, pos = -1;
+        var bytes = Writer.SerializeRoot(null, w =>
+        {
+            // a block encoded ahead in its own region: its field's extent is recorded there
+            var pre = w.SubRegion(_ =>
+            {
+                w.U8(0xaa);
+                a = w.Extent();
+                w.U16(0xbbcc, true);
+                w.Close(a);
+                return null;
+            });
+            w.U8(0x01);
+            int at = w.Offset;
+            w.Raw(pre);
+            w.ShiftExtent(a, at);
+            w.ShiftExtent(skipped, at);
+            w.DeferCheck(() =>
+            {
+                size = a!.Size;
+                pos = a.Pos;
+            });
+            return null;
+        });
+        Assert.Equal("01aaccbb", Convert.ToHexStringLower(bytes));
+        Assert.Equal(2, size);
+        Assert.Equal(2, pos);
+        Assert.Null(skipped);
+    }
+
+    [Fact]
     public void PointersAreFixedUpAfterLayout()
     {
         // A u8 header, then a u32 pointer to a 2-byte target aligned to 4.
@@ -178,8 +229,8 @@ public class WriterTests
             });
             // Same object, same key: shared.
             Assert.Same(p, w.Target(target, "T", "t", () => null));
-            w.Pointer(Prim.U32, true, p, false, null);
-            w.Pointer(Prim.U32, true, null, false, 0);
+            w.DeferInt(Prim.U32, true, () => p.Pos);
+            w.DeferInt(Prim.U32, true, () => 0);
             return null;
         });
         Assert.Equal("aa0c00000000000000000000efbe", Convert.ToHexStringLower(bytes));
@@ -244,10 +295,10 @@ public class WriterTests
         Assert.Equal("ff01", Convert.ToHexStringLower(Write(1)));
         // An alignment below 1 (and a negative padding) is RANGE.
         Assert.Equal(ErrorCode.RANGE, Assert.Throws<YaffleException>(() => Write(0)).Code);
-        Assert.Equal(ErrorCode.RANGE, Assert.Throws<YaffleException>(() => LayoutLayer.AlignAt(-4, 0, false)).Code);
+        Assert.Equal(ErrorCode.RANGE, Assert.Throws<YaffleException>(() => LayoutLayer.Align(-4)).Code);
         Assert.Equal(ErrorCode.RANGE, Assert.Throws<YaffleException>(() => LayoutLayer.AlignEnd(0)).Code);
         Assert.Equal(ErrorCode.RANGE, Assert.Throws<YaffleException>(() => LayoutLayer.PadAfter(-1)).Code);
-        Assert.Equal(ErrorCode.RANGE, Assert.Throws<YaffleException>(() => Writer.EncodeWith(w => w.RegionAlignEnd(0, false, 0))).Code);
+        Assert.Equal(ErrorCode.RANGE, Assert.Throws<YaffleException>(() => Writer.EncodeWith(w => w.RegionAlignEnd(0, false))).Code);
     }
 
     [Fact]
@@ -266,23 +317,62 @@ public class WriterTests
     }
 
     [Fact]
-    public void RefPointersResolveToEqualEncodings()
+    public void RefPointersResolveToEqualEncodingsAndTrailers()
     {
         var bytes = Writer.SerializeRoot(null, w =>
         {
             int s = w.Offset;
             w.Str("hi", 1, TextEncoding.Utf8, true, StrMode.Until);
             w.RefSite("str", s, "hi");
-            w.RefPointer(Prim.U8, true, "str", "hi", () => new byte[] { 0x68, 0x69, 0 }, false, null);
+            var rt = w.RefTarget("str", "hi", "p", () => new byte[] { 0x68, 0x69, 0 });
+            w.DeferInt(Prim.U8, true, () => rt.Pos, 1);
             return null;
         });
         Assert.Equal("68690000", Convert.ToHexStringLower(bytes));
         var e = Assert.Throws<YaffleException>(() => Writer.SerializeRoot(null, w =>
         {
-            w.RefPointer(Prim.U8, true, "str", "zz", () => new byte[] { 0x7a, 0x7a, 0 }, false, null);
+            var rt = w.RefTarget("str", "zz", "p", () => new byte[] { 0x7a, 0x7a, 0 });
+            w.DeferInt(Prim.U8, true, () => rt.Pos, 1);
             return null;
         }));
         Assert.Equal(ErrorCode.REF, e.Code);
+
+        // Escalated @ref resolving backwards (negative base-relative offset) across nested @base.
+        var escBytes = Writer.SerializeRoot(null, w =>
+        {
+            int s = w.Offset;
+            w.U16(0xabcd, true);
+            w.RefSite("u16", s, null);
+            w.Base(null, bw =>
+            {
+                var rt = bw.RefTarget("u16", null, "p", () => new byte[] { 0xcd, 0xab });
+                bw.DeferInt(Prim.I16, true, () => rt.Pos, 1);
+                return null;
+            });
+            return null;
+        });
+        Assert.Equal("cdabfeff", Convert.ToHexStringLower(escBytes));
+
+        // Rule #6: @ref reads must not expand MaxEnd; non-ref cached hits do expand MaxEnd.
+        var r2 = new Reader(new byte[] { 1, 2, 3, 4 });
+        r2.MaxEnd = 1;
+        Assert.Equal((byte)4, r2.Target(3, "u8", () => r2.U8(), @ref: true));
+        Assert.Equal(1, r2.MaxEnd);
+        Assert.Equal((byte)4, r2.Target(3, "u8", () => r2.U8(), @ref: false));
+        Assert.Equal(4, r2.MaxEnd);
+
+        // Trailer placed at $end - 4 in a 1-byte base: region size grows to 5, trailer at offset 1.
+        var trailerBytes = Writer.SerializeRoot(null, w =>
+        {
+            var p = w.Place("t", null, () =>
+            {
+                w.U16(0x1234, true);
+                return null;
+            }, new PlaceOptions { Trailer = 4 });
+            w.DeferInt(Prim.U8, true, () => p.Pos);
+            return null;
+        });
+        Assert.Equal("0134120000", Convert.ToHexStringLower(trailerBytes));
     }
 }
 

@@ -123,12 +123,20 @@ public sealed class YaffleException : Exception
         var out_ = new List<object>();
         foreach (var s in raw)
         {
-            if (s is string str && str.Length == 0) continue;
+            if (s is string str)
+            {
+                if (str.Length == 0) continue;
+                out_.Add(CleanField(str));
+                continue;
+            }
             if (s is long l && l < 0) continue;
             out_.Add(s);
         }
         return out_;
     }
+
+    internal static string CleanField(string s) =>
+        s.StartsWith("_ptr_", StringComparison.Ordinal) ? s[5..] : s;
 }
 
 /// <summary>Helpers that create or throw <see cref="YaffleException"/>s.</summary>
@@ -138,8 +146,11 @@ public static class Err
     public static T Fail<T>(ErrorCode code, string detail, long offset = -1) => throw new YaffleException(code, detail, offset);
 
     /// <summary>A missing required input field: INPUT with the field as its path.</summary>
-    public static YaffleException Missing(string field) =>
-        new(ErrorCode.INPUT, $"missing required field {field}", -1, new object[] { field });
+    public static YaffleException Missing(string field)
+    {
+        var clean = YaffleException.CleanField(field);
+        return new(ErrorCode.INPUT, $"missing required field {clean}", -1, new object[] { clean });
+    }
 
     /// <summary>
     /// Wraps a host failure (codec, extern type, extern fn) as CODEC, unless it already is a

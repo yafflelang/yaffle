@@ -1,6 +1,6 @@
 /**
  * Layout items that read fields (docs/IR.md §4.4) end to end in C#: arguments are evaluated in the
- * owning struct's write context (fields, parameters, `$index`), through paths, groups and nested
+ * owning struct's write context (fields, parameters, `$index`), through paths and nested
  * bases, with an alignment below 1 a RANGE error, and in view commits.
  */
 import { describeChecks, gen, irOf, type CheckSpec } from "./harness.ts";
@@ -30,7 +30,7 @@ const SCHEMA = `
   export struct Top {
     u8  al
     Vol vols[2]
-    layout { vols[*] @align(al + 1) { d  pieces[*].p } }
+    layout { vols[*].d @align(al + 1)  vols[*].pieces[*].p @align(al + 1) }
   }
   struct Inner(u8 k) {
     u8 o
@@ -51,7 +51,7 @@ const SCHEMA = `
     u8 n
     u8 o
     u8 d[1] at o
-    layout { d @align(4, offset: n) }
+    layout { d @align(n + 1) }
   }
 `;
 
@@ -97,7 +97,7 @@ return $"{H.Hex(b4)} {H.Hex(Lf.Based.Serialize(B(1)))} {view} [{H.Err(() => Lf.B
     expect: "09040400000102 0901020102 09040400000102 [RANGE blk]"
   },
   {
-    name: "a group's layers are evaluated in the owning struct",
+    name: "a path's layers are evaluated in the owning struct",
     body: `Lf.Leaf L(byte v) => new() { V = v };
 Lf.Top T(byte al) => new() { Al = al, Vols = new() {
   new Lf.Vol { Pieces = new() { new Lf.Piece { P = L(1) }, new Lf.Piece { P = L(2) } }, D = L(3) },
@@ -105,8 +105,8 @@ Lf.Top T(byte al) => new() { Al = al, Vols = new() {
 var a = Lf.Top.Serialize(T(1));
 var p = Lf.Top.Parse(a);
 return $"{H.Hex(a)} {H.Hex(Lf.Top.Serialize(T(0)))} {p.Vols[1].Pieces[0].P.V}{p.Vols[0].D.V}";`,
-    expect:
-      "010a0c0810120e" + "0003000100020006000400" + "05" + " 0008090" + "70b0c0a030102060405 43"
+    // al = 1: every d (at 8, 10), then every piece (12, 14, 16, 18), each aligned to 2
+    expect: "010c0e0810120a" + "000300060001000200040005" + " 00090a070b0c08" + "030601020405 43"
   },
   {
     name: "parameters and $index",
@@ -118,10 +118,10 @@ return $"{H.Hex(w)} [{e}] {H.Hex(ix)}";`,
     expect: "0404000007 [RANGE inner] 030408aabb000000cc"
   },
   {
-    name: "an alignment offset read from a field",
+    name: "an alignment computed from a field",
     body: `Lf.Offs O(byte n) => new() { N = n, D = new byte[] { 0xdd } };
 return $"{H.Hex(Lf.Offs.Serialize(O(1)))} {H.Hex(Lf.Offs.Serialize(O(3)))}";`,
-    expect: "010300dd 0305000000dd"
+    expect: "0102dd 03040000dd"
   },
   {
     name: "views: editing a field a layout item reads realigns its target",

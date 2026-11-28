@@ -5,20 +5,19 @@ using System.Linq;
 namespace Yaffle.Runtime;
 
 /// <summary>
-/// A layer of a layout item (<c>layout { x @align(8) }</c>). An align layer with an offset or a
-/// file origin asks for <c>(start - origin + offset) % to == 0</c>. Arguments may be computed from
+/// A layer of a layout item (<c>layout { x @align(8) }</c>). An align layer with <c>File: true</c>
+/// asks for <c>(start) % to == 0</c>. Arguments may be computed from
 /// the owning struct's fields; an alignment below 1 or a negative padding is <c>RANGE</c>.
 /// </summary>
-public readonly record struct LayoutLayer(LayoutLayerKind Kind, long Value, long Offset = 0, bool File = false)
+public readonly record struct LayoutLayer(LayoutLayerKind Kind, long Value, bool File = false)
 {
-    public static LayoutLayer Align(long to) => new(LayoutLayerKind.Align, Alignment(to));
-    public static LayoutLayer AlignAt(long to, long offset, bool file) => new(LayoutLayerKind.Align, Alignment(to), offset, file);
+    public static LayoutLayer Align(long to, bool file = false) => new(LayoutLayerKind.Align, Alignment(to), file);
     public static LayoutLayer PadBefore(long n) => new(LayoutLayerKind.PadBefore, Padding(n));
     public static LayoutLayer PadAfter(long n) => new(LayoutLayerKind.PadAfter, Padding(n));
     public static LayoutLayer AlignEnd(long to) => new(LayoutLayerKind.AlignEnd, Alignment(to));
 
     /// <summary>An align layer that is a residue condition rather than a plain alignment.</summary>
-    internal bool Residue => Kind == LayoutLayerKind.Align && (Offset != 0 || File);
+    internal bool Residue => Kind == LayoutLayerKind.Align && File;
 
     private static long Alignment(long to) =>
         to >= 1 ? to : throw new YaffleException(ErrorCode.RANGE, $"invalid alignment {to}");
@@ -41,13 +40,6 @@ public sealed class LayoutItem
     /// <summary>Null for <c>this</c>.</summary>
     public readonly string[]? Path;
     public readonly LayoutLayer[] Layers;
-
-    /// <summary>
-    /// A per-element group: <see cref="Path"/> names an array; for each element in order, these
-    /// items (paths relative to the element; "this" = the element when it is a target) are placed
-    /// in order. Everything they name is claimed by the group.
-    /// </summary>
-    public LayoutItem[]? Group { get; init; }
 
     public LayoutItem(string[]? path, params LayoutLayer[] layers)
     {
@@ -124,6 +116,8 @@ public static class LayoutEngine
         /// <summary>Placeables claimed by a layout item of an enclosing container.</summary>
         private readonly HashSet<Placeable> claimed = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<Placeable> visiting = new(ReferenceEqualityComparer.Instance);
+        /// <summary>Alignment and residue constraints collected for trailer placeables.</summary>
+        private readonly Dictionary<Placeable, (long Align, Residues? Residues)> trailerReqs = new(ReferenceEqualityComparer.Instance);
         /// <summary>Called for every block placement (sticky mode bookkeeping).</summary>
         public Action<Placeable, LayoutLayer[]>? OnPlace;
 
@@ -134,11 +128,14 @@ public static class LayoutEngine
             if (region.Root.Size > 0) Reserved.Add(new Range(0, region.Root.Size, "base"));
         }
 
+        public (long Align, Residues? Residues) TrailerReq(Placeable p) =>
+            trailerReqs.TryGetValue(p, out var r) ? r : (p.Block.Align, null);
+
         /// <summary>The default layout of everything not placed yet: the root struct's items, then every unit.</summary>
         public void PlaceAll()
         {
             if (region.LRoot is not null) ProcessStruct(region.LRoot, Layouts.RootItems(region), null, None);
-            foreach (var p in region.Placeables) if (!p.Placed) PlaceUnit(p, None);
+            foreach (var p in region.Placeables) if (p.Trailer is null && !p.Placed) PlaceUnit(p, None);
         }
 
         public void PlaceFixed(Placeable p)
@@ -183,7 +180,7 @@ public static class LayoutEngine
             {
                 if (!l.Residue) continue;
                 long origin = l.File ? Writer.FileStart(region.Root, l.Value) : 0;
-                (out_ ??= new()).Add((l.Value, Layouts.Mod(-(origin + l.Offset), l.Value)));
+                (out_ ??= new()).Add((l.Value, Layouts.Mod(-origin, l.Value)));
             }
             return out_;
         }
@@ -221,6 +218,11 @@ public static class LayoutEngine
         public void PlaceBlock(Placeable p, LayoutLayer[] layers)
         {
             OnPlace?.Invoke(p, layers);
+            if (p.Trailer is not null)
+            {
+                if (!trailerReqs.ContainsKey(p)) trailerReqs[p] = (ItemAlign(p, layers), ResiduesOf(layers));
+                return;
+            }
             if (p.Placed)
             {
                 // Reaching a fixed placement moves the running position past it.
@@ -296,21 +298,16 @@ public static class LayoutEngine
             foreach (var e in s.Fields.Values) PlaceRemaining(e, inherited);
         }
 
-        /// <summary>Claims every placeable the items name (group items: for every element of their array).</summary>
+        /// <summary>Claims every placeable the items name.</summary>
         private void ClaimItems(LEntry s, LayoutItem[] items, HashSet<Placeable> mine)
         {
             foreach (var item in items)
             {
                 if (item.IsThis) continue;
                 var reached = ResolvePath(s, item.Path!);
-                if (item.Group is { } group)
-                {
-                    foreach (var el in ElementsOf(reached)) ClaimItems(el, group, mine);
-                    continue;
-                }
                 foreach (var e in reached)
                 {
-                    if (e is Placeable p && !claimed.Contains(p) && !p.Placed)
+                    if (e is Placeable p && !claimed.Contains(p) && !p.Placed && p.Trailer is null)
                     {
                         claimed.Add(p);
                         mine.Add(p);
@@ -331,19 +328,6 @@ public static class LayoutEngine
                     continue;
                 }
                 var reached = ResolvePath(s, item.Path!);
-                if (item.Group is { } group)
-                {
-                    // An element that is itself a target comes first, like `this` in a unit,
-                    // unless the group names `this`.
-                    bool namesThis = group.Any(g => g.IsThis);
-                    foreach (var el in ElementsOf(reached))
-                    {
-                        var elSelf = el as Placeable;
-                        if (elSelf is not null && !namesThis) PlaceBlock(elSelf, layers);
-                        PlaceItems(el, group, elSelf, layers, mine);
-                    }
-                    continue;
-                }
                 foreach (var e in reached)
                 {
                     if (e is not Placeable p) PlaceRemaining(e, layers);
@@ -369,15 +353,6 @@ public static class LayoutEngine
     /// <summary>A placeable stands for its content.</summary>
     private static LEntry? Through(LEntry e) => e is Placeable p ? p.Content : e;
 
-    /// <summary>The elements of the arrays a group's path reaches (through pointer targets).</summary>
-    private static List<LEntry> ElementsOf(List<LEntry> reached)
-    {
-        var out_ = new List<LEntry>();
-        foreach (var e in reached)
-            if (Through(e) is LArray a) foreach (var it in a.Items) if (it is not null) out_.Add(it);
-        return out_;
-    }
-
     /// <summary>Entries a layout path reaches from struct <paramref name="s"/> (descending through placeables' contents).</summary>
     private static List<LEntry> ResolvePath(LEntry s, string[] path)
     {
@@ -401,6 +376,95 @@ public static class LayoutEngine
 
     private static readonly LayoutLayer[] None = Array.Empty<LayoutLayer>();
 
+    /// <summary>Places all trailer (<c>at $end - K</c>) placeables relative to the finished region end.</summary>
+    private static void PlaceTrailers(Region region, Engine engine, StickyPolicy? policy = null)
+    {
+        var trailers = region.Placeables.Where(p => p.Trailer is not null).ToList();
+        if (trailers.Count == 0) return;
+        foreach (var p in trailers)
+        {
+            long k = p.Trailer!.Value;
+            if (k < 0)
+                throw new YaffleException(ErrorCode.RANGE, $"invalid trailer offset $end - {k} for {p.Name}");
+            if (p.Block.Size > k)
+                throw new YaffleException(ErrorCode.OVERLAP, $"trailer {p.Name} encodes to {p.Block.Size} bytes, exceeding $end - {k}");
+        }
+        for (int i = 0; i < trailers.Count; i++)
+        {
+            var a = trailers[i];
+            long aStart = -a.Trailer!.Value;
+            long aEnd = aStart + a.Block.Size;
+            if (a.Block.Size == 0) continue;
+            for (int j = i + 1; j < trailers.Count; j++)
+            {
+                var b = trailers[j];
+                long bStart = -b.Trailer!.Value;
+                long bEnd = bStart + b.Block.Size;
+                if (b.Block.Size > 0 && aStart < bEnd && bStart < aEnd)
+                    throw new YaffleException(ErrorCode.OVERLAP, $"trailers {a.Name} and {b.Name} overlap");
+            }
+        }
+        var occupied = new List<Range>();
+        long maxEnd = region.Root.Size;
+        if (region.Root.Size > 0) occupied.Add(new Range(0, region.Root.Size, "base"));
+        foreach (var p in region.Placeables)
+        {
+            if (p.Trailer is not null || p.Block.Pos < 0) continue;
+            if (p.Block.Size > 0 || !p.Block.Kept) maxEnd = Math.Max(maxEnd, p.Block.Pos + p.Block.Size);
+            if (p.Block.Size > 0) occupied.Add(new Range(p.Block.Pos, p.Block.Pos + p.Block.Size, p.Name));
+        }
+        if (policy is { Grow: not Grow.Splice, OrigSize: long origSize })
+            maxEnd = Math.Max(maxEnd, origSize);
+        long regionEnd = maxEnd;
+        foreach (var p in trailers)
+        {
+            long k = p.Trailer!.Value;
+            regionEnd = Math.Max(regionEnd, Math.Max(k, (p.Min ?? 0) + k));
+            if (region.Root.Size > 0) regionEnd = Math.Max(regionEnd, region.Root.Size + k);
+        }
+        for (int guard = 0; guard < (1 << 16); guard++)
+        {
+            regionEnd = Region.AlignEndSize(region, regionEnd);
+            bool bumped = false;
+            foreach (var p in trailers)
+            {
+                long k = p.Trailer!.Value;
+                long pos = regionEnd - k;
+                if (pos < (p.Min ?? 0))
+                {
+                    regionEnd = (p.Min ?? 0) + k;
+                    bumped = true;
+                    break;
+                }
+                if (p.Block.Size > 0)
+                {
+                    long end = pos + p.Block.Size;
+                    var hit = occupied.Find(r => pos < r.End && r.Start < end);
+                    if (hit is not null)
+                    {
+                        regionEnd = Math.Max(regionEnd + 1, hit.End + k);
+                        bumped = true;
+                        break;
+                    }
+                }
+                var (align, residues) = engine.TrailerReq(p);
+                if (!Fits(p, align, pos, residues))
+                {
+                    regionEnd++;
+                    bumped = true;
+                    break;
+                }
+            }
+            if (!bumped)
+            {
+                foreach (var p in trailers) p.Block.Pos = regionEnd - p.Trailer!.Value;
+                region.MinSize = Math.Max(region.MinSize, regionEnd);
+                return;
+            }
+        }
+        throw new YaffleException(ErrorCode.DERIVE, "no region size satisfies all trailer alignments and constraints");
+    }
+
     /// <summary>Assigns positions to every block of the region.</summary>
     public static void LayoutRegion(Region region)
     {
@@ -411,8 +475,9 @@ public static class LayoutEngine
         }
         foreach (var p in region.Placeables) p.Block.Pos = -1;
         var engine = new Engine(region);
-        foreach (var p in region.Placeables) if (p.Fixed is not null) engine.PlaceFixed(p);
+        foreach (var p in region.Placeables) if (p.Fixed is not null && p.Trailer is null) engine.PlaceFixed(p);
         engine.PlaceAll();
+        PlaceTrailers(region, engine);
     }
 
     /// <summary>
@@ -472,7 +537,7 @@ public static class LayoutEngine
         long origRoot = policy.OrigRootSize!.Value;
         if (policy.Grow == Grow.Error && region.Root.Size != origRoot)
             throw new YaffleException(ErrorCode.DERIVE, $"the base grew from {origRoot} to {region.Root.Size} bytes (grow: error)");
-        var old = region.Placeables.Where(p => p.Orig is not null && p.Fixed is null).OrderBy(p => p.Orig!.Value).ToList();
+        var old = region.Placeables.Where(p => p.Orig is not null && p.Fixed is null && p.Trailer is null).OrderBy(p => p.Orig!.Value).ToList();
         var toEnd = new List<Placeable>();
         long origCursor = origRoot;
         long origEnd = policy.OrigSize ?? origRoot;
@@ -535,21 +600,22 @@ public static class LayoutEngine
         // Moved and new placeables go at the end, in default layout order.
         if (policy.Grow != Grow.Splice) engine.Cursor = Math.Max(engine.Cursor, origEnd);
         var rest = new HashSet<Placeable>(toEnd, ReferenceEqualityComparer.Instance);
-        foreach (var p in region.Placeables) if (!p.Placed) rest.Add(p);
+        foreach (var p in region.Placeables) if (!p.Placed && p.Trailer is null) rest.Add(p);
         foreach (var p in order)
         {
-            if (!rest.Contains(p) || p.Placed) continue;
+            if (!rest.Contains(p) || p.Placed || p.Trailer is not null) continue;
             var (align, residues) = Of(p);
             p.Block.Pos = engine.FindPos(p, align, residues, engine.Cursor);
             engine.Cursor = p.Block.Pos + p.Block.Size;
         }
         foreach (var p in region.Placeables)
         {
-            if (!p.Placed)
+            if (!p.Placed && p.Trailer is null)
             {
                 p.Block.Pos = engine.FindPos(p, p.Block.Align, engine.Cursor);
                 engine.Cursor = p.Block.Pos + p.Block.Size;
             }
         }
+        PlaceTrailers(region, engine, policy);
     }
 }

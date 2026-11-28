@@ -43,16 +43,35 @@ public static class Strings
         _ => 1
     };
 
-    /// <summary>Index (in units) of the first NUL unit in <c>[start, start + n*unit)</c>, or -1.</summary>
-    public static int FindNulUnit(ReadOnlySpan<byte> b, int start, int nUnits, int unit)
+    /// <summary>Index (in units) of the first unit equal to <paramref name="term"/> in <c>[start, start + n*unit)</c>, or -1.</summary>
+    public static int FindUnit(ReadOnlySpan<byte> b, int start, int nUnits, int unit, bool le, long term = 0)
     {
-        if (unit == 1) return b.Slice(start, nUnits).IndexOf((byte)0);
+        long max = unit == 1 ? 0xffL : unit == 2 ? 0xffffL : 0xffffffffL;
+        if (term < 0 || term > max) return -1;
+        if (unit == 1) return b.Slice(start, nUnits).IndexOf((byte)term);
+        if (term == 0)
+        {
+            for (int i = 0; i < nUnits; i++)
+            {
+                if (!b.Slice(start + i * unit, unit).ContainsAnyExcept((byte)0)) return i;
+            }
+            return -1;
+        }
+        uint t = (uint)term;
         for (int i = 0; i < nUnits; i++)
         {
-            if (!b.Slice(start + i * unit, unit).ContainsAnyExcept((byte)0)) return i;
+            var s = b.Slice(start + i * unit, unit);
+            uint u = unit == 2
+                ? (le ? BinaryPrimitives.ReadUInt16LittleEndian(s) : BinaryPrimitives.ReadUInt16BigEndian(s))
+                : (le ? BinaryPrimitives.ReadUInt32LittleEndian(s) : BinaryPrimitives.ReadUInt32BigEndian(s));
+            if (u == t) return i;
         }
         return -1;
     }
+
+    /// <summary>Index (in units) of the first NUL unit in <c>[start, start + n*unit)</c>, or -1.</summary>
+    public static int FindNulUnit(ReadOnlySpan<byte> b, int start, int nUnits, int unit) =>
+        FindUnit(b, start, nUnits, unit, false, 0);
 
     /// <summary>Decodes <paramref name="nUnits"/> code units at <paramref name="start"/>; <paramref name="at"/> is the offset for errors.</summary>
     public static string Decode(ReadOnlySpan<byte> b, int start, int nUnits, TextEncoding enc, bool le, long at)

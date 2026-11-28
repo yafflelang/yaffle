@@ -5,8 +5,8 @@
  * narrowest of `long`, `Int128` and `BigInteger` that holds the operands and the result, so it is
  * always exact. Values land in typed locations through range-checked conversions (`Rt.Ck`).
  */
-import type { IrExpr, IrLiteral, IrType, IrValueType } from "../../ir/index.ts";
-import { primValueType, stripType } from "./analysis.ts";
+import type { IrExpr, IrLiteral, IrSwitchCaseValue, IrType, IrValueType } from "../../ir/index.ts";
+import { primValueType, stripType, valueTypeOf } from "./analysis.ts";
 import { str } from "./code.ts";
 import type { Model } from "./model.ts";
 import type { Types } from "./types.ts";
@@ -83,8 +83,12 @@ export interface ExprCtx {
   /** Write side: code testing whether the input gives a field (`given(field)`). */
   given?(name: string): string;
   lambda(name: string): string;
-  /** `$offset`, `$end`, `$index` (long). */
-  builtin(name: "offset" | "end" | "index"): string;
+  /** `$offset`, `$end`, `$index`, `$count` (long). */
+  builtin(name: "offset" | "end" | "index" | "count"): string;
+  /** `peek<T>(delta)` on read. */
+  peek?(targetType: IrType, offset: IrExpr): string;
+  /** Encodes an expression directly for `sizeof`/`bytesof`/`encode`. */
+  encodeExpr?(valCode: string, t: IrType, plain: boolean): string;
   sizeof(field: string): string;
   offsetof(field: string): string;
   /** `offsets(items)`: the element offsets of an array placed element-wise (write side). */
@@ -275,8 +279,33 @@ export class ExprCompiler {
           code: ctx.builtin(e.name),
           kind: "int",
           cs: "long",
-          range: [e.name === "index" ? -1n : 0n, LEN_MAX]
+          range: [e.name === "index" || e.name === "count" ? -1n : 0n, LEN_MAX]
         };
+      case "slice": {
+        const o = this.compile(e.object, ctx);
+        const start = e.start ? this.asLen(this.compile(e.start, ctx), "slice start") : "0L";
+        const end = e.end ? `, ${this.asLen(this.compile(e.end, ctx), "slice end")}` : "";
+        if (e.type.kind === "bytes")
+          return {
+            code: `Rt.Arrays.SliceBytes(${o.code}, ${start}${end})`,
+            kind: "bytes",
+            cs: "byte[]"
+          };
+        const el = this.elementCs(e.type);
+        return list(`Rt.Arrays.SliceArr<${el.cs}>(${o.code}, ${start}${end})`, el.cs);
+      }
+      case "peek": {
+        if (!ctx.peek) throw new Error("peek() is not available here");
+        return this.typed(ctx.peek(e.targetType, e.offset), e.type);
+      }
+      case "isVariant": {
+        const v = this.compile(e.value, ctx);
+        const code =
+          e.value.type.kind === "nullable"
+            ? `${paren(v.code)}?.Type == ${str(e.variant)}`
+            : `${paren(v.code)}.Type == ${str(e.variant)}`;
+        return { code: `(${code})`, kind: "bool", cs: "bool" };
+      }
       case "member": {
         const o = this.compile(e.object, ctx);
         const ot = e.object.type;
@@ -508,6 +537,15 @@ export class ExprCompiler {
     return c.kind === "int" || c.kind === "float";
   }
 
+  switchCaseCond(d: CExpr, v: IrSwitchCaseValue, discType: IrValueType, ctx: ExprCtx): string {
+    if (v.kind === "range") {
+      const lo = this.literal(v.low, discType, ctx);
+      const hi = this.literal(v.high, discType, ctx);
+      return `(${this.relational(">=", d, lo)} && ${this.relational("<=", d, hi)})`;
+    }
+    return this.equality("==", d, this.literal(v, discType, ctx));
+  }
+
   equality(op: "==" | "!=", a: CExpr, b: CExpr): string {
     if (this.numeric(a) && this.numeric(b)) return this.relational(op, a, b);
     if (a.kind === "bytes" && b.kind === "bytes") {
@@ -680,10 +718,43 @@ export class ExprCompiler {
         return { code: `Rt.Values.Lengths(${arg().code})`, kind: "other", cs: "List<long>" };
       case "offsets": {
         if (!ctx.offsets) throw new Error("offsets() is only known on write");
-        return { code: ctx.offsets(fieldArg()), kind: "other", cs: "List<long>" };
+        const listExpr = ctx.offsets(fieldArg());
+        const origArg = e.args[1];
+        const nullArg = e.args[2];
+        if (!origArg && !nullArg)
+          return { code: `Rt.Values.Offsets(${listExpr})`, kind: "other", cs: "List<Int128>" };
+        let orig = "null";
+        if (origArg) {
+          const oi = ctx.fresh("oi");
+          const oc = this.compile(origArg, {
+            ...ctx,
+            builtin: n => (n === "index" ? oi : ctx.builtin(n))
+          });
+          orig = `((int ${oi}) => ${this.asLong(oc)})`;
+        }
+        const nv = nullArg
+          ? `, (Int128?)${paren(this.conv(this.compile(nullArg, ctx), "Int128", ctx))}`
+          : "";
+        return {
+          code: `Rt.Values.Offsets(${listExpr}, ${orig}${nv})`,
+          kind: "other",
+          cs: "List<Int128>"
+        };
       }
-      case "sizeof":
+      case "sizeof": {
+        if (e.argType) {
+          const s = this.model.staticSize(e.argType);
+          if (s !== undefined) {
+            const b = BigInt(s);
+            return { code: String(s), kind: "int", cs: "long", range: [b, b], lit: b };
+          }
+          if (!ctx.encodeExpr) throw new Error("sizeof(expr) cannot encode this type here");
+          const val = this.compile(e.args[0]!, ctx);
+          const conv = this.to(val, valueTypeOf(this.model, e.argType));
+          return length(`((long)${ctx.encodeExpr(conv, e.argType, false)}.Length)`);
+        }
         return length(ctx.sizeof(fieldArg()));
+      }
       case "offsetof":
         return length(ctx.offsetof(fieldArg()));
       case "encodedSize": {
@@ -692,9 +763,23 @@ export class ExprCompiler {
         return length(ctx.encodedSize(fieldArg(), layer));
       }
       case "bytesof":
-        return { code: ctx.bytesof(fieldArg()), kind: "bytes", cs: "byte[]" };
-      case "encode":
-        return { code: ctx.encode(fieldArg()), kind: "bytes", cs: "byte[]" };
+      case "encode": {
+        if (e.argType) {
+          if (!ctx.encodeExpr) throw new Error(`${name}(expr) cannot encode this type here`);
+          const val = this.compile(e.args[0]!, ctx);
+          const conv = this.to(val, valueTypeOf(this.model, e.argType));
+          return {
+            code: ctx.encodeExpr(conv, e.argType, name === "encode"),
+            kind: "bytes",
+            cs: "byte[]"
+          };
+        }
+        return {
+          code: name === "bytesof" ? ctx.bytesof(fieldArg()) : ctx.encode(fieldArg()),
+          kind: "bytes",
+          cs: "byte[]"
+        };
+      }
       case "crc32":
       case "adler32": {
         const fn = name === "crc32" ? "Crc32" : "Adler32";
@@ -750,12 +835,41 @@ export class ExprCompiler {
       case "map":
       case "filter":
       case "indicesWhere":
-      case "sortedBy":
         return this.lambdaArray(name, e, ctx);
-      case "unique": {
+      case "isSorted": {
+        const arr = this.compile(e.args[0]!, ctx).code;
+        const l = this.lambda(e.args[1]!, ctx);
+        return {
+          code: `Rt.Arrays.IsSorted<${l.cs}, ${l.body.cs}>(${arr}, (${l.cs} ${l.param}) => ${l.body.code})`,
+          kind: "bool",
+          cs: "bool"
+        };
+      }
+      case "findIndex": {
+        const arr = this.compile(e.args[0]!, ctx).code;
+        const l = this.lambda(e.args[1]!, ctx);
+        return {
+          code: `Rt.Arrays.FindIndex<${l.cs}>(${arr}, (${l.cs} ${l.param}) => ${l.body.code})`,
+          kind: "int",
+          cs: "long",
+          range: [-1n, LEN_MAX]
+        };
+      }
+      case "contains": {
         const arr = arg();
+        const el = this.elementCs(e.args[0]!.type);
+        return {
+          code: `Rt.Arrays.Contains<${el.cs}>(${arr.code}, (object?)${paren(arg(1).code)})`,
+          kind: "bool",
+          cs: "bool"
+        };
+      }
+      case "flatten": {
+        const arr = arg();
+        if (e.type.kind === "bytes")
+          return { code: `Rt.Arrays.FlattenBytes(${arr.code})`, kind: "bytes", cs: "byte[]" };
         const el = this.elementCs(e.type);
-        return list(`Rt.Arrays.Unique<${el.cs}>(${arr.code})`, el.cs);
+        return list(`Rt.Arrays.Flatten<${el.cs}>(${arr.code})`, el.cs);
       }
       case "concat": {
         const el = this.elementCs(e.type);
@@ -763,6 +877,12 @@ export class ExprCompiler {
           const c = this.compile(a, ctx);
           return el.type ? this.to(c, { kind: "array", element: el.type }) : c.code;
         });
+        if (e.type.kind === "bytes")
+          return {
+            code: `Rt.Arrays.ToBytes(Rt.Arrays.Concat<byte>(${xs.join(", ")}))`,
+            kind: "bytes",
+            cs: "byte[]"
+          };
         return list(`Rt.Arrays.Concat<${el.cs}>(${xs.join(", ")})`, el.cs);
       }
       case "written": {
@@ -819,7 +939,7 @@ export class ExprCompiler {
     return { code, kind: "int", cs, range };
   }
 
-  /** `map`, `filter`, `indicesWhere` and `sortedBy`: an array and a lambda. */
+  /** `map`, `filter` and `indicesWhere`: an array and a lambda. */
   private lambdaArray(name: string, e: Extract<IrExpr, { kind: "call" }>, ctx: ExprCtx): CExpr {
     const arr = this.compile(e.args[0]!, ctx).code;
     const l = this.lambda(e.args[1]!, ctx);
@@ -833,10 +953,8 @@ export class ExprCompiler {
       }
       case "filter":
         return list(`Rt.Arrays.Filter<${l.cs}>(${arr}, ${lam(l.body.code)})`, l.cs);
-      case "indicesWhere":
-        return list(`Rt.Arrays.IndicesWhere<${l.cs}>(${arr}, ${lam(l.body.code)})`, "Int128");
       default:
-        return list(`Rt.Arrays.SortedBy<${l.cs}, ${l.body.cs}>(${arr}, ${lam(l.body.code)})`, l.cs);
+        return list(`Rt.Arrays.IndicesWhere<${l.cs}>(${arr}, ${lam(l.body.code)})`, "Int128");
     }
   }
 

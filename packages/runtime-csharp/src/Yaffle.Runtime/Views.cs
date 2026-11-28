@@ -322,7 +322,8 @@ public static class Views
                 {
                     var cur = info.Get(n.Value, i, true);
                     if (Values.Eq(cur, n.Original[i])) continue;
-                    if (!f.Input) throw new YaffleException(ErrorCode.INPUT, $"{f.Name} is derived and cannot be set", -1, n.PathWith(f.Name));
+                    var cleanName = YaffleException.CleanField(f.Name);
+                    if (!f.Input) throw new YaffleException(ErrorCode.INPUT, $"{cleanName} is derived and cannot be set", -1, YaffleException.Segments(n.PathWith(cleanName)));
                     if (f.Structural || f.Encode is null || n.RangeStart[i] < 0) return true;
                     byte[] bytes;
                     try
@@ -331,7 +332,7 @@ public static class Views
                     }
                     catch (YaffleException e)
                     {
-                        e.SealWith(n.PathWith(f.Name));
+                        e.SealWith(n.PathWith(cleanName));
                         throw;
                     }
                     if (bytes.Length != n.RangeEnd[i] - n.RangeStart[i]) return true;

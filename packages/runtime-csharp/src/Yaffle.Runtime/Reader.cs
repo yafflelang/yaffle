@@ -51,6 +51,8 @@ public sealed class Reader
     public int End;
     /// <summary>The index of the array element being read (-1 outside arrays).</summary>
     public long Index = -1;
+    /// <summary>The total count of the array being read (-1 when unknown or outside arrays).</summary>
+    public long ArrayCount = -1;
     public bool Strict;
     /// <summary>Furthest position read inside the current base (inline and targets): a base struct consumes it all.</summary>
     public int MaxEnd;
@@ -175,11 +177,11 @@ public sealed class Reader
         return saved;
     }
 
-    /// <summary>Skips the rest of the window (padding, strict: zero) and restores the outer end.</summary>
-    public void CloseWindow(int saved, bool strict)
+    /// <summary>Skips the rest of the window (padding, strict: fill) and restores the outer end.</summary>
+    public void CloseWindow(int saved, bool strict, Fill? fill = null)
     {
         int left = End - Pos;
-        if (left > 0) Pad(left, Fill.Zero, strict);
+        if (left > 0) Pad(left, fill ?? Fill.Zero, strict);
         End = saved;
     }
 
@@ -226,6 +228,20 @@ public sealed class Reader
     public long I48(bool le) => IN(6, le);
     public ulong U56(bool le) => UN(7, le);
     public long I56(bool le) => IN(7, le);
+
+    /// <summary>Dynamic-width integer (<c>uint(n)</c>, 0..8 bytes).</summary>
+    public ulong DynIntU(long width, bool le)
+    {
+        if (width < 0 || width > 8) throw Error(ErrorCode.RANGE, $"dynamic integer width {width} must be in 0..8", Pos);
+        return width == 0 ? 0UL : UN((int)width, le);
+    }
+
+    /// <summary>Dynamic-width integer (<c>int(n)</c>, 0..8 bytes).</summary>
+    public long DynIntI(long width, bool le)
+    {
+        if (width < 0 || width > 8) throw Error(ErrorCode.RANGE, $"dynamic integer width {width} must be in 0..8", Pos);
+        return width == 0 ? 0L : IN((int)width, le);
+    }
 
     /// <summary>Any integer primitive as unsigned bits (bitfield storage units).</summary>
     public ulong Bits(Prim kind, bool le) => UN(Prims.Size(kind), le);
@@ -283,14 +299,21 @@ public sealed class Reader
         return out_;
     }
 
-    /// <summary>Bytes to the end of the region.</summary>
-    public byte[] BytesRest() => Bytes(End - Pos);
+    /// <summary>Bytes to the end of the region, leaving <paramref name="reserveEnd"/> trailing bytes untouched.</summary>
+    public byte[] BytesRest(long reserveEnd = 0)
+    {
+        int avail = End - Pos;
+        if (reserveEnd < 0) throw Error(ErrorCode.RANGE, $"invalid trailing reserve {reserveEnd}", Pos);
+        if (avail < reserveEnd)
+            throw Error(ErrorCode.EOF, $"need {reserveEnd} trailing bytes at 0x{Pos:x}, only {avail} left", Pos);
+        return Bytes(avail - reserveEnd);
+    }
 
     /// <summary>
     /// Index (in units, from <see cref="Pos"/>) of the first unit equal to <paramref name="term"/>
-    /// (unit 1) or all zero (wider units) before the region end; EOF if none.
+    /// before the region end; EOF if none.
     /// </summary>
-    private int Find(int unit, byte term)
+    private int Find(int unit, long term = 0, bool le = false)
     {
         int avail = (End - Pos) / unit;
         int chunk = store is null ? avail : Math.Min(avail, 256);
@@ -298,7 +321,7 @@ public sealed class Reader
         while (true)
         {
             var s = Span(Pos, chunk * unit);
-            int k = unit == 1 ? s[i..].IndexOf(term) : Strings.FindNulUnit(s, i * unit, chunk - i, unit);
+            int k = Strings.FindUnit(s, i * unit, chunk - i, unit, le, term);
             if (k >= 0) return i + k;
             i = chunk;
             if (chunk >= avail) throw Error(ErrorCode.EOF, "terminator not found before the region end", Pos);
@@ -323,17 +346,24 @@ public sealed class Reader
         return s;
     }
 
-    /// <summary>NUL-terminated: units up to a NUL unit (consumed).</summary>
-    public string StrUntil(int unit, TextEncoding enc, bool le)
+    /// <summary>Terminated by code unit <paramref name="term"/> (default 0 = NUL; consumed).</summary>
+    public string StrUntil(int unit, TextEncoding enc, bool le, long term = 0)
     {
-        int i = Find(unit, 0);
-        var s = Str(i, unit, enc, le);
+        int i = Find(unit, term, le);
+        var s = Str(i, unit, enc, le, term != 0);
         Pos += unit;
         return s;
     }
 
-    /// <summary>To the end of the region (the value stops at the first NUL unit).</summary>
-    public string StrRest(int unit, TextEncoding enc, bool le) => Str((End - Pos) / unit, unit, enc, le);
+    /// <summary>To the end of the region, leaving <paramref name="reserveEnd"/> trailing bytes untouched.</summary>
+    public string StrRest(int unit, TextEncoding enc, bool le, long reserveEnd = 0, bool exact = false)
+    {
+        int avail = End - Pos;
+        if (reserveEnd < 0) throw Error(ErrorCode.RANGE, $"invalid trailing reserve {reserveEnd}", Pos);
+        if (avail < reserveEnd)
+            throw Error(ErrorCode.EOF, $"need {reserveEnd} trailing bytes at 0x{Pos:x}, only {avail} left", Pos);
+        return Str((avail - reserveEnd) / unit, unit, enc, le, exact);
+    }
 
     // ── padding ───────────────────────────────────────────────────────────────
 
@@ -356,32 +386,24 @@ public sealed class Reader
     }
 
     /// <summary><c>align(to)</c>: pads until <c>(pos - base) % to == 0</c>.</summary>
-    public void Align(long to, Fill fill, bool strict) => AlignAt(to, fill, strict, false, 0);
+    public void Align(long to, Fill fill, bool strict) => AlignAt(to, fill, strict, false);
 
     /// <summary>
-    /// <c>@align(to, from: …, offset: …)</c>: pads until <c>(pos - origin + offset) % to == 0</c>.
+    /// <c>@align(to, from: …)</c>: pads until <c>(pos - origin) % to == 0</c>.
     /// The origin is the base (<paramref name="file"/> false) or the start of the current byte
     /// space (the source, a decoded region, a stream).
     /// </summary>
-    public void AlignAt(long to, Fill fill, bool strict, bool file, long offset)
+    public void AlignAt(long to, Fill fill, bool strict, bool file)
     {
         if (to <= 0) throw Error(ErrorCode.RANGE, $"invalid alignment {to}", Pos);
-        long rel = Pos - (file ? 0 : Base) + offset;
+        long rel = Pos - (file ? 0 : Base);
         Pad(((to - rel % to) % to + to) % to, fill, strict);
-    }
-
-    /// <summary><c>padUntil(size)</c> after content that started at <paramref name="start"/>.</summary>
-    public void PadUntil(int start, long size, Fill fill, bool strict)
-    {
-        long used = Pos - start;
-        if (used > size) throw Error(ErrorCode.CHECK, $"content of {used} bytes exceeds padUntil({size})", start);
-        Pad(size - used, fill, strict);
     }
 
     // ── targets ───────────────────────────────────────────────────────────────
 
     /// <summary>A target read in progress: where to resume afterwards.</summary>
-    private readonly record struct Jump((int, string) Key, int Pos, long Index, int End);
+    private readonly record struct Jump((int, string) Key, int Pos, long Index, long Count, int End);
 
     /// <summary>
     /// The end a target at <paramref name="addr"/> is read against: a target at or past the
@@ -413,22 +435,25 @@ public sealed class Reader
     }
 
     /// <summary>The value already read at (address, key); <paramref name="nonNull"/> ignores null entries.</summary>
-    private bool Cached(long address, string key, bool nonNull, out object? hit)
+    private bool Cached(long address, string key, bool nonNull, out object? hit, bool @ref = false)
     {
         hit = null;
         if (address < 0 || address > int.MaxValue) return false;
         var k = ((int)address, key);
         if (!ident.TryGetValue(k, out hit) || (nonNull && hit is null)) return false;
-        LastTargetEnd = identEnd.TryGetValue(k, out var e) ? e : (int)address;
+        int end = identEnd.TryGetValue(k, out var e) ? e : (int)address;
+        LastTargetEnd = end;
+        if (!@ref && end > MaxEnd) MaxEnd = end;
         return true;
     }
 
     private Jump JumpTo(int addr, string key)
     {
-        var j = new Jump((addr, key), Pos, Index, End);
+        var j = new Jump((addr, key), Pos, Index, ArrayCount, End);
         End = TargetEnd(addr);
         Pos = addr;
         Index = -1;
+        ArrayCount = -1;
         return j;
     }
 
@@ -441,17 +466,17 @@ public sealed class Reader
     }
 
     /// <summary>Records where the target read for <paramref name="key"/> ended.</summary>
-    private void TargetRead((int, string) key)
+    private void TargetRead((int, string) key, bool @ref = false)
     {
         identEnd[key] = Pos;
         LastTargetEnd = Pos;
-        if (Pos > MaxEnd) MaxEnd = Pos;
+        if (!@ref && Pos > MaxEnd) MaxEnd = Pos;
     }
 
-    private T Store<T>((int, string) key, T v)
+    private T Store<T>((int, string) key, T v, bool @ref = false)
     {
         ident[key] = v;
-        TargetRead(key);
+        TargetRead(key, @ref);
         return v;
     }
 
@@ -459,6 +484,7 @@ public sealed class Reader
     {
         Pos = j.Pos;
         Index = j.Index;
+        ArrayCount = j.Count;
         End = j.End;
     }
 
@@ -466,13 +492,14 @@ public sealed class Reader
     /// Reads a pointer or <c>at</c> target at absolute <paramref name="address"/> without moving
     /// <see cref="Pos"/>. The same address and type key give the same value within this region.
     /// </summary>
-    public T Target<T>(long address, string key, Func<T> read)
+    public T Target<T>(long address, string key, Func<T> read, bool @ref = false)
     {
-        if (Cached(address, key, false, out var hit)) return (T)hit!;
+        if (Cached(address, key, false, out var hit, @ref)) return (T)hit!;
+        int savedMax = MaxEnd;
         var j = EnterTarget(address, key);
         try
         {
-            return Store(j.Key, read());
+            return Store(j.Key, read(), @ref);
         }
         catch (Exception e) when (TargetFailed(j.Key.Item1, j.Pos, e) is var x && x != e)
         {
@@ -482,16 +509,18 @@ public sealed class Reader
         {
             inProgress.Remove(j.Key);
             Return(j);
+            if (@ref) MaxEnd = savedMax;
         }
     }
 
-    public async ValueTask<T> TargetAsync<T>(long address, string key, Func<ValueTask<T>> read)
+    public async ValueTask<T> TargetAsync<T>(long address, string key, Func<ValueTask<T>> read, bool @ref = false)
     {
-        if (Cached(address, key, false, out var hit)) return (T)hit!;
+        if (Cached(address, key, false, out var hit, @ref)) return (T)hit!;
+        int savedMax = MaxEnd;
         var j = EnterTarget(address, key);
         try
         {
-            return Store(j.Key, await read().ConfigureAwait(false));
+            return Store(j.Key, await read().ConfigureAwait(false), @ref);
         }
         catch (Exception e) when (TargetFailed(j.Key.Item1, j.Pos, e) is var x && x != e)
         {
@@ -501,6 +530,7 @@ public sealed class Reader
         {
             inProgress.Remove(j.Key);
             Return(j);
+            if (@ref) MaxEnd = savedMax;
         }
     }
 
@@ -520,14 +550,15 @@ public sealed class Reader
     /// A struct target: the object is registered under (address, type) before its contents are
     /// read, so pointers back to it (cycles) get the same object.
     /// </summary>
-    public T TargetStruct<T>(long address, string key, Func<T> read) where T : class, new()
+    public T TargetStruct<T>(long address, string key, Func<T> read, bool @ref = false) where T : class, new()
     {
-        if (Cached(address, key, true, out var hit)) return (T)hit!;
+        if (Cached(address, key, true, out var hit, @ref)) return (T)hit!;
+        int savedMax = MaxEnd;
         var j = EnterStruct<T>(address, key);
         try
         {
             var v = read();
-            TargetRead(j.Key);
+            TargetRead(j.Key, @ref);
             return v;
         }
         catch (Exception e)
@@ -541,17 +572,19 @@ public sealed class Reader
         {
             into = null;
             Return(j);
+            if (@ref) MaxEnd = savedMax;
         }
     }
 
-    public async ValueTask<T> TargetStructAsync<T>(long address, string key, Func<ValueTask<T>> read) where T : class, new()
+    public async ValueTask<T> TargetStructAsync<T>(long address, string key, Func<ValueTask<T>> read, bool @ref = false) where T : class, new()
     {
-        if (Cached(address, key, true, out var hit)) return (T)hit!;
+        if (Cached(address, key, true, out var hit, @ref)) return (T)hit!;
+        int savedMax = MaxEnd;
         var j = EnterStruct<T>(address, key);
         try
         {
             var v = await read().ConfigureAwait(false);
-            TargetRead(j.Key);
+            TargetRead(j.Key, @ref);
             return v;
         }
         catch (Exception e)
@@ -565,6 +598,7 @@ public sealed class Reader
         {
             into = null;
             Return(j);
+            if (@ref) MaxEnd = savedMax;
         }
     }
 
@@ -639,22 +673,17 @@ public sealed class Reader
         else foreach (var (v, a, n, k) in mine) OnInline(v, a, n, k);
     }
 
-    /// <summary>Runs <paramref name="read"/> at absolute <paramref name="address"/> and restores <see cref="Pos"/>.</summary>
-    public T PeekAt<T>(long address, Func<T> read)
+    /// <summary><c>peek&lt;T&gt;(delta)</c>: reads at <c>Pos + delta</c> without advancing <see cref="Pos"/> or expanding <see cref="MaxEnd"/>.</summary>
+    public T Peek<T>(long delta, Func<T> read)
     {
         int savePos = Pos, saveEnd = End;
-        int addr = CheckAddr(address);
-        End = TargetEnd(addr);
-        Pos = addr;
+        long target = savePos + delta;
+        if (target < 0 || target > saveEnd)
+            throw Error(ErrorCode.EOF, $"peek offset 0x{target:x} is outside the region", savePos);
+        Pos = (int)target;
         try
         {
-            var v = read();
-            if (Pos > MaxEnd) MaxEnd = Pos;
-            return v;
-        }
-        catch (Exception e) when (TargetFailed(addr, savePos, e) is var x && x != e)
-        {
-            throw x;
+            return read();
         }
         finally
         {
@@ -663,16 +692,48 @@ public sealed class Reader
         }
     }
 
-    public async ValueTask<T> PeekAtAsync<T>(long address, Func<ValueTask<T>> read)
+    public async ValueTask<T> PeekAsync<T>(long delta, Func<ValueTask<T>> read)
     {
         int savePos = Pos, saveEnd = End;
+        long target = savePos + delta;
+        if (target < 0 || target > saveEnd)
+            throw Error(ErrorCode.EOF, $"peek offset 0x{target:x} is outside the region", savePos);
+        Pos = (int)target;
+        try
+        {
+            return await read().ConfigureAwait(false);
+        }
+        finally
+        {
+            Pos = savePos;
+            End = saveEnd;
+        }
+    }
+
+    /// <summary>Returns a copy of <paramref name="b"/> with each <c>[Start, End)</c> byte range zeroed.</summary>
+    public static byte[] ZeroRanges(byte[] b, params (long Start, long End)[] ranges)
+    {
+        var out_ = b.AsSpan().ToArray();
+        foreach (var (start, end) in ranges)
+        {
+            long lo = Math.Max(0, start);
+            long hi = Math.Min(out_.Length, end);
+            if (lo < hi) Array.Clear(out_, (int)lo, (int)(hi - lo));
+        }
+        return out_;
+    }
+
+    /// <summary>Runs <paramref name="read"/> at absolute <paramref name="address"/> and restores <see cref="Pos"/>.</summary>
+    public T PeekAt<T>(long address, Func<T> read, bool @ref = false)
+    {
+        int savePos = Pos, saveEnd = End, saveMax = MaxEnd;
         int addr = CheckAddr(address);
         End = TargetEnd(addr);
         Pos = addr;
         try
         {
-            var v = await read().ConfigureAwait(false);
-            if (Pos > MaxEnd) MaxEnd = Pos;
+            var v = read();
+            if (!@ref && Pos > MaxEnd) MaxEnd = Pos;
             return v;
         }
         catch (Exception e) when (TargetFailed(addr, savePos, e) is var x && x != e)
@@ -683,6 +744,31 @@ public sealed class Reader
         {
             Pos = savePos;
             End = saveEnd;
+            if (@ref) MaxEnd = saveMax;
+        }
+    }
+
+    public async ValueTask<T> PeekAtAsync<T>(long address, Func<ValueTask<T>> read, bool @ref = false)
+    {
+        int savePos = Pos, saveEnd = End, saveMax = MaxEnd;
+        int addr = CheckAddr(address);
+        End = TargetEnd(addr);
+        Pos = addr;
+        try
+        {
+            var v = await read().ConfigureAwait(false);
+            if (!@ref && Pos > MaxEnd) MaxEnd = Pos;
+            return v;
+        }
+        catch (Exception e) when (TargetFailed(addr, savePos, e) is var x && x != e)
+        {
+            throw x;
+        }
+        finally
+        {
+            Pos = savePos;
+            End = saveEnd;
+            if (@ref) MaxEnd = saveMax;
         }
     }
 

@@ -107,13 +107,22 @@ public class NumTests
     }
 
     [Fact]
-    public void StructuralEquality()
+    public void StructuralEqualityAndArrays()
     {
         Assert.True(Values.Eq((byte)5, 5L));
         Assert.True(Values.Eq(new byte[] { 1, 2 }, new byte[] { 1, 2 }));
         Assert.True(Values.Eq(new List<int> { 1 }, new List<long> { 1 }));
         Assert.False(Values.Eq("a", "b"));
         Assert.False(Values.Eq(1, null));
+        Assert.True(Arrays.IsSorted(new List<int> { 1, 2, 2 }, x => x));
+        Assert.False(Arrays.IsSorted(new List<int> { 2, 1 }, x => x));
+        Assert.Equal(new List<int> { 1, 2, 3 }, Arrays.Flatten(new List<List<int>> { new() { 1 }, new() { 2, 3 } }));
+        Assert.Equal(new byte[] { 1, 2, 3 }, Arrays.FlattenBytes(new List<byte[]> { new byte[] { 1 }, new byte[] { 2, 3 } }));
+        Assert.Equal(1L, Arrays.FindIndex(new List<string> { "a", "b" }, s => s == "b"));
+        Assert.True(Arrays.Contains(new List<long> { 10L, 20L }, 20));
+        Assert.Equal(new byte[] { 2, 3 }, Arrays.SliceBytes(new byte[] { 1, 2, 3, 4 }, 1, 3));
+        Assert.Equal(new List<int> { 2 }, Arrays.SliceArr(new List<int> { 1, 2, 3 }, 1, 2));
+        Assert.Equal(ErrorCode.RANGE, Assert.Throws<YaffleException>(() => Arrays.SliceBytes(new byte[] { 1 }, 2)).Code);
     }
 }
 

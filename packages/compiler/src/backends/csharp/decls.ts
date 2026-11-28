@@ -201,9 +201,9 @@ export class ApiEmitter {
     this.json = json;
   }
 
-  /** Root parameters the options class holds (not `$endian` and not outer-struct parameters). */
+  /** Root parameters the options class holds (all non-`$endian` root params). */
   private optionParams(s: IrStruct): IrParam[] {
-    return s.params.filter(p => p.origin !== "endian" && p.origin !== "outer");
+    return s.params.filter(p => p.origin !== "endian");
   }
 
   private optionMember(p: IrParam): string {

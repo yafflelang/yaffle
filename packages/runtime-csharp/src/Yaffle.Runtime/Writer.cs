@@ -12,6 +12,7 @@ public sealed class Writer
     /// <summary>Current base region.</summary>
     public Region Region;
     public long Index = -1;
+    public long Count = -1;
     /// <summary>One frame per struct being written: its current field and indices (for fixup error paths).</summary>
     private readonly List<Func<object[]>> frames = new();
 
@@ -109,6 +110,13 @@ public sealed class Writer
     /// <summary>An integer primitive from a checked Int128 value.</summary>
     public void Int(Prim kind, Int128 v, bool le) => B.Int((ulong)Ck.Prim(v, kind), Prims.Size(kind), le);
 
+    /// <summary>Writes a dynamic-width integer (<c>uint(n)</c> / <c>int(n)</c>, 0..8 bytes).</summary>
+    public void DynInt<T>(long width, bool signed, T v, bool le, string what = "integer") where T : System.Numerics.IBinaryInteger<T>
+    {
+        var val = Ck.DynInt(v, width, signed, what);
+        B.DynInt((int)width, val, le);
+    }
+
     /// <summary>Raw bits of a storage unit (bitfields).</summary>
     public void Bits(Prim kind, ulong bits, bool le) => B.Int(bits, Prims.Size(kind), le);
 
@@ -153,6 +161,32 @@ public sealed class Writer
         B.Bytes(out_);
     }
 
+    /// <summary>Marks an extent with pre-encoded bytes (before its bytes are emitted).</summary>
+    public void SetPreEncoded(Extent e, byte[] bytes) => e.PreEncoded = bytes;
+
+    /// <summary>Rebinds a pre-encoded extent to where its bytes sit in the current block.</summary>
+    public void RebindExtent(Extent e, int start, int? end = null)
+    {
+        e.Block = B;
+        e.Start = start;
+        e.End = end ?? B.Size;
+        e.PreEncoded = null;
+    }
+
+    /// <summary>
+    /// Moves the extent of a field inside a pre-encoded block (recorded in the block's own region)
+    /// to where the block's bytes landed: <paramref name="at"/> in the current block. Extents of
+    /// fields not written (a branch not taken) or placed elsewhere stay as they are.
+    /// </summary>
+    public void ShiftExtent(Extent? e, int at)
+    {
+        if (e is null || e.Placeable is not null) return;
+        e.Block = B;
+        e.Start += at;
+        if (e.End >= 0) e.End += at;
+        e.PreEncoded = null;
+    }
+
     /// <summary><c>this</c> of a base struct: its whole region.</summary>
     public Extent RegionExtent() => new RegionExtent(Region);
 
@@ -183,12 +217,12 @@ public sealed class Writer
     }
 
     /// <summary>
-    /// Text: Count pads with NUL units up to n (longer is INPUT), Until appends one NUL unit.
-    /// <paramref name="exact"/>: a NUL in the text is written as is (its length is derived from it).
+    /// Text: Count pads with NUL units up to n (longer is INPUT), Until appends the delimiter unit
+    /// (default 0 = NUL). <paramref name="exact"/>: a NUL in the text is written as is (its length is derived from it).
     /// </summary>
-    public void Str(string? v, int unit, TextEncoding enc, bool le, StrMode mode, long n = 0, bool exact = false)
+    public void Str(string? v, int unit, TextEncoding enc, bool le, StrMode mode, long n = 0, bool exact = false, long term = 0)
     {
-        var bytes = Strings.Encode(v, enc, le, exact);
+        var bytes = Strings.Encode(v, enc, le, exact || (mode == StrMode.Until && term != 0));
         if (mode == StrMode.Count)
         {
             if (bytes.Length > n * unit)
@@ -196,10 +230,26 @@ public sealed class Writer
             B.Bytes(bytes);
             B.Fill(n * unit - bytes.Length, Runtime.Fill.Zero);
         }
+        else if (mode == StrMode.Until)
+        {
+            if (term != 0)
+            {
+                if (Strings.FindUnit(bytes, 0, bytes.Length / unit, unit, le, term) >= 0)
+                    throw new YaffleException(ErrorCode.INPUT, $"string contains delimiter 0x{term:x}");
+                B.Bytes(bytes);
+                if (unit == 1) B.U8((byte)term);
+                else if (unit == 2) B.Int((ulong)(term & 0xffff), 2, le);
+                else B.Int((ulong)(uint)term, 4, le);
+            }
+            else
+            {
+                B.Bytes(bytes);
+                B.Fill(unit, Runtime.Fill.Zero);
+            }
+        }
         else
         {
             B.Bytes(bytes);
-            if (mode == StrMode.Until) B.Fill(unit, Runtime.Fill.Zero);
         }
     }
 
@@ -212,35 +262,36 @@ public sealed class Writer
     }
 
     /// <summary>Pads until the base-relative position is a multiple of <paramref name="to"/>.</summary>
-    public void Align(long to, Fill fill) => AlignAt(to, fill, false, 0);
+    public void Align(long to, Fill fill) => AlignAt(to, fill, false);
 
     /// <summary>
-    /// <c>@align(to, from: …, offset: …)</c>: pads until <c>(position + offset) % to == 0</c>,
+    /// <c>@align(to, from: …)</c>: pads until <c>position % to == 0</c>,
     /// the position counting from the nearest base, or from the start of the current byte space
     /// (<paramref name="file"/>: the root, a codec's decoded side or a stream; nested
     /// <c>@base</c> regions count from where they are written). Block starts not known yet are
     /// required to be multiples of <paramref name="to"/>, and the padding comes from the known part.
     /// </summary>
-    public void AlignAt(long to, Fill fill, bool file, long offset)
+    public void AlignAt(long to, Fill fill, bool file)
     {
         if (to <= 0) throw new YaffleException(ErrorCode.RANGE, $"invalid alignment {to}");
-        long start;
-        if (file) start = FileStart(B, to);
-        else
-        {
-            long? known = B == Region.Root ? 0 : B.FixedAt;
-            if (known is null) B.Align = Layouts.Lcm(B.Align, to);
-            start = known ?? 0;
-        }
-        B.Fill(Layouts.Mod(-(start + B.Size + offset), to), fill);
+        long start = file ? FileStart(B, to) : BlockStart(B, to);
+        B.Fill(Layouts.Mod(-(start + B.Size), to), fill);
     }
 
-    /// <summary>A base's <c>@alignEnd</c> (pads its whole region, after its targets), optionally with an origin or offset.</summary>
-    public void RegionAlignEnd(long to, bool file, long offset)
+    /// <summary>A base's <c>@alignEnd</c> (pads its whole region, after its targets), optionally with <c>from: file</c>.</summary>
+    public void RegionAlignEnd(long to, bool file)
     {
         if (to <= 0) throw new YaffleException(ErrorCode.RANGE, $"invalid alignment {to}");
-        if (!file && offset == 0) Region.AlignEnd = Layouts.Lcm(Region.AlignEnd, to);
-        else Region.AlignEnds.Add((to, file, offset));
+        if (!file) Region.AlignEnd = Layouts.Lcm(Region.AlignEnd, to);
+        else Region.AlignEnds.Add((to, file));
+    }
+
+    private static long BlockStart(Block b, long to)
+    {
+        if (b == b.Region.Root) return 0;
+        if (b.FixedAt is long f) return f;
+        b.Align = Layouts.Lcm(b.Align, to);
+        return 0;
     }
 
     /// <summary>
@@ -250,24 +301,9 @@ public sealed class Writer
     /// </summary>
     public static long FileStart(Block b, long to)
     {
-        var r = b.Region;
-        long start;
-        if (b == r.Root) start = 0;
-        else if (b.FixedAt is long f) start = f;
-        else
-        {
-            b.Align = Layouts.Lcm(b.Align, to);
-            start = 0;
-        }
-        if (r.Anchor is var (block, at)) start += FileStart(block, to) + at;
+        long start = BlockStart(b, to);
+        if (b.Region.Anchor is var (block, at)) start += FileStart(block, to) + at;
         return start;
-    }
-
-    public void PadUntil(int start, long size, Fill fill)
-    {
-        long used = B.Size - start;
-        if (used > size) throw new YaffleException(ErrorCode.INPUT, $"content of {used} bytes exceeds padUntil({size})");
-        B.Fill(size - used, fill);
     }
 
     /// <summary>An open <c>size(n)</c> window: <c>$end</c> inside it is its end (<c>Size</c> once closed).</summary>
@@ -298,22 +334,22 @@ public sealed class Writer
     }
 
     /// <summary>Closes a size(n) window opened at <paramref name="start"/> with <see cref="OpenSizeWindow"/>.</summary>
-    public void SizeWindow(int start, long n, OpenWindow win, bool fills = false)
+    public void SizeWindow(int start, long n, OpenWindow win, bool fills = false, Fill? fill = null)
     {
         win.Size = n;
         window = win.Outer;
-        SizeWindow(start, n, fills);
+        SizeWindow(start, n, fills, fill);
     }
 
     /// <summary>Closes a size(n) window opened at <paramref name="start"/>: longer content is DERIVE, shorter is padded.</summary>
     /// <remarks><paramref name="fills"/>: the content reads to the window's end, so shorter content is DERIVE too.</remarks>
-    public void SizeWindow(int start, long n, bool fills = false)
+    public void SizeWindow(int start, long n, bool fills = false, Fill? fill = null)
     {
         if (n < 0) throw new YaffleException(ErrorCode.RANGE, $"invalid size {n}");
         long used = B.Size - start;
         if (used > n) throw new YaffleException(ErrorCode.DERIVE, $"content of {used} bytes does not fit size {n}");
         if (fills && used < n) throw new YaffleException(ErrorCode.DERIVE, $"content of {used} bytes reads to the end of its window: shorter than size {n}");
-        B.Fill(n - used, Runtime.Fill.Zero);
+        B.Fill(n - used, fill ?? Runtime.Fill.Zero);
     }
 
     // ── fixups ───────────────────────────────────────────────────────────────
@@ -336,6 +372,38 @@ public sealed class Writer
         int size = Prims.Size(kind);
         Reserve(size, phase, (out_, abs) => WriteInt(out_, abs, (ulong)Ck.Prim(compute(), kind), size, le));
     }
+
+    /// <summary>Reserves a dynamic-width integer whose value is computed after layout.</summary>
+    public void DeferDynInt(long width, bool signed, bool le, Func<Int128> compute, int phase = 0, string what = "integer")
+    {
+        if (width < 0 || width > 8)
+            throw new YaffleException(ErrorCode.RANGE, $"dynamic integer width {width} must be in 0..8");
+        int size = (int)width;
+        Reserve(size, phase, (out_, abs) =>
+        {
+            var v = Ck.DynInt(compute(), width, signed, what);
+            if (size > 0) WriteInt(out_, abs, (ulong)v, size, le);
+        });
+    }
+
+    /// <summary>Reserves a fixed-size extern type whose value is computed after layout.</summary>
+    public void DeferExtern<T>(IExternType<T> host, object[] args, int fixedSize, Func<T> compute, int phase = 0) =>
+        Reserve(fixedSize, phase, (out_, abs) =>
+        {
+            byte[]? outBytes;
+            try
+            {
+                outBytes = host.Write(compute(), args);
+            }
+            catch (Exception e) when (e is not YaffleException && e is not ControlSignal)
+            {
+                throw new YaffleException(ErrorCode.CODEC, $"extern type write() failed: {e.Message}");
+            }
+            if (outBytes is null) throw new YaffleException(ErrorCode.INPUT, "extern type write() must return bytes");
+            if (outBytes.Length != fixedSize)
+                throw new YaffleException(ErrorCode.DERIVE, $"extern type wrote {outBytes.Length} bytes, its fixed size is {fixedSize}");
+            outBytes.CopyTo(out_, abs);
+        });
 
     /// <summary>Reserves a float primitive whose value is computed after layout.</summary>
     public void DeferFloat(Prim kind, bool le, Func<double> compute, int phase = 0)
@@ -364,7 +432,7 @@ public sealed class Writer
         });
 
     /// <summary>A check evaluated after layout (e.g. read-side placement offsets must match).</summary>
-    public void DeferCheck(Action run) => AddFixup(B, 0, 0, (_, _) => run());
+    public void DeferCheck(Action run, int phase = 0) => AddFixup(B, 0, phase, (_, _) => run());
 
     /// <summary>
     /// A check evaluated once the whole output is laid out (a check inside a codec's region that
@@ -519,7 +587,7 @@ public sealed class Writer
         }
         finally
         {
-            (B, Index) = saved;
+            (B, Index, Count) = saved;
         }
     }
 
@@ -532,79 +600,41 @@ public sealed class Writer
         }
         finally
         {
-            (B, Index) = saved;
+            (B, Index, Count) = saved;
         }
     }
 
     /// <summary>Registers <paramref name="p"/> and makes its block current; returns what to restore.</summary>
-    private (Block, long) EnterPlaceable(Placeable p, object? value, object? owner)
+    private (Block, long, long) EnterPlaceable(Placeable p, object? value, object? owner)
     {
         NoteOrigin(p, value, owner);
         Region.Placeables.Add(p);
-        var saved = (B, Index);
+        var saved = (B, Index, Count);
         B = p.Block;
         Index = -1;
+        Count = -1;
         return saved;
     }
 
-    /// <summary>Writes an owned pointer: the offset of <paramref name="p"/> (null → <paramref name="nullValue"/>).</summary>
-    public void Pointer(Prim kind, bool le, Placeable? p, bool relative, Int128? nullValue, Func<long>? origin = null)
-    {
-        int size = Prims.Size(kind);
-        if (p is null)
-        {
-            if (nullValue is not Int128 nv) throw new YaffleException(ErrorCode.INPUT, "null for a pointer that is not nullable");
-            Reserve(size, 0, (out_, abs) => WriteInt(out_, abs, (ulong)Ck.Prim(nv, kind), size, le));
-            return;
-        }
-        Reserve(size, 0, (out_, abs) =>
-        {
-            if (p.Pos < 0) throw new YaffleException(ErrorCode.DERIVE, $"target {p.Name} was not placed");
-            long o = origin?.Invoke() ?? 0;
-            WriteOffset(out_, abs, kind, le, (relative ? p.Pos - abs : p.Pos) - o, nullValue);
-        });
-    }
-
     /// <summary>
-    /// Writes a <c>@ref</c> pointer: resolved after layout to the first placed value in this base
-    /// whose encoding (type <paramref name="key"/>) equals the value's.
+    /// Creates a <c>@ref</c> placement target resolved after layout to the first placed value in
+    /// this base (or an enclosing base) matching identity or encoded bytes.
     /// </summary>
-    public void RefPointer(Prim kind, bool le, string key, object? value, Func<byte[]> encode, bool relative, Int128? nullValue, Func<long>? origin = null)
+    public RefTarget RefTarget(string key, object? value, string name, Func<byte[]> encode)
     {
-        if (value is null)
-        {
-            Pointer(kind, le, null, relative, nullValue);
-            return;
-        }
-        var mark = Mark();
-        B.Fill(Prims.Size(kind), Runtime.Fill.Zero);
-        // Objects resolve by identity first; the encoding is computed only when that fails.
+        var target = new RefTarget(Region, name, Region.Escalate);
         bool isObj = Values.HasIdentity(value);
-        Region.RefUses.Add(new Region.RefUse
+        Region.RefResolves.Add(new Region.RefResolve
         {
+            Target = target,
             Key = key,
             Path = Path(),
             Value = isObj ? value : null,
             Encode = isObj ? encode : null,
             Encoding = isObj ? null : encode(),
-            Origin = origin,
-            Mark = mark,
-            Base = null,
-            Kind = kind,
-            Le = le,
-            Relative = relative,
-            NullValue = nullValue
+            Base = null
         });
-    }
-
-    /// <summary>Hands a finished nested base region's unresolved @ref pointers to this region.</summary>
-    private void AdoptRefs(Region nested, Block block, int at)
-    {
-        foreach (var u in nested.Unresolved)
-        {
-            long inner = u.Base is Mark b ? b.Abs : 0;
-            Region.RefUses.Add(u.With(new Mark(block, at + (int)u.Mark.Abs), new Mark(block, at + (int)inner)));
-        }
+        return target;
     }
 
     /// <summary>Registers an encoded value as a possible @ref target.</summary>
@@ -623,7 +653,7 @@ public sealed class Writer
     /// <summary>
     /// Makes a fresh region current; returns the action that restores the enclosing one. A
     /// <paramref name="nested"/> base is anchored where it is written (<c>from: file</c> origins)
-    /// and hands the @ref pointers it can't resolve to the enclosing base.
+    /// and escalates unresolved @ref targets and dependent fixups to the enclosing base.
     /// </summary>
     private Action EnterRegion(LayoutItem[]? layout, object? value, bool nested)
     {
@@ -643,15 +673,19 @@ public sealed class Writer
         var saveB = B;
         var saveR = Region;
         long saveIndex = Index;
+        long saveCount = Count;
         var saveWindow = window;
         Region = region;
         B = region.Root;
+        Index = -1;
+        Count = -1;
         window = null;
         return () =>
         {
             Region = saveR;
             B = saveB;
             Index = saveIndex;
+            Count = saveCount;
             originBase = saveBase;
             window = saveWindow;
         };
@@ -674,9 +708,11 @@ public sealed class Writer
     /// Encodes a fresh region (a codec's plain side, a stream, a standalone encoding) and returns
     /// its finished bytes. Nothing inside escapes to the enclosing region.
     /// </summary>
-    public byte[] SubRegion(Func<Writer, LEntry?> write)
+    public byte[] SubRegion(Func<Writer, LEntry?> write) => SubRegion(null, write);
+
+    public byte[] SubRegion(LayoutItem[]? layout, Func<Writer, LEntry?> write)
     {
-        var leave = EnterRegion(null, null, false);
+        var leave = EnterRegion(layout, null, false);
         var region = Region;
         try
         {
@@ -688,9 +724,11 @@ public sealed class Writer
         }
     }
 
-    public async ValueTask<byte[]> SubRegionAsync(Func<Writer, ValueTask<LEntry?>> write)
+    public ValueTask<byte[]> SubRegionAsync(Func<Writer, ValueTask<LEntry?>> write) => SubRegionAsync(null, write);
+
+    public async ValueTask<byte[]> SubRegionAsync(LayoutItem[]? layout, Func<Writer, ValueTask<LEntry?>> write)
     {
-        var leave = EnterRegion(null, null, false);
+        var leave = EnterRegion(layout, null, false);
         var region = Region;
         try
         {
@@ -701,6 +739,9 @@ public sealed class Writer
             leave();
         }
     }
+
+    /// <summary>Encodes a value standalone (its plain encoding as a fresh region).</summary>
+    public byte[] EncodeAlone(Func<Writer, LEntry?> write) => SubRegion(write);
 
     /// <summary>
     /// Writes a @base struct inline: its region (own block, targets, @alignEnd) is laid out and
@@ -744,7 +785,25 @@ public sealed class Writer
         var block = B;
         int at = block.Size;
         Raw(bytes);
-        AdoptRefs(nested, block, at);
+        foreach (var u in nested.UnresolvedRefs)
+        {
+            long inner = u.Base is Mark b ? b.Abs : 0;
+            u.Target.Escalate = Region.Escalate;
+            Region.RefResolves.Add(u.WithBase(new Mark(block, at + (int)inner)));
+        }
+        foreach (var f in nested.UnresolvedFixups)
+        {
+            Region.Fixups.Add(new Fixup
+            {
+                Block = block,
+                At = at + (int)f.Block.Pos + f.At,
+                Width = f.Width,
+                Phase = f.Phase < 2 ? 1 : f.Phase,
+                Depth = f.Depth,
+                Path = f.Path,
+                Run = f.Run
+            });
+        }
     }
 
     /// <summary>Serializes a root: runs <paramref name="write"/> in a fresh root region and finishes it.</summary>
@@ -772,6 +831,18 @@ public sealed class Writer
         var region = new Region();
         var w = new Writer(region);
         write(w);
+        return region.Finish();
+    }
+
+    /// <summary>
+    /// Encodes <paramref name="value"/> on its own in a fresh region (<c>sizeof</c>, <c>bytesof</c>
+    /// and <c>encode</c> of an expression).
+    /// </summary>
+    public static byte[] EncodeWith<T>(T value, Action<Writer, T> write)
+    {
+        var region = new Region();
+        var w = new Writer(region);
+        write(w, value);
         return region.Finish();
     }
 }

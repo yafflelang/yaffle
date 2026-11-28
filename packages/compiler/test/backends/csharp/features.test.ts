@@ -1,25 +1,26 @@
 /**
- * Language features end to end in C#: per-element layout groups (docs/IR.md §4.3), alignment
- * origins and offsets, virtual fields, strict padding, derived arrays and composite equality, and
- * writable stream slices, on parse, serialize and views.
+ * Language features end to end in C#: layout items (docs/IR.md §4.3), alignment origins, virtual
+ * fields, strict padding, derived arrays and composite equality, and pointers lowered to
+ * placements (null elements, empty arrays, `@ref` with a later origin), on parse, serialize and
+ * views.
  */
 import { describeChecks, gen, irOf, type CheckSpec } from "./harness.ts";
 
 const schemas: Record<string, string> = {
   Al: `
-    export struct Ao { u8 a  u8 b @align(4, offset: 1) }
+    export struct Ao { u8 a  u8 b @align(4) }
     struct Ia @base { u8 x  u8 y @align(4, from: file) }
     struct Ib @base { u8 x  u8 y @align(4) }
     export struct Ob { u16 p  Ia inner  u8 q }
     export struct Obb { u16 p  Ib inner }
     struct T { u8 x  u8 y @align(8, from: file) }
     export struct R { T *t : u8  u8 z }
-    struct B @base @alignEnd(4, offset: 1) { u8 x }
+    struct B @base @alignEnd(4) { u8 x }
     export struct W { B b  u8 z }
     struct Leaf { u8 v }
     export struct L2 {
       Leaf *a : u8
-      layout { a @align(4, offset: 2) }
+      layout { a @align(4) }
     }
     extern codec xor(u8 key) @ranged
     struct Dec { u8 x  u8 y @align(4, from: file) }
@@ -28,7 +29,7 @@ const schemas: Record<string, string> = {
   St: `
     export struct P {
       u8  a @padAfter(3, strict)
-      u16 b @padUntil(4, strict)
+      u16 b @size(4, strict)
       u8  c @padAfter(1)
     }
   `,
@@ -54,11 +55,12 @@ const schemas: Record<string, string> = {
       u8  idx[m] = indicesWhere(vals, v => v > 5)
       u16 twice = sum(map(vals, v => v * 2))
       u8  big = filter(vals, v => v > 5).length
-      u8  uniq = unique(concat(vals, vals)).length
+      bool has9 = contains(vals, 9)
+      i8  at3 = findIndex(vals, v => v == 3)
     }
-    export struct K { u16 keys[3] where it == sortedBy(it, k => k) }
+    export struct K { u16 keys[3] where isSorted(it) }
     export struct Names {
-      Rec recs[3] where it == sortedBy(it, r => r.name)
+      Rec recs[3] where isSorted(it, r => r.name)
       u8  ids = sum(map(recs, r => r.id))
     }
     struct Model { u8 v }
@@ -70,18 +72,22 @@ const schemas: Record<string, string> = {
       u8   used[s] = indicesWhere(slots, r => r.model != null)
     }
   `,
-  Sl: `
-    struct Hdr { u16 x  u16 y }
-    export struct Ov {
-      u8  raw[8] @hidden
-      Hdr hdr  from raw[0..4]
-      u8  tail[] from raw[4..8]
+  Pt: `
+    struct Leaf { u8 v }
+    export struct Opt {
+      u8 n
+      Leaf *items[n] : u8 @nullable
+      Leaf *one : u8 @nullable
     }
-    export struct Two {
-      u8  raw[] @hidden
-      u32 a from raw[0..4]
-      u16 b from raw[2..4]
-      u8  c from raw[6..]
+    export struct Empty {
+      u8 n
+      u16[n] *list : u8 @nullable(empty)
+      u8 tail
+    }
+    export struct Named {
+      str *name : u8 @ref @origin(offsetof(values))
+      u8  pad
+      str values[2]
     }
   `,
   Gr: `
@@ -93,11 +99,6 @@ const schemas: Record<string, string> = {
       Vol vols[n]
       layout { vols[*].b  vols[*].a }
     }
-    export struct Grouped {
-      u8  n
-      Vol vols[n]
-      layout { vols[*] { b  a } }
-    }
     struct Piece { Leaf *p : u8 }
     struct Vol2 {
       Piece pieces[2]
@@ -106,7 +107,7 @@ const schemas: Record<string, string> = {
     }
     export struct Top {
       Vol2 vols[2]
-      layout { vols[*] @align(2) { d  pieces[*].p } }
+      layout { vols[*].d @align(2)  vols[*].pieces[*].p @align(2) }
     }
   `
 };
@@ -130,12 +131,12 @@ public static class H
 `;
 
 const checks: Record<string, CheckSpec[]> = {
-  "alignment origins and offsets": [
+  "alignment origins": [
     {
-      name: "align offset",
-      body: `var a = Al.Ao.Parse(H.X("01 0000 07"));
+      name: "align",
+      body: `var a = Al.Ao.Parse(H.X("01 000000 07"));
 return $"{a.A} {a.B} {H.Hex(Al.Ao.Serialize(new Al.Ao { A = 1, B = 7 }))}";`,
-      expect: "1 7 01000007"
+      expect: "1 7 0100000007"
     },
     {
       name: "align from file inside a nested base",
@@ -153,11 +154,11 @@ return $"{H.Hex(r)} {p.T.X} {p.T.Y} {p.Z}";`,
       expect: "0803000000000000010000000000000002 1 2 3"
     },
     {
-      name: "a base's alignEnd with an offset; layout items with an offset",
-      body: `var w = Al.W.Parse(H.X("07 0000 09"));
+      name: "a base's alignEnd; layout items with an alignment",
+      body: `var w = Al.W.Parse(H.X("07 000000 09"));
 var out_ = Al.L2.Serialize(new Al.L2 { A = new Al.Leaf { V = 5 } });
 return $"{w.B.X} {w.Z} {H.Hex(Al.W.Serialize(new Al.W { B = new Al.B { X = 7 }, Z = 9 }))} {H.Hex(out_)} {Al.L2.Parse(out_).A.V}";`,
-      expect: "7 9 07000009 020005 5"
+      expect: "7 9 0700000009 0400000005 5"
     },
     {
       name: "from: file inside a decoded region counts from the decoded start",
@@ -219,15 +220,15 @@ return $"{s} {out_} [{H.Err(() => v2.Commit())}]";`,
   ],
   "derived arrays": [
     {
-      name: "indicesWhere/map/filter/unique/concat in formulas",
+      name: "indicesWhere/map/filter/contains/findIndex in formulas",
       body: `var out_ = Da.D.Serialize(new Da.D { Vals = new byte[] { 1, 7, 3, 9, 9 } });
 var v = Da.D.Parse(out_);
 var view = Da.D.View(out_);
 return $"{H.Hex(out_)} {H.Hex(v.Idx)} {v.Twice} {H.Hex(view.Root.Idx)}";`,
-      expect: "05010703090903010304" + "3a00" + "03" + "04" + " 010304 58 010304"
+      expect: "05010703090903010304" + "3a00" + "03" + "01" + "02" + " 010304 58 010304"
     },
     {
-      name: "sortedBy checks over numbers and structs",
+      name: "isSorted checks over numbers and structs",
       body: `var k = Da.K.Parse(H.X("0100 0200 0300"));
 var e1 = H.Err(() => Da.K.Parse(H.X("0200 0100 0300")));
 var e2 = H.Err(() => Da.K.Serialize(new Da.K { Keys = new() { 3, 1, 2 } }));
@@ -248,48 +249,47 @@ return $"{H.Hex(p.Used)} {p.S}";`,
       expect: "0103 2"
     }
   ],
-  "stream slices": [
+  pointers: [
     {
-      name: "the sliced field is assembled from its slices",
-      body: `var b0 = H.X("0100 0200 0a0b0c0d");
-var v = Sl.Ov.Parse(b0);
-var same = H.Hex(Sl.Ov.Serialize(v));
-var shortTail = H.Hex(Sl.Ov.Serialize(new Sl.Ov { Hdr = new Sl.Hdr { X = 1, Y = 2 }, Tail = new byte[] { 0x0a } }));
-var json = H.Hex(Sl.Ov.Serialize(Sl.Ov.FromJson(Sl.Ov.ToJson(v))));
-return $"{v.Hdr.X} {v.Hdr.Y} {H.Hex(v.Tail)} {same} {shortTail} {json}";`,
-      expect: "1 2 0a0b0c0d 010002000a0b0c0d 010002000a000000 010002000a0b0c0d"
+      name: "null elements and pointers; error paths name the pointer",
+      body: `Pt.Leaf L(byte v) => new() { V = v };
+var b = Pt.Opt.Serialize(new Pt.Opt { Items = new() { L(1), null, L(2) } });
+var p = Pt.Opt.Parse(b);
+var e = H.Err(() => Pt.Opt.Parse(H.X("01 03 09 05")));
+var v = Pt.Opt.View(b);
+return $"{H.Hex(b)} {p.Items[0]!.V} {p.Items[1] is null} {p.Items[2]!.V} {p.One is null} [{e}] {v.Root.Items[1] is null} {v.Root.Items[2]!.V}";`,
+      // items at 5 and 6 (null: 0), one null; parsing `one` at 5 runs past the data
+      expect: "03050006000102 1 True 2 True [EOF one] True 2"
     },
     {
-      name: "overlapping slices must agree; a rest field ends at the largest slice end",
-      body: `var out_ = Sl.Two.Serialize(new Sl.Two { A = 0x11223344, B = 0x1122, C = 9 });
-var p = Sl.Two.Parse(out_);
-var bad = H.Err(() => Sl.Two.Serialize(new Sl.Two { A = 0x11223344, B = 0x9999, C = 9 }));
-return $"{H.Hex(out_)} {p.A:x} {p.B:x} {p.C} [{bad}]";`,
-      expect: "44332211000009 11223344 1122 9 [DERIVE ]"
+      name: "an empty array is a null pointer with @nullable(empty)",
+      body: `var e0 = Pt.Empty.Serialize(new Pt.Empty { List = new(), Tail = 9 });
+var e2 = Pt.Empty.Serialize(new Pt.Empty { List = new() { 1, 2 }, Tail = 9 });
+var p = Pt.Empty.Parse(e0);
+return $"{H.Hex(e0)} {H.Hex(e2)} {p.List.Count} {string.Join(",", Pt.Empty.Parse(e2).List)}";`,
+      expect: "000009 02030901000200 0 1,2"
     },
     {
-      name: "views write slices",
-      body: `var view = Sl.Ov.View(H.X("0100 0200 0a0b0c0d"));
-view.Root.Hdr.Y = 7;
-var a = H.Hex(view.Commit());
-view.Root.Tail = new byte[] { 1, 2 };
-return a + " " + H.Hex(view.Commit());`,
-      expect: "010007000a0b0c0d 0100070001020000"
+      name: "a @ref pointer whose origin is a later field",
+      body: `var n = Pt.Named.Serialize(new Pt.Named { Name = "b", Pad = 7, Values = new() { "a", "b" } });
+var p = Pt.Named.Parse(n);
+var e = H.Err(() => Pt.Named.Serialize(new Pt.Named { Name = "c", Pad = 7, Values = new() { "a", "b" } }));
+return $"{H.Hex(n)} {p.Name} [{e}]";`,
+      expect: "020761006200 b [REF name]"
     }
   ],
-  "layout groups": [
+  "layout items": [
     {
-      name: "layout groups place each element's items in order",
+      name: "layout items over array elements place their targets in order",
       body: `List<Gr.Vol> Vols() => new() { new Gr.Vol { A = new Gr.Leaf { V = 1 }, B = new Gr.Leaf { V = 2 } }, new Gr.Vol { A = new Gr.Leaf { V = 3 }, B = new Gr.Leaf { V = 4 } } };
 var plain = H.Hex(Gr.Plain.Serialize(new Gr.Plain { Vols = Vols() }));
-var flat = H.Hex(Gr.Flat.Serialize(new Gr.Flat { Vols = Vols() }));
-var g = Gr.Grouped.Serialize(new Gr.Grouped { Vols = Vols() });
-var p = Gr.Grouped.Parse(g);
-return $"{plain} {flat} {H.Hex(g)} {p.Vols[1].A.V}{p.Vols[1].B.V}";`,
-      expect: "020506070801020304 020705080602040103 020605080702010403 34"
+var f = Gr.Flat.Serialize(new Gr.Flat { Vols = Vols() });
+var p = Gr.Flat.Parse(f);
+return $"{plain} {H.Hex(f)} {p.Vols[1].A.V}{p.Vols[1].B.V}";`,
+      expect: "020506070801020304 020705080602040103 34"
     },
     {
-      name: "layout groups apply their layers; nested paths and leftovers",
+      name: "layout items apply their layers; nested paths and leftovers",
       body: `Gr.Leaf L(byte v) => new() { V = v };
 var val = new Gr.Top { Vols = new() {
   new Gr.Vol2 { Pieces = new() { new Gr.Piece { P = L(1) }, new Gr.Piece { P = L(2) } }, C = L(3), D = L(4) },
@@ -299,7 +299,7 @@ var p = Gr.Top.Parse(out_);
 var view = Gr.Top.View(out_);
 var rewrite = H.Hex(view.Commit(new Rt.CommitOptions { Rewrite = true })) == H.Hex(out_);
 return $"{H.Hex(out_.AsSpan(8).ToArray())} {p.Vols[1].Pieces[1].P.V}{p.Vols[1].C.V} {rewrite}";`,
-      expect: "0400010002000800050006" + "0307" + " 67 True"
+      expect: "0400080001000200050006" + "0307" + " 67 True"
     }
   ]
 };

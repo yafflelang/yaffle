@@ -20,14 +20,20 @@ public static class Check
         // An empty target reads back the same wherever its offset points.
         if (p.Block.Size == 0) return;
         if (offset != p.Pos)
-            throw new YaffleException(ErrorCode.DERIVE, $"{name} was placed at {p.Pos} but its offset expression gives {offset}");
+        {
+            var clean = YaffleException.CleanField(name);
+            throw new YaffleException(ErrorCode.DERIVE, $"{clean} was placed at {p.Pos} but its offset expression gives {offset}");
+        }
     }
 
     /// <summary>A virtual field's read expression must give the input value back (DERIVE).</summary>
     public static void Virtual<T>(T v, T back, string name)
     {
         if (!Values.Eq(v, back))
-            throw new YaffleException(ErrorCode.DERIVE, $"virtual field {name} = {Err.Describe(v)} reads back as {Err.Describe(back)} from the fields it is made of");
+        {
+            var clean = YaffleException.CleanField(name);
+            throw new YaffleException(ErrorCode.DERIVE, $"virtual field {clean} = {Err.Describe(v)} reads back as {Err.Describe(back)} from the fields it is made of");
+        }
     }
 
     /// <summary><c>read(write(v))</c> must give <c>v</c> back (integers and other exact values).</summary>

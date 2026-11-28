@@ -92,6 +92,8 @@ function moduleFile(
   const x = new ExprCompiler(model, types);
   const reader = new ReadEmitter(model, x, types, ctx);
   const writer = new WriteEmitter(model, x, types, ctx);
+  reader.exprEncoder = (code, s, t, valCode, endian, le, plain) =>
+    writer.exprEncoder(code, s, t, valCode, endian, le, plain);
   const json = new JsonEmitter(model, types, ctx);
   const api = new ApiEmitter(model, types, ctx, reader, writer, json);
   const decls = new DeclEmitter(model, types, x);

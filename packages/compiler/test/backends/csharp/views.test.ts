@@ -8,7 +8,7 @@ import { CONF_EXTERNS, describeChecks, gen, irOf, type CheckSpec } from "./harne
 const schemas: Record<string, string> = {
   Pf: `
     export struct Archive {
-      @padUntil(0x80) {
+      @size(0x80) {
         char tag[4] = "ARCV"
         u32  count
       }

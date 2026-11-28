@@ -13,7 +13,6 @@ import type { WriteEmitter } from "./write.ts";
 /** How a view scan reads a field's value. */
 export type Defer =
   | { kind: "target" }
-  | { kind: "pointer" }
   | { kind: "bytes" }
   | { kind: "array"; elementSize: number }
   | { kind: "region"; via: number }
@@ -31,6 +30,7 @@ export function deferOf(model: Model, s: IrStruct, f: IrField): Defer | undefine
 }
 
 function ownDefer(model: Model, s: IrStruct, f: IrField): Defer | undefined {
+  if (!f.output && f.name.startsWith("_ptr_")) return undefined;
   if (model.readExtents(s).has(f.name)) return undefined;
   // Checks (constants, `in`, `where`) run during the scan, like a parse: the field is read eagerly.
   if (f.checks.length > 0) return undefined;
@@ -38,10 +38,10 @@ function ownDefer(model: Model, s: IrStruct, f: IrField): Defer | undefined {
   if (f.from) return { kind: "stream" };
   const t = f.type;
   switch (t.kind) {
-    case "pointer":
-      return t.origin ? undefined : { kind: "pointer" };
     case "bytes":
-      return t.length.kind === "count" || t.length.kind === "rest" ? { kind: "bytes" } : undefined;
+      return t.length.kind === "count" || (t.length.kind === "rest" && !t.length.reserveEnd)
+        ? { kind: "bytes" }
+        : undefined;
     case "array": {
       if (t.elementPlacement || t.length.kind !== "count") return undefined;
       const es = model.staticSize(t.element);
@@ -81,15 +81,12 @@ export function viewKind(model: Model, s: IrStruct, f: FieldRef): ViewKind {
     case "struct":
       return "Child";
     case "array":
-    case "pointer":
       return "Lazy";
     case "union":
       return "Opaque";
     case "transform": {
       const inner = stripLayers(t.inner).kind;
-      return inner === "struct" || inner === "array" || inner === "union" || inner === "pointer"
-        ? "Opaque"
-        : "Eager";
+      return inner === "struct" || inner === "array" || inner === "union" ? "Opaque" : "Eager";
     }
     default:
       return f.field.type.kind === "layered" && f.field.type.layers.some(l => l.kind === "via")
@@ -143,6 +140,7 @@ function childSafe(s: IrStruct): boolean {
     x.kind === "member" ||
     x.kind === "index" ||
     x.kind === "map" ||
+    x.kind === "slice" ||
     (x.kind === "call" &&
       (x.callee.kind === "extern" ||
         ["bytesof", "encode", "crc32", "adler32"].includes(x.callee.name)));

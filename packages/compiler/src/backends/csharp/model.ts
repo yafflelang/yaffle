@@ -129,11 +129,16 @@ export class Model {
     };
     for (const s of program.structs) {
       this.walkTypes(s.members, t => {
-        if (t.kind !== "pointer") return;
-        if (t.ownership === "ref") this.refTargetKeys.add(this.typeKey(t.target));
-        noteTarget(t.target);
+        if (t.kind !== "array" || !t.elementPlacement) return;
+        if (t.elementPlacement.ownership === "ref") this.refTargetKeys.add(this.typeKey(t.element));
+        noteTarget(t.element);
       });
-      for (const f of this.fields(s)) if (f.field?.placement) noteTarget(f.field.type);
+      for (const f of this.fields(s)) {
+        if (!f.field?.placement) continue;
+        if (f.field.placement.ownership === "ref")
+          this.refTargetKeys.add(this.typeKey(f.field.type));
+        noteTarget(f.field.type);
+      }
     }
     this.assignNames();
   }
@@ -245,9 +250,6 @@ export class Model {
       switch (t.kind) {
         case "array":
           visit(t.element);
-          break;
-        case "pointer":
-          visit(t.target);
           break;
         case "union":
           for (const v of t.variants) visit(v.type);
@@ -366,11 +368,10 @@ export class Model {
   /** True if writing a value of this type can create placeables in the enclosing base region. */
   hasPlaceables(t: IrType): boolean {
     switch (t.kind) {
-      case "pointer":
-        return t.ownership === "owned";
       case "struct":
         return this.structHasPlaceables(t.struct);
       case "array":
+        if (t.elementPlacement?.ownership === "ref") return false;
         return t.elementPlacement !== undefined || this.hasPlaceables(t.element);
       case "union":
         return t.variants.some(v => this.hasPlaceables(v.type));
@@ -399,7 +400,11 @@ export class Model {
   membersHavePlaceables(ms: readonly IrMember[]): boolean {
     for (const m of this.allMembers(ms)) {
       if (m.kind !== "field") continue;
-      if (m.placement || (!m.from && this.hasPlaceables(m.type))) return true;
+      if (
+        (m.placement && m.placement.ownership !== "ref") ||
+        (!m.from && this.hasPlaceables(m.type))
+      )
+        return true;
     }
     return false;
   }
@@ -413,8 +418,6 @@ export class Model {
         return this.bodyAsync(t.struct) || this.layersAsync(this.struct(t.struct).layers);
       case "array":
         return this.isAsyncType(t.element);
-      case "pointer":
-        return this.isAsyncType(t.target);
       case "union":
         return t.variants.some(v => this.isAsyncType(v.type));
       case "transform":
@@ -460,12 +463,14 @@ export class Model {
     switch (t.kind) {
       case "prim":
         return primSize(t.prim);
+      case "dynInt": {
+        const w = literalInt(t.width);
+        return w !== undefined && w >= 0 && w <= 8 ? w : undefined;
+      }
       case "bool":
         return 1;
       case "enum":
         return primSize(this.enum(t.enum).storage);
-      case "pointer":
-        return primSize(t.storage);
       case "string": {
         const n = t.length.kind === "count" ? literalInt(t.length.expr) : undefined;
         return n === undefined ? undefined : n * t.unit;
@@ -528,10 +533,7 @@ export class Model {
     for (const l of layers) {
       if (size === undefined) return undefined;
       if (l.kind === "size") size = literalInt(l.size);
-      else if (l.kind === "padUntil") {
-        const n = literalInt(l.size);
-        size = n === undefined ? undefined : Math.max(n, size);
-      } else if (l.kind === "padBefore" || l.kind === "padAfter") {
+      else if (l.kind === "padBefore" || l.kind === "padAfter") {
         const n = literalInt(l.count);
         size = n === undefined ? undefined : size + n;
       } else if (l.kind !== "endian" && l.kind !== "strict") return undefined;
@@ -546,6 +548,8 @@ export class Model {
     switch (t.kind) {
       case "prim":
         return t.prim + (t.endian === "inherit" ? "" : t.endian);
+      case "dynInt":
+        return `dynInt:${t.signed ? "i" : "u"}`;
       case "bool":
         return "bool";
       case "string":
@@ -558,8 +562,6 @@ export class Model {
         return this.struct(t.struct).name;
       case "enum":
         return `enum:${t.enum}`;
-      case "pointer":
-        return `*${this.typeKey(t.target)}`;
       case "extern":
         return `extern:${t.extern}`;
       case "union":

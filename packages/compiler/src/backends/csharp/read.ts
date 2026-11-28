@@ -16,16 +16,18 @@ import type {
   IrValueType
 } from "../../ir/index.ts";
 import {
+  elementUsesCount,
   elementUsesIndex,
   exprUses,
   isStructType,
   literalInt,
   stripLayers,
   stripType,
+  usesCount,
   usesIndex,
   valueTypeOf
 } from "./analysis.ts";
-import { boundStructLayers, windowSizes } from "../../ir/walk.ts";
+import { boundStructLayers, flatFields, windowSizes } from "../../ir/walk.ts";
 import { Code, ident, str } from "./code.ts";
 import { codecKey, Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
@@ -36,10 +38,14 @@ import { deferOf, viewKind, type Defer } from "./views.ts";
 export interface RCtx extends EmitCtx {
   /** Reader variable. */
   r: string;
+  /** Code of `$count`. */
+  count: string;
+  /** Enclosing array local when scanning/reading self-referencing slices (`arr[0..$index]`). */
+  selfArray?: { name: string; local: string } | undefined;
+  /** Byte ranges of `this` to zero when evaluating `@verify` for `zeroSelf`. */
+  zeroRanges?: string | undefined;
   /** The field being read (for deferred pointer assignments). */
   field?: string | undefined;
-  /** Where the field's value goes (pointers with `@origin` assign it after the members). */
-  lvalue?: string | undefined;
   /** View scan mode (`Scan_X`): children are view nodes, targets and regions load lazily. */
   scan?: boolean | undefined;
   /** The ViewNode variable (scan mode). */
@@ -57,8 +63,10 @@ interface StructState {
   /** Start/end position variables of the fields whose extents expressions read. */
   extents: Map<string, { start: string; end: string }>;
   maxDepth: number;
-  /** Statements run after the members (pointers with `@origin`). */
+  /** Statements run after the members (deferred placed reads). */
   deferred: string[];
+  /** Fields marked `@zeroSelf` sorted ascending by rank. */
+  zeroFields: { name: string; rank: number }[];
   /** `@verify` checks are queued in `__verify`, run after the members. */
   verify?: boolean;
   /** The raw value of the last one-way transform read. */
@@ -67,13 +75,25 @@ interface StructState {
 
 export class ReadEmitter extends Emitter<RCtx> {
   private st!: StructState;
+  exprEncoder?: (
+    code: Code,
+    s: IrStruct,
+    t: IrType,
+    valCode: string,
+    endian: string,
+    le: string,
+    plain: boolean
+  ) => string;
 
-  private begin(code: Code): void {
-    this.st = { extents: new Map(), maxDepth: 0, deferred: [], rawLocal: undefined };
+  private begin(code: Code, zeroFields: { name: string; rank: number }[] = []): void {
+    this.st = { extents: new Map(), maxDepth: 0, deferred: [], zeroFields, rawLocal: undefined };
     this.code = code;
   }
 
-  private structCtx(s: IrStruct, opts: { async: boolean; index: string; scan: boolean }): RCtx {
+  private structCtx(
+    s: IrStruct,
+    opts: { async: boolean; index: string; count: string; scan: boolean }
+  ): RCtx {
     return {
       s,
       r: "__r",
@@ -81,6 +101,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       le: "__le",
       async: opts.async,
       index: opts.index,
+      count: opts.count,
       depth: 0,
       slot: this.model.className(s.id),
       scan: opts.scan,
@@ -93,14 +114,26 @@ export class ReadEmitter extends Emitter<RCtx> {
   emitStruct(out: Code, s: IrStruct, scan = false): void {
     const name = this.model.className(s.id);
     const async = scan ? false : this.model.bodyAsync(s.id);
-    this.begin(out.child());
+    const zeroFields: { name: string; rank: number }[] = [];
+    for (const m of flatFields(s.members)) {
+      if ("zeroSelf" in m && m.zeroSelf !== undefined && m.name !== null)
+        zeroFields.push({ name: m.name, rank: m.zeroSelf });
+    }
+    zeroFields.sort((a, b) => a.rank - b.rank);
+    this.begin(out.child(), zeroFields);
+    for (const f of this.model.readExtents(s)) this.extent(f);
     const body = this.code;
-    const ctx = { ...this.structCtx(s, { async, index: "__index", scan }), owner: "__v" };
+    const countVar = usesCount(s) ? "__count" : "-1L";
+    const ctx = {
+      ...this.structCtx(s, { async, index: "__index", count: countVar, scan }),
+      owner: "__v"
+    };
     this.emitMembers(s.members, ctx);
     // A base's `@alignEnd` pads its whole region (after its targets), counted from its own start.
     const ends = s.base ? s.layers.filter(l => l.kind === "alignEnd") : [];
     const tail = this.capture(() => {
-      if (!ends.length) return;
+      if (!ends.length && !s.base) return;
+      if (scan) this.code.line(`__r.InlineEnd = __r.Pos;`);
       this.code.line(`__r.Pos = Math.Max(__r.Pos, __r.MaxEnd);`);
       for (const l of ends)
         this.code.line(`${this.alignCall(l, ctx, l.strict ? "true" : "__r.Strict")};`);
@@ -116,6 +149,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       // A pre-registered object (identity per address and type, cycles) or a fresh one.
       if (!scan) out.line(`var __v = __r.TakeInto<${name}>() ?? new ${name}();`);
       if (usesIndex(s)) out.line(`long __index = __r.Index;`);
+      if (usesCount(s)) out.line(`long __count = __r.ArrayCount;`);
       for (const [n, e] of this.st.extents) {
         out.line(
           n === "this"
@@ -141,18 +175,20 @@ export class ReadEmitter extends Emitter<RCtx> {
           () => {
             out.append(body);
             for (const d of this.st.deferred) out.line(d);
-            if (this.st.verify) out.line(`foreach (var __c in __verify) __c();`);
             if (ends.length) out.line(`__f = "";`);
             out.append(tail);
-            if (s.base) {
-              out.line(`__r.Pos = Math.Max(__r.Pos, __r.MaxEnd);`);
-              out.line(`__r.MaxEnd = Math.Max(__max, __r.Pos);`);
-            }
+            const eThis = this.st.extents.get("this");
+            if (eThis) out.line(`${eThis.end} = __r.Pos;`);
+            if (this.st.verify) out.line(`foreach (var __c in __verify) __c();`);
+            if (s.base) out.line(`__r.MaxEnd = Math.Max(__max, __r.Pos);`);
           }
         ],
         [
           `catch (Rt.YaffleException __e) when (__e.Prefix(${["__f", ...idx].join(", ")}))`,
-          () => out.line("throw;")
+          () => {
+            if (s.base) out.line(`__r.MaxEnd = __max;`);
+            out.line("throw;");
+          }
         ]
       ];
       if (s.base) parts.push(["finally", () => out.line("__r.Base = __base;")]);
@@ -168,7 +204,7 @@ export class ReadEmitter extends Emitter<RCtx> {
   rootScan(out: Code, s: IrStruct): void {
     this.begin(out);
     const name = this.model.className(s.id);
-    const ctx = this.structCtx(s, { async: false, index: "-1L", scan: true });
+    const ctx = this.structCtx(s, { async: false, index: "-1L", count: "-1L", scan: true });
     const layers = s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers;
     // Arguments inside the layers: the root's own `@endian` sets the byte order of its fields.
     const args = (inner: RCtx): string[] =>
@@ -196,7 +232,7 @@ export class ReadEmitter extends Emitter<RCtx> {
   /** Emits the read of a root struct (params are locals named after them); returns the value expression. */
   rootRead(out: Code, s: IrStruct, async: boolean): string {
     this.begin(out);
-    const ctx = this.structCtx(s, { async, index: "-1L", scan: false });
+    const ctx = this.structCtx(s, { async, index: "-1L", count: "-1L", scan: false });
     const args: IrExpr[] = s.params.map(p => ({ kind: "param", name: p.name, type: p.type }));
     return this.struct(s.id, args, ctx);
   }
@@ -211,16 +247,39 @@ export class ReadEmitter extends Emitter<RCtx> {
     };
     const bytes = (f: string): string => {
       const e = this.extent(f);
-      return `${r}.PeekBytes(${e.start}, ${e.end})`;
+      const raw = `${r}.PeekBytes(${e.start}, ${e.end})`;
+      return f === "this" && ctx.zeroRanges
+        ? `Rt.Reader.ZeroRanges(${raw}, ${ctx.zeroRanges})`
+        : raw;
     };
     return {
       ...this.commonExprCtx(ctx),
-      field: (name, type) => this.fieldRef(ctx.s, name, type),
+      field: (name, type) => {
+        if (ctx.selfArray?.name === name) return this.x.typed(ctx.selfArray.local, type);
+        return this.fieldRef(ctx.s, name, type);
+      },
       builtin: name => {
         if (name === "offset") return `((long)(${r}.Pos - ${r}.Base))`;
         if (name === "end") return `((long)(${r}.End - ${r}.Base))`;
+        if (name === "count") return ctx.count;
         return ctx.index;
       },
+      peek: (targetType, offset) => {
+        const off = this.num(offset, ctx);
+        const pctx: RCtx = { ...ctx, scan: false };
+        const async = ctx.async && this.model.isAsyncType(targetType);
+        const body = this.lambda(() => this.read(targetType, { ...pctx, async }), { async });
+        const cs = this.types.type(targetType);
+        return async
+          ? `(await ${r}.PeekAsync<${cs}>(${off}, ${body}))`
+          : `${r}.Peek<${cs}>(${off}, ${body})`;
+      },
+      ...(this.exprEncoder
+        ? {
+            encodeExpr: (valCode: string, t: IrType, plain: boolean) =>
+              this.exprEncoder!(this.code, ctx.s, t, valCode, ctx.endian, ctx.le, plain)
+          }
+        : {}),
       sizeof: size,
       offsetof: f => `((long)(${this.extent(f).start} - ${r}.Base))`,
       encodedSize: size,
@@ -312,11 +371,7 @@ export class ReadEmitter extends Emitter<RCtx> {
           const dExpr: CExpr = { ...disc, code: d };
           const parts: [string, () => void][] = m.cases.map((cs, k) => {
             const conds = cs.values.map(v =>
-              this.x.equality(
-                "==",
-                dExpr,
-                this.x.literal(v, m.discriminant.type, this.exprCtx(ctx))
-              )
+              this.x.switchCaseCond(dExpr, v, m.discriminant.type, this.exprCtx(ctx))
             );
             return [
               `${k ? "else if" : "if"} (${conds.join(" || ")})`,
@@ -340,12 +395,13 @@ export class ReadEmitter extends Emitter<RCtx> {
 
   private emitField(f: IrField, ctx: RCtx): void {
     const c = this.code;
-    c.line(`__f = ${str(f.name)};`);
+    const fname = f.name.startsWith("_ptr_") ? f.name.slice(5) : f.name;
+    c.line(`__f = ${str(fname)};`);
     const fctx: RCtx = {
       ...ctx,
       slot: `${ctx.s.id}.${f.name}`,
       field: f.name,
-      seg: ctx.scan ? [str(f.name)] : ctx.seg
+      seg: ctx.scan ? [str(fname)] : ctx.seg
     };
     if (f.virtual) {
       this.emitVirtual(f, fctx);
@@ -369,36 +425,108 @@ export class ReadEmitter extends Emitter<RCtx> {
       }
     }
     const tgt = `__v.${this.model.member(ctx.s, f.name)}`;
+    const fr = this.model.field(ctx.s, f.name, ctx.scope ?? [])!;
+    const info = this.types.field(ctx.s, fr);
+    if (f.placement) {
+      const pl = f.placement;
+      const emitPlaced = (pc: Code, pctx: RCtx): void => {
+        const savedCode = this.code;
+        this.code = pc;
+        const ps = ext ? ext.start : pc.fresh("s");
+        if (!ext) pc.line(`int ${ps} = ${pctx.r}.Pos;`);
+        const followTarget = (): void => {
+          const off = this.num(pl.offset, pctx);
+          const addr = pc.fresh("at");
+          pc.line(`long ${addr} = ${pctx.r}.Base + ${off};`);
+          pc.line(`${ps} = (int)${addr};`);
+          if (ext) pc.line(`${ext.end} = -1;`);
+          const follow = this.follow(
+            f.type,
+            addr,
+            this.targetKey(f.type, pctx),
+            pctx,
+            pl.ownership === "ref",
+            pctx.scan ? String(this.viewIndex(pctx.s, f.name)) : undefined
+          );
+          if (f.checks.length) {
+            const val = pc.fresh("val");
+            pc.line(`var ${val} = ${follow};`);
+            pc.line(`${tgt} = ${val};`);
+          } else {
+            pc.line(`${tgt} = ${follow};`);
+          }
+          if (ext) {
+            const size = this.model.staticSize(f.type);
+            pc.line(
+              `${ext.end} = ${size !== undefined ? `(int)${addr} + ${size}` : `${pctx.r}.LastTargetEnd`};`
+            );
+          }
+        };
+        if (pl.nullWhen) {
+          const isNull = this.expr(pl.nullWhen, pctx).code;
+          const empty = pl.emptyIsNull ? emptyValue(f.type, this.types) : "null";
+          pc.chain([
+            [
+              `if (${stripParens(isNull)})`,
+              () => {
+                pc.line(`${tgt} = ${empty};`);
+                pc.line(`${ps} = ${pctx.r}.Base;`);
+                if (ext) pc.line(`${ext.end} = ${pctx.r}.Base;`);
+              }
+            ],
+            ["else", followTarget]
+          ]);
+        } else {
+          followTarget();
+        }
+        const itCode = info.nullable
+          ? info.valueType
+            ? `${tgt}.GetValueOrDefault()`
+            : `${tgt}!`
+          : tgt;
+        this.emitChecks(
+          f.checks,
+          valueTypeOf(this.model, f.type),
+          itCode,
+          ps,
+          pctx,
+          fname,
+          f.zeroSelf
+        );
+        if (pctx.scan) {
+          const fi = this.viewIndex(pctx.s, f.name);
+          const kind = viewKind(this.model, pctx.s, fr);
+          if (kind === "Eager" || kind === "Child")
+            pc.line(`__n.Field(${fi}, ${ps}, ${pctx.r}.Pos, ${tgt});`);
+          else if (kind === "Lazy") {
+            pc.line(`__n.Range(${fi}, ${ps}, ${pctx.r}.Pos);`);
+            pc.line(`Rt.Views.Loaded(__n, ${fi}, ${tgt});`);
+          }
+        }
+        this.code = savedCode;
+      };
+      if (pl.deferred) {
+        const dc = c.child();
+        dc.block("", () => {
+          dc.line(`__f = ${str(fname)};`);
+          emitPlaced(dc, fctx);
+        });
+        this.st.deferred.push(dc.toString());
+      } else {
+        emitPlaced(c, fctx);
+      }
+      return;
+    }
     let checkValue = tgt;
     const assign = (v: string): void => {
-      if (f.checks.length && v !== "default!") {
+      if (f.checks.length) {
         const val = c.fresh("val");
         c.line(`var ${val} = ${v};`);
         c.line(`${tgt} = ${val};`);
         checkValue = val;
       } else c.line(`${tgt} = ${v};`);
     };
-    if (f.placement) {
-      let off = this.num(f.placement.offset, ctx);
-      const emptyNull = f.placement.emptyIsNull === true;
-      if (emptyNull) {
-        const o = c.fresh("o");
-        c.line(`long ${o} = ${off};`);
-        off = o;
-      }
-      const addr = c.fresh("at");
-      c.line(`long ${addr} = ${r}.Base + ${off};`);
-      if (ext) c.line(`${ext.start} = (int)${addr};`);
-      start = `(int)${addr}`;
-      const follow = this.follow(f.type, addr, this.targetKey(f.type, ctx), fctx);
-      assign(emptyNull ? `${off} == 0 ? ${emptyValue(f.type, this.types)} : ${follow}` : follow);
-      if (ext) {
-        const size = this.model.staticSize(f.type);
-        c.line(
-          `${ext.end} = ${size !== undefined ? `(int)${addr} + ${size}` : `${r}.LastTargetEnd`};`
-        );
-      }
-    } else if (f.from && ctx.scan) {
+    if (f.from && ctx.scan) {
       // A view reads the stream as its own byte space (here eagerly: the field has checks).
       assign(this.loadStream(f, fctx));
     } else if (f.from) {
@@ -408,21 +536,27 @@ export class ReadEmitter extends Emitter<RCtx> {
       assign(this.read(f.type, { ...fctx, r: sr }));
     } else {
       this.st.rawLocal = undefined;
-      assign(this.read(f.type, { ...fctx, lvalue: f.type.kind === "pointer" ? tgt : undefined }));
+      assign(this.read(f.type, fctx));
       // One-way transforms: canonical JSON shows the raw value.
       if (this.st.rawLocal && f.output && this.types.oneWay(f))
         c.line(`__v.${this.model.rawMember(ctx.s, f.name)} = ${this.st.rawLocal};`);
       if (ext) c.line(`${ext.end} = ${r}.Pos;`);
     }
-    const fr = this.model.field(ctx.s, f.name, ctx.scope ?? [])!;
-    const info = this.types.field(ctx.s, fr);
     const itCode =
       checkValue === tgt && info.nullable
         ? info.valueType
           ? `${tgt}.GetValueOrDefault()`
           : `${tgt}!`
         : checkValue;
-    this.emitChecks(f.checks, valueTypeOf(this.model, f.type), itCode, start, ctx, f.name);
+    this.emitChecks(
+      f.checks,
+      valueTypeOf(this.model, f.type),
+      itCode,
+      start,
+      ctx,
+      fname,
+      f.zeroSelf
+    );
     if (ctx.scan) {
       // View bookkeeping: the field's range and what was read (commits compare against it).
       const fi = this.viewIndex(ctx.s, f.name);
@@ -439,11 +573,12 @@ export class ReadEmitter extends Emitter<RCtx> {
   /** A virtual field: no bytes; its value is computed here (and range-checked and checked). */
   private emitVirtual(f: IrField, ctx: RCtx): void {
     const c = this.code;
+    const fname = f.name.startsWith("_ptr_") ? f.name.slice(5) : f.name;
     const vt = valueTypeOf(this.model, f.type);
     const tmp = c.fresh("vv");
-    c.line(`var ${tmp} = ${this.x.to(this.expr(f.virtual!.read, ctx), vt, f.name)};`);
+    c.line(`var ${tmp} = ${this.x.to(this.expr(f.virtual!.read, ctx), vt, fname)};`);
     c.line(`__v.${this.model.member(ctx.s, f.name)} = ${tmp};`);
-    this.emitChecks(f.checks, vt, tmp, `${ctx.r}.Pos`, ctx, f.name);
+    this.emitChecks(f.checks, vt, tmp, `${ctx.r}.Pos`, ctx, fname, f.zeroSelf);
     if (ctx.scan)
       c.line(`__n.Field(${this.viewIndex(ctx.s, f.name)}, ${ctx.r}.Pos, ${ctx.r}.Pos, ${tmp});`);
   }
@@ -461,6 +596,57 @@ export class ReadEmitter extends Emitter<RCtx> {
     const fi = this.viewIndex(s, f.name);
     const slot = `__v.__S_${this.model.member(s, f.name)}`;
     const propCs = this.types.field(s, this.model.field(s, f.name)!).type;
+    if (d.kind === "target") {
+      const p = f.placement!;
+      const fname = f.name.startsWith("_ptr_") ? f.name.slice(5) : f.name;
+      const emitTarget = (dc: Code): void => {
+        const savedCode = this.code;
+        this.code = dc;
+        const b = dc.fresh("b");
+        const e = dc.fresh("e");
+        dc.line(`int ${b} = ${r}.Base, ${e} = ${r}.End;`);
+        const follow = (): void => {
+          const o = dc.fresh("o");
+          dc.line(`long ${o} = ${this.num(p.offset, ctx)};`);
+          const addr = dc.fresh("at");
+          dc.line(`long ${addr} = ${r}.Base + ${o};`);
+          dc.line(`__n.Target(${fi}, ${addr});`);
+          const key = this.targetKey(f.type, ctx);
+          const k = dc.fresh("k");
+          dc.line(`string ${k} = ${key};`);
+          const load = this.loadTarget(f.type, "__n", `${fi}`, addr, b, e, k, ctx);
+          dc.line(`${slot}.Defer(Rt.Views.Lazy<${propCs}>(__n, ${fi}, () => ${load}));`);
+        };
+        if (p.nullWhen) {
+          const isNull = this.expr(p.nullWhen, ctx).code;
+          const empty = p.emptyIsNull ? emptyValue(f.type, this.types) : "null";
+          dc.chain([
+            [
+              `if (${stripParens(isNull)})`,
+              () => {
+                dc.line(`__n.Range(${fi}, ${r}.Pos, ${r}.Pos);`);
+                dc.line(`${slot}.Defer(Rt.Views.Lazy<${propCs}>(__n, ${fi}, () => ${empty}));`);
+              }
+            ],
+            ["else", follow]
+          ]);
+        } else {
+          follow();
+        }
+        this.code = savedCode;
+      };
+      if (p.deferred) {
+        const dc = c.child();
+        dc.block("", () => {
+          dc.line(`__f = ${str(fname)};`);
+          emitTarget(dc);
+        });
+        this.st.deferred.push(dc.toString());
+      } else {
+        emitTarget(c);
+      }
+      return;
+    }
     const b = c.fresh("b");
     const e = c.fresh("e");
     const start = c.fresh("s");
@@ -468,37 +654,7 @@ export class ReadEmitter extends Emitter<RCtx> {
     const defer = (value: string): void => {
       c.line(`${slot}.Defer(Rt.Views.Lazy<${propCs}>(__n, ${fi}, () => ${value}));`);
     };
-    const target = (t: IrType, addr: string): string => {
-      const key = this.targetKey(t, ctx);
-      const k = c.fresh("k");
-      c.line(`string ${k} = ${key};`);
-      return this.loadTarget(t, "__n", `${fi}`, addr, b, e, k, ctx);
-    };
     switch (d.kind) {
-      case "target": {
-        const p = f.placement!;
-        const o = c.fresh("o");
-        c.line(`long ${o} = ${this.num(p.offset, ctx)};`);
-        const addr = c.fresh("at");
-        c.line(`long ${addr} = ${r}.Base + ${o};`);
-        c.line(`__n.Target(${fi}, ${addr});`);
-        const load = target(f.type, addr);
-        defer(p.emptyIsNull ? `${o} == 0 ? ${emptyValue(f.type, this.types)} : ${load}` : load);
-        return;
-      }
-      case "pointer": {
-        const t = f.type as Extract<IrType, { kind: "pointer" }>;
-        const { p, relativeTo, off, nv } = this.readPointer(t, ctx);
-        c.line(`__n.Range(${fi}, ${start}, ${r}.Pos);`);
-        const addr = c.fresh("at");
-        c.line(`long ${addr} = ${relativeTo ? `${relativeTo} + ${off}` : `${r}.Base + ${off}`};`);
-        if (nv) c.line(`if (${p} != ${nv}) __n.Target(${fi}, ${addr});`);
-        else c.line(`__n.Target(${fi}, ${addr});`);
-        const load = target(t.target, addr);
-        const empty = t.emptyIsNull ? emptyValue(t.target, this.types) : "null";
-        defer(nv ? `${p} == ${nv} ? ${empty} : ${load}` : load);
-        return;
-      }
       case "bytes": {
         const t = f.type as Extract<IrType, { kind: "bytes" }>;
         const n = c.fresh("n");
@@ -543,11 +699,13 @@ export class ReadEmitter extends Emitter<RCtx> {
     const i = c.fresh("i");
     const ci = c.fresh("ci");
     const setIndex = elementUsesIndex(this.model, t.element);
+    const setCount = elementUsesCount(this.model, t.element);
     const { body } = this.capture(() => {
       const body = this.code;
       body.line(`var ${ra} = __n.ReaderAt(${v.start}, ${v.b}, ${v.e});`);
       body.line(`var ${a} = new List<${elemCs}>((int)Math.Min(${n}, 4096));`);
       body.line(`long ${ci} = -1;`);
+      if (setCount) body.line(`${ra}.ArrayCount = ${n};`);
       body.chain([
         [
           "try",
@@ -559,8 +717,12 @@ export class ReadEmitter extends Emitter<RCtx> {
                 ...ctx,
                 r: ra,
                 index: i,
+                count: n,
                 depth: ctx.depth + 1,
-                seg: [...(ctx.seg ?? []), i]
+                seg: [...(ctx.seg ?? []), i],
+                // the elements see the array as read so far (`arr[0..$index]`), not the view's
+                // field (loading it is this loader)
+                selfArray: ctx.selfArray ?? { name: f.name, local: a }
               });
               body.line(`${a}.Add(${el});`);
             })
@@ -590,19 +752,24 @@ export class ReadEmitter extends Emitter<RCtx> {
     const c = this.code;
     const r = ctx.r;
     const t = f.type as Extract<IrType, { kind: "layered" }>;
-    const windows: string[] = [];
+    const windows: { w: string; strict: string; fill?: string }[] = [];
     for (let li = t.layers.length - 1; li > k; li--) {
       const l = t.layers[li]!;
       if (l.kind !== "size") throw new Error("expected a size layer");
       const w = c.fresh("w");
       c.line(`int ${w} = ${r}.Window(${this.len(l.size, ctx)});`);
-      windows.push(w);
+      windows.push({
+        w,
+        strict: l.strict ? "true" : this.strictCode(ctx),
+        ...(l.fill ? { fill: this.fill(l.fill, ctx) } : {})
+      });
     }
     const rs = c.fresh("rs");
     const re = c.fresh("re");
     c.line(`int ${rs} = ${r}.Pos, ${re} = ${r}.End;`);
     c.line(`${r}.Pos = ${r}.End;`);
-    for (const w of windows.reverse()) c.line(`${r}.CloseWindow(${w}, ${this.strictCode(ctx)});`);
+    for (const { w, strict, fill } of windows.reverse())
+      c.line(`${r}.CloseWindow(${w}, ${strict}${fill ? `, ${fill}` : ""});`);
     c.line(`__n.Range(${v.fi}, ${v.start}, ${r}.Pos);`);
     const l = t.layers[k] as Extract<IrLayer, { kind: "via" }>;
     const codec = this.model.codec(l.codec);
@@ -680,12 +847,6 @@ export class ReadEmitter extends Emitter<RCtx> {
           ? `Rt.Views.Pieces<${cls}>(__n.Root, ${arr}, ${this.viewIndex(element, s.field)}, ${piece})`
           : `Rt.Codecs.Join(Rt.Values.Map(${arr}, ${piece}))`;
       }
-      case "slice": {
-        const inner = this.streamOf(s.stream, ctx, view);
-        const a = this.num(s.start, ctx);
-        const b = s.end ? this.num(s.end, ctx) : "null";
-        return `Rt.${view ? "Views" : "Codecs"}.Slice(${inner}, ${a}, ${b})`;
-      }
     }
   }
 
@@ -749,10 +910,28 @@ export class ReadEmitter extends Emitter<RCtx> {
     value: string,
     start: string,
     ctx: RCtx,
-    field?: string
+    field?: string,
+    zeroSelf?: number
   ): void {
+    const zRanges =
+      zeroSelf !== undefined && this.st.zeroFields.length
+        ? (() => {
+            const fields = this.st.zeroFields.filter(z => z.rank >= zeroSelf);
+            const eThis = this.extent("this");
+            return fields
+              .map(z => {
+                const e = this.extent(z.name);
+                return `((long)(${e.start} >= 0 ? ${e.start} - ${eThis.start} : 0), (long)(${e.end} >= 0 ? ${e.end} - ${eThis.start} : 0))`;
+              })
+              .join(", ");
+          })()
+        : undefined;
     for (const ch of checks) {
-      const cond = this.expr(ch.expr, { ...ctx, it: { code: value, type: vt } }).code;
+      const cond = this.expr(ch.expr, {
+        ...ctx,
+        it: { code: value, type: vt },
+        ...(ch.deferred && zRanges ? { zeroRanges: zRanges } : {})
+      }).code;
       const guard = ch.strictOnly ? `${this.strictCode(ctx)} && ` : "";
       const line = `if (${guard}!${paren(cond)}) ${ctx.r}.CheckFail(${str(ch.message)}, ${start});`;
       if (!ch.deferred) {
@@ -793,19 +972,28 @@ export class ReadEmitter extends Emitter<RCtx> {
   }
 
   /** Reads a pointer or `at` target at `addr` (identity per address and type key). */
-  private follow(t: IrType, addr: string, key: string, ctx: RCtx): string {
+  private follow(
+    t: IrType,
+    addr: string,
+    key: string,
+    ctx: RCtx,
+    ref = false,
+    /** Views: the view index of the field the target belongs to (its origin is recorded). */
+    fi = "-1"
+  ): string {
     // Views: one value per (space, address, type) across the whole view.
     if (ctx.scan)
-      return this.loadTarget(t, ctx.node!, "-1", addr, `${ctx.r}.Base`, `${ctx.r}.End`, key, ctx);
+      return this.loadTarget(t, ctx.node!, fi, addr, `${ctx.r}.Base`, `${ctx.r}.End`, key, ctx);
     const async = ctx.async && this.model.isAsyncType(t);
     const identKey = isStructType(t) ? key : undefined;
-    const body = this.lambda(() => this.read(t, { ...ctx, async, lvalue: undefined, identKey }), {
+    const body = this.lambda(() => this.read(t, { ...ctx, async, identKey }), {
       async
     });
     const cs = this.types.nonNull(this.types.type(t));
     const m = isStructType(t) ? "TargetStruct" : "Target";
-    if (async) return `await ${ctx.r}.${m}Async<${cs}>(${addr}, ${key}, ${body})`;
-    return `${ctx.r}.${m}<${cs}>(${addr}, ${key}, ${body})`;
+    const refArg = ref ? ", true" : "";
+    if (async) return `await ${ctx.r}.${m}Async<${cs}>(${addr}, ${key}, ${body}${refArg})`;
+    return `${ctx.r}.${m}<${cs}>(${addr}, ${key}, ${body}${refArg})`;
   }
 
   /** A view's read of a target on access (`Rt.Views.LoadTarget`). */
@@ -817,13 +1005,20 @@ export class ReadEmitter extends Emitter<RCtx> {
     base: string,
     end: string,
     key: string,
-    ctx: RCtx
+    ctx: RCtx,
+    /** An element's `$index` and `$count`, which the reader at the target passes on. */
+    at: { index?: string | undefined; count?: string | undefined } = {}
   ): string {
     const rt = this.code.fresh("rt");
     const identKey = this.windowKey(t, ctx);
-    const body = this.lambda(() => this.read(t, { ...ctx, r: rt, lvalue: undefined, identKey }), {
-      params: `Rt.Reader ${rt}`
-    });
+    const body = this.lambda(
+      () => {
+        if (at.index !== undefined) this.code.line(`${rt}.Index = ${at.index};`);
+        if (at.count !== undefined) this.code.line(`${rt}.ArrayCount = ${at.count};`);
+        return this.read(t, { ...ctx, r: rt, identKey });
+      },
+      { params: `Rt.Reader ${rt}` }
+    );
     const cs = this.types.nonNull(this.types.type(t));
     return `Rt.Views.LoadTarget<${cs}>(${node}, ${fi}, ${addr}, ${base}, ${end}, ${key}, ${body})`;
   }
@@ -854,6 +1049,8 @@ export class ReadEmitter extends Emitter<RCtx> {
     switch (t.kind) {
       case "prim":
         return prim(t.prim, this.leOf(t.endian, ctx), r);
+      case "dynInt":
+        return `${r}.DynInt${t.signed ? "I" : "U"}(${this.len(t.width, ctx)}, ${this.leOf(t.endian, ctx)})`;
       case "bool":
         return `${r}.Bool(${this.strictCode(ctx)})`;
       case "string": {
@@ -861,18 +1058,47 @@ export class ReadEmitter extends Emitter<RCtx> {
         const enc = `Rt.TextEncoding.${encName(t.encoding)}`;
         if (t.length.kind === "count")
           return `${r}.Str(${this.count(t.length.expr, ctx, t.unit)}, ${t.unit}, ${enc}, ${le}${t.exact ? ", true" : ""})`;
-        if (t.length.kind === "until") return `${r}.StrUntil(${t.unit}, ${enc}, ${le})`;
-        if (t.length.kind === "rest" && t.exact)
-          return `${r}.Str((${r}.End - ${r}.Pos) / ${t.unit}, ${t.unit}, ${enc}, ${le}, true)`;
-        if (t.length.kind === "rest") return `${r}.StrRest(${t.unit}, ${enc}, ${le})`;
+        if (t.length.kind === "until") {
+          const term = this.num(t.length.terminator, ctx);
+          return `${r}.StrUntil(${t.unit}, ${enc}, ${le}${term === "0L" || term === "0" ? "" : `, ${term}`})`;
+        }
+        if (t.length.kind === "rest") {
+          const res = t.length.reserveEnd !== undefined ? `${t.length.reserveEnd}L` : "0L";
+          if (t.length.reserveEnd !== undefined || t.exact)
+            return `${r}.StrRest(${t.unit}, ${enc}, ${le}, ${res}, ${!!t.exact})`;
+          return `${r}.StrRest(${t.unit}, ${enc}, ${le})`;
+        }
         throw new Error(`not implemented: ${t.length.kind} strings`);
       }
       case "bytes":
         if (t.length.kind === "count") return `${r}.Bytes(${this.count(t.length.expr, ctx, 1)})`;
         if (t.length.kind === "until")
           return `${r}.BytesUntil(${this.num(t.length.terminator, ctx)})`;
-        if (t.length.kind === "rest") return `${r}.BytesRest()`;
-        throw new Error(`not implemented: ${t.length.kind} bytes`);
+        if (t.length.kind === "while" || t.length.kind === "untilPredicate") {
+          const b = c.fresh("b");
+          c.line(`var ${b} = new List<byte>();`);
+          if (t.length.kind === "while") {
+            const len = t.length;
+            const cond = this.expr(len.condition, ctx).code;
+            c.line(`while (${stripParens(cond)}) ${b}.Add(${r}.U8());`);
+          } else {
+            const len = t.length;
+            const it = c.fresh("el");
+            c.block(`for (;;)`, () => {
+              c.line(`byte ${it} = ${r}.U8();`);
+              c.line(`${b}.Add(${it});`);
+              const cond = this.expr(len.predicate, {
+                ...ctx,
+                it: { code: it, type: { kind: "int", bits: 8, signed: false } }
+              }).code;
+              c.line(`if (${stripParens(cond)}) break;`);
+            });
+          }
+          return `${b}.ToArray()`;
+        }
+        if (t.length.kind === "rest")
+          return `${r}.BytesRest(${t.length.reserveEnd !== undefined ? `${t.length.reserveEnd}L` : ""})`;
+        throw new Error("internal: unexpected bytes length kind");
       case "array":
         return this.arrayLoop(t, ctx);
       case "struct":
@@ -884,8 +1110,6 @@ export class ReadEmitter extends Emitter<RCtx> {
         const raw = prim(en.storage, this.leOf(t.endian, ctx), r);
         return `${this.mod.enumFn(t.enum, "Read")}(${raw}, ${r}, ${s})`;
       }
-      case "pointer":
-        return this.pointer(t, ctx);
       case "extern": {
         const x = this.model.extern(t.extern);
         const args = this.args(t.args, x.params, ctx);
@@ -989,17 +1213,38 @@ export class ReadEmitter extends Emitter<RCtx> {
     this.st.maxDepth = Math.max(this.st.maxDepth, depth + 1);
     const a = c.fresh("a");
     const i = c.fresh("i");
-    const elemType = this.types.type(t.element);
+    const nullable = t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull;
+    const elemRaw = this.types.type(t.element);
+    const elemType = nullable ? `${this.types.nonNull(elemRaw)}?` : elemRaw;
+    const setIndex =
+      elementUsesIndex(this.model, t.element) ||
+      (t.elementPlacement !== undefined &&
+        exprUses(t.elementPlacement.offset, x => x.kind === "builtinValue" && x.name === "index"));
+    const setCount = elementUsesCount(this.model, t.element);
+    let countExpr = ctx.count;
+    let countVar: string | undefined;
+    if (t.length.kind === "count") {
+      countVar = c.fresh("n");
+      const es = t.elementPlacement ? 0 : this.model.staticSize(t.element);
+      c.line(`long ${countVar} = ${this.count(t.length.expr, ctx, es ?? 1)};`);
+      countExpr = countVar;
+    }
     const ectx: RCtx = {
       ...ctx,
       index: i,
+      count: countExpr,
       depth: depth + 1,
-      seg: ctx.scan ? [...(ctx.seg ?? []), i] : ctx.seg
+      seg: ctx.scan ? [...(ctx.seg ?? []), i] : ctx.seg,
+      ...(ctx.field && !ctx.selfArray ? { selfArray: { name: ctx.field, local: a } } : {})
     };
-    const setIndex = elementUsesIndex(this.model, t.element);
     c.line(`var ${a} = new List<${elemType}>();`);
     const savedIndex = setIndex ? c.fresh("ix") : "";
     if (setIndex) c.line(`long ${savedIndex} = ${r}.Index;`);
+    const savedCount = setCount && countVar ? c.fresh("cx") : "";
+    if (setCount && countVar) {
+      c.line(`long ${savedCount} = ${r}.ArrayCount;`);
+      c.line(`${r}.ArrayCount = ${countVar};`);
+    }
     const loopBody = (read: () => string, post?: (el: string) => void): void => {
       c.line(`__i${depth} = ${i};`);
       if (setIndex) c.line(`${r}.Index = ${i};`);
@@ -1008,69 +1253,126 @@ export class ReadEmitter extends Emitter<RCtx> {
       else c.line(`${a}.Add(${v});`);
     };
     if (t.elementPlacement) {
-      const place = t.elementPlacement;
+      const ep = t.elementPlacement;
       const readAt = (): string => {
-        const off = this.num(place, ectx);
-        const addr = c.fresh("at");
-        c.line(`long ${addr} = ${r}.Base + ${off};`);
-        if (t.length.kind === "rest") c.line(`if (${addr} >= ${r}.End) break;`);
-        const async = ctx.async && this.model.isAsyncType(t.element);
-        const body = this.lambda(() => this.read(t.element, { ...ectx, async }), { async });
-        return async
-          ? `await ${r}.PeekAtAsync<${elemType}>(${addr}, ${body})`
-          : `${r}.PeekAt<${elemType}>(${addr}, ${body})`;
+        const readTarget = (): string => {
+          const off = this.num(ep.offset, ectx);
+          const addr = c.fresh("at");
+          c.line(`long ${addr} = ${r}.Base + ${off};`);
+          if (t.length.kind === "rest") {
+            const res = t.length.reserveEnd !== undefined ? `${t.length.reserveEnd}L` : undefined;
+            c.line(`if (${addr} >= ${r}.End${res ? ` - ${res}` : ""}) break;`);
+          }
+          const async = ctx.async && this.model.isAsyncType(t.element);
+          const ref = ep.ownership === "ref";
+          // Views: loaded through the view (one value per address and type, with its origin)
+          if (ctx.scan) {
+            const key = this.targetKey(t.element, ectx);
+            const at = { index: setIndex ? i : undefined, count: setCount ? countExpr : undefined };
+            return this.loadTarget(
+              t.element,
+              ctx.node!,
+              "-1",
+              addr,
+              `${r}.Base`,
+              `${r}.End`,
+              key,
+              ectx,
+              at
+            );
+          }
+          if (setIndex || setCount) {
+            const body = this.lambda(() => this.read(t.element, { ...ectx, async }), { async });
+            const refArg = ref ? ", true" : "";
+            return async
+              ? `await ${r}.PeekAtAsync<${elemRaw}>(${addr}, ${body}${refArg})`
+              : `${r}.PeekAt<${elemRaw}>(${addr}, ${body}${refArg})`;
+          }
+          return this.follow(t.element, addr, this.targetKey(t.element, ectx), ectx, ref);
+        };
+        if (ep.nullWhen) {
+          const isNull = this.expr(ep.nullWhen, ectx).code;
+          const empty = ep.emptyIsNull ? emptyValue(t.element, this.types) : "null";
+          const out = c.fresh("el");
+          c.line(`${elemType} ${out};`);
+          c.chain([
+            [`if (${stripParens(isNull)})`, () => c.line(`${out} = ${empty};`)],
+            ["else", () => c.line(`${out} = ${readTarget()};`)]
+          ]);
+          return out;
+        }
+        return readTarget();
       };
       if (t.length.kind === "count") {
-        const n = c.fresh("n");
-        c.line(`long ${n} = ${this.len(t.length.expr, ctx)};`);
-        c.block(`for (long ${i} = 0; ${i} < ${n}; ${i}++)`, () => loopBody(readAt));
+        c.block(`for (long ${i} = 0; ${i} < ${countVar}; ${i}++)`, () => loopBody(readAt));
       } else if (t.length.kind === "rest") {
         c.block(`for (long ${i} = 0; ; ${i}++)`, () => loopBody(readAt));
+      } else if (t.length.kind === "while") {
+        const len = t.length;
+        c.block(`for (long ${i} = 0; ; ${i}++)`, () => {
+          c.line(`__i${depth} = ${i};`);
+          if (setIndex) c.line(`${r}.Index = ${i};`);
+          const cond = this.expr(len.condition, ectx).code;
+          c.line(`if (!${paren(cond)}) break;`);
+          c.line(`${a}.Add(${readAt()});`);
+        });
       } else {
         const len = t.length;
         c.block(`for (long ${i} = 0; ; ${i}++)`, () =>
-          loopBody(readAt, el => this.terminated(len, t.element, el, a, undefined, ctx))
+          loopBody(readAt, el => this.terminated(len, t.element, el, a, ctx))
         );
       }
     } else if (t.length.kind === "count") {
-      const n = c.fresh("n");
-      const es = this.model.staticSize(t.element);
-      c.line(`long ${n} = ${this.count(t.length.expr, ctx, es ?? 1)};`);
-      c.block(`for (long ${i} = 0; ${i} < ${n}; ${i}++)`, () =>
+      c.block(`for (long ${i} = 0; ${i} < ${countVar}; ${i}++)`, () =>
         loopBody(() => this.read(t.element, ectx))
       );
     } else if (t.length.kind === "rest") {
+      const res = t.length.reserveEnd !== undefined ? `${t.length.reserveEnd}L` : undefined;
+      let rw: string | undefined;
+      if (res !== undefined) {
+        const rv = c.fresh("re");
+        const avail = c.fresh("av");
+        rw = c.fresh("w");
+        c.line(`long ${rv} = ${res};`);
+        c.line(`int ${avail} = ${r}.End - ${r}.Pos;`);
+        c.line(
+          `if (${avail} < ${rv}) throw ${r}.Error(Rt.ErrorCode.EOF, $"need {${rv}} trailing bytes, only {${avail}} left", ${r}.Pos);`
+        );
+        c.line(`int ${rw} = ${r}.Window(${avail} - ${rv});`);
+      }
       c.block(`for (long ${i} = 0; ${r}.Pos < ${r}.End; ${i}++)`, () =>
         loopBody(() => this.read(t.element, ectx))
       );
+      if (rw) c.line(`${r}.End = ${rw};`);
+    } else if (t.length.kind === "while") {
+      const len = t.length;
+      c.block(`for (long ${i} = 0; ; ${i}++)`, () => {
+        c.line(`__i${depth} = ${i};`);
+        if (setIndex) c.line(`${r}.Index = ${i};`);
+        const cond = this.expr(len.condition, ectx).code;
+        c.line(`if (!${paren(cond)}) break;`);
+        c.line(`${a}.Add(${this.read(t.element, ectx)});`);
+      });
     } else {
       const len = t.length;
-      const p = c.fresh("p");
-      c.block(`for (long ${i} = 0; ; ${i}++)`, () => {
-        c.line(`int ${p} = ${r}.Pos;`);
+      c.block(`for (long ${i} = 0; ; ${i}++)`, () =>
         loopBody(
           () => this.read(t.element, ectx),
-          el => this.terminated(len, t.element, el, a, p, ctx)
-        );
-      });
+          el => this.terminated(len, t.element, el, a, ctx)
+        )
+      );
     }
+    if (setCount && countVar) c.line(`${r}.ArrayCount = ${savedCount};`);
     if (setIndex) c.line(`${r}.Index = ${savedIndex};`);
     c.line(`__i${depth} = -1;`);
     return a;
   }
 
   /**
-   * After reading element `el` of a terminated array: `until v` drops the terminator, `before v`
-   * also gives its bytes back (not consumed), `until <predicate>` keeps the element that ends it.
+   * After reading element `el` of a terminated array: `until v` drops the terminator,
+   * `until <predicate>` keeps the element that ends it.
    */
-  private terminated(
-    len: IrLength,
-    elem: IrType,
-    el: string,
-    a: string,
-    pos: string | undefined,
-    ctx: RCtx
-  ): void {
+  private terminated(len: IrLength, elem: IrType, el: string, a: string, ctx: RCtx): void {
     const c = this.code;
     const e = c.fresh("el");
     c.line(`var ${e} = ${el};`);
@@ -1081,56 +1383,10 @@ export class ReadEmitter extends Emitter<RCtx> {
       c.line(`if (${stripParens(cond)}) break;`);
       return;
     }
-    if (len.kind !== "until" && len.kind !== "before")
-      throw new Error(`unexpected length ${len.kind}`);
+    if (len.kind !== "until") throw new Error(`unexpected length ${len.kind}`);
     const eq = this.x.equality("==", this.x.typed(e, vt), this.expr(len.terminator, ctx));
-    if (len.kind === "before" && pos) {
-      c.block(`if (${stripParens(eq)})`, () => {
-        c.line(`${ctx.r}.Pos = ${pos};`);
-        c.line("break;");
-      });
-    } else c.line(`if (${stripParens(eq)}) break;`);
+    c.line(`if (${stripParens(eq)}) break;`);
     c.line(`${a}.Add(${e});`);
-  }
-
-  /**
-   * Reads a pointer's stored value `p`: the target is at `relativeTo` (relative pointers) or the
-   * base, plus `off`. `nv` is the stored value meaning null, if any.
-   */
-  private readPointer(
-    t: Extract<IrType, { kind: "pointer" }>,
-    ctx: RCtx
-  ): { p: string; relativeTo: string | undefined; off: string; nv: string | undefined } {
-    const c = this.code;
-    const at = c.fresh("pa");
-    if (t.relative) c.line(`int ${at} = ${ctx.r}.Pos;`);
-    const p = c.fresh("p");
-    const storageCs = this.types.primType(t.storage);
-    c.line(`var ${p} = ${prim(t.storage, this.leOf(t.storageEndian, ctx), ctx.r)};`);
-    return {
-      p,
-      relativeTo: t.relative ? at : undefined,
-      off: storageCs === "ulong" ? `Rt.Ck.Off(${p})` : `(long)${p}`,
-      nv: t.nullValue !== undefined ? this.x.intLit(BigInt(t.nullValue), storageCs) : undefined
-    };
-  }
-
-  private pointer(t: Extract<IrType, { kind: "pointer" }>, ctx: RCtx): string {
-    const { p, relativeTo, off, nv } = this.readPointer(t, ctx);
-    // `@origin(expr)`: target = base + origin + value; the origin may use positions of later
-    // fields, so a field's pointer is followed once the struct's members are read. (Elements of
-    // an array of pointers are followed right away: their origin may only use earlier fields.)
-    const origin = t.origin ? this.num(t.origin, ctx) : undefined;
-    const addr = relativeTo
-      ? `${relativeTo} + ${off}`
-      : `${ctx.r}.Base + ${origin !== undefined ? `${origin} + ` : ""}${off}`;
-    const key = this.targetKey(t.target, ctx);
-    const empty = t.emptyIsNull ? emptyValue(t.target, this.types) : "null";
-    const follow = this.follow(t.target, addr, key, { ...ctx, lvalue: undefined });
-    const value = nv === undefined ? follow : `${p} == ${nv} ? ${empty} : ${follow}`;
-    if (origin === undefined || ctx.lvalue === undefined) return value;
-    this.st.deferred.push(`__f = ${str(ctx.field ?? "")}; ${ctx.lvalue} = ${value};`);
-    return "default!";
   }
 
   /**
@@ -1261,15 +1517,6 @@ export class ReadEmitter extends Emitter<RCtx> {
         c.line(`${r}.Pad(${this.len(l.count, ctx)}, ${this.fill(l.fill, ctx)}, ${strict});`);
         return v;
       }
-      case "padUntil": {
-        const s = c.fresh("s");
-        c.line(`int ${s} = ${r}.Pos;`);
-        const v = capture(ctx);
-        c.line(
-          `${r}.PadUntil(${s}, ${this.len(l.size, ctx)}, ${this.fill(l.fill, ctx)}, ${strict});`
-        );
-        return v;
-      }
       case "alignEnd": {
         const v = capture(ctx);
         c.line(`${this.alignCall(l, ctx, strict)};`);
@@ -1279,7 +1526,7 @@ export class ReadEmitter extends Emitter<RCtx> {
         const w = c.fresh("w");
         c.line(`int ${w} = ${r}.Window(${this.len(l.size, ctx)});`);
         const v = capture(ctx);
-        c.line(`${r}.CloseWindow(${w}, ${strict});`);
+        c.line(`${r}.CloseWindow(${w}, ${strict}${l.fill ? `, ${this.fill(l.fill, ctx)}` : ""});`);
         return v;
       }
       case "via":
@@ -1376,8 +1623,8 @@ export class ReadEmitter extends Emitter<RCtx> {
   }
 
   /**
-   * `align`/`alignEnd` padding (no trailing `;`). With an origin or offset:
-   * `(pos - origin + offset) % to == 0`, the origin being the base or the byte space's start.
+   * `align`/`alignEnd` padding (no trailing `;`).
+   * `(pos - origin) % to == 0`, the origin being the base or the byte space's start (`from: file`).
    */
   private alignCall(
     l: Extract<IrLayer, { kind: "align" | "alignEnd" }>,
@@ -1387,9 +1634,8 @@ export class ReadEmitter extends Emitter<RCtx> {
     const r = ctx.r;
     const to = this.num(l.to, ctx);
     const fill = this.fill(l.fill, ctx);
-    if (l.from !== "file" && !l.offset) return `${r}.Align(${to}, ${fill}, ${strict})`;
-    const off = l.offset ? this.num(l.offset, ctx) : "0L";
-    return `${r}.AlignAt(${to}, ${fill}, ${strict}, ${l.from === "file"}, ${off})`;
+    if (l.from !== "file") return `${r}.Align(${to}, ${fill}, ${strict})`;
+    return `${r}.AlignAt(${to}, ${fill}, ${strict}, true)`;
   }
 }
 
