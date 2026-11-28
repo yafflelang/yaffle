@@ -443,6 +443,13 @@ add(
     steps: [{ v: 2 }, { v: 1 }]
   }),
   perr("array prefix violation", "ArrayPrefixAndCount", "020302 00", "CHECK", ["vals", 2, "v"]),
+  parse("array prefix mapped with a lambda", "ArrayPrefixSum", "02 01 aabb 02 ccdd", {
+    n: 2,
+    cols: [
+      { w: 1, d: "aabb" },
+      { w: 2, d: "ccdd" }
+    ]
+  }),
   parse("base ref escalation", "BaseEscalate", "09 aa 02 77", {
     hdr: 9,
     sub: { tag: 0xaa, ptr: { v: 0x77 } },

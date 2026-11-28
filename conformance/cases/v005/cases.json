@@ -473,6 +473,18 @@
       "error": { "phase": "parse", "code": "CHECK", "path": ["vals", 2, "v"] }
     },
     {
+      "name": "array prefix mapped with a lambda",
+      "root": "ArrayPrefixSum",
+      "bytes": "02 01 aabb 02 ccdd",
+      "json": {
+        "n": 2,
+        "cols": [
+          { "w": 1, "d": "aabb" },
+          { "w": 2, "d": "ccdd" }
+        ]
+      }
+    },
+    {
       "name": "base ref escalation",
       "root": "BaseEscalate",
       "bytes": "09 aa 02 77",

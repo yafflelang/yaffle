@@ -100,6 +100,13 @@ function typecheck(paths: string[]): string {
     .join("\n");
 }
 
+/** Generates code for each program and typechecks it all at once. Returns diagnostics text. */
+export function typecheckPrograms(
+  programs: { name: string; program: IrProgram; opts?: GenOptions }[]
+): string {
+  return typecheck(programs.flatMap(p => generate(p.name, p.program, p.opts).paths));
+}
+
 /** Imports a generated module (by output-relative path, default "main.ts"). */
 export async function load<T = Mod>(gen: Generated, file = "main.ts"): Promise<T> {
   const url = pathToFileURL(join(gen.dir, file)).href;

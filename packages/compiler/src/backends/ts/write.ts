@@ -1699,18 +1699,22 @@ export class WriteEmitter {
       c.line(`const ${savedCount} = $w.count;`);
       c.line(`$w.count = ${a}.length;`);
     }
+    const ep = t.elementPlacement;
+    const nullable = ep?.nullWhen && !ep.emptyIsNull;
+    const nonNullElemT = this.types.type(t.element, "in");
+    const elemT = nonNullElemT + (nullable ? " | null" : "");
+    // `arr[0..$index]` in the elements' arguments: the elements written so far, typed
+    const self = `(${a} as ArrayLike<${elemT}>)`;
     const ectx: WCtx = {
       ...ctx,
       index: i,
       count: `${a}.length`,
       depth: depth + 1,
       extent: undefined,
-      ...(ctx.fieldName && !ctx.selfArray ? { selfArray: { name: ctx.fieldName, local: a } } : {})
+      ...(ctx.fieldName && !ctx.selfArray
+        ? { selfArray: { name: ctx.fieldName, local: self } }
+        : {})
     };
-    const ep = t.elementPlacement;
-    const nullable = ep?.nullWhen && !ep.emptyIsNull;
-    const nonNullElemT = this.types.type(t.element, "in");
-    const elemT = nonNullElemT + (nullable ? " | null" : "");
     let term: CExpr | undefined;
     if (t.length.kind === "until") term = this.expr(t.length.terminator, ctx);
     const pred = t.length.kind === "untilPredicate" ? t.length.predicate : undefined;

@@ -271,6 +271,10 @@ export struct ArrayPrefixAndCount {
   CountStep($count - $index)                                  steps[n]
 }
 
+// … mapped with a lambda that reads an input field of the elements (running offsets)
+struct PrefixCol(u32 start) { u8 w where start + it <= 255  u8 d[2] }
+export struct ArrayPrefixSum { u8 n  PrefixCol(sum(map(cols[0..$index], c => c.w))) cols[n] }
+
 // @base @ref escalation into an outer base.
 struct PoolItem { u8 v }
 
