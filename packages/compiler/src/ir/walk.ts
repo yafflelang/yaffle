@@ -134,6 +134,15 @@ export function walkExpr(e: IrExpr, fn: (x: IrExpr) => void): void {
   forEachSubExpr(e, x => walkExpr(x, fn));
 }
 
+/** True if `e` or any sub-expression satisfies `pred`. */
+export function someExpr(e: IrExpr, pred: (e: IrExpr) => boolean): boolean {
+  let found = false;
+  walkExpr(e, x => {
+    if (!found && pred(x)) found = true;
+  });
+  return found;
+}
+
 /** Rewrites every expression node bottom-up (children first). */
 export function mapExpr(e: IrExpr, fn: (e: IrExpr) => IrExpr): IrExpr {
   let r: IrExpr;
