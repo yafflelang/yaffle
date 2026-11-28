@@ -7,25 +7,24 @@ Both sides must follow it.
 ## 1. What the frontend has already done
 
 - **Monomorphized.** Generic structs are instantiated per distinct type argument list, type aliases
-  are inlined, constants are folded, and `import`s are resolved. Every struct referenced anywhere is
-  in `program.structs`.
-- **Lowered scoping.** Bound values (`$version`) and lexical references to an enclosing struct's
-  fields become implicit parameters (`origin: "bound" | "outer"`). Each use site passes them
-  explicitly in `IrStructType.args`. `$endian` is the implicit `endian` parameter
-  (`origin: "endian"`, value type `{ kind: "endian" }`). A struct with `usesEndian: false` may
-  ignore it.
+  are inlined, pure `fn` declarations and `let` bindings are inlined, constants are folded, and
+  `import`s are resolved. Every struct referenced anywhere is in `program.structs`.
+- **Lowered scoping.** Bound values (`$version`) become implicit parameters (`origin: "bound"`).
+  Each use site passes them explicitly in `IrStructType.args`. `$endian` is the implicit `endian`
+  parameter (`origin: "endian"`, value type `{ kind: "endian" }`). A struct with `usesEndian: false`
+  may ignore it.
   - **Parameter order.** `IrStruct.params` is always: `endian` (default `le`) first, then the
     declared parameters in declaration order (`explicit`, and declared `$` parameters with origin
-    `bound`), then implicit `bound` parameters sorted by name, then implicit `outer` parameters
-    sorted by owner and field. Every struct has the `endian` parameter, even with
-    `usesEndian: false`.
+    `bound`), then implicit `bound` parameters sorted by name. Every struct has the `endian`
+    parameter, even with `usesEndian: false`.
   - **Implicit names.** A lowered `$version` is the parameter `version` (`boundName: "version"`),
-    suffixed with `_bound` if a declared parameter already has that name. An enclosing struct's
-    field `count` is the parameter `count` (origin `outer`), suffixed with `_outer` on a collision.
-    A use site passes a field of the current struct if it binds the value before the use (or _is_
-    the enclosing struct), and the current struct's own implicit parameter otherwise.
+    suffixed with `_bound` if a declared parameter already has that name. A use site passes a field
+    of the current struct if it binds the value before the use, and the current struct's own
+    implicit parameter otherwise.
 - **Resolved derivation.** Every value the writer computes (derived, computed and constant
-  fields) has a `derive` expression, except the bytes of streams and slice carriers (§3.7).
+  fields) has a `derive` expression, except the bytes of `from` stream sources (§3.7).
+  Pointer fields (`T *p : S`) lower uniformly to a hidden slot `_ptr_<name>` (type `S`, derived as
+  the target offset) plus the target field `<name>` carrying `placement`.
 - **Normalized expressions.**
   - Constants are folded where the operands are literals, including enum and const references and
     `sizeof(Type)` of fixed-size types.
@@ -66,8 +65,9 @@ A read happens in a context with:
 | `strict`          | whether strict checks are on (root option, struct `strict`, or a `strict` layer)                                                          |
 | params            | the struct's parameter values                                                                                                             |
 
-`$offset` = `pos - base`, `$end` = `end - base`, `$index` = `index`. **All offsets in expressions
-are relative to the base.** Absolute positions never appear in values.
+`$offset` = `pos - base`, `$end` = `end - base`, `$index` = `index`, `$count` = enclosing array
+element count. **All offsets in expressions are relative to the base.** Absolute positions never
+appear in values.
 
 ### 2.2 Members in order
 
@@ -83,12 +83,16 @@ in; from outside the branches it means whichever declaration was taken (the fron
 only when their value types agree).
 
 - **Inline field:** read its type at `pos` and advance `pos` by the bytes consumed.
-- **`placement`:** evaluate `offset` and read the type at `base + offset` without moving `pos`. The
-  region's `end` stays the same, except for a target at or past the end of the `@size` windows
-  being read (where the writer lays targets out, after the base's inline bytes): it is read up to
-  the end of the byte space (the source, a codec's decoded output or a stream). The same holds for
-  pointer targets and element-wise placements. With `emptyIsNull` (an array target), a stored offset of 0 reads
-  as an empty array.
+- **`placement`:** evaluate `nullWhen` (if present): when true, yield `null` (or `[]` with
+  `emptyIsNull`) without reading or moving `pos`. Otherwise evaluate `offset` and read the type
+  at `base + offset` without moving `pos` (after inline members finish when `deferred: true`, e.g.
+  `@origin(offsetof(laterField))`). The region's `end` stays the same, except for a target at or
+  past the end of the `@size` windows being read (where the writer lays targets out, after the
+  base's inline bytes): it is read up to the end of the byte space (the source, a codec's decoded
+  output or a stream). **Identity:** within one parse, the same target address _and_ the same
+  target type yield the same value object (struct arguments, lengths and the target's own `size`
+  window sizes are part of the type). Reading a `@ref` (`ownership: "ref"`) target must not expand
+  the referring `@base` struct's `maxEnd`.
 - **`from`:** build the stream (§2.8) and read the type from it as a fresh region
   (base = 0, end = stream length). `pos` doesn't move.
 - **`virtual`:** the field occupies no bytes. Evaluate `virtual.read` (type `bigint`, earlier
@@ -97,25 +101,27 @@ only when their value types agree).
 - **Checks:** after reading the value, evaluate every check with `it` = the value. A false check is
   a `CHECK` error (CONFORMANCE.md §Errors). Strict-only checks run only in strict mode. A `deferred`
   check (`@verify` on a computed field: `it == formula`) is evaluated once the struct's members
-  are read, so the formula may read later fields; its error has the field's path, and inside a
-  union variant it rejects the variant. Writers skip it (they store the formula).
+  are read, so the formula may read later fields; with `zeroSelf`, `bytesof(this)` / `encode(this)`
+  inside it zeros this field's own bytes and any later `zeroSelf` fields in dependency order. Its
+  error has the field's path, and inside a union variant it rejects the variant. Writers skip
+  checks marked `deferred` and store the formula.
 
 ### 2.3 Types
 
-| Type        | Read                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `prim`      | little/big endian per `endian` (`inherit` = the `endian` param). `u24`…`i56` are N-byte integers; signed values are two's complement and sign-extended. `f16` is IEEE half.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `bool`      | one byte; nonzero → true (strict: anything other than 0 or 1 is a `CHECK` error).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `string`    | see the doc comment in ir.ts. Invalid UTF-8/16/32 is a `CHECK` error. `ascii` rejects bytes ≥ 0x80. `latin1` maps bytes 1:1 to U+0000–U+00FF.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `bytes`     | `count` bytes, bytes until a terminator byte, or bytes up to `end`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `array`     | elements per `length`. `until`: read an element, stop if it equals the terminator (compared as values). `before`: stop before an element that would equal the terminator; the terminator is not consumed. `untilPredicate`: read an element, stop if the predicate holds for it (`it` = the element; the source's `until` with a bool expression over elements that aren't bool, with or without `it`); that element is included. `rest`: read elements while `pos < end`. If an element would cross `end`, that's an `EOF` error. With `elementPlacement`, element _i_ is read at `base + elementPlacement($index = i)`, and with `rest`, reading stops when that offset is ≥ `$end`. Elsewhere, `$index` is the index in the nearest enclosing array.                                                                                                                                                                     |
-| `struct`    | evaluate `args` in the caller's context, then read the struct's members. If the struct is `base`, set `base = pos` (or the placement address) for its contents. Struct-level `layers` wrap the struct (they apply inside any use-site layers); their parameter references mean the use site's arguments.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `enum`      | read the storage prim. An unknown value is a `CHECK` error unless `open`; open unknowns are returned as plain integers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `pointer`   | read `storage`. Equal to `nullValue` → null. Otherwise target address = `base + offset` (owned and ref alike), or `fieldAddress + offset` if `relative`, where the offset is signed; with `origin`, it is `base + origin + offset`, where `origin` is evaluated like a computed field (§3.2: it may use `offsetof` of any field of the struct, also later ones, and `offsetof(this)`). Read the target there without moving `pos`. The target may be an array (`T[n] *p`). With `emptyIsNull` (always with `nullValue: "0"`), the target is an array and a stored 0 reads as an empty array, so the value is never null. **Identity:** within one parse, the same target address _and_ the same target type yield the same value object (struct arguments and lengths are part of the type; for a `placement`, so are the sizes of the target's own `size` layers: one struct at one address in two windows is two values). |
-| `extern`    | call host `size(view, ...args)` with a view starting at `pos`. `undefined` means "need more bytes": give a longer view, and at `end` that's an `EOF` error. Then `read(bytes[0..size], ...args)`. With `fixedSize`, skip `size()`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `union`     | try each variant at `pos`. The first that reads without error (checks included) wins. If none does, that's a `UNION` error listing each variant's error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `transform` | read `inner`, then evaluate `read` with `it` = the inner value.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `layered`   | apply the layers from outermost (last) to innermost (first) around reading `inner` (§2.4).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Type        | Read                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `prim`      | little/big endian per `endian` (`inherit` = the `endian` param). `u24`…`i56` are N-byte integers; signed values are two's complement and sign-extended. `f16` is IEEE half.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `dynInt`    | dynamic-width integer (`width` 0..8 bytes, `signed`, `endian`). `width == 0` reads 0; out-of-range widths are `RANGE`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `bool`      | one byte; nonzero → true (strict: anything other than 0 or 1 is a `CHECK` error).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `string`    | see `IrStringType` in ir.ts: `count`, `until` (arbitrary code-unit delimiter expression), or `rest` (`$end - reserveEnd`). Invalid UTF-8/16/32 is a `CHECK` error. `ascii` rejects bytes ≥ 0x80. `latin1` maps bytes 1:1 to U+0000–U+00FF.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `bytes`     | `count`, `until` (terminator byte or `untilPredicate`), `while`, or `rest` up to `end - (reserveEnd ?? 0)`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `array`     | elements per `length`. `until`: read an element, stop if it equals the terminator (compared as values). `untilPredicate`: read an element, stop if the predicate holds for it (`it` = the element); that element is included. `while`: evaluate `condition` before reading each element (including `peek<T>(delta)` lookahead) and stop when false. `rest`: read elements while `pos < end - (reserveEnd ?? 0)`. If an element crosses `end`, that's `EOF`. With `elementPlacement`, element _i_ obeys `nullWhen` (yielding `null` or `[]` if `emptyIsNull`), else reads at `base + elementPlacement.offset($index = i)`; with `rest`, stops when that offset ≥ `$end`. Inside element types/arguments, `$count` is the count and `arr[0..$index]` slices previously decoded elements. |
+| `struct`    | evaluate `args` in the caller's context, then read the struct's members. If the struct is `base`, set `base = pos` (or the placement address) for its contents and advance `pos` to `max(pos, maxEnd)` on exit. Struct-level `layers` wrap the struct inside any use-site layers (`boundStructLayers` substitutes parameters).                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `enum`      | read the storage prim. An unknown value is a `CHECK` error unless `open`; open unknowns are returned as plain integers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `extern`    | call host `size(view, ...args)` with a view starting at `pos`. `undefined` means "need more bytes": give a longer view, and at `end` that's an `EOF` error. Then `read(bytes[0..size], ...args)`. With `fixedSize`, skip `size()`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `union`     | try each variant at `pos`. The first that reads without error (checks included) wins. If none does, that's a `UNION` error listing each variant's error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `transform` | read `inner`, then evaluate `read` with `it` = the inner value.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `layered`   | apply the layers from outermost (last) to innermost (first) around reading `inner` (§2.4).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 
 ### 2.4 Layers on read
 
@@ -123,11 +129,10 @@ Processed from the outermost layer inwards:
 
 | Layer                          | Read behaviour                                                                                                                                                                                                                                                                                                                                                                         |
 | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `align(to)`                    | skip forward until `(pos - origin + offset) % to == 0`. Strict: the skipped bytes must equal the fill.                                                                                                                                                                                                                                                                                 |
+| `align(to)`                    | skip forward until `(pos - origin) % to == 0`. Strict: the skipped bytes must equal the fill.                                                                                                                                                                                                                                                                                          |
 | `padBefore(n)` / `padAfter(n)` | skip n bytes before or after the inner content.                                                                                                                                                                                                                                                                                                                                        |
-| `padUntil(size)`               | read the inner content, then skip until it occupies `size` bytes. Content larger than `size` is a `CHECK` error.                                                                                                                                                                                                                                                                       |
-| `alignEnd(to)`                 | after the inner content, skip until `(pos - origin + offset) % to == 0`.                                                                                                                                                                                                                                                                                                               |
-| `size(n)`                      | narrow `end` to `pos + n`, read the inner content inside it, then set `pos` to the window end. The leftover is padding (strict: must be zero).                                                                                                                                                                                                                                         |
+| `alignEnd(to)`                 | after the inner content, skip until `(pos - origin) % to == 0`.                                                                                                                                                                                                                                                                                                                        |
+| `size(n)`                      | narrow `end` to `pos + n`, read the inner content inside it, then skip/verify remaining padding up to `pos + n` using `fill` (default 0; checked when `strict` is set on the layer or in strict mode). Window overrun/underrun is `EOF`.                                                                                                                                               |
 | `via(codec, args)`             | take the encoded bytes: the window `[pos, end)`, unless the codec is `streaming`, in which case it reports how many bytes it consumed. Decode them and read the inner content from the decoded bytes as a fresh region (base = 0, end = decoded length). Then `pos` advances by the encoded length. If an inner `size` layer exists, its value is passed to the codec as `outputSize`. |
 | `endian(v)`                    | evaluate `v` (outside the layer) and use it as the `endian` argument for everything inside.                                                                                                                                                                                                                                                                                            |
 | `strict`                       | turn on strict mode inside.                                                                                                                                                                                                                                                                                                                                                            |
@@ -135,9 +140,8 @@ Processed from the outermost layer inwards:
 - **Alignment origin.** `align` and `alignEnd` measure from the current base by default. With
   `from: "file"` they measure from the start of the current byte space: the root source, a
   codec's decoded region, or a stream, i.e. whatever `$offset` would count from if there
-  were no `@base` in between. `offset` (default 0) aligns the position that many bytes ahead. The
-  frontend emits `from` only as `"file"` and `offset` only when it isn't 0.
-- **Strict padding.** A padding layer (`align`, `alignEnd`, `padBefore`, `padAfter`, `padUntil`)
+  were no `@base` in between. The frontend emits `from` only as `"file"`.
+- **Strict padding.** A padding layer (`align`, `alignEnd`, `padBefore`, `padAfter`, `size`)
   with `strict: true` checks its own fill on read even outside strict mode. It may appear on
   field, block and struct layers.
 - **Endian layers** rebind `$endian`: inside one, both `endian: "inherit"` and every
@@ -158,20 +162,21 @@ type that way, then applies `read` (and on write stores `write(value)` in the bi
 
 - **Block:** evaluate `condition`. If true, read `members`, otherwise `else` (if any). Apply
   `layers` around the members.
-- **Switch:** evaluate the discriminant, then read the members of the first case with an equal
-  literal, else `default`. If nothing matches and there is no default, that's a `CHECK` error.
+- **Switch:** evaluate the discriminant, then read the members of the first case matching any value or
+  inclusive integer range (`{ kind: "range", low, high }`), else `default`. If nothing matches and
+  there is no default, that's a `CHECK` error.
 
 ### 2.7 Errors
 
-Every error carries a **path** (field names and array indices from the root) and an **absolute
-offset**. Codes are in CONFORMANCE.md.
+Every error carries a **path** (field names and array indices from the root; the synthetic
+`_ptr_` prefix on pointer slot fields is stripped from paths) and an **absolute offset**. Codes
+are in CONFORMANCE.md.
 
 ### 2.8 Streams
 
 - **`field`:** that bytes field's value (the decoded bytes).
 - **`each`:** the bytes field of every element of the array field, joined. `from.split` is present
   only for `each` streams.
-- **`slice`:** `[start, end)` of another stream.
 
 Lazy implementations may decode pieces on demand. If every piece has a fixed decoded size, or the
 sizes are known from fields, an offset maps directly to a piece.
@@ -187,11 +192,11 @@ The writer takes an _input value_ shaped like the generated input type: every fi
 
 The field kinds of DESIGN.md §1 map to these properties: an **input** field is
 `input: "required"` (with a `derive` only when it is normalized); a **derived** field has
-`deriveKind: "auto"` (stream split points are also `input: "optional"`), except that fields
-consumed by a stream and slice carriers are `input: "absent"` without a `derive` (§3.7); a
-**computed** field has `deriveKind: "formula"` and `input: "absent"`; a **constant** has
-`deriveKind: "constant"` and `input: "absent"`; an **optional** field has its default as
-`derive` and `input: "optional"`.
+`deriveKind: "auto"` (stream split points and `@origin`/`?=` optional offsets are also
+`input: "optional"`), except that fields consumed by a `from` stream are `input: "absent"` without a
+`derive` (§3.7); a **computed** field has `deriveKind: "formula"` and `input: "absent"`; a
+**constant** has `deriveKind: "constant"` and `input: "absent"`; an **optional** field has its
+default or fallback expression as `derive` and `input: "optional"`.
 
 An `input: "optional"` field with a `derive` is used as given when the input has it; otherwise the
 writer evaluates `derive`. Inside such a derive, `it` stands for the field's input value, which is
@@ -255,7 +260,11 @@ A derived field's final value can depend on positions that are only known after 
 4. Concatenate.
 
 The frontend rejects layout cycles, i.e. a derived value whose own _size_ depends on a position.
-Variable-size derived fields (varints, extern types) that feed into positions are a compile error.
+Variable-size derived fields (such as `uleb128` holding `@size`) that measure a field or block mark
+that target `preEncode: true`: the writer pre-encodes it once before the variable-width field so its
+encoded size is known in time, and reuses those encoded bytes when emitting it. For `zeroSelf`
+fields measuring `bytesof(this)` / `encode(this)`, the field's own inline bytes (and later
+higher-rank `zeroSelf` fields) read as zeros during evaluation.
 
 ### 3.3 Consistency
 
@@ -266,35 +275,40 @@ M ≠ N is a `DERIVE` error, and so is a constant that would read back different
 round-trip check for float transforms when the difference is below the half-ulp of the storage.
 
 An `untilPredicate` array must end with an element satisfying the predicate, and no earlier
-element may satisfy it. A `before` terminator is not written.
+element may satisfy it. For `while` conditions that do not inspect `peek` or `$end`, each written
+element must satisfy the condition.
 
-### 3.4 Pointers on write
+### 3.4 Placements and pointers on write
 
-- **owned:** the target is a _placeable_ in the current base (the nearest enclosing `@base`
-  struct, or the root). The pointer value is computed in a fixup: `offset = targetPos - base`
-  (relative: `targetPos - fieldPos`; with `origin`: `targetPos - base - origin`), and a null value
-  writes `nullValue`. With `emptyIsNull`, an empty target array writes `nullValue` (0); the same
-  holds for the offset of a `placement` with `emptyIsNull`.
-- **Identity:** two pointers or `placement` fields with the _same object_ (reference identity in
-  the input) and the same type share one target, unless they are `fixed` at different offsets. A
-  pointer or `placement` whose value is an inline struct value written elsewhere (the struct holding
-  it, or an ancestor) points at that inline value instead of writing a copy. Deduplicating equal values happens only for `ref` pointers.
-- **ref:** the pointer gets the offset of the input object itself if it was placed, otherwise of an
-  already-placed, _equal_ value of the same type: an element of an inline array, a field, or
-  another target. Equality is equality of encodings. The current base is searched first, then the
-  enclosing ones. If no such value exists, that's a `REF` write error. When several match, the
-  first placed wins.
+Pointers (`T *p : S`) use the same `placement` mechanism as `at` fields (with the pointer's
+storage encoded in hidden `_ptr_<name>`, whose `derive` is `offsetof(name)` minus optional
+origin, or `nullWhen` sentinel):
+
+- **owned (`ownership` omitted or `"owned"`):** the target is a _placeable_ in the current base
+  (the nearest enclosing `@base` struct, or the root). If `nullWhen` holds, no target is placed and
+  the writer verifies `nullWhen` agrees with whether the input is null / empty (`emptyIsNull`),
+  throwing `DERIVE` on mismatch.
+- **Identity:** two placements with the _same object_ (reference identity in the input) and the
+  same type share one target, unless they are `fixed` at different offsets. A placement whose
+  value is an inline struct value written elsewhere (the struct holding it, or an ancestor) points
+  at that inline value instead of writing a copy. Deduplicating equal values happens only for `ref`
+  placements.
+- **ref (`ownership: "ref"`):** the placement gets the offset of the input object itself if it was
+  placed, otherwise of an already-placed, _equal_ value of the same type: an element of an inline
+  array, a field, or another target. Equality is equality of encodings. The current base is searched
+  first, then the enclosing ones. If no such value exists, that's a `REF` write error. When
+  several match, the first placed wins. Note that escalated `@ref` offsets targeting an earlier
+  position in an enclosing base may be negative; fixup resolution tracks a boolean `resolved` flag
+  rather than `pos >= 0`.
 
 ### 3.5 Layers on write
 
 These mirror reading:
 
-- **size:** written as the derived value (the frontend has derived the size field from
-  `encodedSize`). A size that doesn't match the actual inner length is a `DERIVE` error, unless
-  the inner content is shorter and the remainder is padding. A `fills` window (content that reads
-  to its end) is never padded: shorter content is a `DERIVE` error too, as it would read back longer.
+- **size:** padded with `fill` (default 0) up to `size`. Content larger than `size` is a `DERIVE`
+  error, and a `fills` window (content that reads to its end) is never padded (shorter content is
+  a `DERIVE` error too, as it would read back longer).
 - **via:** encode the inner bytes with the codec. With an inner `size` layer, pass `outputSize`.
-- **padUntil:** content larger than the size is an error.
 - Fill bytes come from `fill`.
 
 ### 3.6 Codec reuse (byte-exact rebuilds)
@@ -322,44 +336,42 @@ strings, array elements, bytes rebuilt on write from the fields read `from` them
   elements' offsets (probed in order until one is a `RANGE` error, the end of an offset list), not at
   element k+1's: pieces at out-of-order offsets fit. The last piece (element k+1 has no offset), and
   a piece with no higher offset, take the rest.
-- **Slice carriers** (`carrier: "slices"`): a bytes field read only through `from` slices of
-  itself (`T x from raw[a..b]`) is `input: "absent"`. On write it is a zero-filled buffer of the
-  field's own length (or, for `rest` lengths, the largest slice end) with every slice field's
-  encoding written at its start. Overlapping slices must produce identical bytes, otherwise it's
-  a `DERIVE` error. Carriers are only single-level slices of a `field` stream, and their length is
-  a constant, an input-only expression, or `rest`: the frontend never marks a carrier whose length
-  or slice bounds depend on the carrier itself.
 
-## 4. Layout: placing pointer and `at` targets
+## 4. Layout: placing `at` and pointer targets
 
 ### 4.1 Placeables
 
-Within a base, a **placeable** is the target of an owned pointer or a field with `placement`
-(unless `fixed`). Each placeable has a **unit**: its own inline bytes ("this") plus the units of
+Within a base, a **placeable** is a field with `placement` (unless `fixed`, `trailer`, or
+`ownership: "ref"`). Each placeable has a **unit**: its own inline bytes ("this") plus the units of
 its own placeables, ordered by its struct's `layout` (default: this first, then its placeables in
 declaration order, recursively, i.e. pre-order depth-first). A nested `@base` struct's unit is
 self-contained: its placeables are laid out inside its own region.
 
+For a placed `@ref` array (`elementPlacement.ownership === "ref"`), the array elements themselves
+are not owned placeables (`hasPlaceables` is false), while a placed pointer slot array `_ptr_<name>`
+registers in the struct's layout map `$L` under `<name>` so `layout { <name> }` orders the pointer
+table cleanly.
+
 A placement is `fixed: false` exactly when its offset expression only uses fields that the writer
 computes (derived or computed fields); constants, parameters and input fields make it `fixed`.
+`trailer` (`at $end - K`) places the target at the trailing end of the region after all laid-out
+placeables (moving forward cleanly with alignment/constraints).
 `constraint` comes from derived linear offsets (`at sector * 0x800` → modulus 2048, remainder 0).
-An offset with parameter terms (`at base + start`: arguments, outer fields, bound values) makes
-`start` `input: "optional"`, derived as `offsetof(target) - base`, and the placement `fixed: false`
-with `givenBy: ["start"]`: when the input gives every `givenBy` field the writer places the target
-exactly at the offset, otherwise the layout does, at no less than `min` (`base`, for an unsigned
-`start`).
+An offset with optional derivation (`at base + start`, or `?= offsetof(data)`) makes `start`
+`input: "optional"` and the placement `fixed: false` with `givenBy: ["start"]`: when the input
+gives every `givenBy` field the writer places the target exactly at the offset, otherwise the layout
+does, at no less than `min` (`base`, for an unsigned `start`).
 
-An array placed element-wise (`elementPlacement`) has one placeable per element. Its elements are
-fixed at their offsets, unless the array has `elementGivenBy`: `T items[n] at offsets[$index]`,
-where `offsets` is an integer array of the same count that nothing else reads, gets
-`elementGivenBy: ["offsets"]` and `offsets` is `input: "optional"` with `derive: offsets(items)`.
-When the input gives `offsets`, each element goes exactly at its offset; otherwise the elements are
-laid out (in order, like other placeables) and `offsets` is written after layout.
+An array placed element-wise (`elementPlacement`) has one placeable per owned element. Its elements
+are fixed at their offsets, unless `elementPlacement.givenBy` is set (`T items[n] at offsets[$index]`),
+where `offsets` is `input: "optional"` with `derive: offsets(items)`: when the input gives `offsets`,
+each element goes exactly at its offset; otherwise the elements are laid out in order and `offsets`
+is derived afterwards.
 
 ### 4.2 Base region
 
-`[base inline bytes][placeables per the base struct's layout]`. A base's `this` is always first,
-because offsets count from it.
+`[base inline bytes][placeables per the base struct's layout][trailers]`. A base's `this` is always
+first, because offsets count from it.
 
 ### 4.3 Layout items
 
@@ -371,18 +383,12 @@ implements. The other runtimes port it, and the language service's layout simula
    container's layout is claimed by that item and removed from every other unit, even when an
    earlier `x[*]` item would otherwise reach it (pulling groups out).
 2. **Then items in order:**
-   - **A path naming a placeable field** (`curves`, `records[*].model`) places the unit of each
-     placeable it matches.
+   - **A path naming a placeable field** (`curves`, `records[*].model`, `volumes[*].pieces[*]`)
+     places the unit of each placeable it matches.
    - **A path naming inline data or `[*]` elements** (`records[*]` where elements are inline in
      the `records` target) places the remaining units of all placeables reachable from those
      elements, in their own layout order.
    - **`this`** places the struct's own inline bytes.
-   - **A group** (`volumes[*] { … }`, `IrLayoutItem.group`) runs per element of the array its
-     `path` names (the path has no trailing `each`), in order. If the element is a placeable (a
-     pointer or `at` element target), its own bytes come first unless a group item names `this`
-     (as in a unit, rule 3); then the group's items, relative to the element. Everything the
-     nested items name is claimed by the group. Targets of elements the group doesn't name are
-     leftovers.
 3. **`this` comes first** in a unit unless an item names it.
 4. **Leftovers** (placeables no item placed) follow the items in default order.
 5. **Empty targets** (empty arrays and strings) are placed at the current position after alignment,
@@ -393,7 +399,7 @@ implements. The other runtimes port it, and the language service's layout simula
 ### 4.4 Alignment and constraints
 
 - **Item layers** (`align`) apply to every structure placed by that item, unless a nested layout
-  item specifies its own. Group layers apply to nested items without layers of their own.
+  item specifies its own.
 - **Placement constraints** (`constraint`) add an alignment-like requirement: the writer moves the
   position forward to the next value ≡ remainder mod modulus.
 - **Gaps** are filled with zero.
@@ -487,19 +493,26 @@ Built-ins beyond the obvious:
 - **`lengths(arr)`** is the element count of each element of an array of arrays (pointer targets
   are transparent), as an array: the derivation of `u16[lens[$index]] *lists[9] : u64`, where
   `$index` inside the element type is the index in `lists`.
-- **`offsets(arr)`** (write side only, after layout) is the offset from the base of each element
-  of an array placed element-wise, as an array: the derivation of `u32 offsets[n]` used as
-  `T items[n] at offsets[$index]` (see `elementGivenBy`, §4.1).
+- **`sizeof(expr)` / `bytesof(expr)` / `encode(expr)`** generalize beyond field and `this`
+  references: when `argType` is set on the `call` node, the expression is serialized directly under
+  `argType` (returning encoded bytes for `encode`/`bytesof`, or byte length for `sizeof`).
+- **`slice` (`expr[start..end]`):** slices a `bytes` or `array` expression; omitted `start` defaults
+  to `0`, omitted `end` defaults to the length; out-of-range bounds are `RANGE`.
+- **`peek<T>(delta)`:** reads `targetType` at `pos + delta` without advancing `pos` (`EOF` if out of
+  window bounds). Used in `while` array conditions.
+- **`expr is Variant` (`isVariant`):** true iff union value `value` holds variant `variant`.
+- **`offsets(arr[, origin[, nullValue]])`** (write side only, after layout) returns the offsets
+  (minus optional origin, or `nullValue` when null/empty) of each element of an element-wise placed
+  array.
 - **`isNull(x)`** takes one argument of a `nullable` type. `len(x)` of a null value is 0 (a null
   pointer's array counts as empty, as in `lengths`).
-- **Derived arrays.** `map`, `filter`, `indicesWhere` and `sortedBy` take an array and a
-  `{ kind: "lambda" }` as their second argument (the only place a lambda appears; its body sees the
-  enclosing context). `unique` takes an array, `concat` one or more. Result types: `map` → an
-  array of the lambda body's type; `filter`, `sortedBy`, `unique` → the input's type (bytes stay
-  bytes); `indicesWhere` → an array of `bigint`; `concat` → `bytes` if every input is bytes, else
-  an array of the unified element type. A derive or check operand of array type assigned to (or
-  compared with) a bytes field converts element-wise, range-checked (`RANGE`). `sortedBy` keys
-  compare as numbers, strings by code points, or bytes lexicographically, and the sort is stable.
+- **Collections and derived arrays.** `map`, `filter`, `indicesWhere`, `isSorted`, and `findIndex`
+  take an array and a `{ kind: "lambda" }` (except `isSorted`, which may take 1 argument for scalar
+  arrays). `contains(arr | bytes, value)` checks element membership; `flatten(arr)` flattens
+  `array<array<T>> -> array<T>` or `array<bytes> -> bytes`; `concat` joins arrays/bytes. `isSorted`
+  keys compare as numbers, strings by code points, or bytes lexicographically; `findIndex` returns
+  the first matching index or `-1`. A derive or check operand of array type assigned to (or
+  compared with) a bytes field converts element-wise, range-checked (`RANGE`).
 
 ## 7. Generated API (every backend)
 

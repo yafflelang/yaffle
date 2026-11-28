@@ -219,7 +219,7 @@ export const VarInt = {
 | `prim.ts`, `int.ts`      | Primitive encodings; integer semantics of IR.md §6 (truncating `/`, 64-bit bitwise, ranges).                                              |
 | `strings.ts`             | Text encodings, terminators, code-unit lengths.                                                                                           |
 | `checksum.ts`            | crc32, adler32.                                                                                                                           |
-| `arrays.ts`              | `map`, `filter`, `indicesWhere`, `sortedBy`, `unique`, `concat`.                                                                          |
+| `arrays.ts`              | `map`, `filter`, `indicesWhere`, `isSorted`, `findIndex`, `contains`, `flatten`, `concat`, `sliceArr`/`sliceBytes`.                       |
 | `json.ts`                | Canonical JSON conversions, raw values of one-way transforms, hidden stream pieces.                                                       |
 | `source.ts`              | Sources, byte stores, block caches, `NeedBytes`/`NeedAsync` control signals.                                                              |
 | `reader.ts`              | The read context: windows, bases, targets with identity per address and type, unions.                                                     |

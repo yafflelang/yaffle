@@ -151,26 +151,26 @@ Generated readers and writers panic with `*yaffle.Error`; the entry points recov
 it, so host code only sees errors. A shared `PathStack` records struct frames and array indices
 as code runs and isn't unwound by the panic, so the entry point attaches the exact path.
 
-| File             | Contents                                                                               |
-| ---------------- | -------------------------------------------------------------------------------------- |
-| `api.go`         | the entry points' glue (`ParseWith`, `SerializeWith`, `ToJSONWith`, `FromJSONWith`)    |
-| `errors.go`      | `Error`, codes, the path stack, `Catch`/`Try`                                          |
-| `prim.go`        | byte orders, primitive kinds, raw integers, half floats, range checks                  |
-| `expr.go`        | expression semantics: exact integers (int64, uint64, `*big.Int`), lengths, builtins    |
-| `derived.go`     | derived arrays (`map`, `filter`, `sortedBy`, …) and value equality                     |
-| `strings.go`     | text encodings                                                                         |
-| `reader.go`      | `Reader`: primitives, padding, targets with identity per (address, type key), unions   |
-| `writer.go`      | `Writer`: primitives, padding, fixups, targets, nested regions, write-side checks      |
-| `region.go`      | blocks, placeables, regions: assembly, fixup phases, `@ref` resolution                 |
-| `layout.go`      | the layout engine (items, groups, pull-out, alignments, fixed placements, sticky mode) |
-| `codec.go`       | codec calls and codec reuse (`Meta`)                                                   |
-| `extern.go`      | host interfaces, extern types and functions, placeholders, LEB128                      |
-| `stream.go`      | streams on read and write, byte stores                                                 |
-| `json.go`        | canonical JSON writer and reader                                                       |
-| `scan.go`        | view scans and the reader's view hooks                                                 |
-| `views.go`       | documents and nodes, getters, setters, commit, diff                                    |
-| `commit.go`      | the writer's commit hooks (origins for the sticky layout)                              |
-| `materialize.go` | reading a document through its views (conformance view mode)                           |
+| File             | Contents                                                                             |
+| ---------------- | ------------------------------------------------------------------------------------ |
+| `api.go`         | the entry points' glue (`ParseWith`, `SerializeWith`, `ToJSONWith`, `FromJSONWith`)  |
+| `errors.go`      | `Error`, codes, the path stack, `Catch`/`Try`                                        |
+| `prim.go`        | byte orders, primitive kinds, raw integers, half floats, range checks                |
+| `expr.go`        | expression semantics: exact integers (int64, uint64, `*big.Int`), lengths, builtins  |
+| `derived.go`     | derived arrays (`map`, `filter`, `isSorted`, …) and value equality                   |
+| `strings.go`     | text encodings                                                                       |
+| `reader.go`      | `Reader`: primitives, padding, targets with identity per (address, type key), unions |
+| `writer.go`      | `Writer`: primitives, padding, fixups, targets, nested regions, write-side checks    |
+| `region.go`      | blocks, placeables, regions: assembly, fixup phases, `@ref` resolution               |
+| `layout.go`      | the layout engine (items, pull-out, alignments, fixed placements, sticky mode)       |
+| `codec.go`       | codec calls and codec reuse (`Meta`)                                                 |
+| `extern.go`      | host interfaces, extern types and functions, placeholders, LEB128                    |
+| `stream.go`      | streams on read and write, byte stores                                               |
+| `json.go`        | canonical JSON writer and reader                                                     |
+| `scan.go`        | view scans and the reader's view hooks                                               |
+| `views.go`       | documents and nodes, getters, setters, commit, diff                                  |
+| `commit.go`      | the writer's commit hooks (origins for the sticky layout)                            |
+| `materialize.go` | reading a document through its views (conformance view mode)                         |
 
 The generator: `index.ts` (files, options), `model.ts` (Go names and types, static sizes,
 placeables, type keys), `irutil.ts` (pure IR analyses), `expr.ts` (expressions with interval

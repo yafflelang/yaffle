@@ -48,19 +48,23 @@ record language-service information.
   arguments must be constants, so an instance doesn't depend on where it's used.
 
 `members.ts` lowers a struct body in two passes. Pass A lowers what the read side needs, in
-declaration order: types, arrays, pointers, transforms, layers, placements, streams, bitfields,
-blocks, `if` and `switch`. Pass B lowers what may reference any field: computed fields, defaults,
-explicit transform inverses, pointer origins and checks. Then:
+declaration order: types (including `uint(n)` / `int(n)`), arrays (`[while]`, `until`, `rest` with
+`reserveEnd`), pointers (`_ptr_<name>` + `placement`), transforms, layers (`@size`, `@align`, ...),
+placements (`@origin`, `@ref`, `at $end - K`), streams, bitfields, `let` bindings, blocks, `if` and
+`switch` (with range cases). Pass B lowers what may reference any field: computed fields,
+`?=` optional defaults, explicit transform inverses, pointer origins, `zeroSelf` markers, and
+checks. Then:
 
 - `virtual.ts` inverts each `virtual` field, deriving its parts by flattening its formula into a
   mixed radix (`(hi << 32) | lo`, `a * 1000 + b`).
-- `slices.ts` decides which bytes fields are assembled from their `from` slices on write.
-- `derive.ts` derives fields from their read-side uses: array/string lengths, `@size` layers,
-  `at` offsets (with placement constraints) and struct arguments, inverting expressions linear in
-  one field (`invert.ts`). The formulas of computed fields are sampled against the read side to find
-  contradictory, partial, lossy and redundant ones. It also decides which placements are `fixed`
-  and reports layout cycles.
-- The layout block is lowered last, with its paths resolved through arrays and pointer targets.
+- `derive.ts` derives fields from their read-side uses: array/string lengths (honoring `@fixed`
+  opt-outs), `@size` layers (setting `preEncode` for variable-width size fields), `at` offsets
+  (with placement constraints, `@fixed`, `?=` `givenBy`, `trailer`), and struct arguments,
+  inverting expressions linear in one field (`invert.ts`). The formulas of computed fields are
+  sampled against the read side to find contradictory, partial, lossy and redundant ones. It also
+  decides which placements are `fixed` and reports layout cycles.
+- The layout block is lowered last, with its flat and wildcard (`[*]`) paths resolved through
+  arrays and pointer targets.
 
 Supporting modules: `types.ts` (primitives, value types, static sizes), `range.ts` (interval
 analysis for the value types of integer transforms and untyped constants), `attributes.ts` (the
@@ -149,7 +153,7 @@ and are passed to the backends relative to the output directory.
 | `lexer`, `parser`           | every token and construct, error recovery, spans                                                          |
 | `diagnostics`               | every diagnostic code, positive and negative (the registry must be covered), quick fixes                  |
 | `design`                    | golden IR (`golden/design-*.txt`) for the DESIGN.md examples, and the IR.md §8 examples                   |
-| `lowering`                  | golden IR (`golden/lowering-*.txt`) for groups, alignment origins, virtual fields, derived arrays, slices |
+| `lowering`                  | golden IR (`golden/lowering-*.txt`) for alignment origins, strict fills, virtual fields, derived arrays   |
 | `language`, `semantics`     | bound values, nesting, `$index`, transforms, placements, aliases, generics, roots, …                      |
 | `tiff`                      | the TIFF fixture schema (golden and assertions)                                                           |
 | `corpus`                    | every conformance schema compiles, validates and formats idempotently                                     |
@@ -171,14 +175,11 @@ and are passed to the backends relative to the output directory.
   structs. Element-wise lengths support exactly `lens[$index]`.
 - **Virtual fields** are derived from a later read-side use only when it is linear in them (a
   length, size or offset), and their parts must be fields of the same struct.
-- **`before` and predicate `until`** are only implemented for arrays (strings and bytes report
-  `not-implemented`).
 - **Layout paths** don't traverse unions. Layout item arguments can't use sizes or positions.
 - **Incremental analysis** is per workspace: any change re-runs the semantic passes over all files
   (parse results are cached per file).
 - **Hover offsets** inside switches, unions and after alignment are symbolic approximations.
-- **`suggestLayout`** doesn't infer layout groups (a sample only a group can explain is reported
-  as inexpressible), assumes every instance of a struct follows one order, and models placement
+- **`suggestLayout`** assumes every instance of a struct follows one order and models placement
   constraints only as explicit `@align`.
 - **Samples** annotate fields read from streams at their position in the stream, not in
   the file.

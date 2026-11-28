@@ -22,13 +22,13 @@ description says enough. `docs/IR.md` is normative for the precise semantics, an
 Every struct therefore has two value shapes. The **output** is everything a parse produces. The
 **input** is what a serialize needs. Each field is one of:
 
-| Field    | Example                          | On write                         | In the input? |
-| -------- | -------------------------------- | -------------------------------- | ------------- |
-| input    | `u32 version`                    | written as given                 | yes           |
-| derived  | `u32 count` + `T entries[count]` | recovered from what it describes | no            |
-| computed | `u32 crc = crc32(body)`          | its formula                      | no            |
-| constant | `u16 magic = 42`                 | the constant                     | no            |
-| optional | `u32 align ?= 0x100`             | as given, else the default       | optional      |
+| Field    | Example                          | On write                             | In the input? |
+| -------- | -------------------------------- | ------------------------------------ | ------------- |
+| input    | `u32 version`                    | written as given                     | yes           |
+| derived  | `u32 count` + `T entries[count]` | recovered from what it describes     | no            |
+| computed | `u32 crc = crc32(body)`          | its formula                          | no            |
+| constant | `u16 magic = 42`                 | the constant                         | no            |
+| optional | `u32 align ?= 0x100`             | as given, else the default / derived | optional      |
 
 Padding and `@hidden` fields are not in the input either. Within one parse, every struct read at a
 given address with a given type is one object, so shared pointer targets are shared values and
@@ -52,8 +52,8 @@ struct Entry {
 - C style: type before name, array size after the name. Semicolons are optional, so a struct
   pasted from Ghidra mostly parses as is. Comments are `//` and `/* */`.
 - `u8`, `u16`, `u24`, `u32`, `u40`, `u48`, `u56`, `u64` (and `i…`), `f16`/`f32`/`f64`, `bool`,
-  with `le`/`be` suffixes for fixed endianness. `bool` is one byte: nonzero reads as true (strict:
-  only 0 or 1), and writes 0/1.
+  with `le`/`be` suffixes for fixed endianness, plus dynamic-width `uint(n)` / `int(n)` (`0..8`
+  bytes). `bool` is one byte: nonzero reads as true (strict: only 0 or 1), and writes 0/1.
 - **Blocks** `{ … }` group fields under attributes or conditions. Their fields flatten into the
   parent.
 
@@ -61,15 +61,16 @@ struct Entry {
 
 ```c
 struct Table {
-  u32   count                      // derived: entries.length
-  u32   pairs                      // derived: ids.length / 2
+  u32   count                           // derived: entries.length
+  u32   pairs                           // derived: ids.length / 2
   Entry entries[count]
   u16   ids[pairs * 2]
-  u8    hash[0x20]                 // a byte string
-  u8    rest[]                     // to the end of the enclosing region
-  u16   list[until 0xffff]         // terminator: consumed, not in the value, written back
-  Bank  banks[until it.next == 0]  // inclusive: the element that satisfies it is part of the array
-  str   pool[before ""]            // stops before an element equal to "", without consuming it
+  u8    hash[0x20]                      // a byte string
+  u8    rest[]                          // to $end (or $end - fixed trailing fields)
+  u16   list[until 0xffff]              // terminator: consumed, not in the value, written back
+  Bank  banks[until it.next == 0]       // inclusive: the element that satisfies it is part of the array
+  Row   rows[while peek<u8>() != 0]     // pre-element guard with non-consuming lookahead
+  u8    chunk[until it < 0x80]          // terminator predicate on bytes
 }
 ```
 
@@ -78,23 +79,29 @@ struct Table {
 - **Not derivable** (`(n + 7) / 8`, `rows * cols`): the field stays an input and is checked
   against the array. A computed field (§4.1) can supply the formula instead.
 - **Shared counts:** several arrays using the same count must agree on write.
-- **`T x[]` with struct elements** repeats until the region ends. With an `at` over `$index`, each
-  element goes at its own offset (§6.4). A byte string (`u8 x[n]`) or a string is one value, so
+- **`T x[]` with struct or byte elements** repeats until the end of the enclosing region minus
+  any fixed-size trailing fields (`u8 body[]  u32 trailer`). With an `at` over `$index`, each
+  element goes at its own offset (§6.1). A byte string (`u8 x[n]`) or a string is one value, so
   an `at` over `$index` on it is an error.
 - **`until`** takes a terminator value, or a boolean expression: a stop predicate, checked after
   each element (`it` is the element just read; `$offset` the position after it), so
   `Bank banks[until $offset >= end]` needs no `it`. Only an array of `bool` elements reads a bool
   expression as its terminator value.
+- **`while`** checks a boolean condition before reading each element. Combined with
+  `peek<T>(byteOffset?)`, it performs non-consuming lookahead without advancing past a sentinel.
+- **Array self-prefix & `$count`:** inside an array element's type arguments, `$count` is the
+  array's element count and `arr[0..$index]` slices the elements already decoded.
 
 ### 2.3 Strings
 
 ```c
-char   name[0x20]   // fixed: text up to the first \0, padded with \0 on write
-str    path         // char[until 0]
-str16  wide         // char16[until 0], UTF-16, follows $endian
-str32  wider        // char32[until 0], UTF-32, follows $endian
+char   name[0x20]         // fixed: text up to the first \0, padded with \0 on write
+str    path               // char[until 0]
+char   line[until 0x0a]   // arbitrary code-unit delimiter (written back on write)
+str16  wide               // char16[until 0], UTF-16, follows $endian
+str32  wider              // char32[until 0], UTF-32, follows $endian
 u8     len
-char   title[len]   // lengths count code units, never characters
+char   title[len]         // lengths count code units, never characters
 ```
 
 `char` is UTF-8 by default; `@encoding("latin1" | "ascii")` changes it. Other encodings go through
@@ -121,8 +128,7 @@ the field's value, after any `as` transform (`u8 level as it - 0x30 in (1..9)`).
 ### 2.5 Literals
 
 - numbers: `0x4c43_4150`, `0b1010`, `1_000`;
-- hex bytes `x"5f2a 91c3"` and base64 bytes `b64"…"`;
-- four-character codes `'ARCV'`: the bytes in written order, whatever the endianness;
+- hex bytes `x"5f2a 91c3"`;
 - strings `"…"`.
 
 ## 3. Attributes
@@ -132,7 +138,7 @@ the field's value, after any `as` transform (`u8 level as it - 0x30 in (1..9)`).
 An attribute is `@name` or `@name(args)`. Where it goes depends on what it applies to:
 
 ```c
-struct Header @padUntil(0x80) {   // a struct: between the name and `{`
+struct Header @size(0x80) {       // a struct: between the name and `{`
   u32 a @align(4)                 // a field: after the declaration
   @endian(be) {                   // a block: before the `{`
     u32 b
@@ -172,15 +178,16 @@ struct Entry {
   u32 b        @padAfter(4, 0xcc)        // fill byte
   u8  data[16] @align(0x100)             // pad before, from the nearest @base
   u8  tail[]   @align(0x10, i => i & 0xff) @strict
-  str name     @padUntil(0x20, 0xff)     // "hello\0" then 0xff up to 0x20 bytes
-  u8  head[25] @align(4, offset: 0x19)   // pad until (position + 0x19) % 4 == 0
+  str name     @size(0x20, 0xff)         // "hello\0" then 0xff up to 0x20 bytes
   u8  blk[64]  @align(0x100, from: file) // from the file start, not the nearest @base
 }
 ```
 
-- `@align(n, fill?, strict?, from: file | base, offset: k)`.
-- `@padUntil(n, fill?)` pads after the content; content that is too large is a `CHECK` error on
-  parse and an `INPUT` error on serialize. `@padUntil(n, strict)` is zero fill, checked.
+- `@align(n, fill?, strict?, from: file | base)`.
+- `@size(n, fill?, strict?)` bounds the inner content to exactly `n` bytes: short content is
+  padded with `fill` (default 0), and overflow on write is a `DERIVE` error. Passing `strict`
+  checks the padding fill on read even outside strict mode. Variable-width derived size fields
+  (`uleb128 len  u8 data[] @size(len)`) pre-encode the wrapped content on write.
 - `@alignEnd(n)` pads the end of a struct; on a `@base` struct, after all its targets.
 - Reading skips padding without checking it; `@strict` makes a fill mismatch a parse error.
 
@@ -207,10 +214,11 @@ struct Node {
 
 - **`@size` measures whatever it wraps,** so the inner and outer sizes are the decoded and on-disk
   sizes, both derived. The inner size is handed to the codec (Oodle and LZ4 need it). An `@size`
-  on the wrong side of a non-streaming codec is a compile error.
-- **Content shorter than its `@size` is padded with zeros**, unless it reads to the end of the
+  on the wrong side of a non-streaming codec is a compile error. Variable-width length fields
+  (`uleb128 len  u8 data[] @size(len)`) pre-encode the wrapped field or block on write.
+- **Content shorter than its `@size` is padded with `fill` (default 0)**, unless it reads to the end of the
   window (`u8 data[]`, or a struct ending in such a field): the padding would read back as
-  content, so a size that isn't derived (a struct argument, say) must then match it exactly.
+  content, so a size that isn't derived (a struct argument, say) must then match it exactly. Overflows on write are `DERIVE` errors, and overrun/underrun on read is `EOF`.
 - **A computed or derived value behind a codec** can't measure data written after it
   (`u8 cs = sizeof(data) @via(vli)  u8 data[2]`): its encoded size depends on its value. That is
   a compile error (`layout-cycle`); use the data's `.length`, or earlier fields.
@@ -222,46 +230,57 @@ struct Node {
 
 ### 3.5 Other attributes
 
-| Attribute                        | On                            | Meaning                                             | See |
-| -------------------------------- | ----------------------------- | --------------------------------------------------- | --- |
-| `@strict`                        | field, block, struct, `bits`  | fills, reserved bits and `bool` are checked on read | 3.3 |
-| `@hidden`                        | field                         | not in the input or output; derived or computed     | 6.4 |
-| `@verify`                        | computed field                | the stored value is checked against the formula     | 4.1 |
-| `@encoding("latin1" \| "ascii")` | `char` fields, aliases        | text encoding                                       | 2.3 |
-| `@open`                          | enum                          | unknown values pass through as numbers              | 4.2 |
-| `@bitorder(msb)`                 | `bits`, struct                | bit order within the storage unit                   | 5.3 |
-| `@base`                          | struct                        | offsets inside it count from its start              | 6.1 |
-| `@relative`                      | pointer                       | the offset counts from the pointer itself           | 6.1 |
-| `@nullable`, `@nullable(empty)`  | pointer, `at` array (`empty`) | a null value; an empty array as null                | 6.1 |
-| `@ref`                           | pointer                       | points at an equal value placed elsewhere           | 6.3 |
-| `@origin(expr)`                  | pointer                       | the offset counts from base + origin                | 6.1 |
-| `@split(fit \| sizes \| every)`  | `from` field                  | how a stream is cut into pieces on write            | 6.4 |
+| Attribute                        | On                           | Meaning                                                  | See |
+| -------------------------------- | ---------------------------- | -------------------------------------------------------- | --- |
+| `@strict`                        | field, block, struct, `bits` | fills, reserved bits and `bool` are checked on read      | 3.3 |
+| `@hidden`                        | field                        | not in the input or output; derived or computed          | 6.4 |
+| `@verify`                        | computed field               | the stored value is checked against the formula          | 4.1 |
+| `@encoding("latin1" \| "ascii")` | `char` fields, aliases       | text encoding                                            | 2.3 |
+| `@open`                          | enum                         | unknown values pass through as numbers                   | 4.2 |
+| `@bitorder(msb)`                 | `bits`, struct               | bit order within the storage unit                        | 5.3 |
+| `@base`                          | struct                       | offsets inside it count from its start                   | 6.1 |
+| `@fixed`                         | field                        | keeps an offset/length an input, or fixes `at` placement | 6.1 |
+| `@nullable`, `@nullable(empty)`  | pointer, `at` field/array    | a null value; an empty array as null                     | 6.1 |
+| `@ref`                           | pointer, `at` field/array    | points at an equal value placed elsewhere                | 6.3 |
+| `@origin(expr)`                  | pointer, `at` field/array    | the offset counts from base + origin                     | 6.1 |
+| `@split(fit \| sizes \| every)`  | `from` field                 | how a stream is cut into pieces on write                 | 6.4 |
 
 ## 4. Values
 
-### 4.1 Computed fields and externs
+### 4.1 Computed fields, local bindings, functions and externs
 
 ```c
 extern fn pathHash(char path[]) -> u32
+fn addScaled(u32 a, u32 b) -> u32 = a * 2 + b    // pure helper function
 
 struct Node {
-  u32  n     = flags.length * 8     // the formula you choose where n isn't derivable
+  u32  a
+  let  doubleA = addScaled(a, 0)                  // local immutable binding (no bytes emitted)
+  u32  n       = flags.length * 8                 // formula where n isn't derivable
   u8   flags[(n + 7) / 8]
-  u32  size  = sizeof(body)
-  u32  crc   = crc32(body)
-  u32  hash  = pathHash(path)
-  u32  align ?= 0x100               // optional input: the default when absent, kept when given
+  u32  size    = sizeof(body)
+  u32  crc     = crc32(bytesof(this)) @verify     // self-zeroing checksum over the struct
+  u32  hash    = pathHash(path)
+  u32  align   ?= 0x100                           // optional input: default/derived when absent
   char path[0x40]
   Body body
 }
 ```
 
+- Pure top-level **`fn` declarations** (`fn name(T arg, ...) -> R = expr`) and struct-local
+  **`let` bindings** (`let name = expr`) factor repeated arithmetic and expressions with no wire
+  representation.
 - `=` gives the **raw value written**, always computed. Without `it` the field leaves the input;
   with `it` it normalizes the input on write, and the field stays an input (§4.2). Formulas are
-  not checked on read, except constants and fields marked `@verify` (`u32 crc = crc32(body)
+  not checked on read, except constants and fields marked `@verify` (`u32 crc = crc32(bytesof(this))
 @verify`): once the struct is read, a stored value that differs from the formula is a `CHECK`
-  error, which also rejects a union variant (a checksum selects the variant). A formula that measures sizes, positions or content is
-  computed after layout, also for a field placed with `at` (`u32 size at pos = sizeof(b)`).
+  error, which also rejects a union variant (a checksum selects the variant). Calling `bytesof(this)`
+  or `encode(this)` inside a field's formula or `@verify` check zeros that field's own inline bytes
+  (and any later self-zeroing fields in rank order) before computing the bytes.
+- A formula that measures sizes, positions or content is computed after layout, also for a field
+  placed with `at` (`u32 size at pos = sizeof(b)`). `sizeof(expr)`, `bytesof(expr)` and
+  `encode(expr)` work on arbitrary expressions as well as fields and `this` (`sizeof(raw[1..3])`,
+  `crc32(encode(raw[1..3]))`).
 - A formula that never agrees with the read side is an error, and one that agrees only for some
   values is a warning. A formula equal to what the field would be derived as is redundant. A
   consistent formula can still be lossy: a file with `n = 5` above has one byte of `flags` and is
@@ -306,17 +325,25 @@ struct Node {
 - Virtual fields take `where`/`in` checks and `?=` defaults, but no attributes, `at`, `from` or
   `as`. A part may be a bit field, and an `in (lo..hi)` check narrows its range.
 
-### 4.4 Derived arrays
+### 4.4 Derived arrays and collection builtins
 
 ```c
 struct Asset {
-  u8  index[s] = indicesWhere(records, r => r.model != null)
-  Key keys[n] where it == sortedBy(it, k => k.name)      // or a check stating the rule
+  u8   index[s] = indicesWhere(records, r => r.model != null)
+  Key  keys[n] where isSorted(it, k => k.name)
+  bool hasKey = contains(keys[*].id, 5)
+  i32  keyAt  = findIndex(keys, k => k.id == 5)
+  u8   flat[] = flatten(chunks[*].data)
+  u8   head[4] = raw[0..4]
 }
 ```
 
-Lambdas (`x => expr`) appear only as arguments of `map`, `filter`, `indicesWhere` and `sortedBy`.
-`unique` and `concat` take arrays. Lambda parameters may shadow fields.
+- Lambdas (`x => expr`) appear as arguments of `map`, `filter`, `indicesWhere`, `isSorted`
+  (2-arg form `isSorted(arr, k => ...)`; 1-arg `isSorted(arr)` compares scalars directly) and
+  `findIndex` (first matching index, or `-1`). Lambda parameters may shadow fields.
+- `contains(arr | bytes, value)` tests element equality, `flatten` flattens nested arrays or byte
+  arrays (`array<bytes> -> bytes`), `concat` joins arrays/bytes, and `expr[start..end]` slices
+  bytes or arrays (both bounds optional).
 
 ## 5. Structure
 
@@ -331,14 +358,25 @@ switch (tag) {
   default:     u8      body[size]
 }
 
-union Node { Archive  Index }        // try in order; the variant's checks decide
+switch (code) {
+  case 0:       u8  zero
+  case 1..4, 7: u16 shortVal          // inclusive integer ranges and comma lists
+  default:      u32 bigVal
+}
+
+union Node { Archive  Index }         // try in order; the variant's checks decide
+struct Root {
+  Node n
+  bool isArch = n is Archive          // variant predicate
+}
 ```
 
 - A `switch` field's value is a union discriminated by the tag. A `union`'s value records which
-  variant matched; variants are named after their types.
+  variant matched; variants are named after their types, and `expr is Variant` tests which
+  variant matched.
 - **`if` without `else`** makes the block's fields optional.
 
-### 5.2 Parameters, nesting and bound values
+### 5.2 Parameters and bound values
 
 ```c
 struct Blob(u32 n) { u8 data[n] }          // explicit parameters, for reusable structs
@@ -352,7 +390,6 @@ struct Uses {
 struct Asset {
   u32    $version                          // bound: later fields and everything nested in them can read it
   Record records[r]
-  struct Inner { … }                       // nested structs see outer fields lexically
 }
 
 struct MotionTable {                       // any depth below; the structs in between stay untouched
@@ -363,13 +400,17 @@ struct Node(u8 $key[32]) { … }             // bound parameters
 struct Strict(u32 $version) { … }          // optional: pins the type, so the struct is checked on its own
 ```
 
+- **Top-level declarations only.** Structs, enums and unions are declared at module top level;
+  nested type declarations and implicit outer-field captures are not allowed (pass needed data via
+  explicit parameters or `$bound` values).
 - **`$name` is always a bound or built-in value.** Plain names are only fields and parameters.
 - **Nearest binding wins;** inner bindings shadow outer ones (with a warning).
 - **Every path is checked:** a path that reaches a `$version` read without a binding is a compile
   error naming the path.
 - **Built-ins:** `$endian`, `$offset` (current position), `$end` (end of the enclosing region),
-  `$index` (index in the enclosing array). A length using `$end` stays an input on write, and a
-  condition on `$end` takes the branch whose fields are given (checked once the end is known).
+  `$index` (index in the enclosing array), `$count` (element count of the enclosing array). A
+  length using `$end` stays an input on write, and a condition on `$end` takes the branch whose
+  fields are given (checked once the end is known).
 - A root struct's parameters, and the bound values it reads, are arguments to parse.
 
 ### 5.3 Types, generics and bitfields
@@ -390,8 +431,10 @@ bits u8 {                       // explicit storage unit, LSB first; @bitorder(m
   MemKind kind       : 3
   u8                 : 4        // reserved: 0 on write, checked with @strict
 }
-u16 sizeHigh : 12               // C style: packs while consecutive fields share an integer type
-u16 level    : 4
+bits u16 {
+  u16 sizeHigh : 12
+  u16 level    : 4
+}
 ```
 
 - An extern type's implementation provides `size(bytes, ...args)` (returning "need more bytes"
@@ -412,7 +455,7 @@ import * as textures from "./textures.yfl"
 
 export const u32 SECTOR = 0x800
 export extern codec zstd                       // externs can be shared and imported by name
-export struct Archive { u32 tag = 'ARCV'  … }  // a root: gets parse/serialize/view
+export struct Archive { char tag[4] = "ARCV"  … } // a root: gets parse/serialize/view
 ```
 
 - **`export` marks roots.** Every top-level declaration can be imported, and exported structs of
@@ -427,7 +470,7 @@ export struct Archive { u32 tag = 'ARCV'  … }  // a root: gets parse/serialize
 ```c
 struct Asset @base {                      // offsets inside count from the start of Asset
   Model  *model : u64                     // the pointer is transparent: the value is just `model`
-  Graph  *graph : i32 @relative           // target = address of this field + value
+  Graph  *graph : i32 @origin($offset)    // target = address of pointer slot + value
   Extra  *extra : u64 @nullable           // 0 → null; @nullable(0xffffffff) for other nulls
   Record *recs[count] : u64               // an array of pointers
   CurvePoint[n] *points : u64             // a pointer to an array; n is derived from its length
@@ -436,9 +479,19 @@ struct Asset @base {                      // offsets inside count from the start
   str    *name : i32 @ref @origin(offsetof(pool))   // target = base + origin + value
   u64    tableOfs                         // derived from where `table` is placed
   Record table[count] at tableOfs
+  u64    relOfs
+  Record rel at $offset + relOfs          // offset relative to the field itself (fixed input)
+  Footer footer at $end - 4               // trailer placement relative to region end
   u8     data[size] at sector * 0x800     // linear `at` → placement constraint (0x800-aligned)
 }
 ```
+
+- **Pointers are sugar over `at` placement:** `Model *model : u64` lowers to a hidden slot
+  `_ptr_model : u64` and `Model model at _ptr_model`. Both pointers and `at` fields support
+  `@nullable`, `@ref`, and `@origin(expr)`.
+- **Explicit inputs and trailers:** `@fixed` opts a field out of auto-derivation (or fixes an `at`
+  placement), while `?= offsetof(x)` makes an `at` offset an optional input that is derived when
+  omitted. `at $end - K` places a fixed-size trailer at the end of the enclosing region.
 
 - **Shared targets:** the same offset gives the same object on read, and it's written once. A
   target's identity is its address, its type (struct arguments and lengths included) and its own
@@ -483,7 +536,7 @@ reproduces formats written in a different order:
 
 ```c
 struct Asset @base @alignEnd(0x10) {
-  @padUntil(0x80) { /* header */ }
+  @size(0x80) { /* header */ }
   str     pool[until ""]
   Record  records[r]        at recordsOfs
   u8      index[s]          at indexOfs
@@ -500,18 +553,16 @@ struct Asset @base @alignEnd(0x10) {
 struct Record  { …  layout { curves, motions } }
 struct Curves  { …  layout { x.points, y.points, x, y, this } }
 struct Entry   { u32 align  u32 n  u64 ofs  u8 data[n] at ofs  layout { data @align(align) } }
-struct World   { Volume volumes[n]  layout { volumes[*] { pieces[*]  portals[*].points } } }
+struct World   { Volume volumes[n]  layout { volumes[*].pieces[*]  volumes[*].portals[*].points } }
 ```
 
-- **`layout`** orders only a struct's **own** targets, using local paths. `this` is the struct
-  itself. Targets go after the inline fields, and targets no item names follow the items in
-  default order.
+- **`layout`** orders only a struct's **own** targets, using local paths (and `[*]` wildcards).
+  `this` is the struct itself. Targets go after the inline fields, and targets no item names
+  follow the items in default order.
 - **Pulling out:** a container can pull shared groups out of inner structs
-  (`records[*].model`), which overrides the inner layouts.
+  (`records[*].model`, `volumes[*].pieces[*]`), which overrides the inner layouts.
 - **Item attributes** may read fields, like computed fields. An item's alignment applies to
   everything it places.
-- **Groups** (`volumes[*] { … }`) place, for each element, the named targets in order. The
-  element itself comes first unless the group names `this`.
 - **Fixed placements** (`at` offsets that are inputs) go exactly where their offset says, and
   layout continues after them.
 
@@ -541,15 +592,16 @@ struct Frag {
   u8  data[] @size(exp) @via(zstd) @size(comp)
 }
 
-struct Overlay {
-  u8     raw[0x40] @hidden
-  Header hdr  from raw[0x00..0x20]                    // slices: raw is assembled from them on write
-  Footer foot from raw[0x20..0x40]
+struct RawView {
+  u8     raw[0x40]
+  Header hdr from raw
 }
 ```
 
-- **`from <stream>`** takes no space where it's declared. A stream is a byte field,
-  `arr[*].field`, or a slice `raw[a..b]`. Decoded bytes the struct doesn't read are dropped.
+- **`from <stream>`** takes no space where it's declared. A stream is a bytes field (`from raw`) or
+  joined element pieces (`from frags[*].data`). Decoded bytes the struct doesn't read are
+  dropped. For fixed-offset substrings or slices in computed fields, slice expressions directly
+  (`raw[0x00..0x20]`).
 - **A field consumed by `from`** is derived on write and leaves the input; it stays in the output
   unless `@hidden`. `@hidden` fields must be derived or computed. Formulas elsewhere that read it
   (`sum(map(parts, p => p.raw.length))`) see the rebuilt bytes, also when they come first.
@@ -561,26 +613,24 @@ struct Overlay {
   take the rest.
   `every: n` cuts pieces of n decoded bytes (the last one shorter), for formats whose blocks hold
   a fixed amount of data (SquashFS metadata: `@split(every: 8192)`); n is a constant.
-- **Slice writes:** the sliced field is assembled from every `from` slice of it, zero-filled
-  elsewhere. Overlapping slices must agree (a warning when they provably overlap). It stays an
-  input when it is also read directly, when its slices don't provably cover it and it isn't
-  `@hidden`, or when its length depends on itself (`u32 n  u8 raw[n]`: use `[]` with `@size`).
 
 ## 7. Built-ins
 
-| Built-in                               | Meaning                                                                 |
-| -------------------------------------- | ----------------------------------------------------------------------- |
-| `sizeof(x)`, `offsetof(x)`             | size on disk, position (from the nearest base)                          |
-| `bytesof(x)`                           | bytes on disk (after codecs)                                            |
-| `encode(x)`                            | plain encoding (before codecs)                                          |
-| `crc32(x)`, `adler32(x)`               | checksums (of a field: its bytes on disk, like `bytesof`)               |
-| `min`, `max`, `sum`                    | of values, or over one array (`max(probes[*].total)`)                   |
-| `sizeof(this)`, `offsetof(this)`       | the current struct; for a `@base` struct, its whole region (write side) |
-| `x.length`                             | element count; code units for strings                                   |
-| `map`, `filter`, `indicesWhere`, …     | derived arrays (§4.4)                                                   |
-| `$endian`, `$offset`, `$end`, `$index` | see §5.2                                                                |
-| `it`                                   | this field's own value, in `as`, `=` and `where`                        |
-| `null`                                 | the null pointer, in comparisons                                        |
+| Built-in                                                                                  | Meaning                                                                   |
+| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `sizeof(x)`, `offsetof(x)`                                                                | size on disk, position (from the nearest base); `sizeof` accepts any expr |
+| `bytesof(x)`, `encode(x)`                                                                 | bytes on disk (after codecs), plain encoding (before codecs); any expr    |
+| `crc32(x)`, `adler32(x)`                                                                  | checksums (of a field: its bytes on disk, like `bytesof`)                 |
+| `min`, `max`, `sum`                                                                       | of values, or over one array (`max(probes[*].total)`)                     |
+| `sizeof(this)`, `offsetof(this)`                                                          | the current struct; for a `@base` struct, its whole region (write side)   |
+| `bytesof(this)`, `encode(this)`                                                           | self-zeroing struct bytes (`this` field + later zeroSelf fields zeroed)   |
+| `x.length`, `x[a..b]`                                                                     | element/code-unit count, bytes/array slicing                              |
+| `peek<T>(delta?)`                                                                         | non-consuming lookahead at `$offset + delta` (default `0`)                |
+| `x is Variant`                                                                            | union variant predicate                                                   |
+| `map`, `filter`, `indicesWhere`, `isSorted`, `findIndex`, `contains`, `flatten`, `concat` | collection helpers (§4.4)                                                 |
+| `$endian`, `$offset`, `$end`, `$index`, `$count`                                          | see §5.2                                                                  |
+| `it`                                                                                      | this field's own value, in `as`, `=`, `until` and `where`                 |
+| `null`                                                                                    | the null pointer, in comparisons                                          |
 
 `sizeof`, `offsetof` and `bytesof` of a pointer field measure the pointer itself (its storage
 bytes), not its target. A target's size reaches its struct through derivation instead: a pointer
@@ -591,17 +641,17 @@ to `Blob(n)` whose `u8 data[n]` measures it derives `n` from the target (`T(n) *
 - **Line rules.** Members end at a line break, `;`, or where the next member starts
   (`u64 n  u64 ofs`). A line starting with `@` continues the previous field unless it contains a
   `{` (then the attributes prefix a block). Lines starting with `at`, `from`, `as`, `in`,
-  `where` or `=` also continue the previous field. Binary operators continue expressions across
-  lines, and line breaks inside `()`/`[]` don't matter.
+  `where`, `=` or `?=` also continue the previous field. Binary operators continue expressions
+  across lines, and line breaks inside `()`/`[]` don't matter.
 - **Operator precedence is Rust-like:** `* / %` > `+ -` > `<< >>` > `&` > `^` > `|` >
-  comparisons and `in` > `&&` > `||` > `?:`. So `it & 0x80 == 0` means `(it & 0x80) == 0`.
+  comparisons, `is` and `in` > `&&` > `||` > `?:`. So `it & 0x80 == 0` means `(it & 0x80) == 0`.
   After a field's whole expression, `in (…)` is a check clause (`u8 b = 4 in (3)`); inside an
   operand (`a && it in /x/`) or followed by an operator (`k in (1) ? 2 : 3`) it is the operator.
 - **Contextual keywords.** `type`, `from`, `at`, … may be field names (Ghidra structs have `type`
   fields). Declaration names can't be keywords, and field names can't be `it`, `true`, `false`,
   `le`, `be` or `this`.
-- **C conveniences:** `u8 r, g, b`; `struct Foo name`; trailing `};`; Ghidra/C type names
-  (`uint32_t`, `dword`, …) get a quick fix to the yaffle type. Multi-value cases: `case 2, 3:`.
+- **C conveniences:** `struct Foo name`; trailing `};`; Ghidra/C type names (`uint32_t`, `dword`, …)
+  get a quick fix to the yaffle type. Multi-value cases and ranges: `case 1..4, 7:`.
   Enum members in expressions: `Kind.Vram`. Attributes may follow `at` (`T x at ofs @size(n)`).
 - **Generic type arguments must be constants** (`Span<Blob(16)>`, not `Span<Blob(n)>`), so an
   instance is context-free. Unions are inlined at each use.

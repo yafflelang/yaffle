@@ -76,7 +76,7 @@ v._patches(); v._commit(grow="append")               # "default" | "append" | "s
 | `ints`       | truncating division, IEEE float division, shifts, rounding, lengths (IR.md §6)    |
 | `strings`    | text encodings, code units                                                        |
 | `checksum`   | `crc32`, `adler32`                                                                |
-| `arrays`     | aggregates, derived arrays (`map`, `filter`, `sortedBy`, …), value equality       |
+| `arrays`     | aggregates, derived arrays (`map`, `filter`, `isSorted`, …), value equality       |
 | `jsonc`      | canonical JSON (`$ref`s, hex, big integers), `Variant`, side data                 |
 | `values`     | enums, bitfields, input validation, after-layout checks                           |
 | `externs`    | loading and calling host code, built-in LEB128 types                              |

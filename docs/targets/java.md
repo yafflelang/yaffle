@@ -94,9 +94,9 @@ objects: the error path in a `Frame`, read-side extents in an `int[]`, write-sid
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | reading         | `Reader` (bounds, windows, padding, strings, identity of targets, unions), `Bytes`, `Encoding`                                                  |
 | writing         | `Writer` (relocation writer), `Block`, `Region`, `Placeable`, `Extent`, `Fixup`                                                                 |
-| layout          | `Layout` (default order, `layout { … }` items, groups, fixed placements, sticky layout), `LayoutItem`, `LStruct`, `LArray`                      |
+| layout          | `Layout` (default order, `layout { … }` items, fixed placements, sticky layout), `LayoutItem`, `LStruct`, `LArray`                              |
 | values          | `Ints` (integer semantics), `Lists` (derived arrays), `Prim`, `Rt` (helpers for generated code)                                                 |
-| codecs, streams | `Codecs` (host calls, codec reuse), `Streams` (join, slice, split, slice carriers), `Leb128`                                                    |
+| codecs, streams | `Codecs` (host calls, codec reuse), `Streams` (join, slice, split), `Leb128`                                                                    |
 | JSON            | `Canon`, `Json`, `Hex`, `ToJsonCtx`, `FromJsonCtx`                                                                                              |
 | views           | `ViewRoot`, `ViewNode`, `ViewScan`, `ViewSpace`, `Store`, `ListView`, `StructView`, `StructInfo`, `Commit`, `ViewConv`, `ViewRead`, `AsyncView` |
 | entry points    | `Api`, `SafeResult`, `YaffleException`, `ErrorCode`, `Source`, `AsyncSource`                                                                    |
