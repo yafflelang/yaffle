@@ -316,6 +316,41 @@
       "bytes": "01 03 03aabbcc"
     },
     {
+      "name": "formula over a window size of a member ignores its input",
+      "root": "WindowSizeOfMember",
+      "input": { "r": { "n": 1, "d": "aabb" } },
+      "bytes": "02 02 aabb"
+    },
+    {
+      "name": "formula over a window size of a member left out",
+      "root": "WindowSizeOfMember",
+      "input": { "r": { "d": "aabb" } },
+      "bytes": "02 02 aabb"
+    },
+    {
+      "name": "formula over normalized members",
+      "root": "NormalizedMembers",
+      "bytes": "08 0105 0003",
+      "json": {
+        "t": 8,
+        "cs": [
+          { "k": 1, "n": 5 },
+          { "k": 0, "n": 3 }
+        ]
+      }
+    },
+    {
+      "name": "formula over normalized members sees the written values",
+      "root": "NormalizedMembers",
+      "input": {
+        "cs": [
+          { "k": 1, "n": 0 },
+          { "k": 0, "n": 3 }
+        ]
+      },
+      "bytes": "08 0105 0003"
+    },
+    {
       "name": "a placed crc32",
       "root": "PlacedCrc",
       "bytes": "0305068f43cdd5",

@@ -221,6 +221,36 @@ add(
     "LastSize",
     { recs: [{ size: 9, data: "aabbcc" }] },
     "01 03 03aabbcc"
+  ),
+  ser(
+    "formula over a window size of a member ignores its input",
+    "WindowSizeOfMember",
+    { r: { n: 1, d: "aabb" } },
+    "02 02 aabb"
+  ),
+  ser(
+    "formula over a window size of a member left out",
+    "WindowSizeOfMember",
+    { r: { d: "aabb" } },
+    "02 02 aabb"
+  ),
+  parse("formula over normalized members", "NormalizedMembers", "08 0105 0003", {
+    t: 8,
+    cs: [
+      { k: 1, n: 5 },
+      { k: 0, n: 3 }
+    ]
+  }),
+  ser(
+    "formula over normalized members sees the written values",
+    "NormalizedMembers",
+    {
+      cs: [
+        { k: 1, n: 0 },
+        { k: 0, n: 3 }
+      ]
+    },
+    "08 0105 0003"
   )
 );
 

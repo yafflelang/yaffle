@@ -341,6 +341,13 @@ export struct S @base {
     expect(field(struct(p, "G"), "es").memberFills).toMatchObject([{ member: "size", each: true }]);
   });
 
+  it("a formula over another struct's normalized or window-sized field sees the written value", () => {
+    const p = ok("struct C { u8 k  u8 n = k == 1 ? 5 : it }\nexport struct R { u8 t = c.n  C c }");
+    expect(printIrExpr(field(struct(p, "R"), "t").derive!)).toBe("c.k == 1 ? 5 : c.n");
+    const q = ok("struct R1 { u8 n  u8 d[] @size(n) }\nexport struct T { u8 total = r.n  R1 r }");
+    expect(printIrExpr(field(struct(q, "T"), "total").derive!)).toBe("r.d.length");
+  });
+
   it("@verify checks a computed field on read (decision 7, B15)", () => {
     const p = ok("export struct S { u8 n  u32 c = crc32(bytesof(d)) @verify  u8 d[n] }");
     expect(field(struct(p, "S"), "c").checks).toMatchObject([
