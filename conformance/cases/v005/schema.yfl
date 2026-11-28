@@ -99,6 +99,20 @@ export struct ExprSlice {
   u8  pEncLen = bytesof(p).length
 }
 
+// Generalized measures on the read side (a length, a condition, a @verify check) of a value
+// whose type takes a field of the struct.
+struct Blk(u8 k) {
+  u8 d[k]
+}
+
+export struct ExprMeasureRead {
+  u8     n
+  Blk(n) blks[2]
+  u8     tail[sizeof(blks[1])]
+  if (bytesof(blks[1])[0] == 0xcc) { u8 flag }
+  u32    crc = crc32(encode(blks[0])) @verify
+}
+
 // Fixed-tail reservation after rest array/bytes.
 export struct ReserveTailBytes {
   u8  hdr

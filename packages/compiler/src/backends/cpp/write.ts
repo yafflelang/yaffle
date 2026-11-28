@@ -458,11 +458,14 @@ export class WriteEmitter extends Emitter<WCtx> {
     valCode: string,
     endian: string,
     le: string,
-    plain: boolean
+    plain: boolean,
+    /** Read side: the fields the type refers to, as the values read (there is no `self`). */
+    readValues?: ReadonlyMap<string, string>
   ): string {
     const saved = { code: this.code, st: this.st };
     const counter = (this.code ?? new Code()).child();
     this.reset();
+    for (const [name, value] of readValues ?? []) this.st.overrides.set(name, value);
     const inner = counter.child();
     this.code = inner;
     const val = counter.fresh("ev");

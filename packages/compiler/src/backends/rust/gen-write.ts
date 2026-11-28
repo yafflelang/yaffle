@@ -12,7 +12,7 @@ import type {
   IrStruct,
   IrType
 } from "../../ir/index.ts";
-import { blocksAround, someExpr, visitStruct } from "../../ir/walk.ts";
+import { blocksAround, someExpr, visitStruct, visitType } from "../../ir/walk.ts";
 import { indent } from "./emit.ts";
 import {
   asBool,
@@ -170,6 +170,11 @@ export class WriteGen {
   private sources = new Map<string, string>();
   /** Stream arrays whose elements were synthesized: the variable holding them (`&'a Vec<E>`). */
   private overrides = new Map<string, string>();
+  /**
+   * Read side (`sizeof`/`bytesof`/`encode` of an expression): the struct's fields the encoded
+   * type refers to, as values the reader has (it has no `v`).
+   */
+  private readValues = new Map<string, string>();
   private out: string[] = [];
   /** `zeroSelf` fields: zeroed (rank and up) when a formula of rank `rank` reads `bytesof(this)`. */
   private zeroFields: { name: string; rank: number }[];
@@ -296,6 +301,8 @@ export class WriteGen {
       field: (name): FieldRef => {
         const f = fieldAt(sm, name, env.scope ?? []);
         if (!f) throw new BackendError(`${sm.name} has no field ${name}`);
+        const rv = this.readValues.get(name);
+        if (rv) return { kind: "place", place: rv, shape: f.shape };
         if (f.derive && f.input !== "required") {
           if (visiting.has(name))
             throw new BackendError(`${sm.name}.${name}: cyclic derived values`);
@@ -474,7 +481,13 @@ export class WriteGen {
    * Statements writing the value at `place` of type `t` with the writer `w` (generalized
    * `sizeof`/`bytesof`/`encode` of an expression, encoded by a writer of its own).
    */
-  standaloneTypeCode(t: IrType, place: string, endian: string): string[] {
+  standaloneTypeCode(
+    t: IrType,
+    place: string,
+    endian: string,
+    readValues = new Map<string, string>()
+  ): string[] {
+    this.readValues = readValues;
     return this.capture(() => this.writeType(t, { place, input: false }, topEnv(endian)));
   }
 
@@ -2339,8 +2352,24 @@ export function exprEncodeCode(
   const shape = m.shapeOfType(t, "", false);
   const v = tmp("ev");
   const tw = tmp("tw");
-  const code = new WriteGen(m, sm).standaloneTypeCode(t, v, endian);
-  return `(&{ let ${v}: ${m.rustType(shape)} = ${toStored(ctx, val, shape)}; let __ar = yr::Arena::new(); let mut ${tw} = yr::Writer::with_arena(&__ar); ${tw}.begin_space(); { let w = &mut ${tw}; ${code.join(" ")} } ${tw}.end_base()? }[..])`;
+  // Read side: the fields the type refers to (struct arguments, lengths) are the reader's values.
+  const readValues = new Map<string, string>();
+  let pre = "";
+  if (ctx.mode === "read") {
+    const names = new Set<string>();
+    visitType(t, { expr: e => void (e.kind === "field" && names.add(e.name)) });
+    for (const name of names) {
+      const f = fieldAt(sm, name, []);
+      if (!f) continue;
+      const r = ctx.field(name);
+      const c = r.kind === "place" ? load(r.place, r.shape) : r.e;
+      const rv = tmp("rv");
+      pre += `let ${rv}: ${m.rustType(f.shape)} = ${toStored(ctx, c, f.shape)}; `;
+      readValues.set(name, rv);
+    }
+  }
+  const code = new WriteGen(m, sm).standaloneTypeCode(t, v, endian, readValues);
+  return `(&{ ${pre}let ${v}: ${m.rustType(shape)} = ${toStored(ctx, val, shape)}; let __ar = yr::Arena::new(); let mut ${tw} = yr::Writer::with_arena(&__ar); ${tw}.begin_space(); { let w = &mut ${tw}; ${code.join(" ")} } ${tw}.end_base()? }[..])`;
 }
 
 function unbox(s: Shape): Shape {

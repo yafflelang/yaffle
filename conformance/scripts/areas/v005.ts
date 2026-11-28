@@ -205,6 +205,36 @@ add(
   )
 );
 
+// Generalized measures on the read side, of a value whose type takes a field.
+const blkCrc = crc32([0xaa, 0xbb]);
+const measured = w().u8(2).raw("aabb ccdd eeff").u8(7).u32(blkCrc);
+const measuredJson = {
+  n: 2,
+  blks: [{ d: "aabb" }, { d: "ccdd" }],
+  tail: "eeff",
+  flag: 7,
+  crc: blkCrc
+};
+add(
+  parse("generalized measures on the read side", "ExprMeasureRead", measured, measuredJson),
+  parse(
+    "generalized measures on the read side, condition false",
+    "ExprMeasureRead",
+    w()
+      .u8(1)
+      .raw("aa 11 22")
+      .u32(crc32([0xaa])),
+    { n: 1, blks: [{ d: "aa" }, { d: "11" }], tail: "22", crc: crc32([0xaa]) }
+  ),
+  perr(
+    "generalized measure in a failing @verify",
+    "ExprMeasureRead",
+    w().u8(2).raw("aabb ccdd eeff").u8(7).u32(0),
+    "CHECK",
+    ["crc"]
+  )
+);
+
 // Fixed-tail reservation on [].
 add(
   parse("rest bytes reserve tail", "ReserveTailBytes", w().u8(1).raw("aabbcc").u32(0x12345678), {

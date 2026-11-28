@@ -15,7 +15,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { boundStructLayers, windowSizes } from "../../ir/walk.ts";
+import { boundStructLayers, visitType, windowSizes } from "../../ir/walk.ts";
 import {
   arraySelfRefs,
   displayName,
@@ -112,7 +112,8 @@ export class ReadEmitter extends Emitter<RCtx> {
         valCode: string,
         endian: string,
         le: string,
-        plain: boolean
+        plain: boolean,
+        readValues: ReadonlyMap<string, string>
       ) => string)
     | undefined;
 
@@ -305,8 +306,20 @@ export class ReadEmitter extends Emitter<RCtx> {
       },
       ...(this.exprEncoder
         ? {
-            encodeExpr: (valCode: string, t: IrType, plain: boolean) =>
-              this.exprEncoder!(ctx.s, t, valCode, ctx.endian, ctx.le, plain)
+            encodeExpr: (valCode: string, t: IrType, plain: boolean) => {
+              // the fields the type refers to (struct arguments, lengths): the values read
+              const values = new Map<string, string>();
+              visitType(t, {
+                expr: e => {
+                  if (e.kind === "field" && !values.has(e.name))
+                    values.set(
+                      e.name,
+                      this.fieldValue(ctx.s, this.model.slotKey(ctx.s, e.name, ctx.scope))
+                    );
+                }
+              });
+              return this.exprEncoder!(ctx.s, t, valCode, ctx.endian, ctx.le, plain, values);
+            }
           }
         : {}),
       sizeof: span,

@@ -193,6 +193,30 @@
       "bytes": "112233440a0014001e0022330a00140002000000c935bb590100020004"
     },
     {
+      "name": "generalized measures on the read side",
+      "root": "ExprMeasureRead",
+      "bytes": "02aabbccddeeff07982c8249",
+      "json": {
+        "n": 2,
+        "blks": [{ "d": "aabb" }, { "d": "ccdd" }],
+        "tail": "eeff",
+        "flag": 7,
+        "crc": 1233267864
+      }
+    },
+    {
+      "name": "generalized measures on the read side, condition false",
+      "root": "ExprMeasureRead",
+      "bytes": "01aa11227ba501e4",
+      "json": { "n": 1, "blks": [{ "d": "aa" }, { "d": "11" }], "tail": "22", "crc": 3825313147 }
+    },
+    {
+      "name": "generalized measure in a failing @verify",
+      "root": "ExprMeasureRead",
+      "bytes": "02aabbccddeeff0700000000",
+      "error": { "phase": "parse", "code": "CHECK", "path": ["crc"] }
+    },
+    {
       "name": "rest bytes reserve tail",
       "root": "ReserveTailBytes",
       "bytes": "01aabbcc78563412",
