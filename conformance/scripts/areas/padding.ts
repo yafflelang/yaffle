@@ -349,6 +349,34 @@ add(
   )
 );
 
+// A base's (and the root's) @alignEnd pads its whole region with its fill.
+add(
+  parse("base alignEnd fill function", "UsesBaseEndFn", "01 aa 0102 77", {
+    p: { n: 1, d: "aa" },
+    after: 0x77
+  }),
+  ser(
+    "base alignEnd fill function on write",
+    "UsesBaseEndFn",
+    { p: { d: "aabbcc" }, after: 0x77 },
+    "03 aabbcc 77"
+  ),
+  parse("base alignEnd fill byte", "UsesBaseEndByte", "01 aa cccc 77", {
+    p: { n: 1, d: "aa" },
+    after: 0x77
+  }),
+  parse("base alignEnd fill from the file start", "UsesBaseEndFile", "00 01 aa cc 77", {
+    x: 0,
+    p: { n: 1, d: "aa" },
+    after: 0x77
+  }),
+  parse("base alignEnd fill after its targets", "UsesBaseEndTarget", "01 ee a0a1 77", {
+    p: { o: 1, d: "ee" },
+    after: 0x77
+  }),
+  parse("root alignEnd fill", "RootEndFill", "01 aa cccc", { n: 1, d: "aa" })
+);
+
 export default area(
   "padding",
   "@padBefore/@padAfter/@align/@alignEnd/@size (with fill and strict), fill bytes and functions, @strict, attribute order.",

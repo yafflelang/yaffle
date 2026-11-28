@@ -293,6 +293,13 @@ class Region {
     bool file;
   };
   std::vector<AlignEnd> align_ends;
+  /// The base's `@alignEnd` layers with a fill other than 0, innermost first.
+  struct AlignEndFill {
+    std::int64_t to;
+    bool file;
+    Fill fill;
+  };
+  std::vector<AlignEndFill> align_end_fills;
   /// Where a nested `@base` written inline lands in the enclosing region (`at` bytes into
   /// `block`); empty for regions that start their own byte space.
   struct Anchor {
@@ -464,8 +471,8 @@ class Writer {
   void align_at(i128 to, const Fill& f, bool file);
   /// Pads until the base-relative position is a multiple of `to`.
   void align(i128 to, const Fill& f) { align_at(to, f, false); }
-  /// A base's or the root's `@alignEnd(to, from: …)`: pads the whole region.
-  void region_align_end(i128 to, bool file);
+  /// A base's or the root's `@alignEnd(to, fill, from: …)`: pads the whole region.
+  void region_align_end(i128 to, bool file, const Fill& fill = Fill());
   /// Closes a `size(n)` window opened at `start` (and `win`, if opened with `open_window`):
   /// content longer than n is DERIVE, shorter is padded (default fill 0).
   /// `fills`: the content reads to the window's end, so shorter content is an error, not padded.

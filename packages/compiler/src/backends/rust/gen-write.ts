@@ -459,7 +459,7 @@ export class WriteGen {
       // `@alignEnd` of a `@base` struct pads its whole region, after its targets.
       for (const l of s.layers) {
         if (l.kind !== "alignEnd") continue;
-        this.emit(`w.base_align_end(${this.alignExpr(l, env)})?;`);
+        this.emit(this.baseAlignEnd(l, env));
       }
       this.emit("w.end_base_inline()?;");
     }
@@ -540,7 +540,7 @@ export class WriteGen {
       this.layered(inner, rest, { place: "(*v)", input: true }, { ...env, levels: rest.length });
       for (const l of own) {
         if (l.kind !== "alignEnd") continue;
-        this.emit(`w.base_align_end(${this.alignExpr(l, env)})?;`);
+        this.emit(this.baseAlignEnd(l, env));
       }
     });
   }
@@ -1131,6 +1131,12 @@ export class WriteGen {
     const to = asInt(compile(ctx, l.to));
     const fill = l.fill.kind === "byte" ? l.fill.value & 0xff : 0;
     return `yr::Align::checked(${to}, ${fill}u8, ${l.from === "file"})?`;
+  }
+
+  /** A base's (or the root's) `@alignEnd`: pads its whole region, after its targets. */
+  private baseAlignEnd(l: Extract<IrLayer, { kind: "alignEnd" }>, env: WEnv): string {
+    if (l.fill.kind === "byte") return `w.base_align_end(${this.alignExpr(l, env)})?;`;
+    return `w.base_align_end_fn(${this.alignExpr(l, env)}, ${this.fill(l.fill, env)})?;`;
   }
 
   /** The padding statement of an `align`/`alignEnd` layer. */

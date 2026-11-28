@@ -279,9 +279,10 @@ public sealed class Writer
     }
 
     /// <summary>A base's <c>@alignEnd</c> (pads its whole region, after its targets), optionally with <c>from: file</c>.</summary>
-    public void RegionAlignEnd(long to, bool file)
+    public void RegionAlignEnd(long to, bool file, Fill? fill = null)
     {
         if (to <= 0) throw new YaffleException(ErrorCode.RANGE, $"invalid alignment {to}");
+        if (fill is not null && (!fill.IsConstant || fill.ByteAt(0) != 0)) Region.AlignEndFills.Add((to, file, fill));
         if (!file) Region.AlignEnd = Layouts.Lcm(Region.AlignEnd, to);
         else Region.AlignEnds.Add((to, file));
     }

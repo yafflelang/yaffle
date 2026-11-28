@@ -443,6 +443,8 @@ export class Region {
    * `(start + size) % to == 0`.
    */
   readonly alignEnds: { to: number; file: boolean }[] = [];
+  /** The base's `@alignEnd` layers with a fill other than 0, innermost first. */
+  readonly alignEndFills: { to: number; file: boolean; fill: Fill }[] = [];
   /**
    * Where this region's bytes go in the enclosing region, when it is a nested `@base` written
    * inline (`Writer.base`): `at` bytes into `block`. Undefined for a region that starts its own
@@ -489,8 +491,10 @@ export class Region {
       if (b.pos < 0 || (b.size === 0 && b.kept)) continue;
       size = Math.max(size, b.pos + b.size);
     }
+    const unpadded = size;
     size = alignRegionEndSize(this, size);
     const out = new Uint8Array(size);
+    fillRegionEnd(this, out, unpadded);
     for (const b of this.blocks) {
       if (b.pos < 0) continue;
       for (const p of b.allParts()) {
@@ -591,6 +595,21 @@ export function alignRegionEndSize(region: Region, size: number): number {
     }
   }
   return size;
+}
+
+/**
+ * Writes the fill of a base's `@alignEnd` layers into the padding after `end` (innermost layer
+ * first, each from where the previous one ended; `i` counts from the start of each padding).
+ */
+function fillRegionEnd(region: Region, out: Uint8Array, end: number): void {
+  if (!region.alignEndFills.length) return;
+  let pos = end;
+  for (const a of region.alignEndFills) {
+    const start = a.file ? fileStart(region.root, a.to) : 0;
+    const next = Math.min(out.length, pos + modulo(-(start + pos), a.to));
+    for (let i = 0; pos + i < next; i++) out[pos + i] = fillByte(a.fill, i);
+    pos = next;
+  }
 }
 
 /** Checks that a derived pointer offset does not equal its `@nullable` sentinel. */
@@ -890,8 +909,9 @@ export class Writer {
     this.b.fill(modulo(-(start + this.b.size), to), fill);
   }
 
-  /** A base's `@alignEnd(to, from: …)`: pads the whole region. */
-  regionAlignEnd(to: number, file: boolean): void {
+  /** A base's `@alignEnd(to, fill, from: …)`: pads the whole region. */
+  regionAlignEnd(to: number, file: boolean, fill: Fill = 0): void {
+    if (fill !== 0) this.region.alignEndFills.push({ to, file, fill });
     if (!file) {
       this.region.alignEnd = lcm(this.region.alignEnd, to);
       return;

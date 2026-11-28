@@ -396,6 +396,8 @@ class Region:
         self.file_align = 1
         #: ``@alignEnd`` of the whole region from the file start.
         self.end_aligns: list[tuple[int, builtins.bool]] = []
+        #: The ``@alignEnd`` layers with a fill other than 0, innermost first.
+        self.end_fills: list[tuple[int, builtins.bool, Fill]] = []
         #: After finish: the assembled bytes and part provenance (view commits).
         self.output: bytearray | None = None
         self.provenance: list[tuple[int, int, tuple[Any, int]]] = []
@@ -409,10 +411,13 @@ class Region:
             if self.layout is None:
                 self.layout = entry.layout
 
-    def end_align(self, to: int, file: builtins.bool = False) -> None:
-        """A base's ``@alignEnd``: the region's end is padded (optionally from the file start)."""
+    def end_align(self, to: int, file: builtins.bool = False, fill: Fill = 0) -> None:
+        """A base's ``@alignEnd``: the region's end is padded (optionally from the file start)
+        with ``fill``."""
         if isinstance(to, bool) or not isinstance(to, int) or to <= 0:
             fail("RANGE", f"invalid alignment {to}")
+        if fill != 0:
+            self.end_fills.append((to, file, fill))
         if not file:
             self.align_end = lcm(self.align_end, to)
             return
@@ -445,9 +450,9 @@ class Region:
             size = grown
         return size
 
-    def _size(self) -> int:
-        """The laid-out region's size, end alignment included."""
-        size = max(
+    def _unpadded_size(self) -> int:
+        """The laid-out region's size, before end alignment."""
+        return max(
             [
                 self.min_size,
                 *(
@@ -458,14 +463,25 @@ class Region:
             ],
             default=self.min_size,
         )
-        return self.align_end_size(size)
+
+    def _fill_end(self, out: bytearray, end: int) -> None:
+        """Writes the fills of the ``@alignEnd`` layers into the padding after ``end`` (innermost
+        first, each from where the previous one ended; the fill index counts from its start)."""
+        pos = end
+        for n, file, fill in self.end_fills:
+            origin = self.file_origin if file else 0
+            nxt = min(len(out), pos + (n - (origin + pos) % n) % n)
+            out[pos:nxt] = bytes(fill_byte(fill, i) for i in range(nxt - pos))
+            pos = nxt
 
     def finish(self) -> bytearray:
         """Lays out, assembles and runs the fixups. Returns the region's bytes."""
         from .layout import layout_region
 
         layout_region(self)
-        out = bytearray(self._size())
+        unpadded = self._unpadded_size()
+        out = bytearray(self.align_end_size(unpadded))
+        self._fill_end(out, unpadded)
         for b in self.blocks:
             if b.pos < 0:
                 continue

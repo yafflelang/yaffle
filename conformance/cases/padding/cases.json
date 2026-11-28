@@ -467,6 +467,42 @@
       "root": "PaddedArgWindow",
       "input": { "n": 3, "w": { "f": { "a": 1 } } },
       "bytes": "03 01 0000"
+    },
+    {
+      "name": "base alignEnd fill function",
+      "root": "UsesBaseEndFn",
+      "bytes": "01 aa 0102 77",
+      "json": { "p": { "n": 1, "d": "aa" }, "after": 119 }
+    },
+    {
+      "name": "base alignEnd fill function on write",
+      "root": "UsesBaseEndFn",
+      "input": { "p": { "d": "aabbcc" }, "after": 119 },
+      "bytes": "03 aabbcc 77"
+    },
+    {
+      "name": "base alignEnd fill byte",
+      "root": "UsesBaseEndByte",
+      "bytes": "01 aa cccc 77",
+      "json": { "p": { "n": 1, "d": "aa" }, "after": 119 }
+    },
+    {
+      "name": "base alignEnd fill from the file start",
+      "root": "UsesBaseEndFile",
+      "bytes": "00 01 aa cc 77",
+      "json": { "x": 0, "p": { "n": 1, "d": "aa" }, "after": 119 }
+    },
+    {
+      "name": "base alignEnd fill after its targets",
+      "root": "UsesBaseEndTarget",
+      "bytes": "01 ee a0a1 77",
+      "json": { "p": { "o": 1, "d": "ee" }, "after": 119 }
+    },
+    {
+      "name": "root alignEnd fill",
+      "root": "RootEndFill",
+      "bytes": "01 aa cccc",
+      "json": { "n": 1, "d": "aa" }
     }
   ]
 }

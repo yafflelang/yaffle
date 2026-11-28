@@ -2060,7 +2060,8 @@ export class WriteEmitter extends Emitter<WCtx> {
 
   /** A base's (or the root's) `@alignEnd`: pads its whole region, after its targets. */
   private regionAlignEnd(l: Extract<IrLayer, { kind: "alignEnd" }>, ctx: WCtx): string {
-    return `__w.RegionAlignEnd(${this.num(l.to, ctx)}, ${l.from === "file"})`;
+    const fill = l.fill.kind === "byte" && l.fill.value === 0 ? "" : `, ${this.fill(l.fill, ctx)}`;
+    return `__w.RegionAlignEnd(${this.num(l.to, ctx)}, ${l.from === "file"}${fill})`;
   }
 
   // ── streams ───────────────────────────────────────────────────────────────

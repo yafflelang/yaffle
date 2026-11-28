@@ -2061,6 +2061,8 @@ export class WriteEmitter extends Emitter<WCtx> {
 
   /** `$w.regionAlignEnd` for a base's (or root's) `@alignEnd`. */
   private regionAlignEnd(l: Extract<IrLayer, { kind: "alignEnd" }>, ctx: WCtx): string {
+    if (l.fill.kind !== "byte" || l.fill.value !== 0)
+      return `$w.regionAlignEnd(${this.num(l.to, ctx)}, ${l.from === "file"}, ${this.fill(l.fill, ctx)});`;
     if (l.from !== "file") return `$w.regionAlignEnd(${this.num(l.to, ctx)});`;
     return `$w.regionAlignEnd(${this.num(l.to, ctx)}, true);`;
   }

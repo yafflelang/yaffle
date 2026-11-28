@@ -153,9 +153,17 @@ const Bytes& Region::finish() {
     if (b->pos < 0 || (b->size() == 0 && b->kept)) continue;
     size = std::max(size, b->pos + b->size());
   }
+  std::int64_t pos = size;
   size = align_region_end_size(*this, size);
   output.emplace(static_cast<std::size_t>(size), 0);
   Bytes& out = *output;
+  // the fills of the @alignEnd layers, innermost first, each from where the previous one ended
+  for (const auto& a : align_end_fills) {
+    std::int64_t start = a.file ? file_start(root, a.to) : 0;
+    std::int64_t next = std::min(size, pos + (((-(start + pos)) % a.to) + a.to) % a.to);
+    for (std::int64_t i = 0; pos + i < next; i++) out[static_cast<std::size_t>(pos + i)] = a.fill.at(i);
+    pos = next;
+  }
   for (const auto& b : blocks) {
     if (b->pos < 0 || b->data.empty()) continue;
     std::memcpy(out.data() + b->pos, b->data.data(), b->data.size());
@@ -384,8 +392,9 @@ void Writer::align_at(i128 to, const Fill& f, bool file) {
   fill((((-v) % t) + t) % t, f);
 }
 
-void Writer::region_align_end(i128 to, bool file) {
+void Writer::region_align_end(i128 to, bool file, const Fill& fill) {
   std::int64_t t = checked_align(to);
+  if (fill.fn || fill.byte != 0) region->align_end_fills.push_back(Region::AlignEndFill{t, file, fill});
   if (!file)
     region->align_end = lcm(region->align_end, t);
   else

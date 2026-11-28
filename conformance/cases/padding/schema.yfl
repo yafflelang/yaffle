@@ -86,3 +86,15 @@ export struct FilledWindows { u8 c  PcmHead hs[c]  PcmWin(hs[$index].len) ws[c] 
 struct Fixed1 { u8 a }
 struct FixedWin(u8 n) { Fixed1 f @size(n) }
 export struct PaddedArgWindow { u8 n  FixedWin(n) w }
+
+// A base's (and the root's) struct-level @alignEnd pads its whole region, after its targets,
+// with its fill.
+struct BaseEndFn @base @alignEnd(4, i => i + 1) { u8 n  u8 d[n] }
+export struct UsesBaseEndFn { BaseEndFn p  u8 after }
+struct BaseEndByte @base @alignEnd(4, 0xcc) { u8 n  u8 d[n] }
+export struct UsesBaseEndByte { BaseEndByte p  u8 after }
+struct BaseEndFile @base @alignEnd(4, 0xcc, from: file) { u8 n  u8 d[n] }
+export struct UsesBaseEndFile { u8 x  BaseEndFile p  u8 after }
+struct BaseEndTarget @base @alignEnd(4, i => 0xa0 + i) { u8 o  u8 d[1] at o }
+export struct UsesBaseEndTarget { BaseEndTarget p  u8 after }
+export struct RootEndFill @alignEnd(4, 0xcc) { u8 n  u8 d[n] }

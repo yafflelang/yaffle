@@ -256,6 +256,8 @@ struct Base<'a> {
     cands: HashMap<&'static str, Vec<Cand<'a>>>,
     /// `@alignEnd` of a `@base` struct: pads the whole region (after its targets).
     align_end: Vec<Align>,
+    /// Fill functions of `align_end` entries (by index), written into their padding.
+    align_end_fns: HashMap<usize, WFill<'a>>,
     /// Where the base starts in its byte space, if known (`@align(from: file)`).
     origin: Option<u64>,
     /// Whether unresolved `@ref`s and `@ref`-dependent fixups escalate to the enclosing `@base`.
@@ -498,6 +500,7 @@ impl<'a> Writer<'a> {
             refs: Vec::new(),
             cands: HashMap::new(),
             align_end: Vec::new(),
+            align_end_fns: HashMap::new(),
             prev_window: self.window.take(),
             prev_index: self.index.take(),
             prev_array_count: self.array_count.take(),
@@ -510,6 +513,15 @@ impl<'a> Writer<'a> {
     /// targets.
     pub fn base_align_end(&mut self, a: Align) -> Result<()> {
         self.base()?.align_end.push(a);
+        Ok(())
+    }
+
+    /// [`Writer::base_align_end`] with a fill function (`@alignEnd(4, i => …)`; `i` counts from
+    /// the start of the padding).
+    pub fn base_align_end_fn(&mut self, a: Align, fill: WFill<'a>) -> Result<()> {
+        let base = self.base()?;
+        base.align_end_fns.insert(base.align_end.len(), fill);
+        base.align_end.push(a);
         Ok(())
     }
 
@@ -1230,7 +1242,16 @@ impl<'a> Writer<'a> {
         let (size, gaps) = self.lay_out(&base)?;
         let mut region = vec![0u8; size];
         for &(a, b, fill) in &gaps {
-            region[a as usize..b as usize].fill(fill);
+            match fill {
+                GapFill::Byte(fill) => region[a as usize..b as usize].fill(fill),
+                GapFill::End(j) => {
+                    if let Some(f) = base.align_end_fns.get(&j) {
+                        for i in 0..(b - a) as usize {
+                            region[a as usize + i] = f.at(i)?;
+                        }
+                    }
+                }
+            }
         }
         let units: Vec<UnitId> = std::iter::once(base.this_unit)
             .chain(
@@ -1375,9 +1396,15 @@ impl<'a> Writer<'a> {
             .collect();
         if trailers.is_empty() {
             let mut size = lay.end();
-            for a in &base.align_end {
+            for (j, a) in base.align_end.iter().enumerate() {
                 let pad = a.pad(size, base.origin)?;
-                lay.gap(size, size + pad, a.fill);
+                if base.align_end_fns.contains_key(&j) {
+                    if pad > 0 {
+                        lay.gaps.push((size, size + pad, GapFill::End(j)));
+                    }
+                } else {
+                    lay.gap(size, size + pad, a.fill);
+                }
                 size += pad;
             }
             return Ok((size as usize, lay.gaps.clone()));
@@ -1847,7 +1874,14 @@ impl<'a> Writer<'a> {
 }
 
 /// A gap filled with a byte: start, end, fill.
-type Gap = (u64, u64, u8);
+type Gap = (u64, u64, GapFill);
+
+/// The fill of a gap: a byte, or the fill function of the base's `@alignEnd` entry `j`.
+#[derive(Clone, Copy)]
+enum GapFill {
+    Byte(u8),
+    End(usize),
+}
 
 /// The state of laying out one base. Positions are from the base.
 #[derive(Default)]
@@ -1876,7 +1910,7 @@ struct Layout {
 impl Layout {
     fn gap(&mut self, a: u64, b: u64, fill: u8) {
         if b > a && fill != 0 {
-            self.gaps.push((a, b, fill));
+            self.gaps.push((a, b, GapFill::Byte(fill)));
         }
     }
     /// A placed range that `size` bytes at `pos` would overlap.

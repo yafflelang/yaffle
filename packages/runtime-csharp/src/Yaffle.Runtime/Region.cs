@@ -471,6 +471,8 @@ public sealed class Region
     /// <c>(start + size) % to == 0</c>.
     /// </summary>
     internal readonly List<(long To, bool File)> AlignEnds = new();
+    /// <summary>The base's <c>@alignEnd</c> layers with a fill other than 0, innermost first.</summary>
+    internal readonly List<(long To, bool File, Fill Fill)> AlignEndFills = new();
     /// <summary>
     /// Where this region's bytes go in the enclosing region, when it is a nested <c>@base</c> written
     /// inline: <c>At</c> bytes into <c>Block</c>. Null for a region that starts its own byte space
@@ -546,9 +548,18 @@ public sealed class Region
             if (b.Pos < 0 || (b.Size == 0 && b.Kept)) continue;
             size = Math.Max(size, b.Pos + b.Size);
         }
+        long pos = size;
         size = AlignEndSize(this, size);
         if (size > int.MaxValue) throw new YaffleException(ErrorCode.RANGE, $"output of {size} bytes is too large");
         var out_ = new byte[size];
+        // the fills of the @alignEnd layers, innermost first, each from where the previous one ended
+        foreach (var (to, file, fill) in AlignEndFills)
+        {
+            long start = file ? Writer.FileStart(Root, to) : 0;
+            long next = Math.Min(size, pos + Layouts.Mod(-(start + pos), to));
+            for (long i = 0; pos + i < next; i++) out_[pos + i] = fill.ByteAt(i);
+            pos = next;
+        }
         foreach (var b in Blocks)
         {
             if (b.Pos < 0) continue;

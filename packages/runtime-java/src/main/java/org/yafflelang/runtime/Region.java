@@ -54,6 +54,12 @@ public final class Region {
    * padded until {@code (start + size) % to == 0}.
    */
   final List<long[]> alignEnds = new ArrayList<>();
+
+  /** A base's {@code @alignEnd} with a fill other than 0. */
+  record AlignEndFill(long to, boolean file, Fill fill) {}
+
+  /** The {@code @alignEnd} layers with a fill other than 0, innermost first. */
+  final List<AlignEndFill> alignEndFills = new ArrayList<>();
   /** A nested {@code @base} region: unresolved {@code @ref}s are handed to the enclosing base. */
   boolean escalate;
   /**
@@ -111,11 +117,19 @@ public final class Region {
   /** Lays out, assembles and runs the fixups. Returns the region's bytes. */
   public byte[] finish() {
     Layout.layoutRegion(this);
-    long size = paddedSize();
+    long pos = unpaddedSize();
+    long size = alignEndSize(this, pos);
     if (size > Integer.MAX_VALUE - 8) {
       throw new YaffleException(ErrorCode.RANGE, "output of " + size + " bytes is too large");
     }
     byte[] out = new byte[(int) size];
+    // the fills of the @alignEnd layers, innermost first, each from where the previous one ended
+    for (AlignEndFill a : alignEndFills) {
+      long start = a.file() ? fileStart(root, a.to()) : 0;
+      long next = Math.min(size, pos + Math.floorMod(-(start + pos), a.to()));
+      for (int i = 0; pos + i < next; i++) out[(int) pos + i] = a.fill().byteAt(i);
+      pos = next;
+    }
     for (Block b : blocks) {
       if (b.pos < 0) continue;
       for (Block.Part p : b.allParts()) {
@@ -140,14 +154,14 @@ public final class Region {
     return out;
   }
 
-  /** The end of the last block, padded by the region's {@code @alignEnd}s. */
-  private long paddedSize() {
+  /** The end of the last block (before the region's {@code @alignEnd}s). */
+  private long unpaddedSize() {
     long size = minSize;
     // an empty target kept at its stored offset (view commits) doesn't extend the region
     for (Block b : blocks) {
       if (b.pos >= 0 && (b.size > 0 || !b.kept)) size = Math.max(size, (long) b.pos + b.size);
     }
-    return alignEndSize(this, size);
+    return size;
   }
 
   /** Rounds {@code size} up to satisfy the region's {@code @alignEnd} rules. */

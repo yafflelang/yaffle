@@ -1819,7 +1819,10 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
 
   /** A base's (or the root's) `@alignEnd`: pads the end of its whole region. */
   private regionEnd(l: Extract<IrLayer, { kind: "alignEnd" }>, ctx: WCtx): string {
-    return `_w.region.end_align(${this.num(l.to, ctx)}${this.alignArgs(l)})`;
+    if (l.fill.kind === "byte" && l.fill.value === 0)
+      return `_w.region.end_align(${this.num(l.to, ctx)}${this.alignArgs(l)})`;
+    const file = l.from === "file" ? "True" : "False";
+    return `_w.region.end_align(${this.num(l.to, ctx)}, ${file}, ${this.fill(l.fill, ctx)})`;
   }
 
   // ── streams ───────────────────────────────────────────────────────────────

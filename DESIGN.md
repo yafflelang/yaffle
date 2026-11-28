@@ -190,7 +190,8 @@ struct Entry {
   padded with `fill` (default 0), and overflow on write is a `DERIVE` error. Passing `strict`
   checks the padding fill on read even outside strict mode. Variable-width derived size fields
   (`uleb128 len  u8 data[] @size(len)`) pre-encode the wrapped content on write.
-- `@alignEnd(n)` pads the end of a struct; on a `@base` struct, after all its targets.
+- `@alignEnd(n, fill?, strict?, from: file | base)` pads the end of a struct; on a `@base` struct (and
+  the root), after all its targets, with the fill too.
 - Reading skips padding without checking it; `@strict` makes a fill mismatch a parse error.
 
 ### 3.4 Sizes and codecs

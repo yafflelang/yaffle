@@ -840,6 +840,12 @@ public final class Writer {
     else region.alignEnds.add(new long[] {to, 1});
   }
 
+  /** {@link #regionAlignEnd(long, boolean)} with a fill for the padding. */
+  public void regionAlignEnd(long to, boolean file, Fill fill) {
+    regionAlignEnd(to, file);
+    region.alignEndFills.add(new Region.AlignEndFill(to, file, fill));
+  }
+
   /** Encodes a value standalone (its plain encoding as a fresh region). */
   public byte[] encodeAlone(Supplier<LEntry> write) {
     return subRegion(write);

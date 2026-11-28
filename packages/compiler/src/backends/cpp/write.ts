@@ -1987,6 +1987,8 @@ export class WriteEmitter extends Emitter<WCtx> {
 
   /** A base's or the root's `@alignEnd`: pads the whole region. */
   regionAlignEnd(l: Extract<IrLayer, { kind: "alignEnd" }>, ctx: WCtx): string {
+    if (l.fill.kind !== "byte" || l.fill.value !== 0)
+      return `w.region_align_end(${this.int(l.to, ctx)}, ${l.from === "file"}, ${this.fill(l.fill, ctx)});`;
     if (l.from !== "file")
       return `w.region->align_end = yaffle::lcm(w.region->align_end, ${this.x.asI64(this.expr(l.to, ctx))});`;
     return `w.region_align_end(${this.int(l.to, ctx)}, true);`;

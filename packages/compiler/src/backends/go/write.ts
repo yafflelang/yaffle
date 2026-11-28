@@ -2055,6 +2055,8 @@ export class WriteEmitter extends Emitter<WCtx> {
   /** A base struct's `@alignEnd`: the size of its whole region. */
   private alignEnd(l: Extract<IrLayer, { kind: "alignEnd" }>, ctx: WCtx): string {
     const to = this.num(l.to, ctx);
+    if (l.fill.kind !== "byte" || l.fill.value !== 0)
+      return `w.Region.AlignEndFill(${to}, ${l.from === "file"}, ${this.fill(l.fill, ctx)})`;
     if (l.from === "file") return `w.Region.AlignEndAt(${to}, true)`;
     return `w.Region.AlignEnd = yaffle.Lcm(w.Region.AlignEnd, ${to})`;
   }

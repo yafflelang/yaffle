@@ -471,6 +471,8 @@ type Region struct {
 	// the ones counted from the file.
 	AlignEnd  int
 	alignEnds []alignEnd
+	// alignEndFills are the @alignEnd layers with a fill other than 0, innermost first.
+	alignEndFills []alignEndFill
 	// anchor is where a nested @base written inline lands in the enclosing region: anchorAt
 	// bytes into that block. nil for a region that starts its own byte space (the root, a
 	// codec's decoded side, a stream, a temporary encoding).
@@ -512,8 +514,10 @@ func (r *Region) finish() []byte {
 		}
 		size = max(size, b.Pos+b.Size)
 	}
+	unpadded := size
 	size = alignRegionEndSize(r, size)
 	out := make([]byte, size)
+	r.fillEnd(out, unpadded)
 	for _, b := range r.blocks {
 		if b.Pos >= 0 {
 			b.copyTo(out, b.Pos)
@@ -704,6 +708,43 @@ func (r *Region) anchors() []Anchor {
 type alignEnd struct {
 	to   int
 	file bool
+}
+
+type alignEndFill struct {
+	to   int
+	file bool
+	fill Fill
+}
+
+// AlignEndFill is a base's @alignEnd with a fill: AlignEndAt (with file) or the lcm into
+// AlignEnd, and the padding after the region's content is written with fill.
+func (r *Region) AlignEndFill(to int, file bool, fill Fill) {
+	if file {
+		r.AlignEndAt(to, true)
+	} else {
+		if to <= 0 {
+			Fail(RANGE, "invalid alignment %d", to)
+		}
+		r.AlignEnd = Lcm(r.AlignEnd, to)
+	}
+	r.alignEndFills = append(r.alignEndFills, alignEndFill{to: to, file: file, fill: fill})
+}
+
+// fillEnd writes the fills of the @alignEnd layers into the padding after end (innermost layer
+// first, each from where the previous one ended; the fill index counts from each padding's start).
+func (r *Region) fillEnd(out []byte, end int) {
+	pos := end
+	for _, a := range r.alignEndFills {
+		start := 0
+		if a.file {
+			start = fileStart(r.Root, a.to)
+		}
+		next := min(len(out), pos+mod(-(start+pos), a.to))
+		for i := 0; pos+i < next; i++ {
+			out[pos+i] = a.fill.at(i)
+		}
+		pos = next
+	}
 }
 
 // AlignEndAt makes the region's size satisfy size % to == 0, the size counted from the base or,
