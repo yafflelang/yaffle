@@ -456,4 +456,19 @@ add(
   )
 );
 
+// A field placed with `at` passed as a union argument
+add(
+  parse("trailer as a union argument", "TrailerUnionArg", "01 01 aabb 02", {
+    n: 1,
+    r: 2,
+    o: { type: "UnionArgA", value: { t: 1, x: "aabb" } }
+  }),
+  parse("placed field as a union argument", "AtUnionArg", "04 01 aabb 02", {
+    p: 4,
+    r: 2,
+    o: { type: "UnionArgA", value: { t: 1, x: "aabb" } }
+  }),
+  parse("trailer as a length", "TrailerLen", "07 aabb 02", { a: 7, k: 2, v: "aabb" })
+);
+
 export default area("v005", "Yaffle 0.0.5 features and edge cases.", cases);

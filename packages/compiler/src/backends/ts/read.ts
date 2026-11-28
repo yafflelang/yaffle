@@ -62,6 +62,11 @@ export interface RCtx {
   owner?: string | undefined;
   /** View scan mode: composite children stay lazy and field ranges are recorded. */
   scan: boolean;
+  /**
+   * Read eagerly inside a scan (a union variant, a `peek`): the struct's fields that scan mode
+   * keeps lazy (`at` targets) are still forced where they are read.
+   */
+  lazyRefs?: boolean | undefined;
   /** Path segments code for child views created here (scan mode). */
   seg: string;
   /** The field being read (scan mode). */
@@ -301,7 +306,7 @@ export class ReadEmitter {
       field: (name, type) => {
         if (ctx.selfArray?.name === name) return this.x.typed(ctx.selfArray.local, type);
         const ref = this.st.hidden.get(name) ?? prop("$v", name);
-        if (ctx.scan && this.lazyField(s, name, ctx.scope))
+        if ((ctx.scan || ctx.lazyRefs) && this.lazyField(s, name, ctx.scope))
           return this.x.typed(`$rt.force(${ref})`, type);
         return this.x.typed(ref, type);
       },
@@ -323,7 +328,7 @@ export class ReadEmitter {
       },
       peek: (targetType, offset) => {
         const off = this.x.asOffset(this.expr(offset, ctx));
-        const pctx: RCtx = { ...ctx, scan: false };
+        const pctx: RCtx = { ...ctx, scan: false, lazyRefs: ctx.scan || ctx.lazyRefs };
         const body = this.inClosure(targetType, pctx);
         if (ctx.async && this.model.isAsyncType(targetType)) {
           return `(await ${ctx.r}.peekAsync(${off}, async () => ${body}))`;
@@ -820,7 +825,7 @@ export class ReadEmitter {
         return x.kind === "type" ? this.hostValue(call, x.valueType, x.name) : call;
       }
       case "union": {
-        const vctx: RCtx = { ...ctx, scan: false };
+        const vctx: RCtx = { ...ctx, scan: false, lazyRefs: ctx.scan || ctx.lazyRefs };
         const alts = t.variants.map(v => {
           const body = this.inClosure(v.type, vctx);
           return `[${str(v.name)}, ${ctx.async ? "async " : ""}() => ${body}]`;

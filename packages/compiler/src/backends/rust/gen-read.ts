@@ -54,7 +54,7 @@ import {
   type SwitchModel
 } from "./model.ts";
 import { sanitize, strLit } from "./names.ts";
-import { windowSizes } from "../../ir/walk.ts";
+import { fieldRefs, windowSizes } from "../../ir/walk.ts";
 
 /** Short stable hash of a type key, for pointer identity keys. */
 export function typeHash(t: IrType): string {
@@ -138,6 +138,8 @@ export interface ReadGenOptions {
 
 export class ReadGen {
   private measured: Set<string>;
+  /** Fields the struct's own reads use (lengths, arguments, conditions, checks). */
+  private readRefs = new Set<string>();
   private zeroFields: { name: string; rank: number }[] = [];
   private deferred: string[] = [];
   private verifyChecks: string[] = [];
@@ -155,6 +157,7 @@ export class ReadGen {
     this.sm = sm;
     const exprs = memberExprs(sm.ir.members, false);
     this.measured = new Set([...measuredFields(exprs).keys()]);
+    for (const e of exprs) for (const n of fieldRefs(e)) this.readRefs.add(n);
     this.zeroFields = allFields(sm.ir.members)
       .filter(f => f.zeroSelf !== undefined)
       .map(f => ({ name: f.name, rank: f.zeroSelf! }));
@@ -654,7 +657,8 @@ export class ReadGen {
     if (f.virtual) this.virtualRead(r);
     else if (this.scan && f.from)
       this.emit(`let ${r.o} = ${rv}.pos;`, `let ${r.target}: ${r.ty} = Default::default();`);
-    else if (this.scan && f.placement && !isHiddenPtr) spanTarget = this.placeholderAt(r);
+    else if (this.scan && f.placement && !isHiddenPtr && !this.scanReadsNow(f))
+      spanTarget = this.placeholderAt(r);
     else if (f.from) this.streamRead(r);
     else if (f.placement) spanTarget = this.placedRead(r);
     else spanTarget = this.inlineRead(r);
@@ -681,6 +685,18 @@ export class ReadGen {
       `let ${target}: ${ty} = (|| -> yr::Result<${ty}> { Ok(${val}) })().rf(${disp}, ${o})?;`
     );
     if (ms) this.emit(`o_${ms} = ${env.rv}.offset();`, `s_${ms} = 0;`);
+  }
+
+  /**
+   * Scans: a placed scalar the struct's own reads use (`u8 k at $end - 1  u8 v[k]`, a union
+   * argument) is read now, as the reads after it need its value; other targets stay placeholders.
+   */
+  private scanReadsNow(f: IrField): boolean {
+    if (!this.readRefs.has(f.name)) return false;
+    const t = effectiveLayers(this.m, f.type);
+    if (t.layers.some(l => l.kind === "via")) return false;
+    const k = t.inner.kind === "transform" ? t.inner.inner.kind : t.inner.kind;
+    return k === "prim" || k === "dynInt" || k === "bool" || k === "enum";
   }
 
   /** Scans: a placed field's placeholder; returns its span's target address. */

@@ -144,6 +144,14 @@ export struct TrailerAligned {
   layout { footer @align(4) }
 }
 
+// A field placed with `at` passed as a union argument (views read such fields lazily).
+struct UnionArgA(u8 r) { u8 t = 1  u8 x[r] }
+union UnionArg(u8 r) { UnionArgA(r) }
+export struct TrailerUnionArg { u8 n  u8 r at $end - 1  UnionArg(r) o }
+export struct AtUnionArg { u8 p  u8 r at p  UnionArg(r) o }
+// … and as a length of the same struct
+export struct TrailerLen { u8 a  u8 k at $end - 1  u8 v[k] }
+
 // Dynamic-width integers uint(n) / int(n) (0..8 bytes, le/be).
 export struct DynInts {
   u8      w

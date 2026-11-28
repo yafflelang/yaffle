@@ -70,6 +70,11 @@ export interface RCtx extends EmitCtx {
   owner?: string | undefined;
   /** View scan mode. */
   scan?: boolean | undefined;
+  /**
+   * Read eagerly inside a scan (a union variant, a `peek`): the struct's fields that scan mode
+   * keeps lazy (`at` targets) are still forced where they are read.
+   */
+  lazyRefs?: boolean | undefined;
   /** Path segments (a Python list display) of child views created here (scan mode). */
   seg?: string | undefined;
   /**
@@ -272,10 +277,12 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
         const decl = this.model.field(s, name, ctx.scope);
         const hidden = decl && !(decl.field ?? decl.bit!).output && this.st.hidden.get(name);
         const ref = hidden || `_v.${this.attr(s, name)}`;
-        const lazy = ctx.scan && this.lazyField(s, name, ctx.scope);
+        // (read eagerly inside a scan, `lazyRefs`: the scan's values all the same)
+        const scanned = ctx.scan || ctx.lazyRefs;
+        const lazy = scanned && this.lazyField(s, name, ctx.scope);
         if (lazy) return this.x.typed(`_rt.force(${ref})`, type);
         // a conditional field or an optional input (`X | None`) the read side may use: read
-        if (!hidden && !ctx.scan && this.types.readsPresent(s, name))
+        if (!hidden && !scanned && this.types.readsPresent(s, name))
           return this.x.typed(`_rt.present(${ref})`, type);
         return this.x.typed(ref, type);
       },
@@ -293,7 +300,7 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
       },
       peek: (targetType, offset) => {
         const delta = this.num(offset, ctx);
-        const pctx: RCtx = ctx.scan ? { ...ctx, scan: false } : ctx;
+        const pctx: RCtx = ctx.scan ? { ...ctx, scan: false, lazyRefs: true } : ctx;
         const fn = this.closure(ctx.async, () => this.read(targetType, pctx));
         const call = `${r}.peek${ctx.async ? "_async" : ""}(${delta}, ${fn})`;
         return ctx.async ? `(await ${call})` : call;
@@ -802,7 +809,7 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
       }
       case "union": {
         // Union values in views are snapshots (read with the plain readers).
-        const vctx: RCtx = { ...ctx, scan: false };
+        const vctx: RCtx = { ...ctx, scan: false, lazyRefs: ctx.scan || ctx.lazyRefs };
         if (ctx.scan && !ctx.async && t.variants.some(v => reachesAsync(this.model, v.type)))
           return `_rt.fail("INPUT", "not supported: views of unions with async codecs")`;
         const alts = t.variants.map(v => {

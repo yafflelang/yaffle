@@ -487,6 +487,24 @@
       "root": "BaseEscalate",
       "input": { "hdr": 9, "sub": { "tag": 170, "ptr": { "v": 119 } }, "target": { "v": 119 } },
       "bytes": "09 aa 02 77"
+    },
+    {
+      "name": "trailer as a union argument",
+      "root": "TrailerUnionArg",
+      "bytes": "01 01 aabb 02",
+      "json": { "n": 1, "r": 2, "o": { "type": "UnionArgA", "value": { "t": 1, "x": "aabb" } } }
+    },
+    {
+      "name": "placed field as a union argument",
+      "root": "AtUnionArg",
+      "bytes": "04 01 aabb 02",
+      "json": { "p": 4, "r": 2, "o": { "type": "UnionArgA", "value": { "t": 1, "x": "aabb" } } }
+    },
+    {
+      "name": "trailer as a length",
+      "root": "TrailerLen",
+      "bytes": "07 aabb 02",
+      "json": { "a": 7, "k": 2, "v": "aabb" }
     }
   ]
 }
