@@ -121,6 +121,24 @@
       "root": "SameAfter",
       "input": { "t": 2, "tail": "abcd" },
       "bytes": "02 02 abcd"
+    },
+    {
+      "name": "a type declared again in a later branch",
+      "root": "SameTypeAgain",
+      "bytes": "03 05 3412",
+      "json": { "t": 3, "extra": 5, "idx": 4660 }
+    },
+    {
+      "name": "the first of two branches of one type",
+      "root": "SameTypeAgain",
+      "bytes": "02 3412",
+      "json": { "t": 2, "idx": 4660 }
+    },
+    {
+      "name": "a type declared again, on write",
+      "root": "SameTypeAgain",
+      "input": { "t": 3, "extra": 5, "idx": 4660 },
+      "bytes": "03 05 3412"
     }
   ]
 }

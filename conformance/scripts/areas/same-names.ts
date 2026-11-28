@@ -73,6 +73,24 @@ add(
   )
 );
 
+add(
+  parse("a type declared again in a later branch", "SameTypeAgain", "03 05 3412", {
+    t: 3,
+    extra: 5,
+    idx: 0x1234
+  }),
+  parse("the first of two branches of one type", "SameTypeAgain", "02 3412", {
+    t: 2,
+    idx: 0x1234
+  }),
+  ser(
+    "a type declared again, on write",
+    "SameTypeAgain",
+    { t: 3, extra: 5, idx: 0x1234 },
+    "03 05 3412"
+  )
+);
+
 export default area(
   "same-names",
   "A field name declared again in exclusive branches: one key where the taken branch declares it, each declaration with its own type, formula and derivation.",

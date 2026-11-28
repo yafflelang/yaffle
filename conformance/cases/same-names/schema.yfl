@@ -52,3 +52,14 @@ export struct SameAfter {
   }
   u8 tail[n]
 }
+
+// Declared in three branches, two of them of the same type: fromJson converts the key as the
+// taken branch declares it, also for a type an earlier branch already declared.
+export struct SameTypeAgain {
+  u8 t
+  switch (t) {
+    case 1:  u8  idx
+    case 2:  u16 idx
+    case 3:  { u8 extra  u16 idx }
+  }
+}

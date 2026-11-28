@@ -209,10 +209,12 @@ export class JsonEmitter {
                 code.line(`$f = ${str(fname)};`);
                 this.depth = 0;
                 const fr = this.model.field(s, fname)?.field;
-                const tests = decls.map(f => this.branchTest(f.frames, "$o"));
+                // every declaration has its branch, also those of a type seen before
+                const all = fields.filter(f => f.name === fname);
+                const tests = all.map(f => this.branchTest(f.frames, "$o"));
                 if (decls.length > 1 && tests.every(t => t !== undefined)) {
                   // Declarations of different types: the branch the earlier fields select.
-                  const parts: [string, () => void][] = decls.map((f, i) => [
+                  const parts: [string, () => void][] = all.map((f, i) => [
                     `${i ? "else if" : "if"} (${j} !== undefined && ${tests[i]!})`,
                     () => {
                       this.depth = 0;
