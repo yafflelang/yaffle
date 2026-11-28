@@ -265,6 +265,36 @@ export struct S @base {
     expect(printIrExpr(field(struct(p, "S"), "len").derive!)).toBe("b.data.length / 2");
   });
 
+  it("a string whose length is derived from it keeps every unit (A4)", () => {
+    const exact = (src: string, s: string, f: string): boolean =>
+      (field(struct(ok(src), s), f).type as Extract<IrType, { kind: "string" }>).exact === true;
+    expect(exact("export struct S { u8 n  char s[n] }", "S", "s")).toBe(true);
+    expect(exact("export struct S { u8 n  u8 d[n]  char s[n] }", "S", "s")).toBe(false);
+    // measured in every branch
+    const branches =
+      "export struct S { u8 t  u8 n  switch (t) { case 1: char a[n]  default: char b[n] } }";
+    expect(exact(branches, "S", "a") && exact(branches, "S", "b")).toBe(true);
+    // through a parameter, when every use derives the argument (also passed on)
+    const arg = "struct T(u8 n) { char s[n] }\nexport struct S { u8 n  T(n) t }";
+    expect(exact(arg, "T", "s")).toBe(true);
+    const on =
+      "struct T(u8 n) { char s[n] }\nstruct U(u8 n) { T(n) t }\nexport struct S { u8 n  U(n) u }";
+    expect(exact(on, "T", "s")).toBe(true);
+    const each =
+      "struct T(u8 n) { char s[n] }\nexport struct S { u8 c  u8 ls[c]  T(ls[$index]) ts[c] }";
+    expect(exact(each, "T", "s")).toBe(true);
+    // a use with a given argument, or a root whose parameter is given: the fixed-string rule
+    expect(
+      exact("struct T(u8 n) { char s[n] }\nexport struct S { u8 n  T(n) t  T(2) f }", "T", "s")
+    ).toBe(false);
+    expect(
+      exact("export struct T(u8 n) { char s[n] }\nexport struct S { u8 n  T(n) t }", "T", "s")
+    ).toBe(false);
+    expect(
+      exact("struct T(u8 n) { char s[n] }\nexport struct S { u8 n  T(n | 0) t }", "T", "s")
+    ).toBe(false);
+  });
+
   it("a length used in one branch is an optional input (decision 3)", () => {
     const p = ok("export struct S { u8 n  u8 v  if (v > 0) { u8 d[n] } }");
     const n = field(struct(p, "S"), "n");

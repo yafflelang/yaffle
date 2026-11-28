@@ -455,6 +455,55 @@
       "roundtrip": false,
       "bytes": "61006200 ff",
       "json": { "p": { "text": "a" }, "after": 255 }
+    },
+    {
+      "name": "argument length keeps NULs",
+      "root": "ArgPrefixed",
+      "bytes": "03 610062",
+      "json": { "n": 3, "t": { "s": "a\u0000b" } }
+    },
+    {
+      "name": "argument length writes NULs",
+      "root": "ArgPrefixed",
+      "input": { "t": { "s": "\u0000\u0000" } },
+      "bytes": "02 0000"
+    },
+    {
+      "name": "argument passed on keeps NULs",
+      "root": "ArgPassedOn",
+      "bytes": "03 09 610062",
+      "json": { "n": 3, "u": { "k": 9, "t": { "s": "a\u0000b" } } }
+    },
+    {
+      "name": "element-wise argument lengths keep NULs",
+      "root": "ArgPerElement",
+      "bytes": "02 0201 6100 62",
+      "json": { "c": 2, "lens": "0201", "ts": [{ "s": "a\u0000" }, { "s": "b" }] }
+    },
+    {
+      "name": "element-wise argument lengths write NULs",
+      "root": "ArgPerElement",
+      "input": { "ts": [{ "s": "\u0000" }, { "s": "xy" }] },
+      "bytes": "02 0102 00 7879"
+    },
+    {
+      "name": "branch length keeps NULs",
+      "root": "BranchPrefixed",
+      "bytes": "01 03 610062",
+      "json": { "t": 1, "n": 3, "a": "a\u0000b" }
+    },
+    {
+      "name": "branch length keeps NULs (char16)",
+      "root": "BranchPrefixed",
+      "bytes": "02 02 0000 6100",
+      "json": { "t": 2, "n": 2, "b": "\u0000a" }
+    },
+    {
+      "name": "argument length with a constant use stops at NUL",
+      "root": "ArgMixed",
+      "roundtrip": false,
+      "bytes": "02 6100 6200",
+      "json": { "n": 2, "t": { "s": "a" }, "f": { "s": "b" } }
     }
   ]
 }

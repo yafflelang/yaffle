@@ -24,6 +24,9 @@ import type {
   IrField,
   IrLayer,
   IrStringType,
+  IrStruct,
+  IrStructType,
+  IrRoot,
   IrType,
   IrValueType
 } from "../ir/index.ts";
@@ -47,6 +50,8 @@ interface Source {
   describe: string;
   /** A counted string measured by a `len` source: exact once its length field is derived from it. */
   string?: IrStringType;
+  /** An `arg` source: the use and the callee's parameter (its strings: markExactParamStrings). */
+  use?: { st: IrStructType; param: string };
 }
 
 /** `u16[lens[$index]] *lists[9] : u64`: `lens` is derived as `lengths(lists)`. */
@@ -57,6 +62,8 @@ interface Elementwise {
   /** `entries[$index].size`: the member of the target's elements holding them (B4). */
   member?: string;
   measure: IrExpr;
+  /** Through a struct argument (`Blob(lens[$index])`): the use and the callee's parameter. */
+  use?: { st: IrStructType; param: string };
 }
 
 /** `T items[n] at offsets[$index]`: `offsets` is derived as `offsets(items)` (optional input). */
@@ -106,7 +113,7 @@ export function analyzeDerivations(
   sources.sort((a, b) => Number(lenOfAny(a, derivedOffsets)) - Number(lenOfAny(b, derivedOffsets)));
   deriveFromSources(result, sources, byName, fixedFields);
   deriveFromBranches(result, sources, fields, fixedFields);
-  deriveElementwise(elementwise, byName, fixedFields);
+  deriveElementwise(result, elementwise, byName, fixedFields);
   collectMemberFills(result, sources, elementwise, byName);
   markFixedPlacements(fields, result.ptrSlots, byName);
   if (ctx.report) {
@@ -134,6 +141,7 @@ export function analyzeDerivations(
     if (plain) {
       const lin = linearParam(plain.expr)!;
       result.paramDerivations.set(p.name, invertLinear({ a: lin.a, b: lin.b }, plain.measure));
+      measuredBy(result, p.name, [plain]);
       continue;
     }
     // used only in branches: the measure of the branch taken
@@ -141,8 +149,77 @@ export function analyzeDerivations(
     // a condition on the parameter itself (`if (count > 0) { u8 d[count - 1] }`): not derived
     let self = false;
     if (d) walkExpr(d, e => (self ||= e.kind === "param" && e.name === p.name));
-    if (d && !self) result.paramDerivations.set(p.name, d);
+    if (d && !self) {
+      result.paramDerivations.set(p.name, d);
+      measuredBy(result, p.name, uses);
+    }
   }
+}
+
+/**
+ * The counted strings and struct arguments the derivation of parameter `param` measures: the
+ * strings keep every unit if every use of the struct derives the argument (markExactParamStrings).
+ */
+function measuredBy(result: StructResult, param: string, uses: Source[]): void {
+  const strings = uses.flatMap(u => (u.string ? [u.string] : []));
+  if (strings.length) result.paramStrings.set(param, strings);
+  for (const u of uses)
+    if (u.use) result.derivingArgs.push({ use: u.use.st, param: u.use.param, via: param });
+}
+
+/**
+ * `struct T(u8 n) { char s[n] }` used as `u8 n  T(n) t`: `n` is derived from `s`, so, like a
+ * counted string whose length field is derived from it, `s` keeps every unit (NULs included).
+ * Only when every use of `T` derives the argument, directly or through a parameter of its own
+ * struct that is itself derived that way (a root's parameters are given), as the string is one
+ * type for every use.
+ */
+export function markExactParamStrings(
+  results: readonly StructResult[],
+  roots: readonly IrRoot[]
+): void {
+  const rootIds = new Set(roots.map(r => r.struct));
+  const uses = new Map<string, IrStructType[]>();
+  const owner = new Map<IrStructType, IrStruct>();
+  const deriving = new Map<IrStructType, Map<string, string | undefined>>();
+  for (const r of results) {
+    visitStruct(r.ir, {
+      type: t => {
+        if (t.kind !== "struct") return;
+        const l = uses.get(t.struct) ?? [];
+        l.push(t);
+        uses.set(t.struct, l);
+        owner.set(t, r.ir);
+      }
+    });
+    for (const d of r.derivingArgs) {
+      const m = deriving.get(d.use) ?? new Map<string, string | undefined>();
+      m.set(d.param, d.via);
+      deriving.set(d.use, m);
+    }
+  }
+  const memo = new Map<string, boolean>();
+  const exact = (id: string, param: string): boolean => {
+    const key = `${id}\u0000${param}`;
+    const known = memo.get(key);
+    if (known !== undefined) return known;
+    memo.set(key, false); // recursion: not derived
+    const all = uses.get(id) ?? [];
+    const ok =
+      !rootIds.has(id) &&
+      all.length > 0 &&
+      all.every(u => {
+        const m = deriving.get(u);
+        if (!m?.has(param)) return false;
+        const via = m.get(param);
+        return via === undefined || exact(owner.get(u)!.id, via);
+      });
+    memo.set(key, ok);
+    return ok;
+  };
+  for (const r of results)
+    for (const [param, strings] of r.paramStrings)
+      if (exact(r.ir.id, param)) for (const str of strings) str.exact = true;
 }
 
 /**
@@ -358,6 +435,7 @@ function deriveFromSources(
         }
       }
       setDerived(x, derived, src.describe);
+      if (src.use) result.derivingArgs.push({ use: src.use.st, param: src.use.param });
       if (src.kind === "at") {
         // `virtual u8 next = nextHigh * 4` at `next`: the offset must be one the parts can hold
         const v = isIrField(x.ir) && x.ir.virtual ? linear(x.ir.virtual.read) : undefined;
@@ -510,6 +588,8 @@ function deriveFromBranches(
     } else if (!containsIt(d) && !at.length) {
       // a length or size measured in every branch: derived
       setDerived(x, d, uses[0]!.describe);
+      // the length is recovered from the string taken, which keeps every unit (NULs too)
+      for (const u of uses) if (u.string) u.string.exact = true;
       continue;
     } else {
       // an offset stays given when given (its target goes exactly there), as B2's
@@ -688,6 +768,7 @@ function constrain(result: StructResult, src: Source, lin: { a: bigint; b: bigin
 }
 
 function deriveElementwise(
+  result: StructResult,
   elementwise: Elementwise[],
   byName: Map<string, FieldResult[]>,
   fixedFields: Set<FieldSym>
@@ -702,6 +783,7 @@ function deriveElementwise(
         continue;
       if (!isPrefix(ew.field.frames, x.sym.frames, true)) continue;
       setDerived(x, ew.measure, `element lengths of ${ew.field.name}`);
+      if (ew.use) result.derivingArgs.push({ use: ew.use.st, param: ew.use.param });
     }
   }
 }
@@ -1459,7 +1541,8 @@ function argumentSources(
       expr: arg,
       measure,
       key: `arg:${f.sym.name}:${p.name}`,
-      describe: `argument ${p.name} of ${f.sym.name}`
+      describe: `argument ${p.name} of ${f.sym.name}`,
+      use: { st, param: p.name }
     });
   }
 }
@@ -1503,7 +1586,8 @@ function elementArgumentSources(
       measure: call("map", [fe, { kind: "lambda", param, body, type: elType }], {
         kind: "array",
         element: BIGINT
-      })
+      }),
+      use: { st, param: p.name }
     });
   });
 }

@@ -5,6 +5,7 @@
  * computes the `async` / `usesEndian` flags.
  */
 import { BOUND_PREFIX, type UseSite } from "./ctx.ts";
+import { markExactParamStrings } from "./derive.ts";
 import { inlineMemberDerives } from "./memberderive.ts";
 import { markExactWindowStrings, markFillingWindows } from "./windows.ts";
 import { isPlaceholder, type Elaborator } from "./elaborate.ts";
@@ -70,6 +71,10 @@ export function assembleProgram(el: Elaborator, modules: ModuleInfo[]): IrProgra
   inlineMemberDerives(program);
   markFillingWindows(program);
   markExactWindowStrings(program);
+  markExactParamStrings(
+    a.order.map(i => i.result),
+    program.roots
+  );
   return program;
 }
 

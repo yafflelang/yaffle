@@ -191,6 +191,45 @@ add(
   })
 );
 
+// A4 variant: a length that comes through a parameter derived from the string keeps its NULs
+add(
+  parse("argument length keeps NULs", "ArgPrefixed", "03 610062", {
+    n: 3,
+    t: { s: "a\u0000b" }
+  }),
+  ser("argument length writes NULs", "ArgPrefixed", { t: { s: "\u0000\u0000" } }, "02 0000"),
+  parse("argument passed on keeps NULs", "ArgPassedOn", "03 09 610062", {
+    n: 3,
+    u: { k: 9, t: { s: "a\u0000b" } }
+  }),
+  parse("element-wise argument lengths keep NULs", "ArgPerElement", "02 0201 6100 62", {
+    c: 2,
+    lens: "0201",
+    ts: [{ s: "a\u0000" }, { s: "b" }]
+  }),
+  ser(
+    "element-wise argument lengths write NULs",
+    "ArgPerElement",
+    { ts: [{ s: "\u0000" }, { s: "xy" }] },
+    "02 0102 00 7879"
+  ),
+  parse("branch length keeps NULs", "BranchPrefixed", "01 03 610062", {
+    t: 1,
+    n: 3,
+    a: "a\u0000b"
+  }),
+  parse("branch length keeps NULs (char16)", "BranchPrefixed", "02 02 0000 6100", {
+    t: 2,
+    n: 2,
+    b: "\u0000a"
+  }),
+  parseOnly("argument length with a constant use stops at NUL", "ArgMixed", "02 6100 6200", {
+    n: 2,
+    t: { s: "a" },
+    f: { s: "b" }
+  })
+);
+
 export default area(
   "strings",
   "Fixed char[n], str/str16/str32, char16/char32 arrays, length-prefixed text, utf8/latin1/ascii.",

@@ -106,9 +106,12 @@ char   title[len]         // lengths count code units, never characters
 `char` is UTF-8 by default; `@encoding("latin1" | "ascii")` changes it. Other encodings go through
 `extern`. Data after the `\0` in a fixed `char[n]` is dropped by a parse (views keep it); use
 `u8[n]` if it matters. A string whose length field is derived from it (`title` above) is counted:
-it keeps every unit, NULs included, so it is rebuilt byte-exact. So is a `char x[]` that ends a `@size` window
-whose size is derived from it (`u8 n  Text t @size(n)`, when every use of the structs around it is
-such a window).
+it keeps every unit, NULs included, so it is rebuilt byte-exact. So are the strings of the branches a
+length is derived from (`switch (t) { case 1: char a[n]  default: char b[n] }`), a string whose length
+is a parameter derived from it (`struct T(u8 n) { char s[n] }` used as `u8 n  T(n) t`, when every
+use of `T` derives its argument that way: a root's parameters are given), and a `char x[]` that ends
+a `@size` window whose size is derived from it (`u8 n  Text t @size(n)`, when every use of the
+structs around it is such a window).
 
 ### 2.4 Constants and checks
 

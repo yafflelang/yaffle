@@ -36,3 +36,26 @@ export struct WindowRestText { u8 n  WinText p @size(n)  u8 after }
 // a constant window still pads: the text stops at its first NUL
 struct FixedText { char text[] @encoding("latin1") }
 export struct FixedWindowText { FixedText p @size(4)  u8 after }
+
+// A length that comes through a parameter derived from the string keeps every unit too (A4
+// variant): through a struct argument, a parameter passed on, element-wise arguments, and the
+// branches that measure the length.
+struct ArgText(u8 n) { char s[n] }
+export struct ArgPrefixed { u8 n  ArgText(n) t }
+struct ArgTextOn(u8 n) { u8 k  ArgText(n) t }
+export struct ArgPassedOn { u8 n  ArgTextOn(n) u }
+struct ElemText(u8 n) { char s[n] }
+export struct ArgPerElement { u8 c  u8 lens[c]  ElemText(lens[$index]) ts[c] }
+
+export struct BranchPrefixed {
+  u8 t
+  u8 n
+  switch (t) {
+    case 1:  char   a[n]
+    default: char16 b[n]
+  }
+}
+
+// a use with a constant argument keeps the fixed-string rule: the text stops at its first NUL
+struct MixedText(u8 n) { char s[n] }
+export struct ArgMixed { u8 n  MixedText(n) t  MixedText(2) f }

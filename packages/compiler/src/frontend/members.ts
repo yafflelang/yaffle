@@ -132,6 +132,8 @@ export function lowerStructBody(
     out: ctx.out,
     fields: new Map(),
     paramDerivations: new Map(),
+    paramStrings: new Map(),
+    derivingArgs: [],
     streamFields: new Set(),
     ptrSlots: [],
     hiddenCandidates: [],

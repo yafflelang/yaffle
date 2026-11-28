@@ -3,7 +3,16 @@
  * (references, expression types, per-field and per-struct results).
  */
 import type * as A from "./ast.ts";
-import type { IrBitField, IrExpr, IrField, IrStruct, IrType, IrValueType } from "../ir/index.ts";
+import type {
+  IrBitField,
+  IrExpr,
+  IrField,
+  IrStringType,
+  IrStruct,
+  IrStructType,
+  IrType,
+  IrValueType
+} from "../ir/index.ts";
 import type { LowerOutputs, TypeArgBinding } from "./ctx.ts";
 import type { Span } from "./source.ts";
 import type { CondFrame, FieldSym, ModuleInfo, ParamSym, StructSym, Sym } from "./symbols.ts";
@@ -50,6 +59,17 @@ export interface StructResult {
   fields: Map<FieldSym, FieldResult>;
   /** Param name → derivation of an explicit parameter from this struct's own fields (for callers). */
   paramDerivations: Map<string, IrExpr>;
+  /**
+   * Param name → the counted strings its derivation measures (`struct T(u8 n) { char s[n] }`).
+   * They keep every unit once every use of the struct derives the argument (markExactParamStrings).
+   */
+  paramStrings: Map<string, IrStringType[]>;
+  /**
+   * Uses in this struct whose argument for a callee parameter is derived through that parameter's
+   * derivation: from a field (`u8 n  T(n) t`), or passed on from this struct's own derived
+   * parameter `via` (`struct U(u8 n) { T(n) t }`).
+   */
+  derivingArgs: { use: IrStructType; param: string; via?: string }[];
   /** Fields consumed by a `from` stream of this struct (derived by the writer). */
   streamFields: Set<string>;
   /** Hidden `_ptr_<name>` slots created from `*name : S` pointer fields. */
