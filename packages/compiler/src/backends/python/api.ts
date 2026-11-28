@@ -73,7 +73,7 @@ export class ApiEmitter {
   emitMethods(code: Code, root: IrRoot): void {
     const s = this.model.struct(root.struct);
     const cls = this.names.structClass(s.id);
-    const params = s.params.filter(p => p.origin !== "endian" && p.origin !== "outer");
+    const params = s.params.filter(p => p.origin !== "endian");
     const isAsync = s.async;
     const layout = s.base ? "None" : this.writer.layoutConst(s);
     const option = (p: IrParam): string => this.names.option(p);
@@ -94,9 +94,7 @@ export class ApiEmitter {
         const d = this.x.compile(p.default, { ...detachedCtx(), ...this.mod.exprBase() });
         code.line(`if ${option(p)} is None: ${option(p)} = ${this.x.to(d, p.type)}`);
       }
-      return s.params.map(p =>
-        p.origin === "endian" ? "endian" : p.origin === "outer" ? "None" : option(p)
-      );
+      return s.params.map(p => (p.origin === "endian" ? "endian" : option(p)));
     };
     const forward = [
       "endian=endian",

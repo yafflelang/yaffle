@@ -14,9 +14,7 @@
 - Sticky mode (view commits): placeables keep their original positions where possible.
 
 Layout items are tuples ``(path, layers)`` where ``path`` is ``"this"`` or a tuple of field names
-(``"*"`` for ``[*]``) and ``layers`` a tuple of ``(kind, n)`` pairs. A per-element group
-(``volumes[*] { pieces[*]  portals[*].points }``) is ``(path, layers, items)``: for each element
-of the array at ``path``, its ``items`` (relative to the element) are placed in order.
+(``"*"`` for ``[*]``) and ``layers`` a tuple of ``(kind, n[, from_file])`` tuples.
 
 Layer arguments that read fields (``layout { data @align(align) }``) are evaluated by the owning
 struct's writer, which then sets its ``LStruct.layout`` (checked by :func:`layout_align` and
@@ -34,9 +32,9 @@ from .writer import LArray, LStruct, Placeable, Region
 
 __all__ = ["layout_align", "layout_pad"]
 
-#: ``(kind, n)``, or ``("align" | "alignEnd", n, offset, from_file)``.
+#: ``(kind, n)``, or ``("align" | "alignEnd", n, from_file)``.
 LayoutLayer = tuple[Any, ...]
-#: ``(path, layers)``, or ``(path, layers, group)`` for a per-element group.
+#: ``(path, layers)``.
 LayoutItem = tuple[Any, ...]
 
 
@@ -90,11 +88,12 @@ class Engine:
         self.claimed: set[int] = set()
         #: Placeables whose unit is being placed (cycles in the target graph).
         self.visiting: set[int] = set()
+        self.trailer_reqs: dict[int, tuple[int, list[tuple[int, int]]]] = {}
         self.on_place: Any = None
 
     def place_fixed(self, p: Placeable) -> None:
         start = p.fixed
-        if not isinstance(start, int) or start < 0:
+        if isinstance(start, bool) or not isinstance(start, int) or start < 0:
             fail("RANGE", f"invalid fixed offset {start} for {p.name}")
         end = start + len(p.block.data)
         if end > start:
@@ -112,8 +111,7 @@ class Engine:
         self, p: Placeable, align: int, start: int, congr: Sequence[tuple[int, int]] = ()
     ) -> int:
         """Smallest position >= start satisfying alignment, constraint and the extra congruences
-        (``pos ≡ r mod m``: alignments from the file start or with an offset), avoiding fixed
-        ranges."""
+        (``pos ≡ r mod m``: alignments from the file start), avoiding fixed ranges."""
         size = len(p.block.data)
         pos = self.satisfy(p, align, start, congr)
         if size <= 0 or not self.reserved:
@@ -141,7 +139,27 @@ class Engine:
             m, r = merged
         return start + (r - start) % m
 
+    def requirement(self, p: Placeable, layers: Sequence[LayoutLayer]) -> tuple[int, list[tuple[int, int]]]:
+        align = p.block.align
+        congr: list[tuple[int, int]] = []
+        for layer in layers:
+            kind, n = layer[0], layer[1]
+            if kind != "align":
+                continue
+            if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+                fail("RANGE", f"invalid layout alignment {n}")
+            origin = self._file_origin(layer)
+            if origin == 0:
+                align = lcm(align, n)
+            else:
+                congr.append((n, -origin % n))
+        return align, congr
+
     def place_block(self, p: Placeable, layers: Sequence[LayoutLayer]) -> None:
+        if p.trailer is not None:
+            if id(p) not in self.trailer_reqs:
+                self.trailer_reqs[id(p)] = self.requirement(p, layers)
+            return
         if self.on_place is not None:
             self.on_place(p, layers)
         if p.block.pos >= 0:
@@ -149,20 +167,11 @@ class Engine:
             if p.fixed is not None:
                 self.cursor = max(self.cursor, p.block.pos + len(p.block.data))
             return
-        align = p.block.align
+        align, congr = self.requirement(p, layers)
         cursor = self.cursor
-        congr: list[tuple[int, int]] = []
         for layer in layers:
-            kind, n = layer[0], layer[1]
-            if kind == "align":
-                off, origin = self._origin(layer)
-                if off == 0 and origin == 0:
-                    align = lcm(align, n)
-                else:
-                    # (origin + pos + offset) % n == 0
-                    congr.append((n, -(origin + off) % n))
-            elif kind == "padBefore":
-                cursor += n
+            if layer[0] == "padBefore":
+                cursor += layer[1]
         pos = self.find_pos(p, align, cursor, congr)
         p.block.pos = pos
         cursor = pos + len(p.block.data)
@@ -171,22 +180,22 @@ class Engine:
             if kind == "padAfter":
                 cursor += n
             elif kind == "alignEnd":
-                off, origin = self._origin(layer)
-                cursor += (n - (origin + cursor + off) % n) % n
+                if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+                    fail("RANGE", f"invalid layout alignment {n}")
+                origin = self._file_origin(layer)
+                cursor += (n - (origin + cursor) % n) % n
         if cursor > self.cursor:
             self.cursor = cursor
 
-    def _origin(self, layer: Sequence[Any]) -> tuple[int, int]:
-        """(offset, origin) of an align/alignEnd item layer: origin is the region's position in
-        its byte space for ``from: file``, else 0 (the base)."""
-        off = int(layer[2]) if len(layer) > 2 else 0
-        file = bool(layer[3]) if len(layer) > 3 else False
+    def _file_origin(self, layer: Sequence[Any]) -> int:
+        """Origin of an align/alignEnd item layer: region position for ``from: file``, else 0."""
+        file = bool(layer[-1]) if len(layer) >= 3 and isinstance(layer[-1], bool) else False
         if not file:
-            return off, 0
+            return 0
         region = self.region
         if not region.file_exact:
             region.file_align = lcm(region.file_align, int(layer[1]))
-        return off, region.file_origin
+        return region.file_origin
 
     def place_unit(self, p: Placeable, layers: Sequence[LayoutLayer]) -> None:
         k = id(p)
@@ -248,15 +257,13 @@ class Engine:
             path = item[0]
             if path == "this":
                 continue
-            reached = resolve_path(s, path)
-            group = _group(item)
-            if group is not None:
-                # A per-element group claims what its nested items name in every element.
-                for el in _elements(reached):
-                    self._claim(el, group, mine, mine_ids)
-                continue
-            for e in reached:
-                if isinstance(e, Placeable) and id(e) not in self.claimed and e.block.pos < 0:
+            for e in resolve_path(s, path):
+                if (
+                    isinstance(e, Placeable)
+                    and id(e) not in self.claimed
+                    and e.block.pos < 0
+                    and e.trailer is None
+                ):
                     self.claimed.add(id(e))
                     mine.append(e)
                     mine_ids.add(id(e))
@@ -275,21 +282,7 @@ class Engine:
             if self_p is not None:
                 self.place_block(self_p, layers)
             return
-        reached = resolve_path(s, path)
-        group = _group(item)
-        if group is not None:
-            # For each element, its items in order. An element that is itself a target comes
-            # first, like `this` in a unit, unless an item names `this`. What the items don't name
-            # is left over (default order, after the container's items).
-            names_this = any(g[0] == "this" for g in group)
-            for el in _elements(reached):
-                el_p = el if isinstance(el, Placeable) else None
-                if el_p is not None and not names_this:
-                    self.place_block(el_p, layers)
-                for sub in group:
-                    self._place_item(el, sub, layers, mine_ids, el_p)
-            return
-        for e in reached:
+        for e in resolve_path(s, path):
             if isinstance(e, Placeable):
                 if id(e) in mine_ids:
                     self.claimed.discard(id(e))
@@ -311,25 +304,6 @@ def _merge(m1: int, r1: int, m2: int, r2: int) -> tuple[int, int] | None:
             m = m1 * step
             return m, x % m
     return None
-
-
-def _group(item: LayoutItem) -> Sequence[LayoutItem] | None:
-    """The nested items of a per-element layout group, if ``item`` is one."""
-    g = item[2] if len(item) > 2 else None
-    return g if g else None
-
-
-def _elements(entries: Sequence[Any]) -> list[Any]:
-    """The elements of the arrays a group's path reaches (inline, or through pointer targets)."""
-    out: list[Any] = []
-    for e in entries:
-        if isinstance(e, Placeable):
-            if e.content is None:
-                continue
-            e = e.content
-        if isinstance(e, LArray):
-            out.extend(it for it in e.items if it is not None)
-    return out
 
 
 def resolve_path(s: Any, path: Iterable[str]) -> list[Any]:
@@ -357,8 +331,87 @@ def _run_default(region: Region, engine: Engine) -> None:
     if region.lroot is not None:
         engine.process_struct(region.lroot, region.layout, None, ())
     for p in region.placeables:
-        if p.block.pos < 0:
+        if p.trailer is None and p.block.pos < 0:
             engine.place_unit(p, ())
+
+
+def _place_trailers(region: Region, engine: Engine, policy: StickyPolicy | None = None) -> None:
+    trailers = [p for p in region.placeables if p.trailer is not None]
+    if not trailers:
+        return
+    for p in trailers:
+        k = p.trailer
+        assert k is not None
+        if isinstance(k, bool) or not isinstance(k, int) or k < 0:
+            fail("RANGE", f"invalid trailer offset $end - {k} for {p.name}")
+        if len(p.block.data) > k:
+            fail("OVERLAP", f"trailer {p.name} encodes to {len(p.block.data)} bytes, exceeding $end - {k}")
+    for i, a in enumerate(trailers):
+        if not a.block.data:
+            continue
+        assert a.trailer is not None
+        a_start = -a.trailer
+        a_end = a_start + len(a.block.data)
+        for b in trailers[i + 1 :]:
+            if not b.block.data:
+                continue
+            assert b.trailer is not None
+            b_start = -b.trailer
+            b_end = b_start + len(b.block.data)
+            if a_start < b_end and b_start < a_end:
+                fail("OVERLAP", f"trailers {a.name} and {b.name} overlap")
+    occupied: list[_Range] = []
+    max_end = len(region.root.data)
+    if region.root.data:
+        occupied.append(_Range(0, len(region.root.data), "base"))
+    for p in region.placeables:
+        if p.trailer is not None or p.block.pos < 0:
+            continue
+        sz = len(p.block.data)
+        if sz > 0 or not p.block.kept:
+            max_end = max(max_end, p.block.pos + sz)
+        if sz > 0:
+            occupied.append(_Range(p.block.pos, p.block.pos + sz, p.name))
+    if policy is not None and policy.grow != "splice" and policy.orig_size is not None:
+        max_end = max(max_end, policy.orig_size)
+    region_end = max_end
+    for p in trailers:
+        assert p.trailer is not None
+        k = p.trailer
+        region_end = max(region_end, k, (p.min or 0) + k)
+        if region.root.data:
+            region_end = max(region_end, len(region.root.data) + k)
+    for _ in range(1 << 16):
+        region_end = region.align_end_size(region_end)
+        bumped = False
+        for p in trailers:
+            assert p.trailer is not None
+            k = p.trailer
+            pos = region_end - k
+            if pos < (p.min or 0):
+                region_end = (p.min or 0) + k
+                bumped = True
+                break
+            sz = len(p.block.data)
+            if sz > 0:
+                end = pos + sz
+                hit = next((r for r in occupied if pos < r.end and r.start < end), None)
+                if hit is not None:
+                    region_end = max(region_end + 1, hit.end + k)
+                    bumped = True
+                    break
+            req = engine.trailer_reqs.get(id(p), (p.block.align, []))
+            if not _fits(p, req[0], req[1], pos):
+                region_end += 1
+                bumped = True
+                break
+        if not bumped:
+            for p in trailers:
+                assert p.trailer is not None
+                p.block.pos = region_end - p.trailer
+            region.min_size = max(region.min_size, region_end)
+            return
+    fail("DERIVE", "no region size satisfies all trailer alignments and constraints")
 
 
 def layout_region(region: Region) -> None:
@@ -366,8 +419,10 @@ def layout_region(region: Region) -> None:
     sticky = region.sticky
     if sticky is not None and sticky.orig_root_size is not None:
         _sticky_layout(region, sticky)
-    else:
-        _run_default(region, _unplaced(region))
+        return
+    engine = _unplaced(region)
+    _run_default(region, engine)
+    _place_trailers(region, engine)
 
 
 def _unplaced(region: Region) -> Engine:
@@ -376,7 +431,7 @@ def _unplaced(region: Region) -> Engine:
         p.block.pos = -1
     engine = Engine(region)
     for p in region.placeables:
-        if p.fixed is not None:
+        if p.fixed is not None and p.trailer is None:
             engine.place_fixed(p)
     return engine
 
@@ -409,24 +464,23 @@ def _default_order(region: Region) -> list[Placeable]:
     return list(order.values())
 
 
-def _item_alignments(region: Region) -> dict[int, int]:
+def _item_requirements(region: Region) -> dict[int, tuple[int, list[tuple[int, int]]]]:
     """The alignment items give each placeable in default layout (re-alignment when shifting)."""
-    out: dict[int, int] = {}
+    out: dict[int, tuple[int, list[tuple[int, int]]]] = {}
+    probe = Engine(region)
 
     def note(p: Placeable, layers: Sequence[LayoutLayer]) -> None:
         if id(p) not in out:
-            a = p.block.align
-            for layer in layers:
-                if layer[0] == "align" and len(layer) <= 2:
-                    a = lcm(a, layer[1])
-            out[id(p)] = a
+            out[id(p)] = probe.requirement(p, layers)
 
     _observe_default(region, lambda p: p.fixed if p.fixed is not None else -1, note)
     return out
 
 
-def _fits(p: Placeable, align: int, pos: int) -> bool:
+def _fits(p: Placeable, align: int, congr: Sequence[tuple[int, int]], pos: int) -> bool:
     if align > 1 and pos % align:
+        return False
+    if any(pos % m != r % m for m, r in congr):
         return False
     c = p.constraint
     if c is not None and c[0] > 1 and pos % c[0] != c[1] % c[0]:
@@ -435,7 +489,7 @@ def _fits(p: Placeable, align: int, pos: int) -> bool:
 
 
 def _sticky_layout(region: Region, policy: StickyPolicy) -> None:
-    aligns = _item_alignments(region)
+    reqs = _item_requirements(region)
     order = _default_order(region)
     engine = _unplaced(region)
     orig_root = policy.orig_root_size
@@ -444,14 +498,18 @@ def _sticky_layout(region: Region, policy: StickyPolicy) -> None:
     if policy.grow == "error" and root_size != orig_root:
         fail("DERIVE", f'the base grew from {orig_root} to {root_size} bytes (grow: "error")')
     old = sorted(
-        (p for p in region.placeables if p.orig is not None and p.fixed is None),
+        (p for p in region.placeables if p.orig is not None and p.fixed is None and p.trailer is None),
         key=lambda p: p.orig,  # type: ignore[arg-type, return-value]
     )
     orig_cursor = orig_root
     orig_end = policy.orig_size if policy.orig_size is not None else orig_root
+    past_end: dict[int, bool] = {}
     for p in old:
         assert p.orig is not None
-        orig_end = max(orig_end, p.orig + (p.orig_size or 0))
+        is_past = p.orig_size == 0 and p.orig > orig_end
+        past_end[id(p)] = is_past
+        if not is_past:
+            orig_end = max(orig_end, p.orig + (p.orig_size or 0))
     for p in old:
         assert p.orig is not None
         size = len(p.block.data)
@@ -459,39 +517,45 @@ def _sticky_layout(region: Region, policy: StickyPolicy) -> None:
         grows = size > orig_size
         if policy.grow == "error" and size != orig_size:
             fail("DERIVE", f'{p.name} changed size from {orig_size} to {size} (grow: "error")')
-        align = aligns.get(id(p), p.block.align)
+        align, congr = reqs.get(id(p), (p.block.align, []))
+        if size == 0 and orig_size == 0 and policy.grow != "splice" and _fits(p, align, congr, p.orig):
+            p.block.pos = p.orig
+            p.block.kept = past_end[id(p)]
+            continue
         if grows and policy.grow in ("default", "append"):
             # Left unplaced: appended after the original extent below.
             orig_cursor = max(orig_cursor, p.orig + orig_size)
             continue
         extra = max(0, p.orig - _align_up(orig_cursor, align))
-        keep = _fits(p, align, p.orig)
+        keep = _fits(p, align, congr, p.orig)
         if policy.grow == "splice":
             pos = (
                 p.orig
                 if engine.cursor == orig_cursor and keep
-                else engine.find_pos(p, align, engine.cursor + extra)
+                else engine.find_pos(p, align, engine.cursor + extra, congr)
             )
         elif engine.cursor <= p.orig and keep:
             pos = p.orig
             if any(pos < r.end and r.start < pos + size for r in engine.reserved):
-                pos = engine.find_pos(p, align, pos)
+                pos = engine.find_pos(p, align, pos, congr)
         elif policy.grow == "append" or not keep:
             orig_cursor = max(orig_cursor, p.orig + orig_size)
             continue
         else:
-            pos = engine.find_pos(p, align, engine.cursor + extra)
+            pos = engine.find_pos(p, align, engine.cursor + extra, congr)
         p.block.pos = pos
         engine.cursor = max(engine.cursor, pos + size)
         orig_cursor = max(orig_cursor, p.orig + orig_size)
     if policy.grow != "splice":
         engine.cursor = max(engine.cursor, orig_end)
     for p in order:
-        if p.block.pos >= 0:
+        if p.block.pos >= 0 or p.trailer is not None:
             continue
-        p.block.pos = engine.find_pos(p, aligns.get(id(p), p.block.align), engine.cursor)
+        align, congr = reqs.get(id(p), (p.block.align, []))
+        p.block.pos = engine.find_pos(p, align, engine.cursor, congr)
         engine.cursor = p.block.pos + len(p.block.data)
     for p in region.placeables:
-        if p.block.pos < 0:
+        if p.block.pos < 0 and p.trailer is None:
             p.block.pos = engine.find_pos(p, p.block.align, engine.cursor)
             engine.cursor = p.block.pos + len(p.block.data)
+    _place_trailers(region, engine, policy)

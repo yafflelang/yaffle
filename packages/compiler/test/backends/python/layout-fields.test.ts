@@ -1,7 +1,7 @@
 /**
  * Layout items that read fields, in the Python target (docs/IR.md §4.4): layout item layer
  * arguments are evaluated in the write context of the struct that owns the layout (inputs,
- * derived fields, parameters, `$index`), through paths and groups, in bases, and in view commits.
+ * derived fields, parameters, `$index`), through paths, in bases, and in view commits.
  * An alignment below 1 is RANGE. Expected bytes are worked out by hand from the IR semantics.
  */
 import { beforeAll, describe, expect, it } from "vitest";
@@ -22,7 +22,7 @@ export struct Offsets {
   u8 o2
   u8 a at o1
   u8 b at o2
-  layout { a @align(4, offset: k)  b @align(k + 1, from: file) }
+  layout { a @align(k + 2)  b @align(k + 1, from: file) }
 }
 
 export struct WithParam(u8 k) {
@@ -40,7 +40,7 @@ export struct Groups {
   u8  shift
   u8  count
   Vol vols[count]
-  layout { vols[*] { pts[*] @align(1 << shift) } }
+  layout { vols[*].pts[*] @align(1 << shift) }
 }
 
 struct Elem {
@@ -103,8 +103,8 @@ print(json.dumps({"a8": a8.hex(), "a1": a1.hex(), "rt": rt_ok(ByField, a8),
       a1: "010203ddee",
       rt: true,
       zero: { code: "RANGE", path: [] },
-      // a: (pos + 2) % 4 == 0 after the 3-byte header → 6; b: aligned to 3 → 9.
-      offs: "020609" + "000000" + "aa" + "0000" + "bb",
+      // a: aligned to k + 2 = 4 after the 3-byte header → 4; b: aligned to 3 → 6.
+      offs: "020406" + "00" + "aa" + "00" + "bb",
       offs_rt: true,
       // k = -1: b's alignment is 0.
       offs_neg: { code: "RANGE", path: [] },
@@ -114,7 +114,7 @@ print(json.dumps({"a8": a8.hex(), "a1": a1.hex(), "rt": rt_ok(ByField, a8),
     });
   });
 
-  it("applies through groups, $index of the owner, and bases", async () => {
+  it("applies through paths into elements, $index of the owner, and bases", async () => {
     const out = await run(`
 g = Groups(shift=2, vols=[Vol(pts=[Pt(x=1), Pt(x=2)]), Vol(pts=[Pt(x=3)])]).serialize()
 ix = Indexed(elems=[Elem(d=0xaa), Elem(d=0xbb), Elem(d=0xcc)]).serialize()

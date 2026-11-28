@@ -39,8 +39,8 @@ from .streams import slice_stream
 
 __all__ = [
     "FieldInfo", "RootSpec", "StructInfo", "Values", "array_of", "force", "lazy_array", "lazy_bytes",
-    "lazy_region", "lazy_stream", "lazy_target", "open_view", "plain", "stream_each", "stream_field",
-    "stream_slice", "view_child",
+    "lazy_region", "lazy_rest", "lazy_stream", "lazy_target", "open_view", "placed_array", "plain",
+    "stream_each", "stream_field", "stream_slice", "view_child",
 ]  # fmt: skip
 
 # ── lazy values ────────────────────────────────────────────────────────────────
@@ -177,6 +177,8 @@ class StructInfo:
     #: Attribute name → encoder ``(value, values, *args) -> bytes`` of fields that can be
     #: patched in place (no derive depends on them).
     encode: dict[str, Callable[..., bytes]] = field(default_factory=dict)
+    #: ``@base`` structs: eager reader to measure the whole region (targets included).
+    measure: Callable[..., Any] | None = None
 
 
 # ── scan context ───────────────────────────────────────────────────────────────
@@ -246,6 +248,8 @@ class StructNode:
         self.inline_end = -1
         #: End of everything the struct consumes.
         self.extent_end = -1
+        self.measured = -1
+        self.measured_version = -1
         self.materialized: dict[str, Any] | None = None
         self.view = StructView(self)
 
@@ -282,7 +286,26 @@ class StructNode:
         if self.info.static_size is not None and not self.info.base:
             return self.info.static_size
         self.ensure_scanned()
-        return self.extent_end - self.pos
+        return (self.region_end() if self.info.base else self.extent_end) - self.pos
+
+    def region_end(self) -> int:
+        """End of a ``@base`` struct's whole region: targets are lazy in the scan, so measure it
+        by reading eagerly once per space version."""
+        self.ensure_scanned()
+        measure = self.info.measure
+        if not self.info.base or measure is None:
+            return self.extent_end
+        if self.measured_version != self.space.version:
+            r = self.space.reader(self.pos, self.ctx.base, self.ctx.end, self.ctx.strict)
+            r.index = self.ctx.index
+            try:
+                measure(r, *self.args)
+            except YaffleError as e:
+                e.prefix(*self.path)
+                raise
+            self.measured = max(r.pos, self.extent_end)
+            self.measured_version = self.space.version
+        return self.measured
 
     def _src(self) -> dict[str, Any]:
         return self.materialized if self.materialized is not None else self.ensure_scanned()
@@ -353,7 +376,7 @@ class StructNode:
 
 @dataclass
 class _LazyElements:
-    """Fixed-size elements read on access."""
+    """Fixed-size or placed elements read on access."""
 
     start: int
     count: int
@@ -364,6 +387,8 @@ class _LazyElements:
     base: int
     end: int
     strict: bool
+    pos: Callable[[int], int] | None = None
+    space_end: int | None = None
 
 
 class ArrayNode:
@@ -408,7 +433,13 @@ class ArrayNode:
             self.cache_version = self.space.version
         if i in self.cache:
             return self.cache[i]
-        r = self.space.reader(lz.start + i * lz.size, lz.base, lz.end, lz.strict)
+        at = lz.pos(i) if lz.pos is not None else lz.start + i * lz.size
+        end = (
+            lz.end
+            if lz.space_end is None
+            else (lz.space_end if lz.end < lz.space_end and at >= lz.end else lz.end)
+        )
+        r = self.space.reader(at, lz.base, end, lz.strict)
         r.index = i
         try:
             v = _with_scan(
@@ -422,7 +453,7 @@ class ArrayNode:
 
     def set(self, i: int, v: Any) -> None:
         lz = self.lazy
-        if self.items is None and lz is not None and lz.encode is not None:
+        if self.items is None and lz is not None and lz.encode is not None and lz.pos is None:
             if i < 0:
                 i += lz.count
             if 0 <= i < lz.count and node_of(self.get(i)) is None:
@@ -660,7 +691,7 @@ def view_child(
     node.ensure_scanned(False)
     if static is not None:
         r.fail("EOF", f"need {static} bytes for {info.name}")
-    r.pos = node.extent_end
+    r.pos = node.region_end() if info.base else node.extent_end
     r.max_end = max(r.max_end, r.pos)
     return node.view
 
@@ -698,6 +729,38 @@ def lazy_array(
     return ArrayNode(c.root, c.space, c.node, [*c.path, *clean_path(seg)], c.path, lazy, None).view
 
 
+def placed_array(
+    r: Reader,
+    count: int | None,
+    offset: Callable[[int], int],
+    elem: Callable[[Reader, int], Any],
+    seg: Sequence[PathSegment],
+) -> Any:
+    """An array whose elements each sit at their own offset (``T x[n] at f($index)`` or up to
+    the region end): elements are read on access."""
+    c = _current()
+    base = r.base
+    path = [*c.path, *clean_path(seg)]
+
+    def at(i: int) -> int:
+        try:
+            return base + offset(i)
+        except YaffleError as e:
+            e.prefix(i)
+            raise
+
+    n = count
+    if n is None:
+        end = r.end
+        n = 0
+        while at(n) < end:
+            n += 1
+    lazy = _LazyElements(
+        at(0) if n else base, n, 0, elem, None, base, r.end, r.strict, pos=at, space_end=r.size
+    )
+    return ArrayNode(c.root, c.space, c.node, path, c.path, lazy, None).view
+
+
 def array_of(items: list[Any], seg: Sequence[PathSegment]) -> Any:
     """An array whose elements were read already (variable-size elements)."""
     c = _current()
@@ -708,7 +771,7 @@ def lazy_bytes(r: Reader, n: int) -> Any:
     """Bytes read on access."""
     c = _current()
     start = r.pos
-    if not isinstance(n, int) or n < 0:
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
         r.fail("RANGE", f"invalid length {n}")
     if n > 0 and start + n > r.end:
         r.fail("EOF", f"need {n} bytes at 0x{start:x}")
@@ -725,6 +788,17 @@ def lazy_bytes(r: Reader, n: int) -> Any:
     lz = Lazy(read, space)
     lz.window = lambda: (space, start, n)
     return lz
+
+
+def lazy_rest(r: Reader, reserve_end: int = 0) -> Any:
+    """Bytes to the end of the region, read on access (leaving ``reserve_end`` trailing bytes)."""
+    avail = r.end - r.pos
+    if avail < reserve_end:
+        r.fail(
+            "EOF",
+            f"need {reserve_end} trailing bytes at 0x{r.pos:x}, only {avail} left",
+        )
+    return lazy_bytes(r, avail - reserve_end)
 
 
 def lazy_target(r: Reader, addr: int, key: Any, read: Callable[[Reader], Any], seg: Sequence[PathSegment] = ()) -> Any:

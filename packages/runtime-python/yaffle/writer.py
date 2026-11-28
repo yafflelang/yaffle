@@ -17,11 +17,11 @@ from math import lcm
 from typing import Any, Awaitable, Callable, Sequence
 
 from .errors import PathSegment, YaffleError, clean_path, describe, fail, seal_path
-from .prim import PRIMS, STRUCTS, check_prim, pack_prim
+from .prim import PRIMS, STRUCTS, check_dyn_int, check_prim, pack_dyn_int, pack_prim
 from .reader import Fill, fill_byte
-from .strings import encode_string
+from .strings import encode_string, find_unit
 
-__all__ = ["LArray", "LStruct", "Region", "Writer"]
+__all__ = ["LArray", "LStruct", "Placeable", "RefTarget", "Region", "Writer"]
 
 # ── structure for layout ───────────────────────────────────────────────────────
 
@@ -54,7 +54,18 @@ class LArray:
 class Placeable:
     """A pointer or ``at`` target: its block plus the structure of its content."""
 
-    __slots__ = ("block", "content", "constraint", "fixed", "min", "orig", "orig_size", "name", "extent")
+    __slots__ = (
+        "block",
+        "content",
+        "constraint",
+        "fixed",
+        "min",
+        "trailer",
+        "orig",
+        "orig_size",
+        "name",
+        "extent",
+    )
 
     def __init__(
         self,
@@ -62,6 +73,7 @@ class Placeable:
         name: str,
         constraint: tuple[int, int] | None = None,
         fixed: int | None = None,
+        trailer: int | None = None,
     ) -> None:
         self.block = block
         self.name = name
@@ -70,6 +82,8 @@ class Placeable:
         self.fixed = fixed
         #: Laid out no lower than this base-relative offset (``at base + start``).
         self.min: int | None = None
+        #: Trailer placement (``at $end - K``): bytes before the finished region's end.
+        self.trailer = trailer
         #: View commits: the original position and size, for sticky layout.
         self.orig: int | None = None
         self.orig_size: int | None = None
@@ -80,12 +94,20 @@ class Placeable:
         if fixed is not None:
             block.fixed_at = fixed
 
+    @property
+    def placed(self) -> bool:
+        return self.block.pos >= 0
+
+    @property
+    def pos(self) -> int:
+        return self.block.pos
+
 
 # ── blocks ─────────────────────────────────────────────────────────────────────
 
 
 class Block:
-    __slots__ = ("data", "align", "fixed_at", "pos", "region", "prov")
+    __slots__ = ("data", "align", "fixed_at", "pos", "kept", "region", "prov")
 
     def __init__(self, region: Region) -> None:
         self.data = bytearray()
@@ -95,6 +117,8 @@ class Block:
         self.fixed_at: int | None = None
         #: Base-relative position, assigned by layout (-1 until then). The region root is at 0.
         self.pos = -1
+        #: An empty target kept at its original offset by a view commit (may lie past the end).
+        self.kept = False
         self.region = region
         #: View commits: parts copied unchanged from a source, (at, length, (space, offset)).
         self.prov: list[tuple[int, int, tuple[Any, int]]] | None = None
@@ -116,7 +140,7 @@ class AnchorBlock(Block):
         super().__init__(region)
         self.anchor = anchor
 
-    @property  # type: ignore[override]
+    @property  # type: ignore[override, unused-ignore]
     def pos(self) -> int:
         b = self.anchor.block
         return -1 if b.pos < 0 else b.pos + self.anchor.at
@@ -128,8 +152,8 @@ class AnchorBlock(Block):
 
 class Fixup:
     """A value computed once the region is laid out. Phase 0 runs first (sizes, positions,
-    pointers), then `@ref` pointers are resolved, then phase 2 (content: checksums), innermost
-    structs first."""
+    owned offsets), then ``@ref`` targets are resolved, phase 1 computes ``@ref`` offsets,
+    and phase 2+ computes content/self-zeroing values (ascending phase, innermost first)."""
 
     __slots__ = ("block", "at", "phase", "depth", "path", "run", "width")
 
@@ -151,6 +175,35 @@ class Fixup:
         self.depth = depth
         self.path = path
         self.run = run
+
+
+class UnresolvedRefError(Exception):
+    """Raised internally when a ``@ref`` target must escalate to an enclosing ``@base`` region."""
+
+
+class RefTarget(Placeable):
+    """Pseudo-placeable representing a ``@ref`` pointer resolved after layout and block assembly."""
+
+    __slots__ = ("resolved", "resolved_pos", "resolved_size", "escalate")
+
+    def __init__(self, region: Region, name: str, escalate: bool) -> None:
+        super().__init__(Block(region), name)
+        self.resolved = False
+        self.resolved_pos = 0
+        self.resolved_size = 0
+        self.escalate = escalate
+
+    @property
+    def placed(self) -> bool:
+        return self.resolved
+
+    @property
+    def pos(self) -> int:
+        if self.resolved:
+            return self.resolved_pos
+        if self.escalate:
+            raise UnresolvedRefError()
+        fail("REF", f"target {self.name} was not resolved")
 
 
 class SizeWindow:
@@ -178,7 +231,7 @@ class Mark:
 class Extent:
     """Start and end of a field's encoding, for sizeof/offsetof/bytesof/encodedSize."""
 
-    __slots__ = ("block", "start", "end", "stages", "placeable", "empty_is_null", "plain")
+    __slots__ = ("block", "start", "end", "stages", "placeable", "empty_is_null", "plain", "pre_encoded")
 
     def __init__(self, block: Block, start: int) -> None:
         self.block = block
@@ -192,9 +245,15 @@ class Extent:
         self.empty_is_null = False
         #: The plain encoding (before any codec), if a `via` layer recorded it.
         self.plain: builtins.bytes | None = None
+        #: Pre-encoded bytes before emission (for variable-width `@size` lengths).
+        self.pre_encoded: builtins.bytes | None = None
 
     @property
     def size(self) -> int:
+        if self.pre_encoded is not None:
+            return len(self.pre_encoded)
+        if isinstance(self.placeable, RefTarget):
+            return self.placeable.resolved_size
         if self.placeable is not None:
             return len(self.placeable.block.data)
         if self.end < 0:
@@ -206,9 +265,10 @@ class Extent:
         """Base-relative position (valid after layout)."""
         p = self.placeable
         if p is not None:
-            if self.empty_is_null and not p.block.data:
+            empty = p.resolved_size == 0 if isinstance(p, RefTarget) else not p.block.data
+            if self.empty_is_null and empty:
                 return 0
-            return p.block.pos
+            return p.pos
         if self.block.pos < 0:
             fail("DERIVE", "position used before layout")
         return self.block.pos + self.start
@@ -218,13 +278,15 @@ class Extent:
         v = self.stages.get(k)
         if v is None:
             n = max(self.stages) + 1 if self.stages else 0
-            if k >= n and self.end >= 0:
+            if k >= n and (self.end >= 0 or self.pre_encoded is not None):
                 return self.size
             fail("DERIVE", f"encoded size at layer {k} is not available yet")
         return v
 
     def bytes(self) -> builtins.bytes:
         """The field's bytes in the finished region (content fixups only)."""
+        if self.pre_encoded is not None:
+            return self.pre_encoded
         b = self.placeable.block if self.placeable is not None else self.block
         out = b.region.output
         if out is None:
@@ -276,9 +338,10 @@ class RefSite:
 
 
 @dataclasses.dataclass(slots=True)
-class RefUse:
-    """A `@ref` pointer waiting for resolution after layout."""
+class RefResolve:
+    """A ``@ref`` placement target waiting for resolution after layout."""
 
+    target: RefTarget
     key: str
     path: list[PathSegment]
     #: Object targets: matched by identity first.
@@ -286,15 +349,8 @@ class RefUse:
     #: Lazily computed encoding (objects), or the encoding itself (primitives).
     encode: Callable[[], Any] | None
     encoding: Any
-    origin: Callable[[], int] | None
-    #: Where the pointer is written.
-    mark: Mark
-    #: Start of the pointer's own base (None: this region's start).
+    #: Start of the target's own base (None: this region's start).
     base: Mark | None
-    kind: str
-    le: bool
-    relative: bool
-    null_value: int | None
 
 
 def _shareable(v: Any) -> bool:
@@ -318,14 +374,17 @@ class Region:
         #: id(value) -> (value, {type key: placeable})
         self.identity: dict[int, tuple[Any, dict[Any, Placeable]]] = {}
         self.ref_sites: list[RefSite] = []
-        self.ref_uses: list[RefUse] = []
+        self.ref_resolves: list[RefResolve] = []
         self.lroot: LStruct | None = None
         self.layout = layout
+        #: Minimum total region size (set by trailer layout).
+        self.min_size = 0
         #: The region's total size is padded to a multiple of this (a base's `@alignEnd`).
         self.align_end = 1
-        #: A nested `@base` region: unresolved `@ref`s go to the enclosing base.
+        #: A nested `@base` region: unresolved `@ref`s and dependent fixups escalate.
         self.escalate = False
-        self.unresolved: list[RefUse] = []
+        self.unresolved_refs: list[RefResolve] = []
+        self.unresolved_fixups: list[Fixup] = []
         #: View commits: keep unchanged placeables where they were (layout.StickyPolicy).
         self.sticky: Any = None
         #: Position of the region's start in its byte space (``@align(…, from: file)``), and
@@ -335,8 +394,8 @@ class Region:
         self.file_origin = 0
         self.file_exact = True
         self.file_align = 1
-        #: ``@alignEnd`` of the whole region with an offset or from the file start.
-        self.end_aligns: list[tuple[int, int, builtins.bool]] = []
+        #: ``@alignEnd`` of the whole region from the file start.
+        self.end_aligns: list[tuple[int, builtins.bool]] = []
         #: After finish: the assembled bytes and part provenance (view commits).
         self.output: bytearray | None = None
         self.provenance: list[tuple[int, int, tuple[Any, int]]] = []
@@ -350,17 +409,16 @@ class Region:
             if self.layout is None:
                 self.layout = entry.layout
 
-    def end_align(self, to: int, offset: int = 0, file: builtins.bool = False) -> None:
-        """A base's ``@alignEnd``: the region's end is padded (with an offset, or from the file
-        start)."""
-        if not isinstance(to, int) or to <= 0:
+    def end_align(self, to: int, file: builtins.bool = False) -> None:
+        """A base's ``@alignEnd``: the region's end is padded (optionally from the file start)."""
+        if isinstance(to, bool) or not isinstance(to, int) or to <= 0:
             fail("RANGE", f"invalid alignment {to}")
-        if offset == 0 and not file:
+        if not file:
             self.align_end = lcm(self.align_end, to)
             return
-        if file and not self.file_exact:
+        if not self.file_exact:
             self.file_align = lcm(self.file_align, to)
-        self.end_aligns.append((to, offset, file))
+        self.end_aligns.append((to, file))
 
     def new_block(self) -> Block:
         b = Block(self)
@@ -369,30 +427,38 @@ class Region:
 
     def pending(self, block: Block, start: int, end: int) -> bool:
         """True if a value in ``[start, end)`` of ``block`` is still to be filled in after layout."""
+        return any(f.block is block and f.at < end and f.at + f.width > start for f in self.fixups)
 
-        def hits(b: Block, at: int, width: int) -> bool:
-            return b is block and at < end and at + width > start
-
-        return any(hits(f.block, f.at, f.width) for f in self.fixups) or any(
-            hits(u.mark.block, u.mark.at, PRIMS[u.kind].size) for u in self.ref_uses
-        )
-
-    def _size(self) -> int:
-        """The laid-out region's size, end alignment included."""
-        size = max((b.pos + len(b.data) for b in self.blocks if b.pos >= 0), default=0)
+    def align_end_size(self, size: int) -> int:
+        """Rounds ``size`` up to satisfy the region's ``@alignEnd`` rules."""
         if self.align_end > 1:
             size = -(-size // self.align_end) * self.align_end
-        # `@alignEnd` with an offset or from the file start: (origin + size + offset) % n == 0.
-        # Several of them may need several rounds.
         for _ in range(64):
             grown = size
-            for n, off, file in self.end_aligns:
+            for n, file in self.end_aligns:
                 origin = self.file_origin if file else 0
-                grown += (n - (origin + grown + off) % n) % n
+                grown += (n - (origin + grown) % n) % n
+            if self.align_end > 1 and grown % self.align_end:
+                grown = -(-grown // self.align_end) * self.align_end
             if grown == size:
                 break
             size = grown
         return size
+
+    def _size(self) -> int:
+        """The laid-out region's size, end alignment included."""
+        size = max(
+            [
+                self.min_size,
+                *(
+                    b.pos + len(b.data)
+                    for b in self.blocks
+                    if b.pos >= 0 and (len(b.data) > 0 or not b.kept)
+                ),
+            ],
+            default=self.min_size,
+        )
+        return self.align_end_size(size)
 
     def finish(self) -> bytearray:
         """Lays out, assembles and runs the fixups. Returns the region's bytes."""
@@ -408,9 +474,14 @@ class Region:
                 self.provenance.append((b.pos + at, ln, prov))
         self.output = out
 
-        def run(f: Fixup) -> None:
+        def run(f: Fixup, allow_escalate: bool = False) -> None:
             try:
                 f.run(out, f.block.pos + f.at)
+            except UnresolvedRefError:
+                if allow_escalate:
+                    self.unresolved_fixups.append(f)
+                    return
+                raise
             except YaffleError as e:
                 seal_path(e, f.path)
                 raise
@@ -419,26 +490,30 @@ class Region:
             if f.phase == 0:
                 run(f)
         self._resolve_refs(out)
-        for f in sorted((f for f in self.fixups if f.phase == 2), key=lambda f: -f.depth):
-            run(f)
+        for f in self.fixups:
+            if f.phase == 1:
+                run(f, self.escalate)
+        for f in sorted((f for f in self.fixups if f.phase >= 2), key=lambda f: (f.phase, -f.depth)):
+            run(f, self.escalate)
         return out
 
     def _resolve_refs(self, out: bytearray) -> None:
-        """Points each `@ref` pointer at the same object if it is placed here, else at the first
-        placed value with the same encoding (or leaves it to the enclosing base)."""
-        if not self.ref_uses:
+        """Points each ``@ref`` target at the same object if it is placed here, else at the first
+        placed value with the same encoding (or escalates to the enclosing base)."""
+        if not self.ref_resolves:
             return
-        by_identity: dict[int, dict[str, int]] = {}
+        by_identity: dict[int, dict[str, tuple[int, int]]] = {}
         for s in self.ref_sites:
             if s.block.pos < 0 or s.value is None:
                 continue
             a = s.block.pos + s.start
+            ln = s.end - s.start
             m = by_identity.setdefault(id(s.value), {})
-            if s.key not in m or a < m[s.key]:
-                m[s.key] = a
-        by_encoding: dict[tuple[str, bytes], int] | None = None
+            if s.key not in m or a < m[s.key][0]:
+                m[s.key] = (a, ln)
+        by_encoding: dict[tuple[str, bytes], tuple[int, int]] | None = None
 
-        def encoding_index() -> dict[tuple[str, bytes], int]:
+        def encoding_index() -> dict[tuple[str, bytes], tuple[int, int]]:
             nonlocal by_encoding
             if by_encoding is None:
                 by_encoding = {}
@@ -446,28 +521,29 @@ class Region:
                     if s.block.pos < 0:
                         continue
                     a = s.block.pos + s.start
+                    ln = s.end - s.start
                     k = (s.key, bytes(out[a : s.block.pos + s.end]))
-                    if k not in by_encoding or a < by_encoding[k]:
-                        by_encoding[k] = a
+                    if k not in by_encoding or a < by_encoding[k][0]:
+                        by_encoding[k] = (a, ln)
             return by_encoding
 
-        for u in self.ref_uses:
+        for u in self.ref_resolves:
             try:
-                target: int | None = None
+                hit: tuple[int, int] | None = None
                 if u.value is not None:
-                    target = by_identity.get(id(u.value), {}).get(u.key)
-                if target is None:
+                    hit = by_identity.get(id(u.value), {}).get(u.key)
+                if hit is None:
                     enc = u.encoding if u.encoding is not None or u.encode is None else u.encode()
-                    target = encoding_index().get((u.key, bytes(enc)))
-                if target is None:
+                    hit = encoding_index().get((u.key, bytes(enc)))
+                if hit is None:
                     if self.escalate:
-                        self.unresolved.append(u)
+                        self.unresolved_refs.append(u)
                         continue
                     raise YaffleError("REF", "no equal value is placed in this base for a @ref pointer")
-                a = u.mark.block.pos + u.mark.at
                 base = u.base.block.pos + u.base.at if u.base is not None else 0
-                value = (target - a if u.relative else target - base) - (u.origin() if u.origin else 0)
-                write_offset(out, a, u.kind, u.le, value, u.null_value)
+                u.target.resolved = True
+                u.target.resolved_pos = hit[0] - base
+                u.target.resolved_size = hit[1]
             except YaffleError as e:
                 seal_path(e, u.path)
                 raise
@@ -503,6 +579,7 @@ class Writer:
         #: Struct nesting depth (orders content fixups).
         self.depth = 0
         self.index = -1
+        self.count = -1
         #: The innermost open ``@size`` window of the current region.
         self.window: SizeWindow | None = None
         #: The path frames of the structs being written (fixups snapshot them for errors).
@@ -544,6 +621,7 @@ class Writer:
             # a target the layout places: its start isn't known while it is encoded (M2)
             fail("DERIVE", "$offset depends on the layout and is not known while encoding")
         start = b.pos if b.pos >= 0 else b.fixed_at
+        assert start is not None
         return start + len(b.data)
 
     def mark(self) -> Mark:
@@ -557,6 +635,17 @@ class Writer:
 
     def close(self, e: Extent) -> None:
         e.end = len(self.b.data)
+
+    def set_pre_encoded(self, e: Extent, data: Any) -> None:
+        """Records pre-encoded bytes for a variable-width ``@size`` field before emission."""
+        e.pre_encoded = bytes(data) if not isinstance(data, builtins.bytes) else data
+
+    def rebind_extent(self, e: Extent, start: int, end: int | None = None) -> None:
+        """Rebinds an extent after pre-encoded bytes are emitted into the current block."""
+        e.block = self.b
+        e.start = start
+        e.end = len(self.b.data) if end is None else end
+        e.pre_encoded = None
 
     def anchor_extent(self, e: Extent) -> None:
         """Starts a pending extent where the placed content is written now (the placeable's
@@ -606,6 +695,12 @@ class Writer:
         if type(v) is not int or v < 0 or v > 0xFFFFFFFFFFFFFFFF:
             v = check_prim(v, "u64")
         self.b.data += _P64[le](v)
+
+    def dyn_int(
+        self, width: int, signed: builtins.bool, v: Any, le: builtins.bool, what: builtins.str = "integer"
+    ) -> None:
+        val = check_dyn_int(v, width, signed, what)
+        self.b.data += pack_dyn_int(width, signed, val, le)
 
     def bool(self, v: Any) -> None:
         if not isinstance(v, bool):
@@ -657,37 +752,38 @@ class Writer:
         mode: builtins.str,
         n: int = 0,
         exact: builtins.bool = False,
+        term: int = 0,
     ) -> None:
-        """Text: ``count`` pads with NUL units up to ``n``, ``until`` appends one NUL unit. An
-        ``exact`` counted string may contain NULs."""
-        data = encode_string(v, enc, le, exact)
+        """Text: ``count`` pads with NUL units up to ``n``, ``until`` appends ``term`` unit. An
+        ``exact`` counted string (or non-zero ``term``) may contain NULs."""
+        allow_nul = exact or (mode == "until" and term != 0)
+        data = encode_string(v, enc, le, allow_nul)
         if mode == "count":
             if len(data) > n * unit:
                 fail("INPUT", f"string of {len(data) // unit} units exceeds the length {n}")
             self.b.data += data + bytes(n * unit - len(data))
+        elif mode == "until":
+            if (
+                isinstance(term, bool)
+                or not isinstance(term, int)
+                or term < 0
+                or term >= (1 << (unit * 8))
+            ):
+                fail("RANGE", f"invalid string terminator {term}")
+            if find_unit(data, 0, len(data) // unit, unit, term, le) >= 0:
+                fail("INPUT", f"string contains the terminator code unit 0x{term:x}")
+            self.b.data += data + term.to_bytes(unit, "little" if le else "big")
         else:
             self.b.data += data
-            if mode == "until":
-                self.b.data += bytes(unit)
 
     def extern(self, host: Any, value: Any, args: Sequence[Any], fixed_size: int) -> None:
         """Writes an extern type through its host ``write``."""
-        try:
-            out = host.write(value, *args)
-        except YaffleError:
-            raise
-        except Exception as e:
-            fail("CODEC", f"extern type write() failed: {e}")
-        if not isinstance(out, _BYTES_LIKE):
-            fail("INPUT", "extern type write() must return bytes")
-        if fixed_size >= 0 and len(out) != fixed_size:
-            fail("DERIVE", f"extern type wrote {len(out)} bytes, its fixed size is {fixed_size}")
-        self.b.data += out
+        self.b.data += _call_extern_write(host, value, args, fixed_size)
 
     # ── padding ─────────────────────────────────────────────────────────────
 
     def pad(self, n: int, fill: Fill) -> None:
-        if not isinstance(n, int) or n < 0:
+        if isinstance(n, bool) or not isinstance(n, int) or n < 0:
             fail("RANGE", f"invalid padding length {n}")
         self.b.fill(n, fill)
 
@@ -696,11 +792,11 @@ class Writer:
         b = self.b
         return 0 if b is self.region.root else b.fixed_at
 
-    def align(self, to: int, fill: Fill, offset: int = 0, file: builtins.bool = False) -> None:
-        """Pads until ``(position - origin + offset) % to == 0``, where the origin is the base, or
-        with ``file`` the start of the byte space. In a block whose start comes from layout, the
-        block's start is aligned instead."""
-        if not isinstance(to, int) or to <= 0:
+    def align(self, to: int, fill: Fill, file: builtins.bool = False) -> None:
+        """Pads until ``(position - origin) % to == 0``, where the origin is the base, or with
+        ``file`` the start of the byte space. In a block whose start comes from layout, the block's
+        start is aligned instead."""
+        if isinstance(to, bool) or not isinstance(to, int) or to <= 0:
             fail("RANGE", f"invalid alignment {to}")
         b = self.b
         region = self.region
@@ -713,7 +809,7 @@ class Writer:
             origin = region.file_origin
             if not region.file_exact:
                 region.file_align = lcm(region.file_align, to)
-        rel = origin + known + len(b.data) + offset
+        rel = origin + known + len(b.data)
         b.fill((to - rel % to) % to, fill)
 
     def _file_position(self) -> tuple[int, builtins.bool]:
@@ -724,12 +820,6 @@ class Writer:
         if known is None:
             return region.file_origin + len(self.b.data), False
         return region.file_origin + known + len(self.b.data), region.file_exact
-
-    def pad_until(self, start: int, size: int, fill: Fill) -> None:
-        used = len(self.b.data) - start
-        if used > size:
-            fail("INPUT", f"content of {used} bytes exceeds padUntil({size})")
-        self.b.fill(size - used, fill)
 
     def open_window(self) -> SizeWindow:
         """Opens a ``size(n)`` window at the current offset (``$end`` inside it is its end)."""
@@ -749,21 +839,28 @@ class Writer:
 
         return end
 
-    def size_window(self, start: int, n: int, win: SizeWindow | None = None, fills: bool = False) -> None:
+    def size_window(
+        self,
+        start: int,
+        n: int,
+        win: SizeWindow | None = None,
+        fills: builtins.bool = False,
+        fill: Fill = 0,
+    ) -> None:
         """Closes a ``size(n)`` window opened at ``start`` (and ``win``, if it was opened with
-        ``open_window``): longer is DERIVE, shorter is padded, unless the content ``fills`` the
-        window (reads to its end), then shorter is DERIVE too."""
+        ``open_window``): longer is DERIVE, shorter is padded with ``fill``, unless the content
+        ``fills`` the window (reads to its end), then shorter is DERIVE too."""
         if win is not None:
             win.size = n
             self.window = win.outer
-        if not isinstance(n, int) or n < 0:
+        if isinstance(n, bool) or not isinstance(n, int) or n < 0:
             fail("RANGE", f"invalid size {n}")
         used = len(self.b.data) - start
         if used > n:
             fail("DERIVE", f"content of {used} bytes does not fit size {n}")
         if fills and used < n:
             fail("DERIVE", f"content of {used} bytes reads to the end of its window: shorter than size {n}")
-        self.b.data += bytes(n - used)
+        self.b.fill(n - used, fill)
 
     # ── fixups ──────────────────────────────────────────────────────────────
 
@@ -783,6 +880,43 @@ class Writer:
 
         self._fixup(size, phase, run)
 
+    def defer_dyn_int(
+        self,
+        width: int,
+        signed: builtins.bool,
+        le: builtins.bool,
+        compute: Callable[[], Any],
+        phase: int = 0,
+        what: builtins.str = "integer",
+    ) -> None:
+        """A dynamic-width integer whose value is computed after layout."""
+        if isinstance(width, bool) or not isinstance(width, int) or width < 0 or width > 8:
+            fail("RANGE", f"dynamic integer width {width} must be in 0..8")
+
+        def run(out: bytearray, a: int) -> None:
+            out[a : a + width] = pack_dyn_int(
+                width, signed, check_dyn_int(compute(), width, signed, what), le
+            )
+
+        self._fixup(width, phase, run)
+
+    def defer_extern(
+        self,
+        host: Any,
+        args: Sequence[Any],
+        fixed_size: int,
+        compute: Callable[[], Any],
+        phase: int = 0,
+    ) -> None:
+        """A fixed-size extern value whose value is computed after layout."""
+        if isinstance(fixed_size, bool) or not isinstance(fixed_size, int) or fixed_size < 0:
+            fail("DERIVE", "deferred extern type requires a fixed size")
+
+        def run(out: bytearray, a: int) -> None:
+            out[a : a + fixed_size] = _call_extern_write(host, compute(), args, fixed_size)
+
+        self._fixup(fixed_size, phase, run)
+
     def defer_bytes(self, n: int, compute: Callable[[], Any], phase: int = 0) -> None:
         """``n`` bytes whose content is computed after layout."""
 
@@ -794,9 +928,9 @@ class Writer:
 
         self._fixup(n, phase, run)
 
-    def defer_check(self, check: Callable[[], Any]) -> None:
+    def defer_check(self, check: Callable[[], Any], phase: int = 0) -> None:
         """A check evaluated after layout (e.g. read-side placement offsets must match)."""
-        self._fixup(0, 0, lambda out, a: check())
+        self._fixup(0, phase, lambda out, a: check())
 
     def defer_check_late(self, check: Callable[[], Any]) -> None:
         """A check evaluated once the whole output is laid out (a check inside a codec's region
@@ -821,7 +955,13 @@ class Writer:
         return p, True
 
     def _shared_place(
-        self, value: Any, key: Any, name: builtins.str, constraint: tuple[int, int] | None, fixed: int | None
+        self,
+        value: Any,
+        key: Any,
+        name: builtins.str,
+        constraint: tuple[int, int] | None,
+        fixed: int | None,
+        trailer: int | None = None,
     ) -> tuple[Placeable, builtins.bool]:
         """An ``at`` field's placeable: the target already placed for the same object under the
         same type key (unless fixed elsewhere), or a new one (registered for later sharing).
@@ -832,20 +972,22 @@ class Writer:
             hit = entry[1].get(key)
             if hit is not None:
                 if isinstance(hit.block, AnchorBlock):
-                    # an inline value: it must sit at the fixed offset, if any
-                    if fixed is not None:
-                        h, at = hit, fixed
+                    if trailer is None:
+                        if fixed is not None:
+                            h, at = hit, fixed
 
-                        def check() -> None:
-                            if h.block.pos != at:
-                                fail("OVERLAP", f"{h.name} is at 0x{h.block.pos:x}, not at 0x{at:x}")
+                            def check() -> None:
+                                if h.block.pos != at:
+                                    fail("OVERLAP", f"{h.name} is at 0x{h.block.pos:x}, not at 0x{at:x}")
 
-                        self.defer_check(check)
+                            self.defer_check(check)
+                        return hit, False
+                    entry = None
+                elif hit.fixed == fixed and hit.trailer == trailer:
                     return hit, False
-                if hit.fixed == fixed:
-                    return hit, False
-                entry = None
-        p = Placeable(self.region.new_block(), name, constraint, fixed)
+                else:
+                    entry = None
+        p = Placeable(self.region.new_block(), name, constraint, fixed, trailer)
         if entry is not None:
             entry[1][key] = p
         return p, True
@@ -879,13 +1021,14 @@ class Writer:
         if key not in entry[1]:
             entry[1][key] = Placeable(AnchorBlock(self.region, self.mark()), name)
 
-    def _begin_fill(self, p: Placeable, value: Any, owner: Any) -> tuple[Block, int]:
-        """Switches to a new placeable's block; returns the block and index to restore."""
+    def _begin_fill(self, p: Placeable, value: Any, owner: Any) -> tuple[Block, int, int]:
+        """Switches to a new placeable's block; returns the block, index and count to restore."""
         self._note_origin(p, value, owner)
         self.region.placeables.append(p)
-        saved = (self.b, self.index)
+        saved = (self.b, self.index, self.count)
         self.b = p.block
         self.index = -1
+        self.count = -1
         return saved
 
     def _note_origin(self, p: Placeable, value: Any, owner: Any) -> None:
@@ -917,7 +1060,7 @@ class Writer:
             try:
                 p.content = write()
             finally:
-                self.b, self.index = saved
+                self.b, self.index, self.count = saved
         return p
 
     async def target_async(
@@ -936,7 +1079,7 @@ class Writer:
             try:
                 p.content = await write()
             finally:
-                self.b, self.index = saved
+                self.b, self.index, self.count = saved
         return p
 
     def place(
@@ -949,11 +1092,12 @@ class Writer:
         owner: Any = None,
         key: Any = None,
         min_offset: int | None = None,
+        trailer: int | None = None,
     ) -> Placeable:
         """Places an ``at`` field's value. With a type ``key``, an object value already placed
         under that key (by an ``at`` field or a pointer) is the same target, written once, unless
         the two are fixed at different offsets."""
-        p, new = self._shared_place(value, key, name, constraint, fixed)
+        p, new = self._shared_place(value, key, name, constraint, fixed, trailer)
         if not new:
             return p
         p.min = min_offset
@@ -961,7 +1105,7 @@ class Writer:
         try:
             p.content = write()
         finally:
-            self.b, self.index = saved
+            self.b, self.index, self.count = saved
         return p
 
     async def place_async(
@@ -974,8 +1118,9 @@ class Writer:
         owner: Any = None,
         key: Any = None,
         min_offset: int | None = None,
+        trailer: int | None = None,
     ) -> Placeable:
-        p, new = self._shared_place(value, key, name, constraint, fixed)
+        p, new = self._shared_place(value, key, name, constraint, fixed, trailer)
         if not new:
             return p
         p.min = min_offset
@@ -983,75 +1128,32 @@ class Writer:
         try:
             p.content = await write()
         finally:
-            self.b, self.index = saved
+            self.b, self.index, self.count = saved
         return p
 
-    def pointer(
+    def ref_target(
         self,
-        kind: builtins.str,
-        le: builtins.bool,
-        p: Placeable | None,
-        relative: builtins.bool,
-        null_value: int | None,
-        origin: Callable[[], int] | None = None,
-    ) -> None:
-        """Writes an owned pointer: the offset of ``p`` (None -> ``null_value``)."""
-        size = PRIMS[kind].size
-        if p is None:
-            if null_value is None:
-                fail("INPUT", "None for a pointer that is not nullable")
-            nv = null_value
-
-            def run_null(out: bytearray, a: int) -> None:
-                out[a : a + size] = pack_prim(kind, check_prim(nv, kind), le)
-
-            self._fixup(size, 0, run_null)
-            return
-        target = p
-
-        def run(out: bytearray, a: int) -> None:
-            if target.block.pos < 0:
-                fail("DERIVE", f"target {target.name} was not placed")
-            o = origin() if origin is not None else 0
-            pos = target.block.pos
-            write_offset(out, a, kind, le, (pos - a if relative else pos) - o, null_value)
-
-        self._fixup(size, 0, run)
-
-    def ref_pointer(
-        self,
-        kind: builtins.str,
-        le: builtins.bool,
         key: builtins.str,
         value: Any,
+        name: builtins.str,
         encode: Callable[[], Any],
-        relative: builtins.bool,
-        null_value: int | None,
-        origin: Callable[[], int] | None = None,
-    ) -> None:
-        """Writes a ``@ref`` pointer: resolved after layout to an equal placed value."""
-        if value is None:
-            self.pointer(kind, le, None, relative, null_value)
-            return
-        mark = self.mark()
-        self.b.data += bytes(PRIMS[kind].size)
+    ) -> RefTarget:
+        """Creates a ``@ref`` placement target resolved after layout to the first placed value in
+        this base (or an enclosing base) matching identity or encoded bytes."""
+        t = RefTarget(self.region, name, self.region.escalate)
         is_obj = _shareable(value)
-        self.region.ref_uses.append(
-            RefUse(
+        self.region.ref_resolves.append(
+            RefResolve(
+                target=t,
                 key=key,
                 path=self.path(),
                 value=value if is_obj else None,
                 encode=encode if is_obj else None,
                 encoding=None if is_obj else encode(),
-                origin=origin,
-                mark=mark,
                 base=None,
-                kind=kind,
-                le=le,
-                relative=relative,
-                null_value=null_value,
             )
         )
+        return t
 
     def ref_site(self, key: builtins.str, start: int, value: Any = None) -> None:
         """Registers an encoded value as a possible ``@ref`` target."""
@@ -1080,15 +1182,24 @@ class Writer:
                 self.origin_base = o[0]
             else:
                 region.sticky = StickyPolicy(outer_sticky.grow, None)
-        save_b, save_r, save_index, save_window = self.b, self.region, self.index, self.window
+        save_b, save_r, save_index, save_count, save_window = (
+            self.b,
+            self.region,
+            self.index,
+            self.count,
+            self.window,
+        )
         self.region = region
         self.b = region.root
+        self.index = -1
+        self.count = -1
         self.window = None
 
         def leave() -> None:
             self.region = save_r
             self.b = save_b
             self.index = save_index
+            self.count = save_count
             self.window = save_window
             self.origin_base = save_base
 
@@ -1151,14 +1262,37 @@ class Writer:
             if not self.region.file_exact:
                 self.region.file_align = lcm(self.region.file_align, region.file_align)
         self.raw(out)
-        # `@ref`s the nested base could not resolve are resolved here, relative to its start.
-        for u in region.unresolved:
+        # `@ref`s and dependent fixups the nested base could not resolve escalate here.
+        for u in region.unresolved_refs:
             inner = u.base.block.pos + u.base.at if u.base is not None else 0
-            self.region.ref_uses.append(
-                dataclasses.replace(
-                    u, mark=Mark(block, at + u.mark.block.pos + u.mark.at), base=Mark(block, at + inner)
+            u.target.escalate = self.region.escalate
+            self.region.ref_resolves.append(dataclasses.replace(u, base=Mark(block, at + inner)))
+        for f in region.unresolved_fixups:
+            self.region.fixups.append(
+                Fixup(
+                    block,
+                    at + f.block.pos + f.at,
+                    1 if f.phase < 2 else f.phase,
+                    f.depth,
+                    f.path,
+                    f.run,
+                    f.width,
                 )
             )
+
+
+def _call_extern_write(host: Any, value: Any, args: Sequence[Any], fixed_size: int) -> builtins.bytes:
+    try:
+        out = host.write(value, *args)
+    except YaffleError:
+        raise
+    except Exception as e:
+        fail("CODEC", f"extern type write() failed: {e}")
+    if not isinstance(out, _BYTES_LIKE):
+        fail("INPUT", "extern type write() must return bytes")
+    if fixed_size >= 0 and len(out) != fixed_size:
+        fail("DERIVE", f"extern type wrote {len(out)} bytes, its fixed size is {fixed_size}")
+    return bytes(out) if not isinstance(out, builtins.bytes) else out
 
 
 def _attach(region: Region, entry: Any) -> None:

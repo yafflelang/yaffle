@@ -66,6 +66,29 @@ class Primitives(unittest.TestCase):
         self.assertEqual(code_of(lambda: rt.check_prim(None, "f32"))[0], "INPUT")
 
 
+class Arrays(unittest.TestCase):
+    def test_slices(self) -> None:
+        self.assertEqual(rt.slice_bytes(b"abcd", 1, 3), b"bc")
+        self.assertEqual(rt.slice_bytes(b"abcd", 2), b"cd")
+        self.assertEqual(rt.slice_arr([1, 2, 3], 0, 2), [1, 2])
+        self.assertEqual(code_of(lambda: rt.slice_bytes(b"ab", 1, 3))[0], "RANGE")
+        self.assertEqual(code_of(lambda: rt.slice_arr([1], 1, 0))[0], "RANGE")
+
+    def test_queries(self) -> None:
+        self.assertTrue(rt.is_sorted([1, 2, 2, 5], lambda x: x))
+        self.assertFalse(rt.is_sorted([3, 1], lambda x: x))
+        self.assertTrue(rt.is_sorted([], lambda x: x))
+        self.assertEqual(rt.flatten([[1], [], [2, 3]]), [1, 2, 3])
+        self.assertEqual(rt.flatten_bytes([b"ab", [99]]), b"abc")
+        self.assertEqual(rt.find_index([4, 5, 6], lambda x: x > 4), 1)
+        self.assertEqual(rt.find_index([4], lambda x: x > 4), -1)
+        self.assertTrue(rt.contains([1, 2], 2))
+        self.assertFalse(rt.contains([[1]], [2]))
+
+    def test_zero_ranges(self) -> None:
+        self.assertEqual(rt.zero_ranges(b"abcdef", [(1, 3), (5, 9)]), b"a\x00\x00de\x00")
+
+
 class Integers(unittest.TestCase):
     def test_truncating_division_and_remainder(self) -> None:
         self.assertEqual((rt.div(7, 2), rt.div(-7, 2), rt.div(7, -2), rt.div(-7, -2)), (3, -3, -3, 3))
@@ -195,6 +218,16 @@ class Reading(unittest.TestCase):
         self.assertIs(a, b)
         self.assertEqual(r.pos, 0)
 
+    def test_dynamic_integers_and_peek(self) -> None:
+        r = rt.Reader(b"\x01\x02\x03\xff")
+        self.assertEqual(r.peek(1, lambda: r.u8()), 2)
+        self.assertEqual(r.pos, 0)
+        self.assertEqual(r.dyn_int(3, False, True), 0x030201)
+        self.assertEqual(r.dyn_int(1, True, True), -1)
+        self.assertEqual(r.dyn_int(0, False, True), 0)
+        self.assertEqual(code_of(lambda: r.dyn_int(1, False, True))[0], "EOF")
+        self.assertEqual(code_of(lambda: r.peek(1, lambda: 0))[0], "EOF")
+
     def test_union_errors(self) -> None:
         r = rt.Reader(b"\x01")
 
@@ -210,6 +243,8 @@ class Reading(unittest.TestCase):
 
 class Writing(unittest.TestCase):
     def test_placeables_and_pointers(self) -> None:
+        # A pointer is a hidden slot derived from its target's position (`_ptr_p = offsetof(p)`)
+        # plus the target placed in the base; a null pointer places nothing.
         region = rt.Region()
         w = rt.Writer(region)
         w.u8(1)
@@ -219,12 +254,29 @@ class Writing(unittest.TestCase):
             w.u8(0xAA)
             w.u8(0xBB)
 
-        p = w.target(target, "k", "t", body)
-        p2 = w.target(target, "k", "t", body)
+        p = w.place("t", target, body, key="k")
+        p2 = w.place("t", target, body, key="k")
         self.assertIs(p, p2)
-        w.pointer("u16", True, p, False, None)
-        w.pointer("u16", True, None, False, 0)
+        self.assertFalse(p.placed)
+        w.defer_prim("u16", True, lambda: p.pos)
+        w.defer_prim("u16", True, lambda: 0)
         self.assertEqual(bytes(region.finish()), b"\x01\x05\x00\x00\x00\xaa\xbb")
+        self.assertTrue(p.placed)
+        self.assertEqual(rt.offsets([p, None], 1, 0), [4, 0])
+        self.assertEqual(code_of(lambda: rt.offsets([p], 5, 0))[0], "DERIVE")
+
+    def test_trailers(self) -> None:
+        # `at $end - K`: placed K bytes before the end of the finished region.
+        region = rt.Region()
+        w = rt.Writer(region)
+        w.u8(1)
+        t = w.place("t", None, lambda: w.u16(0xBBAA, True), trailer=2)
+        w.place("x", None, lambda: w.u8(0x11))
+        w.defer_prim("u8", True, lambda: t.pos)
+        out = bytes(region.finish())
+        self.assertEqual(out[-2:], b"\xaa\xbb")
+        self.assertEqual(t.pos, len(out) - 2)
+        self.assertEqual(out[1], len(out) - 2)
 
     def test_alignment_constraints_and_overlap(self) -> None:
         region = rt.Region()
@@ -271,15 +323,21 @@ class Writing(unittest.TestCase):
         self.assertEqual(code_of(lambda: rt.layout_pad(-1))[0], "RANGE")
         self.assertEqual(rt.layout_pad(0), 0)
 
-    def test_ref_pointers(self) -> None:
-        region = rt.Region()
-        w = rt.Writer(region)
-        start = w.offset
-        w.str("abc", 1, "utf8", True, "until")
-        w.ref_site("str", start, "abc")
-        w.ref_pointer("u8", True, "str", "abc", lambda: b"abc\x00", False, None)
-        w.ref_pointer("u8", True, "str", "zzz", lambda: b"zzz\x00", False, None)
-        self.assertEqual(code_of(region.finish)[0], "REF")
+    def test_ref_targets(self) -> None:
+        # `@ref`: the slot (a phase 1 fixup) holds where an equal value was placed.
+        def write(ref: str) -> rt.Region:
+            region = rt.Region()
+            w = rt.Writer(region)
+            start = w.offset
+            w.str("abc", 1, "utf8", True, "until")
+            w.ref_site("str", start, "abc")
+            w.u8(7)
+            t = w.ref_target("str", ref, "s", lambda: ref.encode() + b"\x00")
+            w.defer_prim("u8", True, lambda: t.pos, 1)
+            return region
+
+        self.assertEqual(bytes(write("abc").finish()), b"abc\x00\x07\x00")
+        self.assertEqual(code_of(write("zzz").finish)[0], "REF")
 
     def test_deferred_values_and_extents(self) -> None:
         region = rt.Region()
@@ -289,6 +347,36 @@ class Writing(unittest.TestCase):
         w.bytes(b"xyz")
         w.close(e)
         self.assertEqual(bytes(region.finish()), b"\x04xyz")
+
+    def test_dynamic_integers_and_size_fill(self) -> None:
+        region = rt.Region()
+        w = rt.Writer(region)
+        w.dyn_int(3, False, 0x010203, True)
+        w.dyn_int(0, False, 0, True)
+        w.defer_dyn_int(2, True, False, lambda: -2)
+        s = w.offset
+        win = w.open_window()
+        w.u8(9)
+        w.size_window(s, 3, win, False, 0xEE)
+        self.assertEqual(bytes(region.finish()), b"\x03\x02\x01\xff\xfe\x09\xee\xee")
+        w = rt.Writer(rt.Region())
+        self.assertEqual(code_of(lambda: w.dyn_int(1, False, 256, True))[0], "RANGE")
+        self.assertEqual(code_of(lambda: w.dyn_int(9, False, 0, True))[0], "RANGE")
+        self.assertEqual(rt.read_dyn_int(b"\xff\xfe", 0, 2, True, False), -2)
+
+    def test_pre_encoded_extents(self) -> None:
+        # A field measured by an earlier variable-width length is encoded ahead of it.
+        region = rt.Region()
+        w = rt.Writer(region)
+        e = w.extent()
+        pre = w.sub_region(None, lambda: w.bytes(b"hello"))
+        w.set_pre_encoded(e, pre)
+        w.u8(e.size)
+        start = w.offset
+        w.raw(pre)
+        w.rebind_extent(e, start, w.offset)
+        self.assertEqual((e.start, e.end, e.size), (1, 6, 5))
+        self.assertEqual(bytes(region.finish()), b"\x05hello")
 
     def test_sticky_layout_keeps_positions(self) -> None:
         region = rt.Region()

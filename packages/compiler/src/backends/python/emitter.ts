@@ -42,6 +42,8 @@ export type SideCtx = Pick<
   | "field"
   | "given"
   | "builtin"
+  | "peek"
+  | "encodeExpr"
   | "sizeof"
   | "offsetof"
   | "offsets"
@@ -119,11 +121,9 @@ export abstract class Emitter<C extends EmitCtx, S extends EmitState> {
     return e === "inherit" ? ctx.le : pyBool(e === "le");
   }
 
-  /** Extra `align` arguments: the offset and whether the origin is the file start. */
-  alignArgs(l: Extract<IrLayer, { kind: "align" | "alignEnd" }>, ctx: C): string {
-    if (!l.offset && l.from !== "file") return "";
-    const off = l.offset ? this.num(l.offset, ctx) : "0";
-    return `, ${off}, ${pyBool(l.from === "file")}`;
+  /** Extra `align` arguments: whether the origin is the file start. */
+  alignArgs(l: Extract<IrLayer, { kind: "align" | "alignEnd" }>): string {
+    return l.from === "file" ? ", True" : "";
   }
 
   /** A padding fill: a byte value, or a function of the byte's index. */

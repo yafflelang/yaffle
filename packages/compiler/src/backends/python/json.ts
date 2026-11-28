@@ -1,13 +1,27 @@
 /**
  * Canonical JSON emitter (docs/CONFORMANCE.md §3): `_to_json_X` / `_from_json_X` per struct.
  */
-import type { IrStruct, IrType, IrValueType } from "../../ir/index.ts";
-import { isNullablePointer, isOneWay } from "./analysis.ts";
+import type {
+  IrElementPlacement,
+  IrPlacement,
+  IrStruct,
+  IrType,
+  IrValueType
+} from "../../ir/index.ts";
+import { isOneWay } from "./analysis.ts";
 import { paren, pyBool, pyStr, type Code } from "./code.ts";
 import { ExprCompiler, detachedCtx, type ExprCtx } from "./expr.ts";
-import { stripType, unlayer, type FieldRef, type Frame, type Model } from "./model.ts";
+import { unlayer, type FieldRef, type Frame, type Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
 import type { Names } from "./names.ts";
+
+function isNullablePlacement(pl?: IrPlacement | IrElementPlacement): boolean {
+  return Boolean(pl?.nullWhen && !pl.emptyIsNull);
+}
+
+function isNullableField(f: FieldRef): boolean {
+  return isNullablePlacement(f.field?.placement);
+}
 
 /** Converts the value `v` (or JSON `j`) at JSON pointer `path` to code. */
 type Conv = (v: string, path: string) => string;
@@ -63,11 +77,16 @@ export class JsonEmitter {
         }
         if (m.kind !== "switch") return fail();
         const d = paren(x.compile(m.discriminant, ctx).code);
-        const eq = (vals: (typeof m.cases)[number]["values"]): string =>
-          vals.map(v => `${d} == ${x.literal(v, m.discriminant.type, ctx).code}`).join(" or ");
-        if (fr.branch < m.cases.length) return `(${eq(m.cases[fr.branch]!.values) || "False"})`;
-        const all = eq(m.cases.flatMap(c => c.values));
-        return all ? `not (${all})` : "True";
+        if (fr.branch < m.cases.length) {
+          return `(${x.caseCond(d, m.discriminant.type, m.cases[fr.branch]!.values, ctx)})`;
+        }
+        const all = x.caseCond(
+          d,
+          m.discriminant.type,
+          m.cases.flatMap(c => c.values),
+          ctx
+        );
+        return all && all !== "False" ? `not (${all})` : "True";
       });
       return `_rt.branch_taken(lambda: ${parts.length ? parts.join(" and ") : "True"})`;
     } catch {
@@ -82,6 +101,8 @@ export class JsonEmitter {
         return t.prim[0] === "f"
           ? `isinstance(${v}, float)`
           : `(isinstance(${v}, int) and not isinstance(${v}, bool))`;
+      case "dynInt":
+        return `(isinstance(${v}, int) and not isinstance(${v}, bool))`;
       case "bool":
         return `isinstance(${v}, bool)`;
       case "string":
@@ -111,21 +132,18 @@ export class JsonEmitter {
       () => {
         code.line(`_o: dict[str, _t.Any] = {}`);
         for (const f of fields) {
-          const t = typeOf(f);
           const attr = this.names.attr(s, f.name);
           const key = pyStr(f.name);
           this.depth = 0;
           const path = `_rt.ptr(_q, ${key})`;
           if (!f.conditional) {
-            code.line(`_o[${key}] = ${this.fieldToJson(t, `_v.${attr}`, path, attr)}`);
+            code.line(`_o[${key}] = ${this.fieldToJson(f, `_v.${attr}`, path, attr)}`);
             continue;
           }
           const decls = declsOf.get(f.name)!;
           const x = code.fresh("x");
-          const present = (ts: IrType[]): string =>
-            ts.some(a => isNullablePointer(unlayer(a)))
-              ? `_rt.has_field(_v, ${pyStr(attr)})`
-              : `${x} is not None`;
+          const present = (fs: FieldRef[]): string =>
+            fs.some(isNullableField) ? `_rt.has_field(_v, ${pyStr(attr)})` : `${x} is not None`;
           if (decls.length > 1) {
             // A name declared in exclusive branches: its key goes where the taken branch
             // declares it, converted as that declaration says.
@@ -134,24 +152,26 @@ export class JsonEmitter {
               code.line(`${x} = getattr(_v, ${pyStr(attr)}, None)`);
               const test = tests[decls.indexOf(f)]!;
               code.line(
-                `if ${present([t])} and ${test}: _o[${key}] = ${this.fieldToJson(t, x, path, attr)}`
+                `if ${present([f])} and ${test}: _o[${key}] = ${this.fieldToJson(f, x, path, attr)}`
               );
               continue;
             }
             if (f !== decls[0]) continue;
           }
           // Branches not decidable from the value: the shape of the value decides.
-          const alts = decls.map(typeOf);
           code.line(`${x} = getattr(_v, ${pyStr(attr)}, None)`);
-          const convs = alts.map(a => this.fieldToJson(a, x, path, attr));
+          const convs = decls.map(d => this.fieldToJson(d, x, path, attr));
           if (convs.every(cv => cv === convs[0])) {
-            code.line(`if ${present(alts)}: _o[${key}] = ${convs[0]!}`);
+            code.line(`if ${present(decls)}: _o[${key}] = ${convs[0]!}`);
             continue;
           }
           // Declarations whose shape is testable first; the others in declaration order.
-          const tested = alts.map((a, i) => ({ test: this.shapeTest(a, x), conv: convs[i]! }));
+          const tested = decls.map((d, i) => ({
+            test: this.shapeTest(typeOf(d), x),
+            conv: convs[i]!
+          }));
           const order = [...tested.filter(a => a.test), ...tested.filter(a => !a.test)];
-          code.block(`if ${present(alts)}`, () =>
+          code.block(`if ${present(decls)}`, () =>
             code.chain(
               order.map((a, i): [string, () => void] => [
                 i === order.length - 1 ? "else" : `${i ? "elif" : "if"} ${a.test ?? "True"}`,
@@ -169,13 +189,24 @@ export class JsonEmitter {
       code.line(`_o = ${cls}.__new__(${cls})`);
       code.line(`_c.register(_q, _o)`);
       code.line(`_f = ""`);
+      const fieldFromJson = (d: FieldRef, jExpr: string, pExpr: string): string => {
+        const inner = this.fromJson(typeOf(d), jExpr, pExpr);
+        return isNullableField(d) ? `(None if ${jExpr} is None else ${inner})` : inner;
+      };
       code.block("try", () => {
         for (const [fname, decls] of declsOf) {
-          // The distinct types the field is declared with.
-          const ts: IrType[] = [];
+          // The distinct types (and nullabilities) the field is declared with.
+          const ts: FieldRef[] = [];
           for (const d of decls) {
             const k = this.model.typeKey(typeOf(d));
-            if (!ts.some(x => this.model.typeKey(x) === k)) ts.push(typeOf(d));
+            if (
+              !ts.some(
+                x =>
+                  this.model.typeKey(typeOf(x)) === k && isNullableField(x) === isNullableField(d)
+              )
+            ) {
+              ts.push(d);
+            }
           }
           const key = pyStr(fname);
           const attr = this.names.attr(s, fname);
@@ -192,10 +223,10 @@ export class JsonEmitter {
                 `${i ? "elif" : "if"} ${tests[i]!}`,
                 () => {
                   this.depth = 0;
-                  code.line(`_o.${attr} = ${this.fromJson(typeOf(d), j, path)}`);
+                  code.line(`_o.${attr} = ${fieldFromJson(d, j, path)}`);
                 }
               ]);
-              const alts = ts.map(t => `lambda: ${this.fromJson(t, j, path)}`);
+              const alts = ts.map(d => `lambda: ${fieldFromJson(d, j, path)}`);
               parts.push([
                 "else",
                 () => code.line(`_o.${attr} = _rt.first_of([${alts.join(", ")}])`)
@@ -206,14 +237,14 @@ export class JsonEmitter {
             // The JSON holds the raw value of a one-way transform: kept only if it converts.
             code.block(`if ${key} in _s`, () => {
               code.block("try", () =>
-                code.line(`setattr(_o, ${pyStr(attr)}, ${this.fromJson(ts[0]!, j, path)})`)
+                code.line(`setattr(_o, ${pyStr(attr)}, ${fieldFromJson(ts[0]!, j, path)})`)
               );
               code.block("except _rt.YaffleError", () => code.line("pass"));
             });
           } else if (ts.length === 1) {
-            code.line(`if ${key} in _s: _o.${attr} = ${this.fromJson(ts[0]!, j, path)}`);
+            code.line(`if ${key} in _s: _o.${attr} = ${fieldFromJson(ts[0]!, j, path)}`);
           } else {
-            const alts = ts.map(t => `lambda: ${this.fromJson(t, j, path)}`);
+            const alts = ts.map(d => `lambda: ${fieldFromJson(d, j, path)}`);
             code.line(`if ${key} in _s: _o.${attr} = _rt.first_of([${alts.join(", ")}])`);
           }
         }
@@ -226,13 +257,21 @@ export class JsonEmitter {
     });
   }
 
-  /** A field's JSON: a one-way transform shows its raw value when it is known. */
-  private fieldToJson(t: IrType, v: string, path: string, attr: string): string {
-    const conv = this.toJson(t, v, path);
+  /** A field's JSON: placed bytes deduplicate by ref; one-way transforms prefer raw when known. */
+  private fieldToJson(f: FieldRef, v: string, path: string, attr: string): string {
+    const t = (f.field ?? f.bit!).type;
+    const pl = f.field?.placement;
+    const nullable = isNullablePlacement(pl);
+    let conv = this.toJson(t, v, path);
+    if (pl && unlayer(t).kind === "bytes") conv = `(_c.ref_bytes(${v}, ${path}) or ${conv})`;
+    if (nullable) conv = `(None if ${v} is None else ${conv})`;
     const tt = unlayer(t);
     if (!isOneWay(t) || tt.kind !== "transform") return conv;
     const raw = `_rt.get_raw(_v, ${pyStr(attr)})`;
-    return `(${this.toJson(tt.inner, raw, path)} if ${raw} is not None else ${conv})`;
+    let rawConv = this.toJson(tt.inner, raw, path);
+    if (pl && unlayer(tt.inner).kind === "bytes")
+      rawConv = `(_c.ref_bytes(${raw}, ${path}) or ${rawConv})`;
+    return `(${rawConv} if ${raw} is not None else ${conv})`;
   }
 
   private structToJson(id: string, v: string, path: string): string {
@@ -259,6 +298,8 @@ export class JsonEmitter {
       case "prim":
         if (t.prim[0] === "f") return `_rt.float_to_json(${v})`;
         return Number(t.prim.slice(1)) > 48 ? `str(${v})` : v;
+      case "dynInt":
+        return `str(${v})`;
       case "bool":
       case "string":
         return v;
@@ -266,7 +307,11 @@ export class JsonEmitter {
         return `_rt.to_hex(${v})`;
       case "array": {
         const [e, q] = this.params();
-        const inner = this.toJson(t.element, e, q);
+        const nullable = isNullablePlacement(t.elementPlacement);
+        const placedBytes = Boolean(t.elementPlacement && unlayer(t.element).kind === "bytes");
+        let inner = this.toJson(t.element, e, q);
+        if (placedBytes) inner = `(_c.ref_bytes(${e}, ${q}) or ${inner})`;
+        if (nullable) inner = `(None if ${e} is None else ${inner})`;
         // Elements that are JSON already are copied as they are.
         return inner === e
           ? `_c.arr_plain(${v}, ${path})`
@@ -276,13 +321,6 @@ export class JsonEmitter {
         return this.structToJson(t.struct, v, path);
       case "enum":
         return this.enumToJson(t.enum, v);
-      case "pointer": {
-        let inner = this.toJson(t.target, v, path);
-        // a shared byte array target is a `$ref` too (D3)
-        if (stripType(t.target).kind === "bytes")
-          inner = `(_c.ref_bytes(${v}, ${path}) or ${inner})`;
-        return isNullablePointer(t) ? `(None if ${v} is None else ${inner})` : inner;
-      }
       case "extern": {
         const x = this.model.extern(t.extern);
         return x.kind === "type" ? this.valueToJson(x.valueType, v, path) : v;
@@ -360,22 +398,25 @@ export class JsonEmitter {
       case "prim":
         if (t.prim[0] === "f") return `_rt.float_from_json(${j})`;
         return Number(t.prim.slice(1)) > 48 ? `_rt.big_from_json(${j})` : `_rt.int_from_json(${j})`;
+      case "dynInt":
+        return `_rt.big_from_json(${j})`;
       case "bool":
         return `_rt.bool_from_json(${j})`;
       case "string":
         return `_rt.string_from_json(${j})`;
       case "bytes":
         return `_c.bytes(${j}, ${path})`;
-      case "array":
-        return `_c.arr(${j}, ${path}, ${this.lambda((x, q) => this.fromJson(t.element, x, q))})`;
+      case "array": {
+        const nullable = isNullablePlacement(t.elementPlacement);
+        return `_c.arr(${j}, ${path}, ${this.lambda((x, q) => {
+          const inner = this.fromJson(t.element, x, q);
+          return nullable ? `(None if ${x} is None else ${inner})` : inner;
+        })})`;
+      }
       case "struct":
         return this.structFromJson(t.struct, j, path);
       case "enum":
         return this.enumFromJson(t.enum, j);
-      case "pointer": {
-        const inner = this.fromJson(t.target, j, path);
-        return isNullablePointer(t) ? `(None if ${j} is None else ${inner})` : inner;
-      }
       case "extern": {
         const x = this.model.extern(t.extern);
         return x.kind === "type" ? this.valueFromJson(x.valueType, j, path) : j;

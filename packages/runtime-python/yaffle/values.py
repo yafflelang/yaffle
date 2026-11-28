@@ -13,8 +13,9 @@ from .strings import encode_string
 
 __all__ = [
     "array_value", "bits_of", "bool_bit", "check_float_round_trip", "check_length",
-    "check_placement", "check_round_trip", "encode_fixed_string", "enum_read", "enum_value",
-    "fill_each", "fill_member", "is_empty", "need", "required", "sign_extend", "size_of", "union_value",
+    "check_not_null_sentinel", "check_placement", "check_round_trip", "encode_fixed_string",
+    "enum_read", "enum_value", "fill_each", "fill_member", "is_empty", "need", "required",
+    "sign_extend", "size_of", "union_value",
 ]  # fmt: skip
 
 # ── enums and bitfields ────────────────────────────────────────────────────────
@@ -177,11 +178,21 @@ def check_length(actual: int, expected: int) -> None:
         fail("DERIVE", f"{actual} elements given, the length expression says {expected}")
 
 
+def check_not_null_sentinel(v: int, null_val: int) -> None:
+    """Checks that a derived pointer offset does not equal its ``@nullable`` sentinel."""
+    if v == null_val:
+        fail("DERIVE", f"pointer offset {v} equals the null value")
+
+
 def check_placement(offset: int, p: Any, name: str) -> None:
     """A placed field whose read-side offset expression disagrees with where it was placed."""
     # An empty target reads back the same wherever its offset points.
-    if p.block.data and offset != p.block.pos:
-        fail("DERIVE", f"{name} was placed at {p.block.pos} but its offset expression gives {offset}")
+    # (a `@ref` target's size is that of the value it resolved to)
+    resolved = getattr(p, "resolved_size", None)
+    size = resolved if resolved is not None else len(p.block.data)
+    pos = p.pos
+    if size and offset != pos:
+        fail("DERIVE", f"{name} was placed at {pos} but its offset expression gives {offset}")
 
 
 def check_round_trip(v: Any, back: Any) -> None:

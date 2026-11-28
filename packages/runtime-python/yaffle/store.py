@@ -37,7 +37,7 @@ from .codec import CodecContext, decode
 from .errors import fail
 from .prim import PRIMS
 from .reader import Fill, Reader
-from .strings import find_nul_unit
+from .strings import find_unit
 
 
 class NeedBytes(BaseException):
@@ -576,6 +576,11 @@ class StoreReader(Reader):
         self.store.ensure(self.pos, size)
         return super().i_n(size, le)
 
+    def dyn_int(self, width: int, signed: builtins.bool, le: builtins.bool) -> int:
+        if not isinstance(width, builtins.bool) and isinstance(width, int) and width > 0:
+            self.store.ensure(self.pos, width)
+        return super().dyn_int(width, signed, le)
+
     def prim(self, kind: builtins.str, le: builtins.bool) -> int | float:
         self.store.ensure(self.pos, PRIMS[kind].size)
         return super().prim(kind, le)
@@ -605,8 +610,10 @@ class StoreReader(Reader):
         self.pos = e
         return out
 
-    def _find(self, start: int, n_units: int, unit: int) -> int:
-        """Unit index of the first NUL unit of ``n_units`` units at ``start``, or -1, filling a
+    def _find(
+        self, start: int, n_units: int, unit: int, term: int = 0, le: builtins.bool = False
+    ) -> int:
+        """Unit index of the first ``term`` unit of ``n_units`` units at ``start``, or -1, filling a
         chunk at a time."""
         step = max(1, self.store.chunk // unit)
         done = 0
@@ -614,7 +621,7 @@ class StoreReader(Reader):
             k = min(n_units - done, step)
             at = start + done * unit
             self.store.ensure(at, k * unit)
-            i = find_nul_unit(self.buf, at, k, unit)
+            i = find_unit(self.buf, at, k, unit, term, le)
             if i >= 0:
                 return done + i
             done += k
@@ -640,8 +647,8 @@ class StoreReader(Reader):
         self.pos = i + 1
         return out
 
-    def _nul_unit(self, unit: int) -> int:
-        i = self._find(self.pos, (self.end - self.pos) // unit, unit)
+    def _find_unit(self, unit: int, term: int = 0, le: builtins.bool = False) -> int:
+        i = self._find(self.pos, (self.end - self.pos) // unit, unit, term, le)
         if i < 0:
             self.fail("EOF", "terminator not found before the region end")
         return i

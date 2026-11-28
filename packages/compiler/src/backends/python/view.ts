@@ -54,6 +54,7 @@ export function emitViewInfo(
     code.line(`static_size=${size ?? "None"},`);
     code.line(`base=${pyBool(s.base)},`);
     code.line(`child_safe=${pyBool(childSafe(s))},`);
+    if (s.base && !s.async) code.line(`measure=_read_${cls},`);
     code.line(`fields={${fields.join(", ")}},`);
     code.line(`encode={${encoders.join(", ")}},`);
   });
@@ -65,6 +66,7 @@ function sameEncoding(a: FieldRef, b: FieldRef): boolean {
   if (a === b) return true;
   // a bitfield patch re-encodes its whole bits member
   if (a.bit || b.bit) return false;
-  const enc = (f: FieldRef): string => JSON.stringify([f.field!.type, f.field!.checks]);
+  const enc = (f: FieldRef): string =>
+    JSON.stringify([f.field!.type, f.field!.placement, f.field!.checks]);
   return enc(a) === enc(b);
 }

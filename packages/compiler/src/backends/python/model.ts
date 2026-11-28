@@ -13,11 +13,11 @@ import type {
   IrLayer,
   IrMember,
   IrProgram,
-  IrStreamExpr,
   IrStruct,
   IrType,
   IrValueType
 } from "../../ir/index.ts";
+import { visitExpr } from "../../ir/walk.ts";
 
 /** A named value in a struct (an IrField or a named bitfield), in declaration order. */
 export interface FieldRef {
@@ -87,18 +87,23 @@ export class Model {
       if (x.kind === "struct") this.identityStructs.add(x.struct);
       else if (x.kind === "array") noteTarget(x.element);
     };
+    const notePlacement = (t: IrType, ownership?: "owned" | "ref"): void => {
+      if (ownership === "ref") this.refTargetKeys.add(this.typeKey(t));
+      noteTarget(t);
+    };
     for (const s of program.structs) {
       this.walkTypes(s.members, t => {
-        if (t.kind !== "pointer") return;
-        if (t.ownership === "ref") this.refTargetKeys.add(this.typeKey(t.target));
-        noteTarget(t.target);
+        if (t.kind === "array" && t.elementPlacement) {
+          notePlacement(t.element, t.elementPlacement.ownership);
+        }
       });
       for (const m of allMembers(s.members)) {
-        if (m.kind === "field" && m.placement) noteTarget(m.type);
+        if (m.kind === "field" && m.placement) {
+          notePlacement(m.type, m.placement.ownership);
+        }
       }
       for (const f of this.fields(s)) {
-        let st: IrStreamExpr | undefined = f.field?.from?.stream;
-        while (st?.kind === "slice") st = st.stream;
+        const st = f.field?.from?.stream;
         if (st?.kind !== "each") continue;
         const arr = this.field(s, st.array)?.field;
         const es = arr && elementStructOf(arr.type);
@@ -139,6 +144,8 @@ export class Model {
         if (t.prim[0] === "f")
           return { kind: "float", bits: Number(t.prim.slice(1)) as 16 | 32 | 64 };
         return { kind: "int", bits: Number(t.prim.slice(1)) as 8, signed: t.prim[0] === "i" };
+      case "dynInt":
+        return { kind: "int", bits: 64, signed: t.signed };
       case "enum":
         return { kind: "enum", enum: t.enum };
       case "bool":
@@ -191,9 +198,6 @@ export class Model {
       switch (t.kind) {
         case "array":
           visit(t.element);
-          break;
-        case "pointer":
-          visit(t.target);
           break;
         case "union":
           for (const v of t.variants) visit(v.type);
@@ -268,11 +272,10 @@ export class Model {
   /** True if writing a value of this type can create placeables in the enclosing base region. */
   hasPlaceables(t: IrType): boolean {
     switch (t.kind) {
-      case "pointer":
-        return t.ownership === "owned";
       case "struct":
         return this.structHasPlaceables(t.struct);
       case "array":
+        if (t.elementPlacement?.ownership === "ref") return false;
         return t.elementPlacement !== undefined || this.hasPlaceables(t.element);
       case "union":
         return t.variants.some(v => this.hasPlaceables(v.type));
@@ -301,7 +304,11 @@ export class Model {
   membersHavePlaceables(ms: readonly IrMember[]): boolean {
     for (const m of allMembers(ms)) {
       if (m.kind !== "field") continue;
-      if (m.placement || (!m.from && this.hasPlaceables(m.type))) return true;
+      if (
+        (m.placement && m.placement.ownership !== "ref") ||
+        (!m.from && this.hasPlaceables(m.type))
+      )
+        return true;
     }
     return false;
   }
@@ -313,12 +320,14 @@ export class Model {
     switch (t.kind) {
       case "prim":
         return primSize(t.prim);
+      case "dynInt": {
+        const w = literalInt(t.width);
+        return w !== undefined && w >= 0 && w <= 8 ? w : undefined;
+      }
       case "bool":
         return 1;
       case "enum":
         return primSize(this.enum(t.enum).storage);
-      case "pointer":
-        return primSize(t.storage);
       case "string": {
         const n = t.length.kind === "count" ? literalInt(t.length.expr) : undefined;
         return n === undefined ? undefined : n * t.unit;
@@ -384,10 +393,7 @@ export class Model {
     for (const l of layers) {
       if (size === undefined) return undefined;
       if (l.kind === "size") size = literalInt(l.size);
-      else if (l.kind === "padUntil") {
-        const n = literalInt(l.size);
-        size = n === undefined ? undefined : Math.max(n, size);
-      } else if (l.kind === "padBefore" || l.kind === "padAfter") {
+      else if (l.kind === "padBefore" || l.kind === "padAfter") {
         const n = literalInt(l.count);
         size = n === undefined ? undefined : size + n;
       } else if (l.kind !== "endian" && l.kind !== "strict") return undefined;
@@ -402,6 +408,8 @@ export class Model {
     switch (t.kind) {
       case "prim":
         return t.prim + (t.endian === "inherit" ? "" : t.endian);
+      case "dynInt":
+        return `dynInt:${t.signed ? "i" : "u"}`;
       case "bool":
         return "bool";
       case "string":
@@ -414,8 +422,6 @@ export class Model {
         return this.struct(t.struct).name;
       case "enum":
         return `enum:${t.enum}`;
-      case "pointer":
-        return `*${this.typeKey(t.target)}`;
       case "extern":
         return `extern:${t.extern}`;
       case "union":
@@ -481,53 +487,7 @@ export function literalInt(e: IrExpr): number | undefined {
 
 /** Calls `f` for every sub-expression (pre-order). */
 export function walkExpr(e: IrExpr, f: (e: IrExpr) => void): void {
-  f(e);
-  switch (e.kind) {
-    case "member":
-      walkExpr(e.object, f);
-      break;
-    case "index":
-      walkExpr(e.object, f);
-      walkExpr(e.index, f);
-      break;
-    case "map":
-      walkExpr(e.array, f);
-      break;
-    case "unary":
-      walkExpr(e.operand, f);
-      break;
-    case "binary":
-      walkExpr(e.left, f);
-      walkExpr(e.right, f);
-      break;
-    case "cond":
-      walkExpr(e.test, f);
-      walkExpr(e.then, f);
-      walkExpr(e.else, f);
-      break;
-    case "call":
-      for (const a of e.args) walkExpr(a, f);
-      break;
-    case "in":
-      walkExpr(e.value, f);
-      for (const it of e.items) {
-        if (it.kind === "value") walkExpr(it.value, f);
-        else {
-          walkExpr(it.low, f);
-          walkExpr(it.high, f);
-        }
-      }
-      break;
-    case "regex":
-      walkExpr(e.value, f);
-      break;
-    case "convert":
-      walkExpr(e.operand, f);
-      break;
-    case "lambda":
-      walkExpr(e.body, f);
-      break;
-  }
+  visitExpr(e, { expr: f });
 }
 
 /** True if any sub-expression satisfies `pred`. */

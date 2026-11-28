@@ -10,9 +10,11 @@ import type {
   IrBuiltinFn,
   IrExpr,
   IrLiteral,
+  IrSwitchCaseValue,
   IrType,
   IrValueType
 } from "../../ir/index.ts";
+import { valueTypeOf } from "./analysis.ts";
 import { paren, pyBool, pyBytes, pyFloat, pyInt, pyStr, stripParens } from "./code.ts";
 import { stripType, type Model, type Range } from "./model.ts";
 
@@ -63,11 +65,15 @@ export interface ExprCtx {
   /** Write side: code testing whether the input gives a field (`given(field)`). */
   given?(name: string): string;
   lambda(name: string): string;
-  /** `$offset`, `$end`, `$index`. */
-  builtin(name: "offset" | "end" | "index"): string;
+  /** `$offset`, `$end`, `$index`, `$count`. */
+  builtin(name: "offset" | "end" | "index" | "count"): string;
+  /** `peek<T>(delta)`: reads a value at `$offset + delta` without advancing. */
+  peek?(targetType: IrType, offset: IrExpr): string;
+  /** Generalized `sizeof`/`bytesof`/`encode` over a non-field expression. */
+  encodeExpr?: ((valCode: string, t: IrType, plain: boolean) => string) | undefined;
   sizeof(field: string): string;
   offsetof(field: string): string;
-  /** `offsets(items)`: the element offsets of an array placed element-wise (write side). */
+  /** `offsets(items)`: the element placeables of an array placed element-wise (write side). */
   offsets?(field: string): string;
   encodedSize(field: string, layer: number): string;
   bytesof(field: string): string;
@@ -185,6 +191,24 @@ export class ExprCompiler {
     return c.code;
   }
 
+  /** Compiles a switch case's condition (values and ranges) against compiled discriminant `disc`. */
+  caseCond(
+    disc: string,
+    discType: IrValueType,
+    values: readonly IrSwitchCaseValue[],
+    ctx: ExprCtx
+  ): string {
+    return (
+      values
+        .map(v =>
+          v.kind === "range"
+            ? `${this.literal(v.low, discType, ctx).code} <= ${disc} <= ${this.literal(v.high, discType, ctx).code}`
+            : `${disc} == ${this.literal(v, discType, ctx).code}`
+        )
+        .join(" or ") || "False"
+    );
+  }
+
   /** `x => body` as a Python lambda (a fresh parameter name per lambda). */
   lambda(e: Extract<IrExpr, { kind: "lambda" }>, ctx: ExprCtx): string {
     const name = `_lam_${e.param.replace(/\W/g, "_")}_${++this.lambdaCount}`;
@@ -260,6 +284,27 @@ export class ExprCompiler {
         const o = this.compile(e.object, ctx);
         const i = this.compile(e.index, ctx);
         return this.typed(`_rt.at(${o.code}, ${stripParens(i.code)})`, e.type);
+      }
+      case "slice": {
+        const o = this.compile(e.object, ctx);
+        const start = e.start
+          ? stripParens(this.asLen(this.compile(e.start, ctx), "slice start"))
+          : "0";
+        const end = e.end
+          ? `, ${stripParens(this.asLen(this.compile(e.end, ctx), "slice end"))}`
+          : "";
+        if (e.type.kind === "bytes") {
+          return { code: `_rt.slice_bytes(${stripParens(o.code)}, ${start}${end})`, kind: "bytes" };
+        }
+        return { code: `_rt.slice_arr(${stripParens(o.code)}, ${start}${end})`, kind: "other" };
+      }
+      case "peek": {
+        if (!ctx.peek) throw new Error("peek() is not available here");
+        return this.typed(ctx.peek(e.targetType, e.offset), e.type);
+      }
+      case "isVariant": {
+        const v = this.compile(e.value, ctx);
+        return { code: `(${paren(v.code)}.type == ${pyStr(e.variant)})`, kind: "bool" };
       }
       case "map": {
         const o = this.compile(e.array, ctx);
@@ -392,19 +437,34 @@ export class ExprCompiler {
     return { code: `(~${o.code})`, kind: "int", range: [-r[1] - 1n, -r[0] - 1n] };
   }
 
+  /** Equality/inequality comparing `a` and `b` by value (`_rt.equal` for composite types). */
+  equality(
+    op: "==" | "!=",
+    a: string,
+    b: string,
+    aType: IrValueType,
+    ctx: ExprCtx,
+    bType: IrValueType = aType
+  ): string {
+    if (isComposite(aType) || isComposite(bType)) {
+      // Composite values compare by value: arrays element-wise, structs by canonical JSON.
+      const canon = this.canonOf(isComposite(aType) ? aType : bType, ctx);
+      const eq = `_rt.equal(${stripParens(a)}, ${stripParens(b)}${canon ? `, ${canon}` : ""})`;
+      return op === "==" ? eq : `(not ${eq})`;
+    }
+    return `(${a} ${op} ${b})`;
+  }
+
   private binary(op: string, le: IrExpr, re: IrExpr, t: IrValueType, ctx: ExprCtx): CExpr {
     const a = this.compile(le, ctx);
     const b = this.compile(re, ctx);
     if (op === "&&" || op === "||") {
       return { code: `(${a.code} ${op === "&&" ? "and" : "or"} ${b.code})`, kind: "bool" };
     }
-    if ((op === "==" || op === "!=") && (isComposite(le.type) || isComposite(re.type))) {
-      // Composite values compare by value: arrays element-wise, structs by canonical JSON.
-      const canon = this.canonOf(isComposite(le.type) ? le.type : re.type, ctx);
-      const eq = `_rt.equal(${stripParens(a.code)}, ${stripParens(b.code)}${canon ? `, ${canon}` : ""})`;
-      return { code: op === "==" ? eq : `(not ${eq})`, kind: "bool" };
+    if (op === "==" || op === "!=") {
+      return { code: this.equality(op, a.code, b.code, le.type, ctx, re.type), kind: "bool" };
     }
-    if (op === "==" || op === "!=" || op === "<" || op === "<=" || op === ">" || op === ">=") {
+    if (op === "<" || op === "<=" || op === ">" || op === ">=") {
       return { code: `(${a.code} ${op} ${b.code})`, kind: "bool" };
     }
     return this.arith(op, a, b, t);
@@ -553,10 +613,39 @@ export class ExprCompiler {
         return aggregate("lengths");
       case "offsets": {
         if (!ctx.offsets) throw new Error("offsets() is only known on write");
-        return { code: ctx.offsets(fieldArg()), kind: "other" };
+        const list = ctx.offsets(fieldArg());
+        const origArg = e.args[1];
+        const nullArg = e.args[2];
+        let orig = "0";
+        if (origArg) {
+          // (not a temporary's name: closures must not bind it as a default argument)
+          const oi = `_oi_${++this.lambdaCount}`;
+          const oc = this.compile(origArg, {
+            ...ctx,
+            builtin: n => (n === "index" ? oi : ctx.builtin(n))
+          });
+          orig = `(lambda ${oi}: ${stripParens(oc.code)})`;
+        }
+        const nv = nullArg ? `, ${stripParens(this.compile(nullArg, ctx).code)}` : "";
+        return {
+          code: origArg || nullArg ? `_rt.offsets(${list}, ${orig}${nv})` : `_rt.offsets(${list})`,
+          kind: "other"
+        };
       }
-      case "sizeof":
+      case "sizeof": {
+        if (e.argType) {
+          const s = this.model.staticSize(e.argType);
+          if (s !== undefined) {
+            const b = BigInt(s);
+            return { code: pyInt(b), kind: "int", range: [b, b], lit: b };
+          }
+          if (!ctx.encodeExpr) throw new Error("sizeof(expr) cannot encode this type here");
+          const val = this.compile(e.args[0]!, ctx);
+          const conv = this.to(val, valueTypeOf(this.model, e.argType));
+          return lengthOf(`len(${ctx.encodeExpr(stripParens(conv), e.argType, false)})`);
+        }
         return lengthOf(ctx.sizeof(fieldArg()));
+      }
       case "offsetof":
         return lengthOf(ctx.offsetof(fieldArg()));
       case "encodedSize": {
@@ -566,9 +655,21 @@ export class ExprCompiler {
         return lengthOf(ctx.encodedSize(fieldArg(), layer));
       }
       case "bytesof":
-        return { code: ctx.bytesof(fieldArg()), kind: "bytes" };
-      case "encode":
-        return { code: ctx.encode(fieldArg()), kind: "bytes" };
+      case "encode": {
+        if (e.argType) {
+          if (!ctx.encodeExpr) throw new Error(`${name}(expr) cannot encode this type here`);
+          const val = this.compile(e.args[0]!, ctx);
+          const conv = this.to(val, valueTypeOf(this.model, e.argType));
+          return {
+            code: ctx.encodeExpr(stripParens(conv), e.argType, name === "encode"),
+            kind: "bytes"
+          };
+        }
+        return {
+          code: name === "bytesof" ? ctx.bytesof(fieldArg()) : ctx.encode(fieldArg()),
+          kind: "bytes"
+        };
+      }
       case "crc32":
       case "adler32": {
         const a = this.compile(e.args[0]!, ctx);
@@ -591,16 +692,6 @@ export class ExprCompiler {
           range
         };
       }
-      case "abs": {
-        const x = this.compile(e.args[0]!, ctx);
-        if (x.kind === "float") return { code: `abs(${stripParens(x.code)})`, kind: "float" };
-        const r = x.range ?? FULL;
-        return {
-          code: `abs(${stripParens(x.code)})`,
-          kind: "int",
-          range: [0n, maxB(absB(r[0]), absB(r[1]))]
-        };
-      }
       case "round": {
         const x = this.compile(e.args[0]!, ctx);
         return {
@@ -613,6 +704,28 @@ export class ExprCompiler {
         const arr = this.compile(e.args[0]!, ctx);
         const v = this.compile(e.args[1]!, ctx);
         return lengthOf(`_rt.index_of(${arr.code}, ${v.code})`);
+      }
+      case "findIndex": {
+        const arr = this.compile(e.args[0]!, ctx);
+        const fn = this.compile(e.args[1]!, ctx);
+        return {
+          code: `_rt.find_index(${stripParens(arr.code)}, ${fn.code})`,
+          kind: "int",
+          range: [-1n, LEN_MAX]
+        };
+      }
+      case "contains": {
+        const arr = this.compile(e.args[0]!, ctx);
+        const v = this.compile(e.args[1]!, ctx);
+        const at = e.args[0]!.type;
+        const el = at.kind === "array" ? at.element : undefined;
+        const ct =
+          el && isComposite(el) ? el : isComposite(e.args[1]!.type) ? e.args[1]!.type : undefined;
+        const canon = ct ? this.canonOf(ct, ctx) : undefined;
+        return {
+          code: `_rt.contains(${stripParens(arr.code)}, ${stripParens(v.code)}${canon ? `, ${canon}` : ""})`,
+          kind: "bool"
+        };
       }
       case "len": {
         const a0 = e.args[0]!;
@@ -632,31 +745,34 @@ export class ExprCompiler {
       }
       case "map":
       case "filter":
-      case "indicesWhere":
-      case "sortedBy": {
+      case "indicesWhere": {
         const arr = this.compile(e.args[0]!, ctx);
         const fn = this.compile(e.args[1]!, ctx);
         const rt = {
           map: "map_of",
           filter: "filter_of",
-          indicesWhere: "indices_where",
-          sortedBy: "sorted_by"
+          indicesWhere: "indices_where"
         }[name];
         return {
           code: `_rt.${rt}(${stripParens(arr.code)}, ${fn.code})`,
           kind: "other" // a list at run time even for u8 arrays (to() converts)
         };
       }
-      case "unique": {
+      case "isSorted": {
         const arr = this.compile(e.args[0]!, ctx);
-        const canon = this.canonOf(e.args[0]!.type, ctx);
-        return {
-          code: `_rt.unique_of(${stripParens(arr.code)}${canon ? `, ${canon}` : ""})`,
-          kind: "other" // a list at run time even for u8 arrays (to() converts)
-        };
+        const fn = this.compile(e.args[1]!, ctx);
+        return { code: `_rt.is_sorted(${stripParens(arr.code)}, ${fn.code})`, kind: "bool" };
+      }
+      case "flatten": {
+        const arr = this.compile(e.args[0]!, ctx);
+        return e.type.kind === "bytes"
+          ? { code: `_rt.flatten_bytes(${stripParens(arr.code)})`, kind: "bytes" }
+          : { code: `_rt.flatten(${stripParens(arr.code)})`, kind: "other" };
       }
       case "concat": {
         const xs = e.args.map(a => stripParens(this.compile(a, ctx).code));
+        if (e.type.kind === "bytes")
+          return { code: `_rt.as_bytes(_rt.concat_of(${xs.join(", ")}))`, kind: "bytes" };
         return { code: `_rt.concat_of(${xs.join(", ")})`, kind: "other" };
       }
       case "isNull": {

@@ -13,7 +13,7 @@ from typing import Any, Awaitable, Callable, NoReturn, Sequence, TypeVar
 
 from .errors import ErrorCode, YaffleError, host_error
 from .prim import PRIMS, read_prim
-from .strings import decode_string, find_nul_unit
+from .strings import decode_string, find_unit
 
 __all__ = ["Reader"]
 
@@ -57,6 +57,7 @@ class Reader:
         "base",
         "end",
         "index",
+        "array_count",
         "strict",
         "max_end",
         "into",
@@ -82,6 +83,7 @@ class Reader:
         self.base = 0
         self.end = len(buf)
         self.index = -1
+        self.array_count = -1
         self.strict = strict
         #: Furthest position read inside the current base (a base struct consumes it all).
         self.max_end = 0
@@ -161,11 +163,11 @@ class Reader:
         self.end = self.pos + n
         return saved
 
-    def close_window(self, saved: int, strict: builtins.bool) -> None:
-        """Skips the rest of the window (padding; strict: zero) and restores the outer end."""
+    def close_window(self, saved: int, strict: builtins.bool, fill: Fill = 0) -> None:
+        """Skips the rest of the window (padding; strict: check fill) and restores the outer end."""
         left = self.end - self.pos
         if left > 0:
-            self.pad(left, 0, strict)
+            self.pad(left, fill, strict)
         self.end = saved
 
     # ── integers and floats ─────────────────────────────────────────────────
@@ -285,6 +287,19 @@ class Reader:
         self.pos = e
         return int.from_bytes(self.buf[p:e], "little" if le else "big", signed=True)
 
+    def dyn_int(self, width: int, signed: builtins.bool, le: builtins.bool) -> int:
+        """Dynamic-width integer (``0..8`` bytes)."""
+        if isinstance(width, builtins.bool) or not isinstance(width, int) or width < 0 or width > 8:
+            self.fail("RANGE", f"dynamic integer width {width} must be in 0..8")
+        if width == 0:
+            return 0
+        p = self.pos
+        e = p + width
+        if e > self.end:
+            self._eof(width)
+        self.pos = e
+        return int.from_bytes(self.buf[p:e], "little" if le else "big", signed=signed)
+
     def prim(self, kind: builtins.str, le: builtins.bool) -> int | float:
         """Any primitive."""
         size = PRIMS[kind].size
@@ -329,8 +344,11 @@ class Reader:
         self.pos = i + 1
         return out if self.frozen else builtins.bytes(out)
 
-    def bytes_rest(self) -> builtins.bytes:
-        return self.bytes(self.end - self.pos)
+    def bytes_rest(self, reserve_end: int = 0) -> builtins.bytes:
+        avail = self.end - self.pos
+        if avail < reserve_end:
+            self.fail("EOF", f"need {reserve_end} trailing bytes at 0x{self.pos:x}, only {avail} left")
+        return self.bytes(avail - reserve_end)
 
     def str(
         self, n_units: int, unit: int, enc: builtins.str, le: builtins.bool, exact: builtins.bool = False
@@ -340,27 +358,39 @@ class Reader:
         p = self.pos
         if p + n > self.end:
             self._eof(n)
-        nul = -1 if exact else find_nul_unit(self.buf, p, n_units, unit)
+        nul = -1 if exact else find_unit(self.buf, p, n_units, unit)
         s = decode_string(self.buf, p, n_units if nul < 0 else nul, enc, le, self.at(p))
         self.pos = p + n
         return s
 
-    def _nul_unit(self, unit: int) -> int:
-        """Units before the next NUL unit (EOF if there is none in the region)."""
-        i = find_nul_unit(self.buf, self.pos, (self.end - self.pos) // unit, unit)
+    def _find_unit(self, unit: int, term: int = 0, le: builtins.bool = False) -> int:
+        """Units before the next ``term`` unit (EOF if there is none in the region)."""
+        i = find_unit(self.buf, self.pos, (self.end - self.pos) // unit, unit, term, le)
         if i < 0:
             self.fail("EOF", "terminator not found before the region end")
         return i
 
-    def str_until(self, unit: int, enc: builtins.str, le: builtins.bool) -> builtins.str:
-        """NUL-terminated: units up to a NUL unit (consumed)."""
-        s = self.str(self._nul_unit(unit), unit, enc, le)
+    def str_until(
+        self, unit: int, enc: builtins.str, le: builtins.bool, term: int = 0
+    ) -> builtins.str:
+        """Delimited string: units up to code unit ``term`` (default 0 = NUL; consumed)."""
+        s = self.str(self._find_unit(unit, term, le), unit, enc, le, term != 0)
         self.pos += unit
         return s
 
-    def str_rest(self, unit: int, enc: builtins.str, le: builtins.bool) -> builtins.str:
-        """To the end of the region (the value stops at the first NUL unit)."""
-        return self.str((self.end - self.pos) // unit, unit, enc, le)
+    def str_rest(
+        self,
+        unit: int,
+        enc: builtins.str,
+        le: builtins.bool,
+        reserve_end: int = 0,
+        exact: builtins.bool = False,
+    ) -> builtins.str:
+        """To the end of the region (leaving ``reserve_end`` bytes untouched)."""
+        avail = self.end - self.pos
+        if avail < reserve_end:
+            self.fail("EOF", f"need {reserve_end} trailing bytes at 0x{self.pos:x}, only {avail} left")
+        return self.str((avail - reserve_end) // unit, unit, enc, le, exact)
 
     # ── padding ─────────────────────────────────────────────────────────────
 
@@ -382,22 +412,13 @@ class Reader:
             if byte != want:
                 self.fail("CHECK", f"padding byte 0x{byte:x} is not 0x{want:x}", at + k)
 
-    def align(
-        self, to: int, fill: Fill, strict: builtins.bool, offset: int = 0, file: builtins.bool = False
-    ) -> None:
-        """Pads until ``(pos - origin + offset) % to == 0``. The origin is the base, or with
+    def align(self, to: int, fill: Fill, strict: builtins.bool, file: builtins.bool = False) -> None:
+        """Pads until ``(pos - origin) % to == 0``. The origin is the base, or with
         ``file`` the start of the byte space."""
         if not isinstance(to, int) or to <= 0:
             self.fail("RANGE", f"invalid alignment {to}")
-        rel = self.pos - (0 if file else self.base) + offset
+        rel = self.pos - (0 if file else self.base)
         self.pad((to - rel % to) % to, fill, strict)
-
-    def pad_until(self, start: int, size: int, fill: Fill, strict: builtins.bool) -> None:
-        """``padUntil(size)`` after content that started at ``start``."""
-        used = self.pos - start
-        if used > size:
-            self.fail("CHECK", f"content of {used} bytes exceeds padUntil({size})", start)
-        self.pad(size - used, fill, strict)
 
     # ── targets ─────────────────────────────────────────────────────────────
     #
@@ -405,9 +426,12 @@ class Reader:
     # the same value object within a region. Struct targets register their object before reading
     # it, so cycles resolve to it.
 
-    def _known(self, k: Any, addr: int) -> Any:
+    def _known(self, k: Any, addr: int, ref: builtins.bool = False) -> Any:
         """The value already read at ``k`` (records where it ended)."""
-        self.last_target_end = self.ident_end.get(k, addr)
+        end = self.ident_end.get(k, addr)
+        self.last_target_end = end
+        if not ref and end > self.max_end:
+            self.max_end = end
         return self.ident[k]
 
     def _check_addr(self, addr: int) -> None:
@@ -415,7 +439,7 @@ class Reader:
         if not isinstance(addr, int) or addr < 0:
             self.fail("EOF", f"target address 0x{addr:x} is outside the data")
 
-    def _target_failed(self, addr: int, saved: tuple[int, int, int], e: BaseException) -> None:
+    def _target_failed(self, addr: int, saved: tuple[int, int, int, int], e: BaseException) -> None:
         """Past the end of the data, an EOF inside a target is the target's own error."""
         if isinstance(e, YaffleError) and e.code == "EOF" and addr > self.size:
             self.pos = saved[0]
@@ -427,22 +451,23 @@ class Reader:
         by the window."""
         return self.size if self.end < self.size and addr >= self.end else self.end
 
-    def _move(self, addr: int) -> tuple[int, int, int]:
-        """Moves to a target's address; returns the position, index and end to restore."""
-        saved = (self.pos, self.index, self.end)
+    def _move(self, addr: int) -> tuple[int, int, int, int]:
+        """Moves to a target's address; returns the position, index, count and end to restore."""
+        saved = (self.pos, self.index, self.array_count, self.end)
         self.end = self.target_end(addr)
         self.pos = addr
         self.index = -1
+        self.array_count = -1
         return saved
 
-    def _read_end(self, k: Any) -> None:
+    def _read_end(self, k: Any, ref: builtins.bool = False) -> None:
         """Records where the target at ``k`` ended."""
         self.ident_end[k] = self.pos
         self.last_target_end = self.pos
-        if self.pos > self.max_end:
+        if not ref and self.pos > self.max_end:
             self.max_end = self.pos
 
-    def _begin(self, addr: int, key: Any) -> tuple[Any, tuple[int, int, int]]:
+    def _begin(self, addr: int, key: Any) -> tuple[Any, tuple[int, int, int, int]]:
         k = (addr, key)
         self._check_addr(addr)
         if k in self.in_progress:
@@ -450,42 +475,54 @@ class Reader:
         self.in_progress.add(k)
         return k, self._move(addr)
 
-    def _end(self, k: Any, saved: tuple[int, int, int]) -> None:
+    def _end(self, k: Any, saved: tuple[int, int, int, int]) -> None:
         self.in_progress.discard(k)
-        self.pos, self.index, self.end = saved
+        self.pos, self.index, self.array_count, self.end = saved
 
-    def target(self, addr: int, key: Any, read: Callable[[], T]) -> T:
+    def target(
+        self, addr: int, key: Any, read: Callable[[], T], ref: builtins.bool = False
+    ) -> T:
         """Reads a pointer or ``at`` target at ``addr``."""
         if (addr, key) in self.ident:
-            v: T = self._known((addr, key), addr)
+            v: T = self._known((addr, key), addr, ref)
             return v
+        save_max = self.max_end
         k, saved = self._begin(addr, key)
         try:
             v = self.ident[k] = read()
-            self._read_end(k)
+            self._read_end(k, ref)
             return v
         except YaffleError as e:
             self._target_failed(addr, saved, e)
             raise
         finally:
             self._end(k, saved)
+            if ref:
+                self.max_end = save_max
 
-    async def target_async(self, addr: int, key: Any, read: Callable[[], Awaitable[T]]) -> T:
+    async def target_async(
+        self, addr: int, key: Any, read: Callable[[], Awaitable[T]], ref: builtins.bool = False
+    ) -> T:
         if (addr, key) in self.ident:
-            v: T = self._known((addr, key), addr)
+            v: T = self._known((addr, key), addr, ref)
             return v
+        save_max = self.max_end
         k, saved = self._begin(addr, key)
         try:
             v = self.ident[k] = await read()
-            self._read_end(k)
+            self._read_end(k, ref)
             return v
         except YaffleError as e:
             self._target_failed(addr, saved, e)
             raise
         finally:
             self._end(k, saved)
+            if ref:
+                self.max_end = save_max
 
-    def _begin_struct(self, addr: int, key: Any, cls: Any) -> tuple[Any, tuple[int, int, int]]:
+    def _begin_struct(
+        self, addr: int, key: Any, cls: Any
+    ) -> tuple[Any, tuple[int, int, int, int]]:
         self._check_addr(addr)
         k = (addr, key)
         obj = self.ident[k] = cls.__new__(cls)
@@ -494,15 +531,18 @@ class Reader:
         self.into = obj
         return k, saved
 
-    def target_struct(self, addr: int, key: Any, read: Callable[[], T], cls: Any) -> T:
+    def target_struct(
+        self, addr: int, key: Any, read: Callable[[], T], cls: Any, ref: builtins.bool = False
+    ) -> T:
         """A struct target: its object is registered before its contents are read."""
         if self.ident.get((addr, key)) is not None:
-            v: T = self._known((addr, key), addr)
+            v: T = self._known((addr, key), addr, ref)
             return v
+        save_max = self.max_end
         k, saved = self._begin_struct(addr, key, cls)
         try:
             v = read()
-            self._read_end(k)
+            self._read_end(k, ref)
             return v
         except BaseException as e:
             del self.ident[k]
@@ -510,18 +550,26 @@ class Reader:
             raise
         finally:
             self.into = None
-            self.pos, self.index, self.end = saved
+            self.pos, self.index, self.array_count, self.end = saved
+            if ref:
+                self.max_end = save_max
 
     async def target_struct_async(
-        self, addr: int, key: Any, read: Callable[[], Awaitable[T]], cls: Any
+        self,
+        addr: int,
+        key: Any,
+        read: Callable[[], Awaitable[T]],
+        cls: Any,
+        ref: builtins.bool = False,
     ) -> T:
         if self.ident.get((addr, key)) is not None:
-            v: T = self._known((addr, key), addr)
+            v: T = self._known((addr, key), addr, ref)
             return v
+        save_max = self.max_end
         k, saved = self._begin_struct(addr, key, cls)
         try:
             v = await read()
-            self._read_end(k)
+            self._read_end(k, ref)
             return v
         except BaseException as e:
             del self.ident[k]
@@ -529,7 +577,9 @@ class Reader:
             raise
         finally:
             self.into = None
-            self.pos, self.index, self.end = saved
+            self.pos, self.index, self.array_count, self.end = saved
+            if ref:
+                self.max_end = save_max
 
     def _inline_object(self, key: Any, cls: Any) -> None:
         """The object of an inline struct of a type pointers can target: one per (address, type)."""
@@ -561,28 +611,59 @@ class Reader:
         finally:
             self.into = None
 
-    def peek_at(self, addr: int, read: Callable[[], T]) -> T:
+    def peek(self, delta: int, read: Callable[[], T]) -> T:
+        """``peek<T>(delta)``: reads at ``pos + delta`` without moving ``pos`` or expanding ``max_end``."""
+        save_pos, save_end = self.pos, self.end
+        target = save_pos + delta
+        if isinstance(delta, builtins.bool) or not isinstance(delta, int) or target < 0 or target > save_end:
+            self.fail("EOF", f"peek offset 0x{target:x} is outside the region", save_pos)
+        self.pos = target
+        try:
+            return read()
+        finally:
+            self.pos, self.end = save_pos, save_end
+
+    async def peek_async(self, delta: int, read: Callable[[], Awaitable[T]]) -> T:
+        save_pos, save_end = self.pos, self.end
+        target = save_pos + delta
+        if isinstance(delta, builtins.bool) or not isinstance(delta, int) or target < 0 or target > save_end:
+            self.fail("EOF", f"peek offset 0x{target:x} is outside the region", save_pos)
+        self.pos = target
+        try:
+            return await read()
+        finally:
+            self.pos, self.end = save_pos, save_end
+
+    def peek_at(self, addr: int, read: Callable[[], T], ref: builtins.bool = False) -> T:
         """Runs ``read`` at ``addr`` and restores ``pos`` (no identity tracking)."""
-        save, save_end = self.pos, self.end
+        save, save_end, save_max = self.pos, self.end, self.max_end
         self.end = self.target_end(addr)
         self.pos = addr
         try:
             v = read()
-            self.max_end = max(self.max_end, self.pos)
+            if not ref:
+                self.max_end = max(self.max_end, self.pos)
             return v
         finally:
             self.pos, self.end = save, save_end
+            if ref:
+                self.max_end = save_max
 
-    async def peek_at_async(self, addr: int, read: Callable[[], Awaitable[T]]) -> T:
-        save, save_end = self.pos, self.end
+    async def peek_at_async(
+        self, addr: int, read: Callable[[], Awaitable[T]], ref: builtins.bool = False
+    ) -> T:
+        save, save_end, save_max = self.pos, self.end, self.max_end
         self.end = self.target_end(addr)
         self.pos = addr
         try:
             v = await read()
-            self.max_end = max(self.max_end, self.pos)
+            if not ref:
+                self.max_end = max(self.max_end, self.pos)
             return v
         finally:
             self.pos, self.end = save, save_end
+            if ref:
+                self.max_end = save_max
 
     # ── unions ──────────────────────────────────────────────────────────────
 

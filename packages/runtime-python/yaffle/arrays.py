@@ -1,11 +1,11 @@
 """Array builtins and value equality (docs/IR.md §6).
 
 Aggregates (``sum``, ``min``, ``max``, ``lengths``, indexing, ``indexOf``), derived arrays
-(``map``, ``filter``, ``indicesWhere``, ``sortedBy``, ``unique``, ``concat``) and ``==``/``!=`` on
-arrays, strings, bytes and structs: arrays compare element-wise, structs by canonical JSON.
-Generated code passes a *canonicalizer* (``canon``) for element values whose plain Python equality
-differs from canonical-JSON equality: structs (their ``to_json``), floats (NaN equals NaN, -0
-differs from 0) and arrays of those.
+(``map``, ``filter``, ``indicesWhere``, ``isSorted``, ``flatten``, ``findIndex``, ``contains``,
+``concat``, slicing) and ``==``/``!=`` on arrays, strings, bytes and structs: arrays compare
+element-wise, structs by canonical JSON. Generated code passes a *canonicalizer* (``canon``)
+for element values whose plain Python equality differs from canonical-JSON equality: structs
+(their ``to_json``), floats (NaN equals NaN, -0 differs from 0) and arrays of those.
 """
 
 from __future__ import annotations
@@ -16,9 +16,10 @@ from typing import Any, Callable, Sequence
 from .errors import YaffleError, describe, fail
 
 __all__ = [
-    "as_bytes", "at", "canonical", "concat_of", "equal", "equals", "filter_of", "index_of",
-    "indices_where", "lengths", "map_of", "max_of", "memo", "min_of", "offsets", "sorted_by",
-    "sum_of", "unique_of",
+    "as_bytes", "at", "canonical", "concat_of", "contains", "equal", "equals", "filter_of",
+    "find_index", "flatten", "flatten_bytes", "index_of", "indices_where", "is_sorted",
+    "lengths", "map_of", "max_of", "memo", "min_of", "offsets", "slice_arr", "slice_bytes",
+    "sum_of", "zero_ranges",
 ]  # fmt: skip
 
 Canon = Callable[[Any], Any] | None
@@ -71,9 +72,23 @@ def lengths(arr: Any) -> list[int]:
     return [0 if x is None else len(_indexable(x)) for x in _indexable(arr)]
 
 
-def offsets(placeables: Sequence[Any]) -> list[int]:
-    """``offsets(items)``: the base-relative positions of element placeables (after layout)."""
-    return [p.block.pos for p in placeables]
+def offsets(
+    placeables: Sequence[Any],
+    origin: int | Callable[[int], int] = 0,
+    null_value: int | None = None,
+) -> list[int]:
+    """``offsets(items[, origin[, nullVal]])``: base-relative positions of element placeables."""
+    out: list[int] = []
+    for i, p in enumerate(placeables):
+        if p is None:
+            out.append(null_value if null_value is not None else 0)
+            continue
+        orig = origin(i) if callable(origin) else origin
+        v = p.pos - int(orig)
+        if null_value is not None and v == null_value:
+            fail("DERIVE", f"pointer offset {v} equals the null value")
+        out.append(v)
+    return out
 
 
 def memo(f: Callable[[], Any]) -> Callable[[], Any]:
@@ -151,24 +166,99 @@ def indices_where(arr: Any, fn: Callable[[Any], Any]) -> list[int]:
     return [i for i, x in enumerate(_elements(arr)) if fn(x)]
 
 
-def _sort_key(v: Any) -> Any:
-    if isinstance(v, bool):
-        return (0, int(v))
-    if isinstance(v, (int, float)):
-        return (0, v)
-    if isinstance(v, str):
-        return (1, v)
-    if isinstance(v, _BYTES):
-        return (2, bytes(v))
-    fail("INPUT", f"sortedBy: cannot compare {describe(v)} (keys must be numbers, strings or bytes)")
+def _compare_keys(a: Any, b: Any) -> int:
+    if isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float)) and not isinstance(b, bool):
+        return -1 if a < b else (1 if a > b else 0)
+    if isinstance(a, str) and isinstance(b, str):
+        return -1 if a < b else (1 if a > b else 0)
+    if isinstance(a, bool) and isinstance(b, bool):
+        return int(a) - int(b)
+    if isinstance(a, _BYTES) and isinstance(b, _BYTES):
+        ba, bb = bytes(a), bytes(b)
+        return -1 if ba < bb else (1 if ba > bb else 0)
+    fail("INPUT", f"cannot compare sort keys {describe(a)} and {describe(b)}")
 
 
-def sorted_by(arr: Any, fn: Callable[[Any], Any]) -> Any:
-    """``sortedBy(array, x => key)``: a stable sort; keys compare as numbers, strings by code
-    points, bytes lexicographically (bytes stay bytes)."""
+def is_sorted(arr: Any, fn: Callable[[Any], Any]) -> bool:
+    """``isSorted(array, x => key)``: true if every consecutive pair satisfies key(a[i]) <= key(a[i+1])."""
     a = _elements(arr)
-    out = sorted(a, key=lambda x: _sort_key(fn(x)))
-    return bytes(out) if isinstance(a, _BYTES) else out
+    if len(a) < 2:
+        return True
+    prev = fn(a[0])
+    for i in range(1, len(a)):
+        cur = fn(a[i])
+        if _compare_keys(prev, cur) > 0:
+            return False
+        prev = cur
+    return True
+
+
+def flatten(arr: Any) -> list[Any]:
+    """``flatten(array)``: flattens an array of arrays by one level."""
+    return [x for sub in _elements(arr) for x in _elements(sub)]
+
+
+def flatten_bytes(arr: Any) -> bytes:
+    """``flatten(array)`` on ``array<u8[]>``: concatenates byte chunks into ``bytes``."""
+    return b"".join(bytes(as_bytes(sub)) for sub in _elements(arr))
+
+
+def find_index(arr: Any, pred: Callable[[Any], Any]) -> int:
+    """``findIndex(array, x => pred)``: index of the first matching element, or -1."""
+    for i, x in enumerate(_elements(arr)):
+        if pred(x):
+            return i
+    return -1
+
+
+def contains(arr: Any, value: Any, canon: Canon = None) -> bool:
+    """``contains(array, value)``: true if any element equals ``value``."""
+    return any(equal(x, value, canon) for x in _elements(arr))
+
+
+def _check_slice_bounds(start: Any, end: Any, length: int) -> tuple[int, int]:
+    if isinstance(start, float) and start.is_integer():
+        start = int(start)
+    if isinstance(end, float) and end.is_integer():
+        end = int(end)
+    if (
+        isinstance(start, bool)
+        or not isinstance(start, int)
+        or isinstance(end, bool)
+        or not isinstance(end, int)
+        or start < 0
+        or start > end
+        or end > length
+    ):
+        fail("RANGE", f"slice [{start}, {end}) out of bounds for length {length}")
+    return start, end
+
+
+def slice_bytes(b: Any, start: Any, end: Any = None) -> bytes:
+    """``bytes[start..end]``: slice of bytes (``RANGE`` if bounds are invalid)."""
+    if not isinstance(b, _BYTES):
+        fail("INPUT", f"expected bytes, got {describe(b)}")
+    s, e = _check_slice_bounds(start, len(b) if end is None else end, len(b))
+    return bytes(b[s:e])
+
+
+def slice_arr(arr: Any, start: Any, end: Any = None) -> list[Any]:
+    """``arr[start..end]``: slice of an array (``RANGE`` if bounds are invalid)."""
+    a = _elements(arr)
+    s, e = _check_slice_bounds(start, len(a) if end is None else end, len(a))
+    return list(a[s:e])
+
+
+def zero_ranges(b: Any, ranges: Sequence[tuple[int, int]]) -> bytes:
+    """Copy of ``b`` with each ``[start, end)`` byte range zeroed (for self-zeroing ``bytesof(this)``)."""
+    out = bytearray(b)
+    n = len(out)
+    for start, end in ranges:
+        lo = max(0, start)
+        hi = min(n, end)
+        for i in range(lo, hi):
+            out[i] = 0
+    return bytes(out)
 
 
 def canonical(v: Any, canon: Canon = None) -> Any:
@@ -222,24 +312,6 @@ def equal(a: Any, b: Any, canon: Canon = None) -> bool:
     return eq
 
 
-def unique_of(arr: Any, canon: Canon = None) -> Any:
-    """``unique(array)``: later duplicates removed (first occurrence kept; value equality)."""
-    a = _elements(arr)
-    seen: set[Any] = set()
-    out: list[Any] = []
-    for x in a:
-        k = canonical(x, canon)
-        try:
-            if k in seen:
-                continue
-            seen.add(k)
-        except TypeError:  # an unhashable value (a union value without a canonicalizer)
-            if any(equal(x, y, canon) for y in out):
-                continue
-        out.append(x)
-    return bytes(out) if isinstance(a, _BYTES) else out
-
-
 def concat_of(*arrs: Any) -> Any:
     """``concat(a, b, …)``: arrays joined in order (all bytes: bytes)."""
     seqs = [_elements(a) for a in arrs]
@@ -250,11 +322,12 @@ def concat_of(*arrs: Any) -> Any:
 
 def as_bytes(v: Any) -> Any:
     """A derived array written to a ``u8`` array field: its bytes."""
-    if isinstance(v, (list, tuple)):
-        for x in v:
-            if isinstance(x, bool) or not isinstance(x, int):
-                fail("INPUT", f"expected a byte value, got {describe(x)}")
-            if not 0 <= x <= 255:
-                fail("RANGE", f"{x} does not fit in u8")
-        return bytes(v)
-    return v
+    if isinstance(v, _BYTES):
+        return v
+    items = _elements(v)
+    for x in items:
+        if isinstance(x, bool) or not isinstance(x, int):
+            fail("INPUT", f"expected a byte value, got {describe(x)}")
+        if not 0 <= x <= 255:
+            fail("RANGE", f"{x} does not fit in u8")
+    return bytes(items)

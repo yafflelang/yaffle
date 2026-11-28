@@ -11,7 +11,7 @@ import { cacheDir } from "../../../src/backends/python/python.ts";
 const PACKED = `
 extern async codec axor(u8 key)
 export struct Archive {
-  @padUntil(0x80) {
+  @size(0x80) {
     char tag[4] = "ARCV"
     u32  count
   }

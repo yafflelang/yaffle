@@ -5,8 +5,7 @@
  * the caller must supply on serialize have no default; derived fields, constants, optional inputs
  * and fields of conditional branches have defaults, so `Struct(...)` only needs the inputs.
  */
-import type { IrLiteral, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
-import { isNullablePointer } from "./analysis.ts";
+import type { IrField, IrLiteral, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
 import { pyBool, pyBytes, pyFloat, pyInt, pyStr, type Code } from "./code.ts";
 import type { FieldRef, Model } from "./model.ts";
 import type { ModuleCtx } from "./module.ts";
@@ -89,22 +88,24 @@ export class TypeEmitter {
     switch (t.kind) {
       case "prim":
         return t.prim[0] === "f" ? "float" : "int";
+      case "dynInt":
+        return "int";
       case "bool":
         return "bool";
       case "string":
         return "str";
       case "bytes":
         return "bytes";
-      case "array":
-        return `list[${this.type(t.element)}]`;
+      case "array": {
+        let elem = this.type(t.element);
+        if (t.elementPlacement?.nullWhen && !t.elementPlacement.emptyIsNull)
+          elem = `${elem} | None`;
+        return `list[${elem}]`;
+      }
       case "struct":
         return this.mod.structClass(t.struct);
       case "enum":
         return this.enumHint(t.enum);
-      case "pointer": {
-        const target = this.type(t.target);
-        return isNullablePointer(t) ? `${target} | None` : target;
-      }
       case "extern": {
         const x = this.model.extern(t.extern);
         return x.kind === "type" ? this.valueType(x.valueType) : "_t.Any";
@@ -118,6 +119,12 @@ export class TypeEmitter {
     }
   }
 
+  /** Type hint of a field (nullable when `placement.nullWhen` is set without `emptyIsNull`). */
+  fieldType(f: IrField): string {
+    const inner = this.type(f.type);
+    return f.placement?.nullWhen && !f.placement.emptyIsNull ? `${inner} | None` : inner;
+  }
+
   /** `name: hint` of each struct parameter (reader and writer signatures). */
   params(s: IrStruct): string[] {
     return s.params.map(p => `${this.names.param(s, p.name)}: ${this.valueType(p.type)}`);
@@ -126,7 +133,7 @@ export class TypeEmitter {
   /** The hint of a field and its default (undefined: required). */
   private fieldDefault(fr: FieldRef): { hint: string; dflt: string | undefined } {
     const { input, type, derive } = fr.field ?? fr.bit!;
-    const hint = this.type(type);
+    const hint = fr.field ? this.fieldType(fr.field) : this.type(type);
     const optional = { hint: hint.endsWith("| None") ? hint : `${hint} | None`, dflt: "None" };
     if (fr.conditional || input === "optional") return optional;
     if (input === "required") return { hint, dflt: undefined };

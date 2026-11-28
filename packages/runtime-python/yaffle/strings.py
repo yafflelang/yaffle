@@ -11,7 +11,7 @@ from typing import Any
 
 from .errors import YaffleError, describe, fail
 
-__all__ = ["code_units", "encode_string", "encoded_bytes"]
+__all__ = ["code_units", "encode_string", "encoded_bytes", "find_unit"]
 
 #: Python codec per (encoding, little-endian).
 _CODECS = {
@@ -28,13 +28,15 @@ def unit_of(enc: str) -> int:
     return 2 if enc == "utf16" else 4 if enc == "utf32" else 1
 
 
-def find_nul_unit(buf: Any, start: int, n_units: int, unit: int) -> int:
-    """Unit index (relative to ``start``) of the first NUL unit in ``n_units`` units, or -1."""
+def find_unit(buf: Any, start: int, n_units: int, unit: int, term: int = 0, le: bool = False) -> int:
+    """Unit index (relative to ``start``) of the first ``term`` unit in ``n_units`` units, or -1."""
+    if term < 0 or term >= (1 << (unit * 8)):
+        return -1
     end = start + n_units * unit
+    pat = term.to_bytes(unit, "little" if le else "big")
     if unit == 1:
-        i: int = buf.find(b"\x00", start, end)
+        i: int = buf.find(pat, start, end)
         return -1 if i < 0 else i - start
-    pat = b"\x00" * unit
     p = start
     while True:
         i = buf.find(pat, p, end)
@@ -44,6 +46,11 @@ def find_nul_unit(buf: Any, start: int, n_units: int, unit: int) -> int:
         if rel % unit == 0:
             return rel // unit
         p = start + (rel // unit + 1) * unit
+
+
+def find_nul_unit(buf: Any, start: int, n_units: int, unit: int) -> int:
+    """Unit index (relative to ``start``) of the first NUL unit in ``n_units`` units, or -1."""
+    return find_unit(buf, start, n_units, unit, 0, False)
 
 
 def decode_string(buf: Any, start: int, n_units: int, enc: str, le: bool, at: int) -> str:
