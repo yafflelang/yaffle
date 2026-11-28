@@ -324,8 +324,10 @@ impl ViewRoot {
     }
 
     /// "append" strategy: appends a new target at the end of the document, aligned (from `base`)
-    /// and satisfying the placement constraint. Returns its absolute position.
+    /// and satisfying the placement constraint, then the `@alignEnd` padding of the `@base`
+    /// structs it is in (their regions end with it now). Returns its absolute position.
     pub fn append(&self, base: usize, aligns: &[Align], constraint: Option<(u64, u64)>, content: &[u8]) -> Result<usize> {
+        let bases = self.shared.borrow().bases.clone();
         let mut doc = self.doc.borrow_mut();
         doc.make_plain()?;
         let SpaceData::Bytes(bytes) = &mut *doc else {
@@ -347,6 +349,20 @@ impl ViewRoot {
         let fill = aligns.last().map_or(0, |a| a.fill);
         let mut insert = vec![fill; abs - len];
         insert.extend_from_slice(content);
+        // Innermost base first; a base whose region starts at `b` counts its padding from there.
+        let mut b = base;
+        for _ in 0..bases.len() {
+            let Some((parent, ends)) = bases.get(&b) else { break };
+            for a in ends {
+                let size = (len + insert.len() - b) as u64;
+                let pad = a.pad(size, Some(b as u64))?;
+                insert.resize(insert.len() + pad as usize, a.fill);
+            }
+            if *parent == b {
+                break;
+            }
+            b = *parent;
+        }
         bytes.extend_from_slice(&insert);
         self.patches.borrow_mut().push(Patch { at: len, remove: 0, insert });
         self.bump();

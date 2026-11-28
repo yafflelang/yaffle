@@ -1339,6 +1339,13 @@ export function genRootView(m: Model, root: IrRoot): string[] {
   const scanner = new ReadGen(m, sm, { wantScan: true });
   const env = { rv: "r", endian: endianVar(sm), indices: [], field: "$self" };
   const expr = scanner.readType(rootType(sm), env);
+  // The root is the outermost base: its `@alignEnd` pads the document (a `@base` root notes its own).
+  let rootEnds: string[] = [];
+  try {
+    if (!sm.ir.base) rootEnds = scanner.alignEnds(sm.ir.layers, env);
+  } catch {
+    rootEnds = [];
+  }
   const bind = paramBinds(sm);
   if (sm.hasCache) bind.push("let mut __cache = yr::ViaCache::new();");
   return [
@@ -1361,7 +1368,7 @@ export function genRootView(m: Model, root: IrRoot): string[] {
     "            let mut __rd = yr::Reader::over(__g.src(), 0, &ctx.shared, ctx.strict);",
     "            let r = &mut __rd;",
     ...indent(bind, 3),
-    `            (|| -> yr::Result<yr::Scan<${name}, ${name}__Args>> { Ok(${expr}) })()?`,
+    `            (|| -> yr::Result<yr::Scan<${name}, ${name}__Args>> { ${rootEnds.length ? `r.note_base(0, 0, &[${rootEnds.join(", ")}]); ` : ""}Ok(${expr}) })()?`,
     "        };",
     `        Ok(${name}View::open(&ctx, __s))`,
     "    }",

@@ -148,16 +148,17 @@ mod view_tests {
         let model = std::rc::Rc::new(chunk::Model { n: 0, data: vec![1, 2, 3, 4, 5, 6], ..Default::default() });
         recs[0].replace_model(Some(model.clone())).unwrap();
         assert_eq!(recs[0].model_view().unwrap().unwrap().data().unwrap(), vec![1, 2, 3, 4, 5, 6]);
-        // The appended target ends the chunk (a @base, whose region a read now spans to its last
-        // target): its @alignEnd(0x10) padding is not appended with it.
-        let padded = |mut b: Vec<u8>| { b.resize(b.len().div_ceil(16) * 16, 0); b };
-        let full = chunk::Chunk::parse(&padded(v.commit().unwrap())).unwrap();
+        // The appended target ends the chunk (a @base, whose region a read spans to its last
+        // target): the chunk's @alignEnd(0x10) padding follows it.
+        let out = v.commit().unwrap();
+        assert_eq!(out.len() % 16, 0);
+        let full = chunk::Chunk::parse(&out).unwrap();
         assert_eq!(full.records[0].model.as_ref().unwrap().data, vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(full.records[0].name.as_str(), "${RECS[0]!.name}");
         assert_eq!(full.records[1].model.as_ref().unwrap().data, vec![${RECS[1]!.model!.join(", ")}]);
         // Setting a nullable pointer to null.
         recs[1].replace_model(None).unwrap();
-        let full = chunk::Chunk::parse(&padded(v.commit().unwrap())).unwrap();
+        let full = chunk::Chunk::parse(&v.commit().unwrap()).unwrap();
         assert!(full.records[1].model.is_none());
     }
 

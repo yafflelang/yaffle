@@ -343,6 +343,11 @@ export class ReadGen {
         if (l.kind !== "alignEnd") continue;
         body.push(this.alignRead(l, env));
       }
+      // views: where the base is and its `@alignEnd`s (a target appended at the end pads them)
+      if (this.scan)
+        body.push(
+          `r.note_base(r.base, __saved_base, &[${this.alignEnds(s.layers, env).join(", ")}]);`
+        );
       body.push("r.base = __saved_base;", "r.max_end = __saved_max.max(r.pos);");
     }
     if (this.measured.has("$this")) {
@@ -529,6 +534,16 @@ export class ReadGen {
   /** Whether a padding layer's bytes are checked: strict layers always, others in strict mode. */
   private check(l: { strict?: boolean }, env: Env): string {
     return l.strict ? "true" : `${env.rv}.strict`;
+  }
+
+  /** The `yr::Align`s of `@alignEnd` layers (a fill function pads with 0). */
+  alignEnds(layers: readonly IrLayer[], env: Env): string[] {
+    return layers.flatMap(l => {
+      if (l.kind !== "alignEnd") return [];
+      const to = asInt(compile(this.ctx(env), l.to));
+      const fill = l.fill.kind === "byte" ? l.fill.value & 0xff : 0;
+      return [`yr::Align::checked(${to}, ${fill}, ${l.from === "file"})?`];
+    });
   }
 
   /** Skipping an `align`/`alignEnd` layer's padding. */

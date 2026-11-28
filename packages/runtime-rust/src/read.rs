@@ -13,6 +13,7 @@ use super::helpers::{Ident, IdentMap};
 use super::prim::{f16_to_f32, get_uint, sign_extend, Endian};
 use super::space::{ranged_space, RangedFn, Space, SpaceData, Src};
 use super::strings::{decode, find_nul, Encoding};
+use super::write::Align;
 
 /// Padding fill (docs/IR.md §2.4): a byte, or a function of the byte's index in the run.
 #[derive(Clone, Copy)]
@@ -65,6 +66,9 @@ pub struct Shared {
     /// decoded lazily.
     pub views: bool,
     spaces: HashMap<u32, Rc<Space>>,
+    /// Views: every `@base` struct read in the document, by its start: the base it is in and its
+    /// `@alignEnd` alignments (a target appended to the document pads them).
+    pub bases: HashMap<usize, (usize, Vec<Align>)>,
 }
 
 impl Shared {
@@ -236,6 +240,23 @@ impl<'a> Reader<'a> {
     #[inline]
     pub fn region(&self) -> u32 {
         self.region
+    }
+    /// Views: notes a `@base` struct read in the document at `base`, inside the base `parent`,
+    /// with its `@alignEnd` alignments.
+    pub fn note_base(&self, base: usize, parent: usize, aligns: &[Align]) {
+        if self.region != 0 {
+            return;
+        }
+        let mut sh = self.shared.borrow_mut();
+        if !sh.views {
+            return;
+        }
+        let e = sh.bases.entry(base).or_insert((parent, Vec::new()));
+        for a in aligns {
+            if !e.1.contains(a) {
+                e.1.push(*a);
+            }
+        }
     }
     /// The bytes `[a, b)` of the buffer (absolute positions).
     #[inline]
