@@ -28,9 +28,6 @@ struct LayoutLayer {
   enum class Kind : std::uint8_t { Align, PadBefore, PadAfter, AlignEnd };
   Kind kind;
   std::int64_t n;
-  /// `@align(n, offset: k, from: file)`: the block start satisfies
-  /// `(start - origin + offset) % n == 0`, the origin being the base or the byte space's start.
-  std::int64_t offset = 0;
   bool file = false;
 };
 
@@ -39,30 +36,22 @@ struct LayoutItem {
   bool is_this = false;
   std::vector<std::string> path;
   std::vector<LayoutLayer> layers;
-  /// Per-element group: `path` names an array; for each element in order, these
-  /// items (relative to the element) are placed in order. Everything they name is claimed.
-  std::vector<LayoutItem> group;
-  bool grouped = false;
 };
 using Layout = std::vector<LayoutItem>;
 
 inline LayoutItem layout_item(std::vector<std::string> path, std::vector<LayoutLayer> layers = {}) {
-  return LayoutItem{false, std::move(path), std::move(layers), {}, false};
+  return LayoutItem{false, std::move(path), std::move(layers)};
 }
 inline LayoutItem layout_this(std::vector<LayoutLayer> layers = {}) {
-  return LayoutItem{true, {}, std::move(layers), {}, false};
+  return LayoutItem{true, {}, std::move(layers)};
 }
-inline LayoutItem layout_group(std::vector<std::string> path, std::vector<LayoutItem> items,
-                               std::vector<LayoutLayer> layers = {}) {
-  return LayoutItem{false, std::move(path), std::move(layers), std::move(items), true};
+inline LayoutLayer layout_align(std::int64_t n) { return {LayoutLayer::Kind::Align, n, false}; }
+inline LayoutLayer layout_align_at(std::int64_t n, bool file) {
+  return {LayoutLayer::Kind::Align, n, file};
 }
-inline LayoutLayer layout_align(std::int64_t n) { return {LayoutLayer::Kind::Align, n}; }
-inline LayoutLayer layout_align_at(std::int64_t n, std::int64_t offset, bool file) {
-  return {LayoutLayer::Kind::Align, n, offset, file};
-}
-inline LayoutLayer layout_align_end(std::int64_t n) { return {LayoutLayer::Kind::AlignEnd, n}; }
-inline LayoutLayer layout_pad_before(std::int64_t n) { return {LayoutLayer::Kind::PadBefore, n}; }
-inline LayoutLayer layout_pad_after(std::int64_t n) { return {LayoutLayer::Kind::PadAfter, n}; }
+inline LayoutLayer layout_align_end(std::int64_t n) { return {LayoutLayer::Kind::AlignEnd, n, false}; }
+inline LayoutLayer layout_pad_before(std::int64_t n) { return {LayoutLayer::Kind::PadBefore, n, false}; }
+inline LayoutLayer layout_pad_after(std::int64_t n) { return {LayoutLayer::Kind::PadAfter, n, false}; }
 /// A layout item's alignment computed in the owning struct's write context: RANGE below 1.
 std::int64_t layout_alignment(std::int64_t n);
 /// A layout item's padding computed in the owning struct's write context: RANGE below 0.
@@ -106,6 +95,8 @@ struct PlaceOptions {
   std::optional<Constraint> constraint;
   /// Fixed placement: exactly this base-relative offset.
   std::optional<std::int64_t> fixed;
+  /// Trailer placement: `k` bytes before the end of the region.
+  std::optional<std::int64_t> trailer;
   /// Laid out no lower than this base-relative offset (`at base + start`, `start` unsigned).
   std::optional<std::int64_t> min;
 };
@@ -120,18 +111,28 @@ class Block {
   std::optional<std::int64_t> fixed_at;
   /// Base-relative position assigned by layout (-1 until then). The region root is at 0.
   std::int64_t pos = -1;
+  /// Commit mode (views): empty target kept at a fixed original offset doesn't extend region.
+  bool kept = false;
   Region* region;
   std::int64_t size() const { return static_cast<std::int64_t>(data.size()); }
+};
+
+/// Thrown internally when a `@ref` target must escalate to an enclosing `@base` region.
+class UnresolvedRefError : public std::exception {
+ public:
+  const char* what() const noexcept override { return "unresolved @ref target"; }
 };
 
 /// A pointer or `at` target: its block plus the structure of its content.
 class Placeable {
  public:
   Placeable(Block* b, std::string n, const PlaceOptions& o);
+  virtual ~Placeable() = default;
   Block* block;
   LEntry content;
   std::optional<Constraint> constraint;
   std::optional<std::int64_t> fixed;
+  std::optional<std::int64_t> trailer;
   std::optional<std::int64_t> min;
   /// Commit mode (views): original position and size.
   std::optional<std::int64_t> orig;
@@ -144,12 +145,27 @@ class Placeable {
   /// (block and offset), and layout never moves it.
   Block* anchor_block = nullptr;
   std::int64_t anchor_at = 0;
-  bool placed() const { return anchor_block || block->pos >= 0; }
+  virtual bool placed() const { return anchor_block || block->pos >= 0; }
   /// Base-relative position (after layout), -1 before.
-  std::int64_t position() const {
+  virtual std::int64_t position() const {
     if (anchor_block) return anchor_block->pos < 0 ? -1 : anchor_block->pos + anchor_at;
     return block->pos;
   }
+  virtual bool is_ref_target() const { return false; }
+};
+
+/// Pseudo-placeable representing a `@ref` placement resolved after layout and block assembly.
+class RefTarget : public Placeable {
+ public:
+  RefTarget(Block* b, std::string n, bool esc)
+      : Placeable(b, std::move(n), {}), escalate(esc) {}
+  bool resolved = false;
+  std::int64_t resolved_pos = 0;
+  std::int64_t resolved_size = 0;
+  bool escalate = false;
+  bool placed() const override { return resolved; }
+  std::int64_t position() const override;
+  bool is_ref_target() const override { return true; }
 };
 
 /// An open `@size(n)` window: `$end` inside it is its end. `size` is set when it closes.
@@ -183,6 +199,8 @@ class Extent {
   bool empty_is_null = false;
   /// The plain encoding (before any codec), when a `via` layer recorded it.
   std::optional<Bytes> plain;
+  /// Pre-encoded bytes before emission (for variable-width `@size` lengths).
+  std::optional<Bytes> pre_encoded;
   /// `this` of a base struct: the whole region.
   Region* whole = nullptr;
   /// A copy of the bytes taken before the region was assembled (`bytes()`).
@@ -199,8 +217,7 @@ class Extent {
 };
 using ExtentPtr = std::shared_ptr<Extent>;
 
-/// Phases: 0 = sizes, positions, pointers; 1 = `@ref` pointers; 2 = content (checksums), innermost
-/// first.
+/// Phases: 0 = sizes, positions; 1 = `@ref` targets; 2+ = content/self-zeroing fixups.
 struct Fixup {
   Block* block;
   std::int64_t at;
@@ -220,7 +237,8 @@ struct RefSite {
   const void* value;
 };
 
-struct RefUse {
+struct RefResolve {
+  RefTarget* target;
   std::string key;
   std::vector<PathSeg> path;
   /// Object targets match by identity first.
@@ -228,14 +246,8 @@ struct RefUse {
   /// Lazily computed encoding (objects), or the encoding itself (values).
   std::function<Bytes()> encode;
   std::optional<Bytes> encoding;
-  std::function<std::int64_t()> origin;
-  Mark mark;
   /// Start of the pointer's own base (nullopt: this region's start).
   std::optional<Mark> base;
-  Prim kind;
-  bool le;
-  bool relative;
-  std::optional<i128> null_value;
 };
 
 /// How a view commit treats targets that change size: `Default` moves a grown target to the end
@@ -263,18 +275,22 @@ class Region {
   /// Inline values pointers point at (`Writer::anchor`), with their (unplaced) blocks.
   std::vector<std::unique_ptr<Placeable>> anchors;
   std::vector<std::unique_ptr<Block>> anchor_blocks;
+  /// `@ref` pseudo-targets resolved after layout.
+  std::vector<std::unique_ptr<RefTarget>> ref_targets;
+  std::vector<Fixup> unresolved_fixups;
   std::vector<RefSite> ref_sites;
-  std::vector<RefUse> ref_uses;
+  std::vector<RefResolve> ref_resolves;
   std::shared_ptr<LStruct> lroot;
   const Layout* layout = nullptr;
+  /// Minimum total region size (set by trailer layout).
+  std::int64_t min_size = 0;
   /// The region's total size is padded to a multiple of this (a base's `@alignEnd`).
   std::int64_t align_end = 1;
-  /// A base's `@alignEnd` with an origin or offset: the total size is padded until
-  /// `(start + size + offset) % to == 0`, start being 0 or the region's start in its byte space.
+  /// A base's `@alignEnd` with `from: file`: total size is padded until
+  /// `(start + size) % to == 0`.
   struct AlignEnd {
     std::int64_t to;
     bool file;
-    std::int64_t offset;
   };
   std::vector<AlignEnd> align_ends;
   /// Where a nested `@base` written inline lands in the enclosing region (`at` bytes into
@@ -284,9 +300,10 @@ class Region {
     std::int64_t at;
   };
   std::optional<Anchor> anchor;
-  /// A nested `@base` region: `@ref` pointers without a target here go to `unresolved`.
+  /// A nested `@base` region: `@ref` targets and dependent fixups without a match here go to
+  /// `unresolved_*`.
   bool escalate = false;
-  std::vector<RefUse> unresolved;
+  std::vector<RefResolve> unresolved_refs;
   std::optional<StickyPolicy> sticky;
   /// After finish: the assembled bytes.
   std::optional<Bytes> output;
@@ -306,6 +323,9 @@ class Region {
   void resolve_refs(Bytes& out);
 };
 
+/// Rounds `size` up to satisfy the region's `@alignEnd` rules.
+std::int64_t align_region_end_size(const Region& region, std::int64_t size);
+
 /// Assigns positions to every block of the region (docs/IR.md §4).
 void layout_region(Region& region);
 
@@ -324,6 +344,7 @@ class Writer {
   /// Struct nesting depth (orders content-dependent fixups).
   int depth = 0;
   std::int64_t index = -1;
+  std::int64_t count = -1;
 
   void enter(const Frame* f) {
     frames_.push_back(f);
@@ -348,6 +369,16 @@ class Writer {
   Mark mark() const { return Mark{b, b->size()}; }
 
   ExtentPtr extent() { return std::make_shared<Extent>(b, b->size()); }
+  ExtentPtr pending_extent() { return extent(); }
+  /// Marks an extent with pre-encoded bytes (before its bytes are emitted).
+  void set_pre_encoded(const ExtentPtr& e, Bytes bytes) { e->pre_encoded = std::move(bytes); }
+  /// Rebinds a pre-encoded extent to where its bytes sit in the current block.
+  void rebind_extent(const ExtentPtr& e, std::int64_t start, std::int64_t end) {
+    e->block = b;
+    e->start = start;
+    e->end = end;
+    e->pre_encoded.reset();
+  }
   /// (Re)starts a pre-allocated extent at the current position (fixup lambdas capture the extent
   /// before the field is written).
   void open(const ExtentPtr& e) {
@@ -358,6 +389,7 @@ class Writer {
     e->placeable = nullptr;
     e->empty_is_null = false;
     e->plain.reset();
+    e->pre_encoded.reset();
   }
   void close(const ExtentPtr& e) { e->end = b->size(); }
   /// `this` of a base struct: its whole region.
@@ -384,21 +416,27 @@ class Writer {
     check_prim(v, k, what);
     uint(prim_info(k).size, static_cast<std::uint64_t>(v), le);
   }
+  void dyn_int(i128 width, bool is_signed, i128 v, bool le, const char* what = "integer") {
+    check_dyn_int(v, width, is_signed, what);
+    int w = static_cast<int>(width);
+    if (w > 0) uint(w, static_cast<std::uint64_t>(v), le);
+  }
   void f16(double v, bool le) { uint(2, float_to_half(v), le); }
   void f32(float v, bool le) { uint(4, f32_to_bits(v), le); }
   void f64(double v, bool le) { uint(8, f64_to_bits(v), le); }
   void boolean(bool v) { u8(v ? 1 : 0); }
 
   void bytes(BytesView v) { b->data.insert(b->data.end(), v.begin(), v.end()); }
+  void raw(BytesView v) { bytes(v); }
   /// `u8 x[n]`: exactly n bytes (other lengths would read back differently: DERIVE).
   void bytes_n(BytesView v, std::int64_t n);
   /// Bytes followed by a terminator byte (which must not occur inside: INPUT).
   void bytes_until(BytesView v, i128 term);
 
   enum class StrMode : std::uint8_t { Count, Until, Rest };
-  /// Text: Count pads with NUL units up to n (longer is INPUT), Until appends one NUL unit.
+  /// Text: Count pads with NUL units up to n (longer is INPUT), Until appends one delimiter unit.
   void str(std::string_view s, int unit, Encoding enc, bool le, StrMode mode, std::int64_t n = 0,
-           bool exact = false);
+           bool exact = false, i128 term = 0);
 
   /// Writes an extern type through its host `write`.
   template <class Host, class V, class... Args>
@@ -421,20 +459,18 @@ class Writer {
 
   void fill(std::int64_t n, const Fill& f);
   void pad(i128 n, const Fill& f);
-  /// Pads until `(position + offset) % to == 0`, the position counting from the base, or from the
-  /// start of the byte space (`file`). Block starts not known yet are required to be multiples of
-  /// `to`.
-  void align_at(i128 to, const Fill& f, bool file, i128 offset);
+  /// Pads until `position % to == 0`, the position counting from the base, or from the start of
+  /// the byte space (`file`). Block starts not known yet are required to be multiples of `to`.
+  void align_at(i128 to, const Fill& f, bool file);
   /// Pads until the base-relative position is a multiple of `to`.
-  void align(i128 to, const Fill& f) { align_at(to, f, false, 0); }
-  /// A base's or the root's `@alignEnd(to, from: …, offset: …)`: pads the whole region.
-  void region_align_end(i128 to, bool file, i128 offset);
-  void pad_until(std::int64_t start, i128 size, const Fill& f);
-  /// Closes a `size(n)` window opened at `start`: longer content is DERIVE, shorter is padded.
+  void align(i128 to, const Fill& f) { align_at(to, f, false); }
+  /// A base's or the root's `@alignEnd(to, from: …)`: pads the whole region.
+  void region_align_end(i128 to, bool file);
   /// Closes a `size(n)` window opened at `start` (and `win`, if opened with `open_window`):
-  /// content longer than n is DERIVE, shorter is padded.
+  /// content longer than n is DERIVE, shorter is padded (default fill 0).
   /// `fills`: the content reads to the window's end, so shorter content is an error, not padded.
-  void size_window(std::int64_t start, i128 n, const WindowPtr& win = nullptr, bool fills = false);
+  void size_window(std::int64_t start, i128 n, const WindowPtr& win = nullptr, bool fills = false,
+                   const Fill& fill = Fill(0));
   /// Opens a `size(n)` window at the current offset (`$end` inside it is its end).
   WindowPtr open_window() {
     window_ = std::make_shared<SizeWindow>(SizeWindow{b, b->size(), -1, window_});
@@ -448,7 +484,30 @@ class Writer {
 
   /// Reserves an integer primitive whose value is computed after layout.
   void defer_prim(Prim k, bool le, std::function<i128()> compute, int phase = 0);
+  void defer_dyn_int(i128 width, bool is_signed, bool le, std::function<i128()> compute,
+                     int phase = 0);
   void defer_float(Prim k, bool le, std::function<double()> compute, int phase = 0);
+  /// Reserves `fixed_size` bytes for an extern type whose value is computed after layout.
+  template <class Host, class F, class... Args>
+  void defer_extern(const Host& host, std::int64_t fixed_size, F compute, int phase,
+                    Args... args) {
+    reserve(fixed_size, phase, [host_ptr = &host, fixed_size, compute = std::move(compute),
+                                args...](Bytes& out, std::int64_t abs) {
+      auto val = compute();
+      Bytes enc;
+      try {
+        enc = host_ptr->write(val, args...);
+      } catch (const Error&) {
+        throw;
+      } catch (const std::exception& e) {
+        fail(ErrorCode::Codec, std::string("extern type write() failed: ") + e.what());
+      }
+      if (static_cast<std::int64_t>(enc.size()) != fixed_size)
+        fail(ErrorCode::Derive, "extern type wrote " + std::to_string(enc.size()) +
+                                    " bytes, its fixed size is " + std::to_string(fixed_size));
+      std::copy(enc.begin(), enc.end(), out.begin() + static_cast<std::ptrdiff_t>(abs));
+    });
+  }
   /// Reserves `n` bytes whose content is computed after layout.
   void defer_bytes(std::int64_t n, std::function<Bytes()> compute, int phase = 0);
   /// A check evaluated after layout.
@@ -470,6 +529,9 @@ class Writer {
   Placeable* place(std::string name, const std::function<LEntry()>& write,
                    const PlaceOptions& opts = {}, const void* owner = nullptr,
                    const void* identity = nullptr, const std::string& key = {});
+  /// Creates a `@ref` placement target resolved after layout to an already-placed equal value.
+  RefTarget* ref_target(const std::string& key, const void* identity, std::string name,
+                        std::function<Bytes()> encode);
   /// Records an inline struct value written here, so pointers and `at` fields whose value is the
   /// same object point at it instead of writing a copy (and a struct that is its own target
   /// doesn't recurse).
@@ -484,14 +546,6 @@ class Writer {
     auto it = records_.find({owner, name});
     return it != records_.end() ? it->second : input;
   }
-  /// Writes an owned pointer: the offset of `p` (null → `null_value`).
-  void pointer(Prim kind, bool le, Placeable* p, bool relative, std::optional<i128> null_value,
-               std::function<std::int64_t()> origin = {});
-  /// Writes a `@ref` pointer, resolved after layout to an already-placed value of the same type:
-  /// by identity first, then by equal encoding (first placed wins).
-  void ref_pointer(Prim kind, bool le, const std::string& key, bool is_null, const void* identity,
-                   std::function<Bytes()> encode, bool relative, std::optional<i128> null_value,
-                   std::function<std::int64_t()> origin = {});
   /// Registers an encoded value as a possible `@ref` target.
   void ref_site(const std::string& key, std::int64_t start, const void* value) {
     region->ref_sites.push_back(RefSite{key, b, start, b->size(), value});
@@ -557,7 +611,11 @@ Bytes serialize_root(const Layout* layout, std::int64_t align_end,
                      const std::function<LEntry(Writer&)>& write, const Sticky* sticky = nullptr);
 
 /// A placed field whose read-side offset expression disagrees with where it was placed: DERIVE.
-void check_placement(std::int64_t offset, const Placeable* p, const char* name);
+void check_placement(i128 offset, const Placeable* p, const char* name);
+/// Checks that a derived pointer offset does not equal its `@nullable` sentinel.
+inline void check_not_null_sentinel(i128 v, i128 null_val) {
+  if (v == null_val) fail(ErrorCode::Derive, "pointer offset " + to_string(v) + " equals the null value");
+}
 /// An array written with `actual` elements whose length expression says `expected`: DERIVE.
 void check_length(std::int64_t actual, i128 expected);
 
@@ -567,11 +625,58 @@ std::int64_t lcm(std::int64_t a, std::int64_t b);
 /// a later layout decides get `to` added to their alignment and count as 0.
 std::int64_t file_start(Block* b, std::int64_t to);
 
-/// `offsets(items)`: the base-relative positions of an array's element placeables (after layout).
-inline std::vector<std::int64_t> offsets(const std::vector<Placeable*>& ps) {
-  std::vector<std::int64_t> out;
+/// `offsets(items[, origin[, null_val]])`: the positions of an array's element placeables (after
+/// layout).
+inline std::vector<i128> offsets(const std::vector<Placeable*>& ps,
+                                 std::optional<i128> null_val = std::nullopt) {
+  std::vector<i128> out;
   out.reserve(ps.size());
-  for (const Placeable* p : ps) out.push_back(p->position());
+  for (const Placeable* p : ps) {
+    if (!p) {
+      out.push_back(null_val.value_or(0));
+      continue;
+    }
+    i128 v = static_cast<i128>(p->position());
+    if (null_val && v == *null_val)
+      fail(ErrorCode::Derive, "pointer offset " + to_string(v) + " equals the null value");
+    out.push_back(v);
+  }
+  return out;
+}
+
+inline std::vector<i128> offsets(const std::vector<Placeable*>& ps, i128 origin,
+                                 std::optional<i128> null_val = std::nullopt) {
+  std::vector<i128> out;
+  out.reserve(ps.size());
+  for (const Placeable* p : ps) {
+    if (!p) {
+      out.push_back(null_val.value_or(0));
+      continue;
+    }
+    i128 v = static_cast<i128>(p->position()) - origin;
+    if (null_val && v == *null_val)
+      fail(ErrorCode::Derive, "pointer offset " + to_string(v) + " equals the null value");
+    out.push_back(v);
+  }
+  return out;
+}
+
+template <class F, std::enable_if_t<std::is_invocable_v<F, std::int64_t>, int> = 0>
+inline std::vector<i128> offsets(const std::vector<Placeable*>& ps, F&& origin_fn,
+                                 std::optional<i128> null_val = std::nullopt) {
+  std::vector<i128> out;
+  out.reserve(ps.size());
+  for (std::size_t i = 0; i < ps.size(); i++) {
+    const Placeable* p = ps[i];
+    if (!p) {
+      out.push_back(null_val.value_or(0));
+      continue;
+    }
+    i128 v = static_cast<i128>(p->position()) - static_cast<i128>(origin_fn(static_cast<std::int64_t>(i)));
+    if (null_val && v == *null_val)
+      fail(ErrorCode::Derive, "pointer offset " + to_string(v) + " equals the null value");
+    out.push_back(v);
+  }
   return out;
 }
 

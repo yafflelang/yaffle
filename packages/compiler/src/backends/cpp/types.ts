@@ -8,10 +8,10 @@
  * std::shared_ptr for struct/array/union targets and the value (std::optional when nullable)
  * otherwise. Conditional fields and optional inputs are std::optional.
  */
-import type { IrPrimKind, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
+import type { IrField, IrPrimKind, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
 import { stripLayers } from "./analysis.ts";
 import { Code, intLit } from "./code.ts";
-import type { Model } from "./model.ts";
+import type { Frame, Model } from "./model.ts";
 
 export function primCppType(p: IrPrimKind): string {
   if (p === "f16" || p === "f32") return "float";
@@ -32,7 +32,8 @@ export class TypeMapper {
 
   constructor(model: Model) {
     this.model = model;
-    model.cppTypeOf = t => this.type(t);
+    model.cppTypeOf = (s, f) =>
+      f.field ? this.fieldType(s, f.field, f.frames) : this.type(f.bit!.type);
   }
 
   structRef(id: string): string {
@@ -41,24 +42,27 @@ export class TypeMapper {
   }
 
   /** C++ type of a value read with IR type `t`. */
-  type(t: IrType): string {
+  type(t: IrType, hasPtr = false): string {
     switch (t.kind) {
       case "prim":
         return primCppType(t.prim);
+      case "dynInt":
+        return intCppType(64, t.signed);
       case "bool":
         return "bool";
       case "string":
         return "std::string";
       case "bytes":
         return "yaffle::Bytes";
-      case "array":
-        return `std::vector<${this.type(t.element)}>`;
+      case "array": {
+        const ep = t.elementPlacement;
+        const elem = ep ? this.placedType(t.element, hasPtr, ep) : this.type(t.element);
+        return `std::vector<${elem}>`;
+      }
       case "struct":
         return this.structRef(t.struct);
       case "enum":
         return this.model.enumName(t.enum);
-      case "pointer":
-        return this.pointerType(t);
       case "extern": {
         const x = this.model.extern(t.extern);
         return x.kind === "type" ? this.valueType(x.valueType) : "yaffle::Bytes";
@@ -68,23 +72,44 @@ export class TypeMapper {
       case "transform":
         return this.valueType(t.valueType);
       case "layered":
-        return this.type(t.inner);
+        return this.type(t.inner, hasPtr);
     }
   }
 
-  /** Pointer targets: shared for struct/array/union/byte array targets (identity), values otherwise. */
-  pointerType(t: Extract<IrType, { kind: "pointer" }>): string {
-    const x = stripLayers(t.target);
-    if (x.kind === "struct") return `std::shared_ptr<${this.model.structName(x.struct)}>`;
-    if (x.kind === "array" || x.kind === "union" || x.kind === "bytes")
-      return `std::shared_ptr<${this.type(x)}>`;
-    const v = this.type(t.target);
-    return t.nullValue !== undefined && !t.emptyIsNull ? `std::optional<${v}>` : v;
+  /** C++ type of a placed target (pointer `*` gets `std::shared_ptr` for composite types). */
+  placedType(
+    t: IrType,
+    hasPtr: boolean,
+    pl: { nullWhen?: unknown; emptyIsNull?: boolean } | undefined
+  ): string {
+    const raw = this.type(t);
+    if (hasPtr && this.sharedTarget(t)) {
+      return raw.startsWith("std::shared_ptr<") ? raw : `std::shared_ptr<${raw}>`;
+    }
+    if (pl?.nullWhen && !pl.emptyIsNull && !raw.startsWith("std::shared_ptr<")) {
+      return `std::optional<${raw}>`;
+    }
+    return raw;
+  }
+
+  /** C++ value type of a field (taking companion `_ptr_*` and `placement.nullWhen` into account). */
+  fieldType(s: IrStruct, f: IrField, scope?: readonly Frame[]): string {
+    const hasPtr = this.model.hasPtrSlot(s, f.name, scope);
+    if (f.placement) return this.placedType(f.type, hasPtr, f.placement);
+    return this.type(f.type, hasPtr);
+  }
+
+  isSharedPtrField(s: IrStruct, f: IrField, scope?: readonly Frame[]): boolean {
+    const x = stripLayers(f.type);
+    if (x.kind === "struct") return this.model.isShared(x.struct);
+    return Boolean(
+      f.placement && this.model.hasPtrSlot(s, f.name, scope) && this.sharedTarget(f.type)
+    );
   }
 
   /**
-   * True if pointers to this target type hold a shared object (null = nullptr). Byte arrays too:
-   * two pointers to one are one object, a `$ref` in JSON (D3).
+   * True if pointers (`_ptr_*`) to this target type hold a shared object (null = nullptr).
+   * Byte arrays too: two pointers to one are one object, a `$ref` in JSON (D3).
    */
   sharedTarget(target: IrType): boolean {
     const x = stripLayers(target);
@@ -151,16 +176,21 @@ export class TypeMapper {
   }
 
   /** The member type of a field (optional when conditional or an optional input). */
-  memberType(s: IrStruct, name: string, t: IrType): string {
-    const c = this.type(t);
-    return this.model.isOptionalMember(s, name) ? `std::optional<${c}>` : c;
+  memberType(s: IrStruct, slot: string, f?: IrField, scope?: readonly Frame[], t?: IrType): string {
+    const c = f ? this.fieldType(s, f, scope) : this.type(t!);
+    return this.model.isOptionalMember(s, slot) ? `std::optional<${c}>` : c;
   }
 
   /** Default member initializer for scalars. */
-  defaultInit(t: IrType): string {
+  defaultInit(t: IrType, s?: IrStruct, f?: IrField, scope?: readonly Frame[]): string {
+    if (f?.placement) {
+      if (s && this.isSharedPtrField(s, f, scope)) return "";
+      if (f.placement.nullWhen && !f.placement.emptyIsNull) return "";
+    }
     const x = stripLayers(t);
     switch (x.kind) {
       case "prim":
+      case "dynInt":
         return " = 0";
       case "bool":
         return " = false";
@@ -172,9 +202,6 @@ export class TypeMapper {
         const e = this.model.extern(x.extern);
         return e.kind === "type" ? valueInit(e.valueType) : "";
       }
-      case "pointer":
-        if (this.sharedTarget(x.target) || (x.nullValue !== undefined && !x.emptyIsNull)) return "";
-        return this.defaultInit(x.target);
       default:
         return "";
     }

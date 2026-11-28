@@ -35,6 +35,7 @@ struct Loc {
   std::int64_t base = 0;
   std::int64_t end = 0;
   std::int64_t index = -1;
+  std::int64_t array_count = -1;
   bool strict = false;
 };
 
@@ -91,7 +92,7 @@ struct ScanCtx {
   Doc* doc;
   int space;
   const Kid* self = nullptr;
-  Loc loc(const Reader& r) const { return Loc{space, r.pos, r.base, r.raw_end(), r.index, r.strict}; }
+  Loc loc(const Reader& r) const { return Loc{space, r.pos, r.base, r.raw_end(), r.index, r.array_count, r.strict}; }
 };
 
 /// A step of a view's path from the root: field and element, how to find the child's value in a

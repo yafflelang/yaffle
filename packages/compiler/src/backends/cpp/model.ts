@@ -74,8 +74,8 @@ export class Model {
   private readonly placeableMemo = new Map<string, boolean>();
   private readonly fieldsMemo = new Map<string, FieldRef[]>();
   private readonly slotsMemo = new Map<string, { slots: SlotRef[]; of: Map<FieldRef, string> }>();
-  /** The C++ type of an IR type (set by the TypeMapper): which declarations share a member. */
-  cppTypeOf: ((t: IrType) => string) | undefined;
+  /** The C++ type of an IR field (set by the TypeMapper): which declarations share a member. */
+  cppTypeOf: ((s: IrStruct, f: FieldRef) => string) | undefined;
   private readonly sizeMemo = new Map<string, number | null>();
   private readonly structNames = new Map<string, string>();
   private readonly enumNames = new Map<string, string>();
@@ -100,13 +100,16 @@ export class Model {
     for (const x of program.externs) this.externs.set(x.id, x);
     this.assignNames();
     for (const s of program.structs) {
+      const notePlacement = (t: IrType, ownership?: "owned" | "ref"): void => {
+        if (ownership === "ref") this.refTargetKeys.add(this.typeKey(t));
+        this.noteTarget(t);
+      };
       this.walkTypes(s.members, t => {
-        if (t.kind !== "pointer") return;
-        if (t.ownership === "ref") this.refTargetKeys.add(this.typeKey(t.target));
-        this.noteTarget(t.target);
+        if (t.kind === "array" && t.elementPlacement)
+          notePlacement(t.element, t.elementPlacement.ownership);
       });
       forEachMember(s.members, m => {
-        if (m.kind === "field" && m.placement) this.noteTarget(m.type);
+        if (m.kind === "field" && m.placement) notePlacement(m.type, m.placement.ownership);
       });
       this.noteStreams(s);
     }
@@ -135,8 +138,7 @@ export class Model {
   /** Records the arrays and piece size fields of `from arr[*].piece` streams. */
   private noteStreams(s: IrStruct): void {
     for (const f of this.fields(s)) {
-      let st = f.field?.from?.stream;
-      while (st?.kind === "slice") st = st.stream;
+      const st = f.field?.from?.stream;
       if (st?.kind !== "each") continue;
       const arr = this.field(s, st.array)?.field;
       const t = arr ? strip(arr.type) : undefined;
@@ -160,12 +162,6 @@ export class Model {
       case "array":
         this.hardDeps(t.element, out, true);
         return;
-      case "pointer": {
-        // Pointer targets are shared (struct/array/union) or values (scalars, strings).
-        const x = strip(t.target);
-        if (x.kind === "union") this.hardDeps(x, out, true);
-        return;
-      }
       case "union":
         for (const v of t.variants) this.hardDeps(v.type, out, inVector);
         return;
@@ -283,9 +279,6 @@ export class Model {
         case "array":
           visit(t.element);
           break;
-        case "pointer":
-          visit(t.target);
-          break;
         case "union":
           for (const v of t.variants) visit(v.type);
           break;
@@ -334,9 +327,10 @@ export class Model {
     const of = new Map<FieldRef, string>();
     const byType = new Map<string, SlotRef>();
     const taken = new Set(this.fields(s).map(f => memberName(f.name)));
-    const typeOf = this.cppTypeOf ?? ((t: IrType) => JSON.stringify(t));
+    const typeOf =
+      this.cppTypeOf ?? ((_s: IrStruct, f: FieldRef) => JSON.stringify(f.field ?? f.bit));
     for (const f of this.fields(s)) {
-      const key = `${f.name}:${typeOf(f.field ? f.field.type : f.bit!.type)}`;
+      const key = `${f.name}:${typeOf(s, f)}`;
       const prev = byType.get(key);
       if (prev) {
         prev.conditional = true;
@@ -425,14 +419,18 @@ export class Model {
 
   // ── placeables ─────────────────────────────────────────────────────────────
 
+  /** True if a companion hidden pointer slot `_ptr_<name>` exists in `s`. */
+  hasPtrSlot(s: IrStruct, name: string, scope?: readonly Frame[]): boolean {
+    return this.field(s, `_ptr_${name}`, scope) !== undefined;
+  }
+
   /** True if writing a value of this type can create placeables in the enclosing base region. */
   hasPlaceables(t: IrType): boolean {
     switch (t.kind) {
-      case "pointer":
-        return t.ownership === "owned";
       case "struct":
         return this.structHasPlaceables(t.struct);
       case "array":
+        if (t.elementPlacement?.ownership === "ref") return false;
         return t.elementPlacement !== undefined || this.hasPlaceables(t.element);
       case "union":
         return t.variants.some(v => this.hasPlaceables(v.type));
@@ -461,7 +459,9 @@ export class Model {
     return someMember(
       ms,
       m =>
-        m.kind === "field" && (m.placement !== undefined || (!m.from && this.hasPlaceables(m.type)))
+        m.kind === "field" &&
+        ((m.placement !== undefined && m.placement.ownership !== "ref") ||
+          (!m.from && this.hasPlaceables(m.type)))
     );
   }
 
@@ -471,12 +471,14 @@ export class Model {
     switch (t.kind) {
       case "prim":
         return primSize(t.prim);
+      case "dynInt": {
+        const w = literalInt(t.width);
+        return w !== undefined && w >= 0 && w <= 8 ? w : undefined;
+      }
       case "bool":
         return 1;
       case "enum":
         return primSize(this.enum(t.enum).storage);
-      case "pointer":
-        return primSize(t.storage);
       case "string": {
         const n = t.length.kind === "count" ? literalInt(t.length.expr) : undefined;
         return n === undefined ? undefined : n * t.unit;
@@ -540,10 +542,7 @@ export class Model {
     for (const l of layers) {
       if (size === undefined) return undefined;
       if (l.kind === "size") size = literalInt(l.size);
-      else if (l.kind === "padUntil") {
-        const n = literalInt(l.size);
-        size = n === undefined ? undefined : Math.max(n, size);
-      } else if (l.kind === "padBefore" || l.kind === "padAfter") {
+      else if (l.kind === "padBefore" || l.kind === "padAfter") {
         const n = literalInt(l.count);
         size = n === undefined ? undefined : size + n;
       } else if (l.kind !== "endian" && l.kind !== "strict") return undefined;
@@ -558,6 +557,8 @@ export class Model {
     switch (t.kind) {
       case "prim":
         return t.prim + (t.endian === "inherit" ? "" : t.endian);
+      case "dynInt":
+        return `dynInt:${t.signed ? "i" : "u"}`;
       case "bool":
         return "bool";
       case "string":
@@ -570,8 +571,6 @@ export class Model {
         return this.struct(t.struct).name;
       case "enum":
         return `enum:${t.enum}`;
-      case "pointer":
-        return `*${this.typeKey(t.target)}`;
       case "extern":
         return `extern:${t.extern}`;
       case "union":

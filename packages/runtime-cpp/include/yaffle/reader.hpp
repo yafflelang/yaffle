@@ -67,6 +67,7 @@ class Reader {
   std::int64_t pos = 0;
   std::int64_t base = 0;
   std::int64_t index = -1;
+  std::int64_t array_count = -1;
   bool strict = false;
   /// Offset reported for errors inside a decoded region (-1: none).
   std::int64_t outer = -1;
@@ -153,8 +154,8 @@ class Reader {
 
   /// Narrows the region to `n` bytes from `pos`; returns the previous end for `close_window`.
   std::int64_t window(std::int64_t n);
-  /// Skips the rest of the window (padding: zero in strict mode) and restores the outer end.
-  void close_window(std::int64_t saved, bool strict_pad);
+  /// Skips the rest of the window (padding: `fill` in strict mode) and restores the outer end.
+  void close_window(std::int64_t saved, bool strict_pad, const Fill& fill = Fill(0));
 
   /// Bytes `[start, stop)` (absolute) without moving `pos`; valid until the reader reads again.
   BytesView peek_bytes(std::int64_t start, std::int64_t stop);
@@ -184,6 +185,18 @@ class Reader {
   float f16(bool le) { return half_to_float(static_cast<std::uint16_t>(uN(2, le))); }
   float f32(bool le) { return bits_to_f32(static_cast<std::uint32_t>(uN(4, le))); }
   double f64(bool le) { return bits_to_f64(uN(8, le)); }
+  std::uint64_t dyn_uint(i128 width, bool le) {
+    if (width < 0 || width > 8)
+      fail(ErrorCode::Range, "integer width " + to_string(width) + " is not 0..8");
+    int w = static_cast<int>(width);
+    return w == 0 ? 0 : uN(w, le);
+  }
+  std::int64_t dyn_int(i128 width, bool le) {
+    if (width < 0 || width > 8)
+      fail(ErrorCode::Range, "integer width " + to_string(width) + " is not 0..8");
+    int w = static_cast<int>(width);
+    return w == 0 ? 0 : sign_extend(uN(w, le), w * 8);
+  }
 
   bool boolean(bool strict_check) {
     std::int64_t s = pos;
@@ -206,14 +219,15 @@ class Reader {
   }
   /// Bytes up to a terminator byte (consumed, not part of the value).
   Bytes bytes_until(i128 term);
-  Bytes bytes_rest() { return bytes(end() - pos); }
+  Bytes bytes_rest(std::int64_t reserve_end = 0);
 
   // ── strings ───────────────────────────────────────────────────────────────
 
   /// `n_units` code units; the value stops at the first NUL unit unless `exact`.
   std::string str(std::int64_t n_units, int unit, Encoding enc, bool le, bool exact = false);
-  std::string str_until(int unit, Encoding enc, bool le);
-  std::string str_rest(int unit, Encoding enc, bool le) { return str((end() - pos) / unit, unit, enc, le); }
+  std::string str_until(int unit, Encoding enc, bool le, i128 term = 0);
+  std::string str_rest(int unit, Encoding enc, bool le, std::int64_t reserve_end = 0,
+                       bool exact = false);
 
   // ── padding ─────────────────────────────────────────────────────────────
 
@@ -223,11 +237,10 @@ class Reader {
       fail(ErrorCode::Range, "invalid padding length " + to_string(n));
     pad(static_cast<std::int64_t>(n), fill, strict_pad);
   }
-  /// Pads until `(pos - origin + offset) % to == 0`; `origin` is `base`, or 0 (the start of
-  /// this byte space) for `align(…, from: file)`.
-  void align_at(i128 to, std::int64_t origin, i128 offset, const Fill& fill, bool strict_pad);
-  void align(i128 to, const Fill& fill, bool strict_pad) { align_at(to, base, 0, fill, strict_pad); }
-  void pad_until(std::int64_t start, i128 size, const Fill& fill, bool strict_pad);
+  /// Pads until `(pos - origin) % to == 0`; `origin` is `base`, or 0 (the start of this byte
+  /// space) for `align(…, from: file)`.
+  void align_at(i128 to, std::int64_t origin, const Fill& fill, bool strict_pad);
+  void align(i128 to, const Fill& fill, bool strict_pad) { align_at(to, base, fill, strict_pad); }
 
   // ── targets and identity ──────────────────────────────────────────────────
 
@@ -236,11 +249,12 @@ class Reader {
   /// contents are read, so cycles work: a pointer back to an object still being read gets a
   /// non-owning reference, which keeps cyclic graphs free of reference-count cycles.
   template <class T, class F>
-  std::shared_ptr<T> target_obj(std::int64_t addr, const std::string& key, F&& read) {
+  std::shared_ptr<T> target_obj(std::int64_t addr, const std::string& key, F&& read, bool ref = false) {
     std::string k = ident_key(addr, key);
     auto it = ident_.find(k);
     if (it != ident_.end()) {
       last_target_end = it->second.end;
+      if (!ref && it->second.end > max_end) max_end = it->second.end;
       auto p = std::static_pointer_cast<T>(it->second.obj);
       return it->second.in_progress ? non_owning(p) : p;
     }
@@ -249,9 +263,18 @@ class Reader {
     ident_[k] = IdentEntry{obj, addr, true};
     {
       const std::int64_t from = pos;
+      struct MaxGuard {
+        std::int64_t& m;
+        std::int64_t saved;
+        bool restore;
+        ~MaxGuard() {
+          if (restore) m = saved;
+        }
+      } mg{max_end, max_end, ref};
       Restore<std::int64_t> re(end_, target_end(addr));
       Restore<std::int64_t> rp(pos, addr);
       Restore<std::int64_t> ri(index, -1);
+      Restore<std::int64_t> rc(array_count, -1);
       try {
         read(*obj);
       } catch (...) {
@@ -262,7 +285,7 @@ class Reader {
       e.end = pos;
       e.in_progress = false;
       last_target_end = pos;
-      if (pos > max_end) max_end = pos;
+      if (!ref && pos > max_end) max_end = pos;
       if (origins) origins->objects[obj.get()] = Origins::Range{addr, pos - addr};
     }
     return obj;
@@ -270,12 +293,21 @@ class Reader {
 
   /// Reads a value target (string, bytes, scalar) at `addr`; values have no identity.
   template <class F>
-  auto target_value(std::int64_t addr, F&& read) -> decltype(read()) {
+  auto target_value(std::int64_t addr, F&& read, bool ref = false) -> decltype(read()) {
     check_addr(addr);
     const std::int64_t from = pos;
+    struct MaxGuard {
+      std::int64_t& m;
+      std::int64_t saved;
+      bool restore;
+      ~MaxGuard() {
+        if (restore) m = saved;
+      }
+    } mg{max_end, max_end, ref};
     Restore<std::int64_t> re(end_, target_end(addr));
     Restore<std::int64_t> rp(pos, addr);
     Restore<std::int64_t> ri(index, -1);
+    Restore<std::int64_t> rc(array_count, -1);
     auto v = [&] {
       try {
         return read();
@@ -284,8 +316,31 @@ class Reader {
       }
     }();
     last_target_end = pos;
-    if (pos > max_end) max_end = pos;
+    if (!ref && pos > max_end) max_end = pos;
     return v;
+  }
+
+  /// Runs one union variant: inline values it read are kept only if it matches.
+  template <class F>
+  void variant(F&& read) {
+    if (!on_inline) {
+      read();
+      return;
+    }
+    auto* outer = union_inlines_;
+    std::vector<InlineRecord> mine;
+    union_inlines_ = &mine;
+    struct Guard {
+      std::vector<InlineRecord>*& slot;
+      std::vector<InlineRecord>* prev;
+      ~Guard() { slot = prev; }
+    } g{union_inlines_, outer};
+    read();
+    if (outer) {
+      outer->insert(outer->end(), mine.begin(), mine.end());
+    } else {
+      for (const auto& rec : mine) on_inline(rec.obj, rec.addr, rec.key);
+    }
   }
 
   /// An inline struct of a type pointers can target: one object per (address, type).
@@ -312,17 +367,44 @@ class Reader {
     IdentEntry& e = ident_[k];
     e.end = pos;
     e.in_progress = false;
-    if (on_inline) on_inline(obj, start, key);
+    if (on_inline) {
+      if (union_inlines_)
+        union_inlines_->push_back(InlineRecord{obj, start, key});
+      else
+        on_inline(obj, start, key);
+    }
     return obj;
   }
 
   /// Runs `read` at absolute `addr` and restores `pos` (no identity tracking).
   template <class F>
-  void peek_at(std::int64_t addr, F&& read) {
+  void peek_at(std::int64_t addr, F&& read, bool ref = false) {
+    struct MaxGuard {
+      std::int64_t& m;
+      std::int64_t saved;
+      bool restore;
+      ~MaxGuard() {
+        if (restore) m = saved;
+      }
+    } mg{max_end, max_end, ref};
     Restore<std::int64_t> re(end_, target_end(addr));
     Restore<std::int64_t> rp(pos, addr);
     read();
-    if (pos > max_end) max_end = pos;
+    if (!ref && pos > max_end) max_end = pos;
+  }
+
+  /// `peek<T>(delta)`: reads at `pos + delta` without advancing `pos` or expanding `max_end`.
+  template <class F>
+  auto peek(i128 delta, F&& read) -> decltype(read()) {
+    const std::int64_t saved_pos = pos;
+    i128 target_i = static_cast<i128>(saved_pos) + delta;
+    if (target_i < 0 || target_i > (static_cast<i128>(1) << 62) ||
+        !covers(static_cast<std::int64_t>(target_i))) {
+      fail_at(ErrorCode::Eof, "peek offset " + to_string(target_i) + " is outside the region", saved_pos);
+    }
+    Restore<std::int64_t> re(end_, end_);
+    Restore<std::int64_t> rp(pos, static_cast<std::int64_t>(target_i));
+    return read();
   }
 
   [[noreturn]] void union_fail(std::vector<Error> errors, std::int64_t start) const;
@@ -382,9 +464,15 @@ class Reader {
   std::int64_t wstart_ = 0;
   std::int64_t wend_ = 0;
   std::shared_ptr<const void> wown_;
-  /// Offset from pos of the next unit (1, 2 or 4 bytes) equal to `byte` (for units > 1: a NUL
-  /// unit), or -1 if the region ends first.
-  std::int64_t find_unit(std::int64_t unit, std::uint8_t byte);
+  struct InlineRecord {
+    std::shared_ptr<void> obj;
+    std::int64_t addr;
+    std::string key;
+  };
+  std::vector<InlineRecord>* union_inlines_ = nullptr;
+  /// Offset from pos of the next unit (1, 2 or 4 bytes) equal to `term`, or -1 if the region ends
+  /// first.
+  std::int64_t find_unit(int unit, std::uint32_t term, bool le);
   /// Refills the window to hold [at, at + n) (EOF if the bytes don't exist).
   void refill(std::int64_t at, std::int64_t n);
   std::unordered_map<std::string, IdentEntry> ident_;

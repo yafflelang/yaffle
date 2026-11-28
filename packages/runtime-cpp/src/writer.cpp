@@ -33,10 +33,16 @@ const LEntry* LStruct::get(std::string_view name) const {
 }
 
 Placeable::Placeable(Block* b, std::string n, const PlaceOptions& o)
-    : block(b), constraint(o.constraint), fixed(o.fixed), min(o.min), name(std::move(n)) {
+    : block(b), constraint(o.constraint), fixed(o.fixed), trailer(o.trailer), min(o.min), name(std::move(n)) {
   // A fixed placement's position is known before its content is written: inner alignment is
   // computed from it instead of constraining the block's start.
-  if (o.fixed) b->fixed_at = *o.fixed;
+  if (o.fixed && !o.trailer) b->fixed_at = *o.fixed;
+}
+
+std::int64_t RefTarget::position() const {
+  if (resolved) return resolved_pos;
+  if (escalate) throw UnresolvedRefError();
+  fail(ErrorCode::Ref, "target " + name + " was not resolved");
 }
 
 // ── extents ────────────────────────────────────────────────────────────────────
@@ -47,8 +53,10 @@ void Extent::set_stage(int k, std::int64_t size) {
 }
 
 std::int64_t Extent::size() const {
+  if (pre_encoded) return static_cast<std::int64_t>(pre_encoded->size());
   if (!block && !whole) fail(ErrorCode::Derive, "size of a field that was not written");
   if (whole) return whole->output ? static_cast<std::int64_t>(whole->output->size()) : whole->root->size();
+  if (placeable && placeable->is_ref_target()) return static_cast<const RefTarget*>(placeable)->resolved_size;
   if (placeable) return placeable->block->size();
   if (end < 0) return block->size() - start;
   return end - start;
@@ -64,11 +72,12 @@ std::int64_t Extent::pos() const {
 std::int64_t Extent::stage(int k) const {
   if (k < static_cast<int>(stages.size()) && stages[static_cast<std::size_t>(k)] >= 0)
     return stages[static_cast<std::size_t>(k)];
-  if (k >= static_cast<int>(stages.size()) && (end >= 0 || placeable)) return size();
+  if (k >= static_cast<int>(stages.size()) && (end >= 0 || placeable || pre_encoded)) return size();
   fail(ErrorCode::Derive, "encoded size at layer " + std::to_string(k) + " is not available yet");
 }
 
 BytesView Extent::bytes() const {
+  if (pre_encoded) return BytesView(*pre_encoded);
   const Block* b = placeable ? placeable->block : block;
   const Region* r = whole ? whole : b->region;
   if (!r->output) {
@@ -113,122 +122,131 @@ bool Region::pending(const Block* block, std::int64_t start, std::int64_t end) c
   };
   for (const Fixup& f : fixups)
     if (hits(f.block, f.at, f.width)) return true;
-  for (const RefUse& u : ref_uses)
-    if (hits(u.mark.block, u.mark.at, prim_info(u.kind).size)) return true;
   return false;
 }
 
-const Bytes& Region::finish() {
-  layout_region(*this);
-  std::int64_t size = 0;
-  for (const auto& b : blocks) {
-    if (b->pos < 0) continue;
-    size = std::max(size, b->pos + b->size());
-  }
-  if (align_end > 1) size = (size + align_end - 1) / align_end * align_end;
-  for (bool changed = !align_ends.empty(); changed;) {
-    changed = false;
-    for (const auto& a : align_ends) {
-      std::int64_t start = a.file ? file_start(root, a.to) : 0;
-      std::int64_t pad = (((-(start + size + a.offset)) % a.to) + a.to) % a.to;
+std::int64_t align_region_end_size(const Region& region, std::int64_t size) {
+  if (region.align_end > 1) size = (size + region.align_end - 1) / region.align_end * region.align_end;
+  for (int guard = 0; !region.align_ends.empty() && guard < 64; guard++) {
+    bool changed = false;
+    for (const auto& a : region.align_ends) {
+      std::int64_t start = a.file ? file_start(region.root, a.to) : 0;
+      std::int64_t pad = (((-(start + size)) % a.to) + a.to) % a.to;
       if (pad) {
         size += pad;
         changed = true;
       }
     }
-    if (align_end > 1 && size % align_end) {
-      size = (size + align_end - 1) / align_end * align_end;
+    if (region.align_end > 1 && size % region.align_end) {
+      size = (size + region.align_end - 1) / region.align_end * region.align_end;
       changed = true;
     }
+    if (!changed) break;
   }
+  return size;
+}
+
+const Bytes& Region::finish() {
+  layout_region(*this);
+  std::int64_t size = min_size;
+  for (const auto& b : blocks) {
+    if (b->pos < 0 || (b->size() == 0 && b->kept)) continue;
+    size = std::max(size, b->pos + b->size());
+  }
+  size = align_region_end_size(*this, size);
   output.emplace(static_cast<std::size_t>(size), 0);
   Bytes& out = *output;
   for (const auto& b : blocks) {
     if (b->pos < 0 || b->data.empty()) continue;
     std::memcpy(out.data() + b->pos, b->data.data(), b->data.size());
   }
-  auto run = [&](Fixup& f) {
+  auto run = [&](Fixup& f, bool allow_escalate) {
     try {
       f.run(out, f.block->pos + f.at);
+    } catch (const UnresolvedRefError&) {
+      if (allow_escalate) {
+        unresolved_fixups.push_back(f);
+        return;
+      }
+      throw;
     } catch (Error& e) {
       e.seal_with(f.path);
       throw;
     }
   };
   for (auto& f : fixups)
-    if (f.phase == 0) run(f);
+    if (f.phase == 0) run(f, false);
   resolve_refs(out);
+  for (auto& f : fixups)
+    if (f.phase == 1) run(f, escalate);
   std::vector<Fixup*> late;
   for (auto& f : fixups)
-    if (f.phase == 2) late.push_back(&f);
-  std::stable_sort(late.begin(), late.end(), [](const Fixup* a, const Fixup* b) { return a->depth > b->depth; });
-  for (Fixup* f : late) run(*f);
+    if (f.phase >= 2) late.push_back(&f);
+  std::stable_sort(late.begin(), late.end(), [](const Fixup* a, const Fixup* b) {
+    return a->phase != b->phase ? a->phase < b->phase : a->depth > b->depth;
+  });
+  for (Fixup* f : late) run(*f, escalate);
   return out;
 }
 
-static void write_offset(Bytes& out, std::int64_t abs, Prim kind, bool le, std::int64_t value,
-                         const std::optional<i128>& null_value) {
-  if (null_value && static_cast<i128>(value) == *null_value)
-    fail(ErrorCode::Derive, "pointer offset " + std::to_string(value) + " equals the null value");
-  PrimInfo p = prim_info(kind);
-  if (!p.is_signed && value < 0)
-    fail(ErrorCode::Range, "negative offset " + std::to_string(value) + " for " + prim_name(kind));
-  check_prim(value, kind, "pointer");
-  store_uint(out.data() + abs, p.size, static_cast<std::uint64_t>(value), le);
-}
-
 void Region::resolve_refs(Bytes& out) {
-  if (ref_uses.empty()) return;
-  std::map<std::pair<const void*, std::string>, std::int64_t> by_identity;
+  if (ref_resolves.empty()) return;
+  struct Hit {
+    std::int64_t abs;
+    std::int64_t len;
+  };
+  std::map<std::pair<const void*, std::string>, Hit> by_identity;
   for (const auto& s : ref_sites) {
     if (s.block->pos < 0 || !s.value) continue;
     std::int64_t abs = s.block->pos + s.start;
+    std::int64_t len = s.end - s.start;
     auto key = std::make_pair(s.value, s.key);
     auto it = by_identity.find(key);
-    if (it == by_identity.end() || abs < it->second) by_identity[key] = abs;
+    if (it == by_identity.end() || abs < it->second.abs) by_identity[key] = Hit{abs, len};
   }
-  std::optional<std::unordered_map<std::string, std::int64_t>> by_encoding;
-  auto encoding_index = [&]() -> std::unordered_map<std::string, std::int64_t>& {
+  std::optional<std::unordered_map<std::string, Hit>> by_encoding;
+  auto encoding_index = [&]() -> std::unordered_map<std::string, Hit>& {
     if (by_encoding) return *by_encoding;
     by_encoding.emplace();
     for (const auto& s : ref_sites) {
       if (s.block->pos < 0) continue;
       std::int64_t abs = s.block->pos + s.start;
+      std::int64_t len = s.end - s.start;
       std::string key = s.key;
       key += '|';
-      key.append(reinterpret_cast<const char*>(out.data() + abs), static_cast<std::size_t>(s.end - s.start));
+      key.append(reinterpret_cast<const char*>(out.data() + abs), static_cast<std::size_t>(len));
       auto it = by_encoding->find(key);
-      if (it == by_encoding->end() || abs < it->second) (*by_encoding)[key] = abs;
+      if (it == by_encoding->end() || abs < it->second.abs) (*by_encoding)[key] = Hit{abs, len};
     }
     return *by_encoding;
   };
-  for (auto& u : ref_uses) {
+  for (auto& u : ref_resolves) {
     try {
-      std::optional<std::int64_t> target;
+      std::optional<Hit> hit;
       if (u.value) {
         auto it = by_identity.find(std::make_pair(u.value, u.key));
-        if (it != by_identity.end()) target = it->second;
+        if (it != by_identity.end()) hit = it->second;
       }
-      if (!target) {
+      if (!hit) {
         Bytes enc = u.encoding ? *u.encoding : u.encode();
         std::string key = u.key;
         key += '|';
         key.append(reinterpret_cast<const char*>(enc.data()), enc.size());
         auto& idx = encoding_index();
         auto it = idx.find(key);
-        if (it != idx.end()) target = it->second;
+        if (it != idx.end()) hit = it->second;
       }
-      if (!target) {
+      if (!hit) {
         if (escalate) {
-          unresolved.push_back(u);
+          unresolved_refs.push_back(u);
           continue;
         }
         fail(ErrorCode::Ref, "no equal value is placed in this base for a @ref pointer");
       }
-      std::int64_t abs = u.mark.abs();
       std::int64_t base = u.base ? u.base->abs() : 0;
-      std::int64_t value = (u.relative ? *target - abs : *target - base) - (u.origin ? u.origin() : 0);
-      write_offset(out, abs, u.kind, u.le, value, u.null_value);
+      u.target->resolved = true;
+      u.target->resolved_pos = hit->abs - base;
+      u.target->resolved_size = hit->len;
     } catch (Error& e) {
       e.seal_with(u.path);
       throw;
@@ -285,17 +303,34 @@ void Writer::bytes_until(BytesView v, i128 term) {
 }
 
 void Writer::str(std::string_view s, int unit, Encoding enc, bool le, StrMode mode, std::int64_t n,
-                 bool exact) {
-  Bytes bs = encode_string(s, enc, le, exact);
+                 bool exact, i128 term) {
+  Bytes bs = encode_string(s, enc, le, exact || (mode == StrMode::Until && term != 0));
   if (mode == StrMode::Count) {
     if (static_cast<std::int64_t>(bs.size()) > n * unit)
       fail(ErrorCode::Input, "string of " + std::to_string(bs.size() / static_cast<std::size_t>(unit)) +
                                  " units exceeds the length " + std::to_string(n));
     bytes(bs);
     fill(n * unit - static_cast<std::int64_t>(bs.size()), Fill(0));
+  } else if (mode == StrMode::Until) {
+    if (term != 0) {
+      std::uint32_t target = static_cast<std::uint32_t>(static_cast<std::uint64_t>(term));
+      if (unit == 1)
+        target &= 0xffu;
+      else if (unit == 2)
+        target &= 0xffffu;
+      std::size_t units = bs.size() / static_cast<std::size_t>(unit);
+      for (std::size_t i = 0; i < units; i++) {
+        if (load_uint(bs.data() + i * static_cast<std::size_t>(unit), unit, le) == target)
+          fail(ErrorCode::Input, "string contains delimiter " + hex(static_cast<std::int64_t>(target)));
+      }
+      bytes(bs);
+      uint(unit, target, le);
+    } else {
+      bytes(bs);
+      fill(unit, Fill(0));
+    }
   } else {
     bytes(bs);
-    if (mode == StrMode::Until) fill(unit, Fill(0));
   }
 }
 
@@ -315,10 +350,8 @@ void Writer::pad(i128 n, const Fill& f) {
   fill(static_cast<std::int64_t>(n), f);
 }
 
-static std::int64_t checked_align(i128 to, i128 offset) {
+static std::int64_t checked_align(i128 to) {
   if (to <= 0 || to > (static_cast<i128>(1) << 40)) fail(ErrorCode::Range, "invalid alignment " + to_string(to));
-  if (offset < -(static_cast<i128>(1) << 40) || offset > (static_cast<i128>(1) << 40))
-    fail(ErrorCode::Range, "invalid alignment offset " + to_string(offset));
   return static_cast<std::int64_t>(to);
 }
 
@@ -337,8 +370,8 @@ std::int64_t file_start(Block* b, std::int64_t to) {
   return start;
 }
 
-void Writer::align_at(i128 to, const Fill& f, bool file, i128 offset) {
-  std::int64_t t = checked_align(to, offset);
+void Writer::align_at(i128 to, const Fill& f, bool file) {
+  std::int64_t t = checked_align(to);
   std::int64_t start;
   if (file)
     start = file_start(b, t);
@@ -347,23 +380,16 @@ void Writer::align_at(i128 to, const Fill& f, bool file, i128 offset) {
     if (!known) b->align = lcm(b->align, t);
     start = known.value_or(0);
   }
-  std::int64_t v = start + b->size() + static_cast<std::int64_t>(offset);
+  std::int64_t v = start + b->size();
   fill((((-v) % t) + t) % t, f);
 }
 
-void Writer::region_align_end(i128 to, bool file, i128 offset) {
-  std::int64_t t = checked_align(to, offset);
-  if (!file && offset == 0)
+void Writer::region_align_end(i128 to, bool file) {
+  std::int64_t t = checked_align(to);
+  if (!file)
     region->align_end = lcm(region->align_end, t);
   else
-    region->align_ends.push_back(Region::AlignEnd{t, file, static_cast<std::int64_t>(offset)});
-}
-
-void Writer::pad_until(std::int64_t start, i128 size, const Fill& f) {
-  std::int64_t used = b->size() - start;
-  if (size < used)
-    fail(ErrorCode::Input, "content of " + std::to_string(used) + " bytes exceeds padUntil(" + to_string(size) + ")");
-  fill(static_cast<std::int64_t>(size) - used, f);
+    region->align_ends.push_back(Region::AlignEnd{t, file});
 }
 
 std::function<std::int64_t()> Writer::end_at() const {
@@ -375,7 +401,7 @@ std::function<std::int64_t()> Writer::end_at() const {
   };
 }
 
-void Writer::size_window(std::int64_t start, i128 n, const WindowPtr& win, bool fills) {
+void Writer::size_window(std::int64_t start, i128 n, const WindowPtr& win, bool fills, const Fill& f) {
   if (win) {
     win->size = n < 0 ? 0 : static_cast<std::int64_t>(n);
     window_ = win->outer;
@@ -386,7 +412,7 @@ void Writer::size_window(std::int64_t start, i128 n, const WindowPtr& win, bool 
     fail(ErrorCode::Derive, "content of " + std::to_string(used) + " bytes does not fit size " + to_string(n));
   if (fills && used < n)
     fail(ErrorCode::Derive, "content of " + std::to_string(used) + " bytes reads to the end of its window: shorter than size " + to_string(n));
-  fill(static_cast<std::int64_t>(n) - used, Fill(0));
+  fill(static_cast<std::int64_t>(n) - used, f);
 }
 
 void Writer::reserve(std::int64_t n, int phase, std::function<void(Bytes& out, std::int64_t abs)> run) {
@@ -399,6 +425,15 @@ void Writer::reserve(std::int64_t n, int phase, std::function<void(Bytes& out, s
 void Writer::defer_prim(Prim k, bool le, std::function<i128()> compute, int phase) {
   reserve(prim_info(k).size, phase, [k, le, compute = std::move(compute)](Bytes& out, std::int64_t abs) {
     store_prim(out.data() + abs, k, check_prim(compute(), k), le);
+  });
+}
+
+void Writer::defer_dyn_int(i128 width, bool is_signed, bool le, std::function<i128()> compute, int phase) {
+  if (width < 0 || width > 8)
+    fail(ErrorCode::Range, "integer width " + to_string(width) + " is not 0..8");
+  int w = static_cast<int>(width);
+  reserve(w, phase, [w, is_signed, le, compute = std::move(compute)](Bytes& out, std::int64_t abs) {
+    write_dyn_int(out.data() + abs, w, compute(), is_signed, le);
   });
 }
 
@@ -435,6 +470,7 @@ Placeable* Writer::new_placeable(std::string name, const PlaceOptions& opts) {
 void Writer::fill_placeable(Placeable* p, const std::function<LEntry()>& write) {
   Restore<Block*> rb(b, p->block);
   Restore<std::int64_t> ri(index, -1);
+  Restore<std::int64_t> rc(count, -1);
   p->content = write();
 }
 
@@ -515,59 +551,41 @@ void Writer::anchor(const void* identity, const std::string& key, std::string na
   region->identity.emplace(k, p);
 }
 
-void Writer::pointer(Prim kind, bool le, Placeable* p, bool relative, std::optional<i128> null_value,
-                     std::function<std::int64_t()> origin) {
-  const int size = prim_info(kind).size;
-  if (!p) {
-    if (!null_value) fail(ErrorCode::Input, "null for a pointer that is not nullable");
-    i128 nv = *null_value;
-    reserve(size, 0, [kind, le, nv](Bytes& out, std::int64_t abs) {
-      store_prim(out.data() + abs, kind, check_prim(nv, kind), le);
-    });
-    return;
-  }
-  reserve(size, 0, [kind, le, p, relative, null_value, origin = std::move(origin)](Bytes& out, std::int64_t abs) {
-    if (p->position() < 0) fail(ErrorCode::Derive, "target " + p->name + " was not placed");
-    std::int64_t o = origin ? origin() : 0;
-    write_offset(out, abs, kind, le, (relative ? p->position() - abs : p->position()) - o, null_value);
-  });
-}
-
-void Writer::ref_pointer(Prim kind, bool le, const std::string& key, bool is_null, const void* identity,
-                         std::function<Bytes()> encode, bool relative, std::optional<i128> null_value,
-                         std::function<std::int64_t()> origin) {
-  if (is_null) {
-    pointer(kind, le, nullptr, relative, null_value);
-    return;
-  }
-  Mark m = mark();
-  fill(prim_info(kind).size, Fill(0));
-  RefUse u;
+RefTarget* Writer::ref_target(const std::string& key, const void* identity, std::string name,
+                              std::function<Bytes()> encode) {
+  region->anchor_blocks.push_back(std::make_unique<Block>(region));
+  region->ref_targets.push_back(
+      std::make_unique<RefTarget>(region->anchor_blocks.back().get(), std::move(name), region->escalate));
+  RefTarget* target = region->ref_targets.back().get();
+  RefResolve u;
+  u.target = target;
   u.key = key;
   u.path = path();
   u.value = identity;
   // Objects resolve by identity first; their encoding is computed only when that fails. Values
-  // (strings) match by encoding.
+  // match by encoding.
   if (identity)
     u.encode = std::move(encode);
   else
     u.encoding = encode();
-  u.origin = std::move(origin);
-  u.mark = m;
-  u.kind = kind;
-  u.le = le;
-  u.relative = relative;
-  u.null_value = null_value;
-  region->ref_uses.push_back(std::move(u));
+  region->ref_resolves.push_back(std::move(u));
+  return target;
 }
 
 void Writer::adopt_refs(Region& nested, Block* block, std::int64_t at) {
-  for (const auto& u : nested.unresolved) {
+  for (const auto& u : nested.unresolved_refs) {
     std::int64_t inner = u.base ? u.base->abs() : 0;
-    RefUse v = u;
-    v.mark = Mark{block, at + u.mark.abs()};
+    RefResolve v = u;
+    v.target->escalate = region->escalate;
     v.base = Mark{block, at + inner};
-    region->ref_uses.push_back(std::move(v));
+    region->ref_resolves.push_back(std::move(v));
+  }
+  for (const auto& f : nested.unresolved_fixups) {
+    Fixup g = f;
+    g.block = block;
+    g.at = at + f.block->pos + f.at;
+    if (g.phase < 2) g.phase = 1;
+    region->fixups.push_back(std::move(g));
   }
 }
 
@@ -586,6 +604,7 @@ void Writer::finish_nested(Region& r, const std::function<LEntry()>& write, bool
   Restore<Block*> rb(b, r.root);
   Restore<WindowPtr> rw(window_, nullptr);
   Restore<std::int64_t> ri(index, index);
+  Restore<std::int64_t> rc(count, count);
   r.adopt_root(write(), take_layout);
   r.finish();
 }
@@ -623,7 +642,7 @@ void Writer::base(const Layout* layout, const std::function<LEntry()>& write, co
   Block* block = b;
   std::int64_t at = block->size();
   bytes(*nested->output);
-  if (!nested->unresolved.empty()) {
+  if (!nested->unresolved_refs.empty() || !nested->unresolved_fixups.empty()) {
     adopt_refs(*nested, block, at);
     region->kept.push_back(std::move(nested));
   }
@@ -654,12 +673,14 @@ std::int64_t layout_padding(std::int64_t n) {
   return n;
 }
 
-void check_placement(std::int64_t offset, const Placeable* p, const char* name) {
+void check_placement(i128 offset, const Placeable* p, const char* name) {
   // An empty target reads back the same wherever its offset points.
-  if (p->block->size() == 0) return;
-  if (offset != p->block->pos)
-    fail(ErrorCode::Derive, std::string(name) + " was placed at " + std::to_string(p->block->pos) +
-                                " but its offset expression gives " + std::to_string(offset));
+  bool empty = p->is_ref_target() ? static_cast<const RefTarget*>(p)->resolved_size == 0
+                                  : p->block->size() == 0;
+  if (empty) return;
+  if (offset != static_cast<i128>(p->position()))
+    fail(ErrorCode::Derive, std::string(name) + " was placed at " + std::to_string(p->position()) +
+                                " but its offset expression gives " + to_string(offset));
 }
 
 void check_length(std::int64_t actual, i128 expected) {

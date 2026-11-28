@@ -2,7 +2,7 @@
  * Canonical JSON emitter (docs/CONFORMANCE.md §3): `to_json_X` / `from_json_X` per struct, and
  * `yaffle_struct_equal` (value equality of structs is equality of their canonical JSON).
  */
-import type { IrLiteral, IrStruct, IrType, IrValueType } from "../../ir/index.ts";
+import type { IrStruct, IrSwitchCaseValue, IrType, IrValueType } from "../../ir/index.ts";
 import { isOneWay, stripLayers, valueTypeOf } from "./analysis.ts";
 import { Code, str } from "./code.ts";
 import type { ExprCompiler, ExprCtx } from "./expr.ts";
@@ -131,6 +131,7 @@ export class JsonEmitter {
           it: fail,
           lambda: fail,
           builtin: fail,
+          peek: fail,
           sizeof: fail,
           offsetof: fail,
           encodedSize: fail,
@@ -146,8 +147,8 @@ export class JsonEmitter {
         }
         if (m.kind !== "switch") return fail();
         const d = x.compile(m.discriminant, ctx);
-        const eq = (vals: readonly IrLiteral[]): string[] =>
-          vals.map(v => x.equality("==", d, x.literal(v, m.discriminant.type)));
+        const eq = (vals: readonly IrSwitchCaseValue[]): string[] =>
+          vals.map(v => x.switchCaseCond(d, v, m.discriminant.type));
         if (fr.branch < m.cases.length) {
           const conds = eq(m.cases[fr.branch]!.values);
           return conds.length > 1 ? `(${conds.join(" || ")})` : (conds[0] ?? "false");
@@ -166,10 +167,31 @@ export class JsonEmitter {
   private fieldToJson(s: IrStruct, f: FieldRef, slot: string, test?: string): void {
     const c = this.code;
     const t = f.field ? f.field.type : f.bit!.type;
+    const hasPtr = f.field ? this.model.hasPtrSlot(s, f.name, f.frames) : false;
     const m = `v.${this.model.member(slot)}`;
     const path = `yaffle::ptr(p, ${str(f.name)})`;
     const set = (type: IrType, value: string): void => {
-      c.line(`o.set(${str(f.name)}, ${this.toJson(type, value, path)});`);
+      const x = stripLayers(type);
+      const pl = f.field?.placement;
+      if (pl && hasPtr && this.types.sharedTarget(type) && x.kind !== "struct") {
+        c.line(
+          `o.set(${str(f.name)}, ${this.sharedTargetToJson(type, value, path, Boolean(pl.emptyIsNull))});`
+        );
+      } else if (
+        pl?.nullWhen &&
+        !pl.emptyIsNull &&
+        x.kind !== "struct" &&
+        !(hasPtr && this.types.sharedTarget(type))
+      ) {
+        const j = c.fresh("jn");
+        c.line(`yaffle::Json ${j};`);
+        c.block(`if (${value})`, () =>
+          c.line(`${j} = ${this.toJson(type, `(*${value})`, path, hasPtr)};`)
+        );
+        c.line(`o.set(${str(f.name)}, ${j});`);
+      } else {
+        c.line(`o.set(${str(f.name)}, ${this.toJson(type, value, path, hasPtr)});`);
+      }
     };
     const emit = (value: string): void => {
       if (!(f.field && isOneWay(f.field.type))) {
@@ -191,6 +213,47 @@ export class JsonEmitter {
     const value = this.model.isOptionalMember(s, slot) ? `(*${m})` : m;
     if (conds.length) c.block(`if (${conds.join(" && ")})`, () => emit(value));
     else emit(value);
+  }
+
+  private sharedTargetToJson(t: IrType, v: string, path: string, emptyIsNull: boolean): string {
+    const c = this.code;
+    const x = stripLayers(t);
+    const j = c.fresh("jp");
+    const nullJson = emptyIsNull
+      ? x.kind === "bytes"
+        ? `yaffle::Json("")`
+        : "yaffle::Json::array()"
+      : "yaffle::Json()";
+    c.line(`yaffle::Json ${j};`);
+    c.chain([
+      [`if (!${v})`, () => c.line(`${j} = ${nullJson};`)],
+      [
+        "else",
+        () => {
+          const checkEmpty = x.kind === "bytes" || x.kind === "array";
+          const emitInner = (): void => {
+            c.line(`${j} = ${this.toJson(t, `(*${v})`, path)};`);
+          };
+          const tryRef = (): void => {
+            const r = c.fresh("r");
+            c.chain([
+              [
+                `if (auto ${r} = c.ref(${v}.get(), ${path}))`,
+                () => c.line(`${j} = std::move(*${r});`)
+              ],
+              ["else", emitInner]
+            ]);
+          };
+          if (checkEmpty) {
+            c.chain([
+              [`if (!${v}->empty())`, tryRef],
+              ["else", emitInner]
+            ]);
+          } else tryRef();
+        }
+      ]
+    ]);
+    return j;
   }
 
   /** The members of a name (several when exclusive branches declare it with other types). */
@@ -225,7 +288,22 @@ export class JsonEmitter {
         c.line(`${m}.emplace();`);
         dst = `(*${m})`;
       }
-      this.fromJson(t, `(*${jf})`, dst, path, lenient, 0);
+      if (f.field?.placement) {
+        const hasPtr = this.model.hasPtrSlot(s, f.name, f.frames);
+        this.placedFromJson(
+          f.field.type,
+          `(*${jf})`,
+          dst,
+          path,
+          lenient,
+          0,
+          hasPtr,
+          f.field.placement
+        );
+      } else {
+        const hasPtr = f.field ? this.model.hasPtrSlot(s, f.name, f.frames) : false;
+        this.fromJson(t, `(*${jf})`, dst, path, lenient, 0, hasPtr);
+      }
     };
     const body = (): void => {
       if (slots.length === 1) {
@@ -292,19 +370,38 @@ export class JsonEmitter {
   // ── to JSON ───────────────────────────────────────────────────────────────
 
   /** Emits statements as needed and returns an expression of the JSON of `v` (type `t`). */
-  private toJson(t: IrType, v: string, path: string): string {
+  private toJson(t: IrType, v: string, path: string, hasPtr = false): string {
     switch (t.kind) {
       case "prim":
+      case "dynInt":
       case "bool":
       case "string":
       case "bytes":
       case "struct":
       case "enum":
         return this.valueToJson(valueTypeOf(this.model, t), v, path);
-      case "array":
-        return this.arrayToJson(v, path, (e, p) => this.toJson(t.element, e, p));
-      case "pointer":
-        return this.pointerToJson(t, v, path);
+      case "array": {
+        const ep = t.elementPlacement;
+        return this.arrayToJson(v, path, (e, p) => {
+          const x = stripLayers(t.element);
+          if (ep && hasPtr && this.types.sharedTarget(t.element) && x.kind !== "struct")
+            return this.sharedTargetToJson(t.element, e, p, Boolean(ep.emptyIsNull));
+          if (
+            ep?.nullWhen &&
+            !ep.emptyIsNull &&
+            x.kind !== "struct" &&
+            !(hasPtr && this.types.sharedTarget(t.element))
+          ) {
+            const j = this.code.fresh("jn");
+            this.code.line(`yaffle::Json ${j};`);
+            this.code.block(`if (${e})`, () =>
+              this.code.line(`${j} = ${this.toJson(t.element, `(*${e})`, p)};`)
+            );
+            return j;
+          }
+          return this.toJson(t.element, e, p);
+        });
+      }
       case "extern": {
         const xd = this.model.extern(t.extern);
         return xd.kind === "type"
@@ -318,45 +415,8 @@ export class JsonEmitter {
       case "transform":
         return this.valueToJson(t.valueType, v, path);
       case "layered":
-        return this.toJson(t.inner, v, path);
+        return this.toJson(t.inner, v, path, hasPtr);
     }
-  }
-
-  private pointerToJson(t: Extract<IrType, { kind: "pointer" }>, v: string, path: string): string {
-    const c = this.code;
-    const x = stripLayers(t.target);
-    const j = c.fresh("jp");
-    c.line(`yaffle::Json ${j};`);
-    if (this.types.sharedTarget(t.target)) {
-      const nullJson = t.emptyIsNull ? "yaffle::Json::array()" : "yaffle::Json()";
-      c.chain([
-        [`if (!${v})`, () => c.line(`${j} = ${nullJson};`)],
-        [
-          "else",
-          () => {
-            if (x.kind === "struct") {
-              c.line(`${j} = ${this.toJson(t.target, v, path)};`);
-              return;
-            }
-            // Shared array or union targets: a `$ref` after the first occurrence.
-            const r = c.fresh("r");
-            c.chain([
-              [
-                `if (auto ${r} = c.ref(${v}.get(), ${path}))`,
-                () => c.line(`${j} = std::move(*${r});`)
-              ],
-              ["else", () => c.line(`${j} = ${this.toJson(t.target, `(*${v})`, path)};`)]
-            ]);
-          }
-        ]
-      ]);
-    } else if (t.nullValue !== undefined && !t.emptyIsNull) {
-      c.chain([
-        [`if (!${v})`, () => c.line(`${j} = yaffle::Json();`)],
-        ["else", () => c.line(`${j} = ${this.toJson(t.target, `(*${v})`, path)};`)]
-      ]);
-    } else c.line(`${j} = ${this.toJson(t.target, v, path)};`);
-    return j;
   }
 
   private arrayToJson(v: string, path: string, elem: (e: string, p: string) => string): string {
@@ -468,11 +528,13 @@ export class JsonEmitter {
     dst: string,
     path: string,
     lenient: boolean,
-    depth: number
+    depth: number,
+    hasPtr = false
   ): void {
     const c = this.code;
     switch (t.kind) {
       case "prim":
+      case "dynInt":
       case "bool":
       case "string":
       case "bytes":
@@ -480,14 +542,17 @@ export class JsonEmitter {
       case "enum":
         this.valueFromJson(valueTypeOf(this.model, t), j, dst, path, lenient, depth);
         return;
-      case "array":
-        this.arrayFromJson(this.types.type(t.element), j, dst, path, depth, (e, d, p) =>
-          this.fromJson(t.element, e, d, p, lenient, depth + 1)
-        );
+      case "array": {
+        const ep = t.elementPlacement;
+        const elemT = ep
+          ? this.types.placedType(t.element, hasPtr, ep)
+          : this.types.type(t.element);
+        this.arrayFromJson(elemT, j, dst, path, depth, (e, d, p) => {
+          if (ep) this.placedFromJson(t.element, e, d, p, lenient, depth + 1, hasPtr, ep);
+          else this.fromJson(t.element, e, d, p, lenient, depth + 1);
+        });
         return;
-      case "pointer":
-        this.pointerFromJson(t, j, dst, path, lenient, depth);
-        return;
+      }
       case "extern": {
         const xd = this.model.extern(t.extern);
         if (xd.kind === "type") this.valueFromJson(xd.valueType, j, dst, path, lenient, depth);
@@ -507,48 +572,46 @@ export class JsonEmitter {
         this.valueFromJson(t.valueType, j, dst, path, lenient, depth);
         return;
       case "layered":
-        this.fromJson(t.inner, j, dst, path, lenient, depth);
+        this.fromJson(t.inner, j, dst, path, lenient, depth, hasPtr);
         return;
     }
   }
 
-  private pointerFromJson(
-    t: Extract<IrType, { kind: "pointer" }>,
+  private placedFromJson(
+    t: IrType,
     j: string,
     dst: string,
     path: string,
     lenient: boolean,
-    depth: number
+    depth: number,
+    hasPtr: boolean,
+    pl: { nullWhen?: unknown; emptyIsNull?: boolean }
   ): void {
     const c = this.code;
-    const shared = this.types.sharedTarget(t.target);
-    const x = stripLayers(t.target);
+    const x = stripLayers(t);
+    const isShared = hasPtr && this.types.sharedTarget(t) && x.kind !== "struct";
+    const isOpt = !isShared && x.kind !== "struct" && Boolean(pl.nullWhen && !pl.emptyIsNull);
     const body = (): void => {
-      if (!shared) {
-        if (t.nullValue !== undefined && !t.emptyIsNull) {
-          c.line(`${dst}.emplace();`);
-          this.fromJson(t.target, j, `(*${dst})`, path, lenient, depth);
-        } else this.fromJson(t.target, j, dst, path, lenient, depth);
-        return;
+      if (isShared) {
+        this.sharedFromJson(this.types.type(x), j, dst, path, obj =>
+          this.fromJson(t, j, `(*${obj})`, path, lenient, depth)
+        );
+      } else if (isOpt) {
+        c.line(`${dst}.emplace();`);
+        this.fromJson(t, j, `(*${dst})`, path, lenient, depth);
+      } else {
+        this.fromJson(t, j, dst, path, lenient, depth);
       }
-      if (x.kind === "struct") {
-        this.fromJson(t.target, j, dst, path, lenient, depth);
-        return;
-      }
-      // Shared array or union target: identity through `$ref`.
-      this.sharedFromJson(this.types.type(x), j, dst, path, obj =>
-        this.fromJson(t.target, j, `(*${obj})`, path, lenient, depth)
-      );
     };
-    if (t.nullValue === undefined) {
+    if (!pl.nullWhen) {
       body();
       return;
     }
-    const nullValue = t.emptyIsNull
-      ? shared
+    const nullValue = pl.emptyIsNull
+      ? isShared
         ? `std::make_shared<${this.types.type(x)}>()`
         : "{}"
-      : shared
+      : isShared || x.kind === "struct"
         ? "nullptr"
         : "std::nullopt";
     c.chain([

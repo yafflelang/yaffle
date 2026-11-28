@@ -97,30 +97,15 @@ export class ViewEmitter {
     }
     if (hasVia(f.type)) return undefined;
     const t = stripLayers(f.type);
-    if (t.kind === "struct") return { many: false, target: t.struct, optional };
-    if (t.kind === "pointer") {
-      if (hasVia(t.target)) return undefined;
-      const x = stripLayers(t.target);
-      if (x.kind === "struct")
-        return {
-          many: false,
-          target: x.struct,
-          optional: optional || (t.nullValue !== undefined && !t.emptyIsNull)
-        };
-      if (x.kind === "array") {
-        const el = stripLayers(x.element);
-        if (el.kind === "struct" && !hasVia(x.element))
-          return { many: true, target: el.struct, optional: false };
-      }
-      return undefined;
-    }
+    if (t.kind === "struct")
+      return {
+        many: false,
+        target: t.struct,
+        optional: optional || Boolean(f.placement?.nullWhen && !f.placement.emptyIsNull)
+      };
     if (t.kind === "array" && !hasVia(t.element)) {
       const el = stripLayers(t.element);
       if (el.kind === "struct") return { many: true, target: el.struct, optional: false };
-      if (el.kind === "pointer" && !hasVia(el.target)) {
-        const x = stripLayers(el.target);
-        if (x.kind === "struct") return { many: true, target: x.struct, optional: false };
-      }
     }
     return undefined;
   }
@@ -295,7 +280,7 @@ export class ViewEmitter {
         assign(`(*out_.${m})`);
       });
     } else if (vk) assign(`out_.${m}`);
-    else if (this.bytesTarget(fr)) {
+    else if (this.bytesTarget(s, fr)) {
       // a byte array two pointers share is one object (D3)
       const fi = this.reader.fieldIndex(s, fr.slot);
       code.line(`out_.${m} = mc_.shared_bytes(ns_.fields[${fi}].target, ${meth}());`);
@@ -307,13 +292,10 @@ export class ViewEmitter {
   }
 
   /** A pointer field whose target is a byte array (not in a space of its own). */
-  private bytesTarget(fr: SlotRef): boolean {
-    const t = fr.field && stripLayers(fr.field.type);
-    return (
-      t?.kind === "pointer" &&
-      stripLayers(t.target).kind === "bytes" &&
-      (t.nullValue === undefined || t.emptyIsNull === true)
-    );
+  private bytesTarget(s: IrStruct, fr: SlotRef): boolean {
+    const f = fr.field;
+    if (!f?.placement || (f.placement.nullWhen && !f.placement.emptyIsNull)) return false;
+    return stripLayers(f.type).kind === "bytes" && this.types.isSharedPtrField(s, f, fr.frames);
   }
 
   /** Fields with a setter: inputs that are not one-way transforms. */
@@ -337,7 +319,7 @@ export class ViewEmitter {
         h.line(`using yaffle::ViewBase::ViewBase;`);
         for (const fr of this.outputFields(s)) {
           const t = fr.field ? fr.field.type : fr.bit!.type;
-          const mt = this.types.memberType(s, fr.slot, t);
+          const mt = this.types.memberType(s, fr.slot, fr.field, fr.frames, t);
           const meth = this.method(fr.slot);
           h.line(`${mt} ${meth}() const;`);
           if (this.settable(fr)) h.line(`void set_${meth}(const ${mt}& value);`);
@@ -389,7 +371,7 @@ export class ViewEmitter {
   /** A getter: the materialized value, or the field from the scan (loading a lazy field). */
   private defineGetter(code: Code, s: IrStruct, fr: SlotRef): void {
     const t = fr.field ? fr.field.type : fr.bit!.type;
-    const mt = this.types.memberType(s, fr.slot, t);
+    const mt = this.types.memberType(s, fr.slot, fr.field, fr.frames, t);
     const m = this.model.member(fr.slot);
     const fi = this.reader.fieldIndex(s, fr.slot);
     code.block(`${mt} ${this.viewName(s.id)}::${this.method(fr.slot)}() const`, () => {
@@ -411,7 +393,7 @@ export class ViewEmitter {
   private defineSetter(code: Code, s: IrStruct, fr: SlotRef, patchable: boolean): void {
     const name = this.model.structName(s.id);
     const t = fr.field ? fr.field.type : fr.bit!.type;
-    const mt = this.types.memberType(s, fr.slot, t);
+    const mt = this.types.memberType(s, fr.slot, fr.field, fr.frames, t);
     const m = this.model.member(fr.slot);
     const fi = this.reader.fieldIndex(s, fr.slot);
     const optional = this.model.isOptionalMember(s, fr.slot);

@@ -198,6 +198,22 @@ void store_prim(std::uint8_t* p, Prim k, i128 v, bool le) {
   store_uint(p, i.size, static_cast<std::uint64_t>(v), le);
 }
 
+i128 check_dyn_int(i128 v, i128 width, bool is_signed, const char* what) {
+  if (width < 0 || width > 8)
+    fail(ErrorCode::Range, "integer width " + to_string(width) + " is not 0..8");
+  int w = static_cast<int>(width);
+  if (w == 0) {
+    if (v != 0) fail(ErrorCode::Range, to_string(v) + " does not fit in 0 bytes (" + what + ")");
+    return v;
+  }
+  int bits = w * 8;
+  i128 lo = is_signed ? -(static_cast<i128>(1) << (bits - 1)) : 0;
+  i128 hi = is_signed ? (static_cast<i128>(1) << (bits - 1)) - 1 : (static_cast<i128>(1) << bits) - 1;
+  if (v < lo || v > hi)
+    fail(ErrorCode::Range, to_string(v) + " is out of range for " + what);
+  return v;
+}
+
 void store_prim_float(std::uint8_t* p, Prim k, double v, bool le) {
   switch (k) {
     case Prim::f16: store_uint(p, 2, float_to_half(v), le); return;
@@ -335,52 +351,6 @@ std::string codec_slot(std::string key, const std::vector<Arg>& args) {
   return key;
 }
 
-Bytes slice_stream(const Bytes& s, i128 start, std::optional<i128> stop) {
-  i128 e = stop ? *stop : static_cast<i128>(s.size());
-  if (start < 0 || e > static_cast<i128>(s.size()) || start > e)
-    fail(ErrorCode::Eof, "stream slice [" + to_string(start) + ", " + to_string(e) +
-                             ") is outside the stream of " + std::to_string(s.size()) + " bytes");
-  return Bytes(s.begin() + static_cast<std::ptrdiff_t>(start), s.begin() + static_cast<std::ptrdiff_t>(e));
-}
-
-Bytes assemble_slices(std::optional<std::int64_t> length, const std::vector<SlicePart>& parts) {
-  std::int64_t size = 0;
-  for (const auto& p : parts) {
-    std::int64_t n = static_cast<std::int64_t>(p.bytes->size());
-    if (p.start < 0) fail(ErrorCode::Range, "slice start " + std::to_string(p.start) + " of " + p.name + " is invalid");
-    if (p.end) {
-      if (*p.end < p.start)
-        fail(ErrorCode::Range, "slice [" + std::to_string(p.start) + ", " + std::to_string(*p.end) + ") of " + p.name +
-                                   " is invalid");
-      if (n > *p.end - p.start)
-        fail(ErrorCode::Derive, std::string(p.name) + " encodes to " + std::to_string(n) + " bytes, its slice [" +
-                                    std::to_string(p.start) + ", " + std::to_string(*p.end) + ") has " +
-                                    std::to_string(*p.end - p.start));
-    }
-    size = std::max({size, p.end ? *p.end : p.start + n, p.start + n});
-  }
-  if (length) {
-    if (size > *length)
-      fail(ErrorCode::Derive,
-           "the slices need " + std::to_string(size) + " bytes, the sliced field has " + std::to_string(*length));
-    size = *length;
-  }
-  Bytes out(static_cast<std::size_t>(size), 0);
-  std::vector<int> owner(static_cast<std::size_t>(size), -1);
-  for (std::size_t k = 0; k < parts.size(); k++) {
-    const auto& p = parts[k];
-    for (std::size_t i = 0; i < p.bytes->size(); i++) {
-      std::size_t at = static_cast<std::size_t>(p.start) + i;
-      if (owner[at] >= 0 && out[at] != (*p.bytes)[i])
-        fail(ErrorCode::Derive, std::string("overlapping slices ") + parts[static_cast<std::size_t>(owner[at])].name +
-                                    " and " + p.name + " disagree at byte " + hex(static_cast<std::int64_t>(at)));
-      out[at] = (*p.bytes)[i];
-      owner[at] = static_cast<int>(k);
-    }
-  }
-  return out;
-}
-
 std::vector<Bytes> split_by_sizes(BytesView data, const std::vector<std::int64_t>& sizes) {
   std::vector<Bytes> out;
   std::size_t at = 0;
@@ -485,6 +455,28 @@ Bytes Sleb128::write(std::int64_t value, std::int64_t) const {
     if (done) break;
   }
   return out;
+}
+
+Bytes zero_ranges(BytesView b, const std::vector<std::pair<std::int64_t, std::int64_t>>& ranges) {
+  Bytes out(b.begin(), b.end());
+  std::int64_t n = static_cast<std::int64_t>(out.size());
+  for (const auto& r : ranges) {
+    std::int64_t s = std::max<std::int64_t>(0, r.first);
+    std::int64_t e = std::min<std::int64_t>(n, r.second);
+    for (std::int64_t i = s; i < e; i++) out[static_cast<std::size_t>(i)] = 0;
+  }
+  return out;
+}
+
+Bytes slice_bytes(BytesView b, i128 start, std::optional<i128> stop) {
+  i128 len = static_cast<i128>(b.size());
+  i128 e = stop.value_or(len);
+  if (start < 0 || e < start || e > len) {
+    fail(ErrorCode::Range, "slice [" + to_string(start) + ".." + to_string(e) +
+                               ") is out of bounds for length " + std::to_string(b.size()));
+  }
+  return Bytes(b.begin() + static_cast<std::ptrdiff_t>(start),
+               b.begin() + static_cast<std::ptrdiff_t>(e));
 }
 
 }  // namespace yaffle

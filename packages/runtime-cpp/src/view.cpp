@@ -8,7 +8,7 @@ namespace yaffle {
 Doc::Doc(Bytes data) : Doc(std::static_pointer_cast<Store>(std::make_shared<MemStore>(std::move(data)))) {}
 
 Doc::Doc(StorePtr source) : current(std::make_shared<OverlayStore>(std::move(source))) {
-  root.loc = Loc{0, 0, 0, current->lazy_size() ? kUnknownEnd : current->size(), -1, false};
+  root.loc = Loc{0, 0, 0, current->lazy_size() ? kUnknownEnd : current->size(), -1, -1, false};
 }
 
 int Doc::space(const std::string& key, std::int64_t outer, std::function<StorePtr(Doc&)> make) {
@@ -41,6 +41,7 @@ Reader Doc::reader(const Loc& l) {
   r.base = l.base;
   if (l.end < r.raw_end()) r.set_end(l.end);
   r.index = l.index;
+  r.array_count = l.array_count;
   r.max_end = l.pos;
   r.on_inline = [this, space = l.space](std::shared_ptr<void> v, std::int64_t addr, const std::string& key) {
     inlines.emplace(std::to_string(space) + ":" + std::to_string(addr) + ":" + key, std::move(v));

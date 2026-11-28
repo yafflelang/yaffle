@@ -61,6 +61,9 @@ inline i128 check_prim(i128 v, Prim p, const char* what = nullptr) {
   return v;
 }
 
+/// Checks that an integer fits a dynamic width 0..8 bytes (RANGE otherwise).
+i128 check_dyn_int(i128 v, i128 width, bool is_signed, const char* what = "integer");
+
 // ── raw access ──────────────────────────────────────────────────────────────────
 
 /// Reads an unsigned integer of `size` bytes (1..8).
@@ -81,8 +84,16 @@ inline void store_uint(std::uint8_t* p, int size, std::uint64_t v, bool le) {
   }
 }
 
+/// Encodes a dynamic-width integer of `width` bytes (0..8).
+inline void write_dyn_int(std::uint8_t* p, int width, i128 v, bool is_signed, bool le,
+                          const char* what = "integer") {
+  check_dyn_int(v, width, is_signed, what);
+  if (width > 0) store_uint(p, width, static_cast<std::uint64_t>(v), le);
+}
+
 /// Sign-extends the low `bits` bits.
 inline std::int64_t sign_extend(std::uint64_t v, int bits) {
+  if (bits <= 0) return 0;
   if (bits >= 64) return static_cast<std::int64_t>(v);
   std::uint64_t m = std::uint64_t(1) << (bits - 1);
   v &= (std::uint64_t(1) << bits) - 1;

@@ -164,25 +164,7 @@ std::string codec_slot(std::string key, const std::vector<Arg>& args);
 
 // ── streams ─────────────────────────────────────────────────────────────────────
 
-/// `raw[a..b]` (end exclusive; -1 = to the end). EOF when outside the stream.
-Bytes slice_stream(const Bytes& s, i128 start, std::optional<i128> stop);
-
 /// Splits `data` into pieces of the given sizes (DERIVE unless they cover it exactly).
 std::vector<Bytes> split_by_sizes(BytesView data, const std::vector<std::int64_t>& sizes);
-
-/// One `from raw[start..end]` field's encoding, for `assemble_slices`.
-struct SlicePart {
-  /// Field name (error messages).
-  const char* name;
-  std::int64_t start;
-  /// Slice end (exclusive); none: to the end of the stream.
-  std::optional<std::int64_t> end;
-  const Bytes* bytes;
-};
-
-/// Write side of stream slices: the sliced bytes are a zero-filled buffer of `length` bytes (none:
-/// the largest slice end) with every slice field's encoding written at its start. An encoding
-/// longer than its slice, or overlapping slices whose bytes differ, is DERIVE.
-Bytes assemble_slices(std::optional<std::int64_t> length, const std::vector<SlicePart>& parts);
 
 }  // namespace yaffle

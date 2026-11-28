@@ -263,12 +263,12 @@ TEST("writer: owned pointers place targets after the base in pre-order") {
       w.u8(0xaa);
       return LEntry();
     });
-    w.pointer(Prim::u8, true, a, false, std::nullopt);
+    w.defer_prim(Prim::u8, true, [a] { return i128(a->position()); });
     Placeable* b = w.target(nullptr, "u8", "b", [&] {
       w.u8(0xbb);
       return LEntry();
     });
-    w.pointer(Prim::u8, true, b, false, std::nullopt);
+    w.defer_prim(Prim::u8, true, [b] { return i128(b->position()); });
     L->set("a", a);
     L->set("b", b);
     return LEntry(L);
@@ -286,7 +286,7 @@ TEST("writer: shared objects are placed once") {
         w.u8(7);
         return LEntry();
       });
-      w.pointer(Prim::u8, true, p, false, std::nullopt);
+      w.defer_prim(Prim::u8, true, [p] { return i128(p->position()); });
       arr->push(p);
     }
     L->set("ps", arr);
@@ -304,12 +304,12 @@ TEST("writer: layout items pull targets out and align them") {
           w.u8(0xaa);
           return LEntry();
         });
-        w.pointer(Prim::u8, true, a, false, std::nullopt);
+        w.defer_prim(Prim::u8, true, [a] { return i128(a->position()); });
         Placeable* b = w.target(nullptr, "u8", "b", [&] {
           w.u8(0xbb);
           return LEntry();
         });
-        w.pointer(Prim::u8, true, b, false, std::nullopt);
+        w.defer_prim(Prim::u8, true, [b] { return i128(b->position()); });
         L->set("a", a);
         L->set("b", b);
         return LEntry(L);
@@ -328,7 +328,7 @@ TEST("writer: instance layouts and their range checks") {
         w.u8(0xaa);
         return LEntry();
       });
-      w.pointer(Prim::u8, true, a, false, std::nullopt);
+      w.defer_prim(Prim::u8, true, [a] { return i128(a->position()); });
       L->set("a", a);
       return LEntry(L);
     });
@@ -412,7 +412,7 @@ TEST("writer: deferred values are range checked with the field's path") {
   CHECK(caught);
 }
 
-TEST("writer: @ref resolves by identity, then by equal encoding") {
+TEST("writer: @ref resolves by identity, then by equal encoding (and negative escalated)") {
   int obj = 0;
   Bytes out = write_root([&](Writer& w) {
     std::int64_t s = w.offset();
@@ -421,16 +421,38 @@ TEST("writer: @ref resolves by identity, then by equal encoding") {
     s = w.offset();
     w.u8(0x22);
     w.ref_site("T", s, nullptr);
-    w.ref_pointer(Prim::u8, true, "T", false, &obj, [] { return Bytes{0x99}; }, false, std::nullopt);
-    w.ref_pointer(Prim::u8, true, "T", false, nullptr, [] { return Bytes{0x22}; }, false, std::nullopt);
+    RefTarget* t1 = w.ref_target("T", &obj, "r1", [] { return Bytes{0x99}; });
+    w.defer_prim(Prim::u8, true, [t1] { return i128(t1->position()); }, 1);
+    RefTarget* t2 = w.ref_target("T", nullptr, "r2", [] { return Bytes{0x22}; });
+    w.defer_prim(Prim::u8, true, [t2] { return i128(t2->position()); }, 1);
+    w.base(nullptr, [&] {
+      RefTarget* t3 = w.ref_target("T", &obj, "esc", [] { return Bytes{0x99}; });
+      w.defer_prim(Prim::i8, true, [t3] { return i128(t3->position()); }, 1);
+      return LEntry();
+    });
     return LEntry();
   });
-  CHECK_EQ(out, (Bytes{0x11, 0x22, 0, 1}));
+  CHECK_EQ(out, (Bytes{0x11, 0x22, 0, 1, static_cast<std::uint8_t>(-4)}));
   CHECK_THROWS(write_root([&](Writer& w) {
-                 w.ref_pointer(Prim::u8, true, "T", false, nullptr, [] { return Bytes{0x33}; }, false, std::nullopt);
+                 RefTarget* t = w.ref_target("T", nullptr, "missing", [] { return Bytes{0x33}; });
+                 w.defer_prim(Prim::u8, true, [t] { return i128(t->position()); }, 1);
                  return LEntry();
                }),
                Ref);
+}
+
+TEST("writer: trailer placements ($end - K)") {
+  Bytes out = write_root([](Writer& w) {
+    w.u8(0xaa);
+    PlaceOptions o;
+    o.trailer = 2;
+    w.place("tr", [&] {
+      w.u8(0xbb);
+      return LEntry();
+    }, o);
+    return LEntry();
+  });
+  CHECK_EQ(out, (Bytes{0xaa, 0xbb, 0}));
 }
 
 TEST("writer: strings and padding") {
@@ -493,10 +515,36 @@ TEST("codec: reuse only when the plain encoding is unchanged") {
 
 TEST("codec: streams") {
   Bytes s{1, 2, 3, 4};
-  CHECK_EQ(slice_stream(s, 1, 3), (Bytes{2, 3}));
-  CHECK_THROWS(slice_stream(s, 3, 5), Eof);
   CHECK_EQ(split_by_sizes(s, {1, 3})[1], (Bytes{2, 3, 4}));
   CHECK_THROWS(split_by_sizes(s, {1, 2}), Derive);
+}
+
+TEST("helpers: v0.0.5 primitives, arrays, slices, peek, zero_ranges") {
+  Bytes data{0x34, 0x12, 0x05, 0x00, 0xaa, 'x', '!', 0xcc};
+  Reader r(data);
+  CHECK_EQ(r.dyn_uint(2, true), std::uint64_t(0x1234));
+  CHECK_EQ(r.dyn_int(0, true), std::int64_t(0));
+  CHECK_EQ(r.peek(2, [&] { return r.u8(); }), std::uint8_t(0xaa));
+  std::int64_t win = r.window(3);
+  CHECK_EQ(r.u16(true), std::uint16_t(5));
+  r.close_window(win, true, Fill(0xaa));
+  CHECK_EQ(r.str_until(1, Encoding::utf8, true, '!'), std::string("x"));
+  CHECK_EQ(r.u8(), std::uint8_t(0xcc));
+
+  CHECK_EQ(zero_ranges(Bytes{1, 2, 3, 4}, {{1, 3}}), (Bytes{1, 0, 0, 4}));
+  CHECK_EQ(slice_bytes(Bytes{10, 20, 30, 40}, 1, 3), (Bytes{20, 30}));
+  CHECK_THROWS(slice_bytes(Bytes{10, 20}, 1, 5), Range);
+
+  std::vector<int> xs{1, 2, 2, 4};
+  CHECK(is_sorted(xs, [](int x) { return x; }));
+  std::vector<std::vector<int>> nested{{1, 2}, {3}};
+  CHECK(flatten(nested) == (std::vector<int>{1, 2, 3}));
+  CHECK_EQ(find_index(xs, [](int x) { return x == 2; }), std::int64_t(1));
+  CHECK_EQ(contains(xs, 4), true);
+  CHECK_EQ(contains(xs, 9), false);
+  CHECK(slice_arr(xs, 1, 3) == (std::vector<int>{2, 2}));
+  CHECK_EQ(check_dyn_int(255, 1, false), i128(255));
+  CHECK_THROWS(check_dyn_int(128, 1, true), Range);
 }
 
 // ── helpers ────────────────────────────────────────────────────────────────────

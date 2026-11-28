@@ -6,7 +6,14 @@
  * views need no reads. Byte arrays also get a byte store, read on demand.
  */
 import type { IrField, IrLayer, IrStreamExpr, IrType } from "../../ir/index.ts";
-import { hasOrigin, lazyType, stripLayers, usesPosition, viaKidLayer } from "./analysis.ts";
+import {
+  displayName,
+  fieldValueTypeOf,
+  lazyType,
+  stripLayers,
+  usesPosition,
+  viaKidLayer
+} from "./analysis.ts";
 import { str } from "./code.ts";
 import { streamElement, type RCtx, type ReadEmitter } from "./read.ts";
 
@@ -26,11 +33,12 @@ export class ScanEmitter {
     const rd = this.r;
     const c = rd.code;
     const r = ctx.r;
-    c.line(`fr.field = ${str(f.name)};`);
+    c.line(`fr.field = ${str(displayName(f.name))};`);
     const slot = rd.model.slotOfDecl(ctx.s, f);
     const fi = rd.fieldIndex(ctx.s, slot);
     const fs = `ns.fields[${fi}]`;
-    const needed = rd.st.needed.has(f.name) || f.checks.length > 0 || hasOrigin(f.type);
+    // pointer slots (`_ptr_p`) are read in full: the target's offset is computed from them
+    const needed = rd.st.needed.has(f.name) || f.checks.length > 0 || f.name.startsWith("_ptr_");
     const lazy = !needed && (f.placement !== undefined || f.from !== undefined || lazyType(f.type));
     const fctx: RCtx = {
       ...ctx,
@@ -40,25 +48,80 @@ export class ScanEmitter {
       scanMode: lazy ? "kids" : "record"
     };
     const ext = rd.st.needExtent.has(f.name) ? rd.extent(f.name) : undefined;
+    c.line(`${fs}.start = ${r}.pos;`);
+    if (f.placement) {
+      c.line(`${fs}.end = ${r}.pos;`);
+      if (!f.placement.deferred) {
+        this.placed(f, fi, ctx, fctx, lazy, ext);
+        return;
+      }
+      // `@origin(offsetof(later))`: followed once the inline members are read
+      rd.st.deferred = true;
+      c.line(`deferred_.push_back([${rd.captures(ctx)}]() {`);
+      c.indent(() => {
+        c.line(`fr.field = ${str(displayName(f.name))};`);
+        this.placed(f, fi, ctx, fctx, lazy, ext);
+      });
+      c.line(`});`);
+      return;
+    }
     let start = `${r}.pos`;
-    if ((f.checks.length > 0 || ext) && !f.placement && !f.from) {
+    if ((f.checks.length > 0 || ext) && !f.from) {
       start = c.fresh("s");
       c.line(`const std::int64_t ${start} = ${r}.pos;`);
       if (ext) c.line(`${ext.start} = ${start};`);
     }
-    c.line(`${fs}.start = ${r}.pos;`);
     const dst = rd.dest(slot, ctx);
-    if (f.placement) {
-      const { o, addr } = rd.placementAddress(f, ctx);
+    if (f.from) {
+      this.from(f, fi, ctx, fctx, lazy, dst);
+    } else {
+      const s0 = c.fresh("s0");
+      c.line(`[[maybe_unused]] const std::int64_t ${s0} = ${r}.pos;`);
+      const raw = rd.rawDst(f, ctx);
+      if (lazy) this.lazyClosure(f, fi, ctx, x => rd.read(f.type, "dst_", { ...x, rawDst: raw }));
+      rd.read(f.type, dst, { ...fctx, rawDst: raw });
+      if (ext) c.line(`${ext.end} = ${r}.pos;`);
+      this.fieldStore(f, fi, ctx, s0, lazy, dst);
+    }
+    c.line(`${fs}.end = ${r}.pos;`);
+    if (!lazy)
+      rd.emitChecks(f.checks, fieldValueTypeOf(rd.model, f), dst, start, ctx, f.name, f.zeroSelf);
+  }
+
+  /**
+   * An `at` field (or a pointer's target) in a scan: its address, and its value now (needed) or
+   * on access, with the kids of its struct values; null where `nullWhen` holds.
+   */
+  private placed(
+    f: IrField,
+    fi: number,
+    ctx: RCtx,
+    fctx: RCtx,
+    lazy: boolean,
+    ext: { start: string; end: string } | undefined
+  ): void {
+    const rd = this.r;
+    const c = rd.code;
+    const r = ctx.r;
+    const pl = f.placement!;
+    const fs = `ns.fields[${fi}]`;
+    const dst = rd.dest(rd.model.slotOfDecl(ctx.s, f), ctx);
+    const shared = rd.types.isSharedPtrField(ctx.s, f, ctx.scope);
+    const ref = pl.ownership === "ref";
+    const start = c.fresh("s");
+    c.line(`[[maybe_unused]] std::int64_t ${start} = ${r}.pos;`);
+    const follow = (): void => {
+      const off = rd.x.asOffset(rd.expr(pl.offset, ctx));
+      const addr = c.fresh("at");
+      c.line(`const std::int64_t ${addr} = ${r}.base + ${off};`);
+      c.line(`${start} = ${addr};`);
       if (ext) c.line(`${ext.start} = ${addr};`);
-      start = addr;
-      const emptyNull = f.placement.emptyIsNull === true;
-      c.line(`${fs}.target = ${emptyNull ? `${o} == 0 ? -1 : ` : ""}${addr};`);
+      c.line(`${fs}.target = ${addr};`);
       const readTarget = (to: string, x: RCtx): void =>
-        rd.withEmptyNull(f, o, to, () => rd.emitTarget(f.type, to, addr, x, false));
+        rd.emitTarget(f.type, to, addr, x, shared, ref);
       if (lazy) {
         this.lazyClosure(f, fi, ctx, x => readTarget("dst_", x));
-        this.targetKids(f.type, addr, emptyNull ? `if (${o} != 0)` : "", fctx);
+        this.targetKids(f.type, addr, "", fctx);
       } else readTarget(dst, fctx);
       if (ext) {
         const size = rd.model.staticSize(f.type);
@@ -66,23 +129,24 @@ export class ScanEmitter {
           `${ext.end} = ${size !== undefined ? `${addr} + ${size}` : `${r}.last_target_end`};`
         );
       }
-    } else if (f.from) {
-      this.from(f, fi, ctx, fctx, lazy, dst);
-    } else {
-      const s0 = c.fresh("s0");
-      c.line(`[[maybe_unused]] const std::int64_t ${s0} = ${r}.pos;`);
-      const raw = rd.rawDst(f, ctx);
-      if (lazy) this.lazyClosure(f, fi, ctx, x => rd.read(f.type, "dst_", { ...x, rawDst: raw }));
-      rd.read(f.type, dst, {
-        ...fctx,
-        rawDst: raw,
-        deferPointer: stripLayers(f.type).kind === "pointer"
-      });
-      if (ext) c.line(`${ext.end} = ${r}.pos;`);
-      this.fieldStore(f, fi, ctx, s0, lazy, dst);
-    }
-    c.line(`${fs}.end = ${r}.pos;`);
-    if (!lazy) rd.emitChecks(f.checks, f.type, dst, start, ctx, f.name);
+    };
+    if (pl.nullWhen) {
+      const isNull = rd.expr(pl.nullWhen, ctx).code;
+      c.chain([
+        [
+          `if (${isNull})`,
+          () => {
+            c.line(`${dst} = ${rd.nullValue(f.type, shared, pl.emptyIsNull === true)};`);
+            c.line(`${start} = ${r}.base;`);
+            if (ext) c.line(`${ext.start} = ${ext.end} = ${r}.base;`);
+            if (stripLayers(f.type).kind === "struct") this.nullKid(fctx);
+          }
+        ],
+        ["else", follow]
+      ]);
+    } else follow();
+    if (!lazy)
+      rd.emitChecks(f.checks, fieldValueTypeOf(rd.model, f), dst, start, ctx, f.name, f.zeroSelf);
   }
 
   /** The struct values of a lazy `at` field's target at `addr`, for child views. */
@@ -95,7 +159,7 @@ export class ScanEmitter {
       const end = this.windowEnd(t, addr, ctx) ?? `${ctx.r}.target_end(${addr})`;
       // keyed as the target (its own @size windows are part of its identity)
       if (x.kind === "struct")
-        this.pushKid(x, this.loc(addr, "-1", ctx, end), ctx, rd.targetKey(t, ctx));
+        this.pushKid(x, this.loc(addr, "-1", ctx, end, "-1"), ctx, rd.targetKey(t, ctx));
       else this.peekKids(x, addr, ctx);
     });
   }
@@ -126,9 +190,9 @@ export class ScanEmitter {
   }
 
   /** `yaffle::Loc` of a struct at `addr` in the space being scanned. */
-  private loc(addr: string, index: string, ctx: RCtx, end?: string): string {
+  private loc(addr: string, index: string, ctx: RCtx, end?: string, count?: string): string {
     const r = ctx.r;
-    return `yaffle::Loc{sc.space, ${addr}, ${r}.base, ${end ?? `${r}.raw_end()`}, ${index}, ${r}.strict}`;
+    return `yaffle::Loc{sc.space, ${addr}, ${r}.base, ${end ?? `${r}.raw_end()`}, ${index}, ${count ?? `${r}.array_count`}, ${r}.strict}`;
   }
 
   /**
@@ -148,7 +212,7 @@ export class ScanEmitter {
       c.line(
         `ns.fields[${fi}].store = [${sp}](yaffle::Doc& d_) -> yaffle::StorePtr { return d_.store(${sp}); };`
       );
-    const loc = `yaffle::Loc{${sp}, 0, 0, yaffle::kUnknownEnd, -1, ${r}.strict}`;
+    const loc = `yaffle::Loc{${sp}, 0, 0, yaffle::kUnknownEnd, -1, -1, ${r}.strict}`;
     if (lazy) {
       this.lazyClosure(
         f,
@@ -188,11 +252,9 @@ export class ScanEmitter {
 
   /**
    * The store of a stream expression, as C++ code over a scan (`ns`) and a document (`d`).
-   * Slice bounds are evaluated now into locals (they use earlier fields).
    */
   private streamStore(st: IrStreamExpr, ctx: RCtx): (ns: string, d: string) => string {
     const rd = this.r;
-    const c = rd.code;
     switch (st.kind) {
       case "field": {
         const fi = rd.fieldIndex(ctx.s, rd.model.slotKey(ctx.s, st.field, ctx.scope));
@@ -208,18 +270,6 @@ export class ScanEmitter {
         );
         return (ns, d) =>
           `yaffle::piece_store<${E}>(${d}, ${ns}.fields[${fa}].kids, ${str(es)}, scan_entry_${E}, ${pf}, ${str(st.array)}, ${str(st.field)})`;
-      }
-      case "slice": {
-        const inner = this.streamStore(st.stream, ctx);
-        const a = c.fresh("sla");
-        c.line(`const yaffle::i128 ${a} = ${rd.int(st.start, ctx)};`);
-        let b = "std::nullopt";
-        if (st.end) {
-          const e = c.fresh("slb");
-          c.line(`const yaffle::i128 ${e} = ${rd.int(st.end, ctx)};`);
-          b = `std::optional<yaffle::i128>(${e})`;
-        }
-        return (ns, d) => `yaffle::slice_store(${inner(ns, d)}, ${a}, ${b})`;
       }
     }
   }
@@ -262,7 +312,7 @@ export class ScanEmitter {
         `yaffle::field_store(d_, ns_.fields[${fi}], ${str(f.name)})`
       );
       const end = inner ? rd.len(inner.size, ctx) : "yaffle::kUnknownEnd";
-      this.pushKid(x, `yaffle::Loc{${sp}, 0, 0, ${end}, -1, ${r}.strict}`, {
+      this.pushKid(x, `yaffle::Loc{${sp}, 0, 0, ${end}, -1, -1, ${r}.strict}`, {
         ...ctx,
         fieldIndex: fi
       });
@@ -346,7 +396,7 @@ export class ScanEmitter {
   /** The kid of a null pointer (`loc.pos < 0`). */
   nullKid(ctx: RCtx): void {
     this.r.code.line(
-      `ns.fields[${ctx.fieldIndex}].kids.push_back(yaffle::Kid{yaffle::Loc{0, -1, 0, 0, -1, false}, nullptr, {}});`
+      `ns.fields[${ctx.fieldIndex}].kids.push_back(yaffle::Kid{yaffle::Loc{0, -1, 0, 0, -1, -1, false}, nullptr, {}});`
     );
   }
 
@@ -361,22 +411,6 @@ export class ScanEmitter {
       );
       c.line(`scan_${name}(${[ctx.r, `${tmp}c`, tmp, ...args].join(", ")});`);
     });
-  }
-
-  /**
-   * A pointer target at `addr` in a scan: records its address and, for struct targets, its kid.
-   * Returns whether the target is read now (not in a shallow scan).
-   */
-  pointerTarget(t: Extract<IrType, { kind: "pointer" }>, addr: string, ctx: RCtx): boolean {
-    const tx = stripLayers(t.target);
-    if (ctx.depth === 0) this.r.code.line(`ns.fields[${ctx.fieldIndex}].target = ${addr};`);
-    if (tx.kind === "struct") {
-      const loc = this.loc(addr, "-1", ctx, `${ctx.r}.target_end(${addr})`);
-      this.pushKid(tx, loc, ctx, this.r.targetKey(t.target, ctx));
-    }
-    if (ctx.scanMode !== "kids") return true;
-    if (tx.kind === "array" && lazyType(tx.element)) this.peekKids(tx, addr, ctx);
-    return false;
   }
 
   /** Elements of `T x[n] at f($index)` are scanned when accessed in shallow scans. */
@@ -426,19 +460,21 @@ export class ScanEmitter {
    * Elements located by arithmetic and read when accessed (they check their own bounds then, so
    * errors name the element as parse would).
    */
-  staticArray(t: ArrayType, a: string, i: string, ctx: RCtx, ectx: RCtx): void {
+  staticArray(t: ArrayType, a: string, i: string, n: string, ctx: RCtx, ectx: RCtx): void {
     const rd = this.r;
     const c = rd.code;
     const r = ctx.r;
     if (t.length.kind !== "count") throw new Error("staticArray needs a counted array");
-    const n = c.fresh("n");
     const es = rd.model.staticSize(t.element)!;
     const p0 = c.fresh("p");
-    c.line(`const std::int64_t ${n} = ${rd.count(t.length.expr, ctx, es)};`);
     c.line(`const std::int64_t ${p0} = ${r}.pos;`);
     c.block(`for (std::int64_t ${i} = 0; ${i} < ${n}; ${i}++)`, () => {
       c.line(`${a}.emplace_back();`);
-      this.pushKid(t.element as StructType, this.loc(`${p0} + ${i} * ${es}`, i, ectx), ectx);
+      this.pushKid(
+        t.element as StructType,
+        this.loc(`${p0} + ${i} * ${es}`, i, ectx, undefined, n),
+        ectx
+      );
     });
     c.line(`${r}.pos = ${p0} + ${n} * ${es};`);
   }
@@ -453,16 +489,17 @@ export class ScanEmitter {
   ): void {
     const rd = this.r;
     const c = rd.code;
-    const T = rd.types.type(f.type);
+    const T = rd.types.fieldType(ctx.s, f, ctx.scope);
     const lz = c.fresh("lz");
     const S = rd.model.structName(ctx.s.id);
+    const fname = displayName(f.name);
     c.line(`const yaffle::Loc ${lz} = ${loc ?? `sc.loc(${ctx.r})`};`);
     c.line(`ns.fields[${fi}].loaded = false;`);
     c.line(`ns.fields[${fi}].lazy = [=, doc_ = sc.doc](void* out_) {`);
     c.indent(() => {
       c.line(`yaffle::Reader r2 = doc_->reader(${lz});`);
       c.line(`yaffle::Frame fr;`);
-      c.line(`fr.field = ${str(f.name)};`);
+      c.line(`fr.field = ${str(fname)};`);
       c.line(`[[maybe_unused]] ${S}& v = *vp_;`);
       c.line(`auto& dst_ = *static_cast<${T}*>(out_);`);
       c.rethrow(
@@ -473,7 +510,6 @@ export class ScanEmitter {
             scan: false,
             scanMode: undefined,
             fieldIndex: undefined,
-            deferPointer: false,
             slot: `${ctx.s.id}.${f.name}`,
             field: f.name
           }),

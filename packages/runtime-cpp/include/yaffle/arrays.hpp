@@ -164,37 +164,64 @@ std::vector<std::int64_t> indices_where(const C& c, F&& f) {
   return out;
 }
 
-/// `sortedBy(arr, x => key)`: a stable sort by key.
+/// `isSorted(arr, x => key)`: true if keys are non-decreasing.
 template <class C, class F>
-std::vector<elem_t<C>> sorted_by(const C& c, F&& key) {
+bool is_sorted(const C& c, F&& key) {
   const auto& a = obj(c);
   using K = std::decay_t<decltype(key(*std::begin(a)))>;
-  std::vector<std::pair<K, std::size_t>> keyed;
-  keyed.reserve(a.size());
-  std::size_t i = 0;
-  for (const auto& x : a) keyed.emplace_back(key(x), i++);
-  std::stable_sort(keyed.begin(), keyed.end(),
-                   [](const auto& x, const auto& y) { return compare_keys(x.first, y.first) < 0; });
-  std::vector<elem_t<C>> out;
-  out.reserve(a.size());
-  for (const auto& k : keyed) out.push_back(a[k.second]);
+  std::optional<K> prev;
+  for (const auto& x : a) {
+    K cur = key(x);
+    if (prev && compare_keys(*prev, cur) > 0) return false;
+    prev = std::move(cur);
+  }
+  return true;
+}
+
+/// `flatten(arr)`: one level shallower (returns `Bytes` when inner elements are `uint8_t`).
+template <class C>
+auto flatten(const C& c) {
+  using Inner = elem_t<C>;
+  using Out = elem_t<Inner>;
+  std::vector<Out> out;
+  for (const auto& sub : obj(c)) {
+    for (const auto& x : obj(sub)) out.push_back(x);
+  }
   return out;
 }
 
-/// `unique(arr)`: without later duplicates (value equality; the first occurrence is kept).
-template <class C>
-std::vector<elem_t<C>> unique_arr(const C& c) {
-  std::vector<elem_t<C>> out;
+/// `findIndex(arr, x => bool)`: index of first matching element, or -1.
+template <class C, class F>
+std::int64_t find_index(const C& c, F&& pred) {
+  std::int64_t i = 0;
   for (const auto& x : obj(c)) {
-    bool seen = false;
-    for (const auto& y : out)
-      if (equals(x, y)) {
-        seen = true;
-        break;
-      }
-    if (!seen) out.push_back(x);
+    if (pred(x)) return i;
+    i++;
   }
-  return out;
+  return -1;
+}
+
+/// `contains(arr, val)`: whether `arr` contains an element equal to `val`.
+template <class C, class V>
+bool contains(const C& c, const V& v) {
+  for (const auto& x : obj(c)) {
+    if (equals(x, v)) return true;
+  }
+  return false;
+}
+
+/// `arr[start..stop]`: array slice (RANGE if out of bounds).
+template <class C>
+std::vector<elem_t<C>> slice_arr(const C& c, i128 start, std::optional<i128> stop) {
+  const auto& a = obj(c);
+  i128 len = static_cast<i128>(a.size());
+  i128 e = stop.value_or(len);
+  if (start < 0 || e < start || e > len) {
+    fail(ErrorCode::Range, "slice [" + to_string(start) + ".." + to_string(e) +
+                               ") is out of bounds for length " + std::to_string(a.size()));
+  }
+  return std::vector<elem_t<C>>(a.begin() + static_cast<std::ptrdiff_t>(start),
+                                a.begin() + static_cast<std::ptrdiff_t>(e));
 }
 
 /// `concat(a, b, …)`.

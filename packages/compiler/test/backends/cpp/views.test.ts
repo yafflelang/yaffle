@@ -7,7 +7,7 @@ import { PRELUDE, build, toolchain } from "./harness.ts";
 
 const PACKED = `
 export struct Archive {
-  @padUntil(0x10) {
+  @size(0x10) {
     char tag[4] = "ARCV"
     u32  count
   }

@@ -1,31 +1,32 @@
 /**
- * C++ backend: alignment origins and offsets, strict padding, virtual fields, derived arrays and
- * composite equality, per-element layout groups, writable stream slices (docs/IR.md §2.4, §3.7, §4.3, §6).
+ * C++ backend: alignment origins, strict padding, virtual fields, derived arrays and composite
+ * equality, pointers lowered to placements (null elements, empty arrays, `@ref` with a later
+ * origin) (docs/IR.md §2.4, §3.4, §4.3, §6).
  */
 import { describe, expect, it } from "vitest";
 import { PRELUDE, build, toolchain } from "./harness.ts";
 
 const SCHEMA = `
-// alignment origin and offset
-export struct A { u8 a  u8 b @align(4, offset: 1) }
+// alignment origins
+export struct A { u8 a  u8 b @align(4) }
 struct In @base { u8 x  u8 y @align(4, from: file) }
 export struct Out { u16 p  In inner  u8 q }
 struct InB @base { u8 x  u8 y @align(4) }
 export struct OutB { u16 p  InB inner }
 struct T { u8 x  u8 y @align(8, from: file) }
 export struct R { T *t : u8  u8 z }
-struct B @base @alignEnd(4, offset: 1) { u8 x }
+struct B @base @alignEnd(4) { u8 x }
 export struct W { B b  u8 z }
 struct Leaf { u8 v }
 export struct L2 {
   Leaf *a : u8
-  layout { a @align(4, offset: 2) }
+  layout { a @align(4) }
 }
 
 // strict padding
 export struct P {
   u8  a @padAfter(3, strict)
-  u16 b @padUntil(4, strict)
+  u16 b @size(4, strict)
   u8  c @padAfter(1)
 }
 
@@ -44,36 +45,31 @@ export struct D {
   u8 m
   u8 idx[m] = indicesWhere(vals, v => v > 5)
   u16 twice = sum(map(vals, v => v * 2))
-  u8 uniq = unique(concat(vals, vals)).length
+  bool has9 = contains(vals, 9)
+  i8 at10 = findIndex(vals, v => v == 10)
   u8 big = filter(vals, v => v > 5).length
 }
 struct Key { u8 k  u8 val }
 export struct Sorted {
   u8 n
-  Key keys[n] where it == sortedBy(it, x => x.k)
+  Key keys[n] where isSorted(it, x => x.k)
 }
 
-// per-element layout groups
-struct Vol { Leaf *a : u8  Leaf *b : u8 }
-export struct Top {
+// pointers: null elements and error paths, empty arrays, @ref with an origin read later
+export struct Opt {
   u8 n
-  Vol *vols[n] : u8
-  layout { vols[*] { b  a } }
+  Leaf *items[n] : u8 @nullable
+  Leaf *one : u8 @nullable
 }
-struct Vol2 { u8 np  Leaf *pieces[np] : u8  Leaf *portal : u8 }
-export struct Cop {
+export struct Empty {
   u8 n
-  Vol2 vols[n]
-  layout { vols[*] { pieces[*]  portal } }
+  u16[n] *list : u8 @nullable(empty)
+  u8 tail
 }
-
-// writable stream slices
-struct Hdr { u8 a  u8 b }
-struct Ftr { u16 c }
-export struct Over {
-  u8  raw[4] @hidden
-  Hdr hdr  from raw[0..2]
-  Ftr foot from raw[2..4]
+export struct Named {
+  str *name : u8 @ref @origin(offsetof(values))
+  u8  pad
+  str values[2]
 }
 `;
 
@@ -87,14 +83,14 @@ static std::shared_ptr<Leaf> leaf(std::uint8_t v) { auto l = std::make_shared<Le
 int main(int argc, char** argv) {
   std::string what = argc > 1 ? argv[1] : "";
   if (what == "align") {
-    std::printf("%s\\n", js(A::parse(hex("01 0000 07"))).c_str());
+    std::printf("%s\\n", js(A::parse(hex("01 000000 07"))).c_str());
     std::printf("%s\\n", ser<A>(R"({"a":1,"b":7})").c_str());
     std::printf("%s\\n", js(Out::parse(hex("0100 05 00 09 0c"))).c_str());
     std::printf("%s\\n", ser<Out>(R"({"p":1,"inner":{"x":5,"y":9},"q":12})").c_str());
     std::printf("%s\\n", js(OutB::parse(hex("0100 05 000000 09"))).c_str());
     std::string r = ser<R>(R"({"t":{"x":1,"y":2},"z":3})");
     std::printf("%s %s\\n", r.c_str(), js(R::parse(hex(r.c_str()))).c_str());
-    std::printf("%s\\n", js(W::parse(hex("07 0000 09"))).c_str());
+    std::printf("%s\\n", js(W::parse(hex("07 000000 09"))).c_str());
     std::printf("%s\\n", ser<W>(R"({"b":{"x":7},"z":9})").c_str());
     std::printf("%s\\n", ser<L2>(R"({"a":{"v":5}})").c_str());
     auto v = Out::view(hex("0100 05 00 09 0c"));
@@ -125,32 +121,26 @@ int main(int argc, char** argv) {
     std::printf("%s\\n", err([] { ser<Sorted>(R"({"keys":[{"k":3,"val":9},{"k":1,"val":2}]})"); }).c_str());
     std::printf("%s\\n", err([] { Sorted::parse(hex("02 0309 0102")); }).c_str());
     std::printf("%s\\n", js(Sorted::parse(hex("02 0109 0302"))).c_str());
-  } else if (what == "groups") {
-    Top t;
-    auto v0 = std::make_shared<Vol>();
-    v0->a = leaf(1);
-    v0->b = leaf(2);
-    auto v1 = std::make_shared<Vol>();
-    v1->a = leaf(3);
-    v1->b = leaf(4);
-    t.vols = {v0, v1};
-    t.n = 2;  // derived on write; set so the parsed value compares equal
-    yaffle::Bytes out = Top::serialize(t);
-    std::printf("%s %d\\n", yaffle::to_hex(out).c_str(), js(Top::parse(out)) == js(t));
-    std::string c = ser<Cop>(R"({"vols":[{"pieces":[{"v":1},{"v":2}],"portal":{"v":3}},{"pieces":[{"v":4}],"portal":{"v":5}}]})");
-    std::printf("%s\\n", c.c_str());
-    std::printf("%s\\n", js(Cop::parse(hex(c.c_str()))).c_str());
-  } else if (what == "slices") {
-    std::printf("%s\\n", js(Over::parse(hex("0102 0304"))).c_str());
-    std::printf("%s\\n", ser<Over>(R"({"hdr":{"a":1,"b":2},"foot":{"c":1027}})").c_str());
-    auto v = Over::view(hex("0102 0304"));
-    std::printf("%s %s\\n", js(v.materialize()).c_str(), yaffle::to_hex(v.commit()).c_str());
+  } else if (what == "pointers") {
+    Opt o;
+    o.items = {leaf(1), nullptr, leaf(2)};
+    std::string b = yaffle::to_hex(Opt::serialize(o));
+    std::printf("%s %s\\n", b.c_str(), js(Opt::parse(hex(b.c_str()))).c_str());
+    std::printf("%s\\n", err([] { Opt::parse(hex("01 03 09 05")); }).c_str());
+    auto ov = Opt::view(hex(b.c_str()));
+    std::printf("%d %d %u\\n", ov.one() == nullptr, ov.items()[1] == nullptr, ov.items()[2]->v);
+    std::string e0 = ser<Empty>(R"({"list":[],"tail":9})");
+    std::string e2 = ser<Empty>(R"({"list":[1,2],"tail":9})");
+    std::printf("%s %s %s\\n", e0.c_str(), e2.c_str(), js(Empty::parse(hex(e0.c_str()))).c_str());
+    std::string n = ser<Named>(R"({"name":"b","pad":7,"values":["a","b"]})");
+    std::printf("%s %s\\n", n.c_str(), js(Named::parse(hex(n.c_str()))).c_str());
+    std::printf("%s\\n", err([] { ser<Named>(R"({"name":"c","pad":7,"values":["a","b"]})"); }).c_str());
   }
   return failures ? 1 : 0;
 }
 `;
 
-describe.skipIf(!toolchain)("C++ layout, padding, virtual fields, derived arrays, slices", () => {
+describe.skipIf(!toolchain)("C++ layout, padding, virtual fields, derived arrays, pointers", () => {
   let built: Awaited<ReturnType<typeof build>> | undefined;
   const run = async (what: string): Promise<string[]> => {
     built ??= await build("features", SCHEMA, MAIN);
@@ -159,18 +149,18 @@ describe.skipIf(!toolchain)("C++ layout, padding, virtual fields, derived arrays
     return r.stdout.trim().split("\n");
   };
 
-  it("aligns with origins and offsets", { timeout: 600_000 }, async () => {
+  it("aligns with origins", { timeout: 600_000 }, async () => {
     expect(await run("align")).toEqual([
       '{"a":1,"b":7}',
-      "01000007",
+      "0100000007",
       '{"p":1,"inner":{"x":5,"y":9},"q":12}',
       "01000500090c",
       '{"p":1,"inner":{"x":5,"y":9}}',
       // A target whose start layout decides: the block is aligned so the file alignment holds.
       "0803" + "000000000000" + "01" + "00000000000000" + "02" + ' {"t":{"x":1,"y":2},"z":3}',
       '{"b":{"x":7},"z":9}',
-      "07000009",
-      "020005",
+      "0700000009",
+      "0400000005",
       "9 12"
     ]);
   });
@@ -199,9 +189,9 @@ describe.skipIf(!toolchain)("C++ layout, padding, virtual fields, derived arrays
 
   it("computes derived arrays and composite equality", { timeout: 600_000 }, async () => {
     expect(await run("arrays")).toEqual([
-      // n=6 vals, m=3 indices (1, 3, 5), twice = 2 * 32, uniq = 4, big = 3
-      "06" + "0109020a0109" + "03" + "010305" + "4000" + "04" + "03",
-      '{"n":6,"vals":"0109020a0109","m":3,"idx":"010305","twice":64,"uniq":4,"big":3}',
+      // n=6 vals, m=3 indices (1, 3, 5), twice = 2 * 32, has9, at10 = 3, big = 3
+      "06" + "0109020a0109" + "03" + "010305" + "4000" + "01" + "03" + "03",
+      '{"n":6,"vals":"0109020a0109","m":3,"idx":"010305","twice":64,"has9":true,"at10":3,"big":3}',
       "03" + "0109" + "0102" + "0300",
       "CHECK keys",
       "CHECK keys",
@@ -209,24 +199,18 @@ describe.skipIf(!toolchain)("C++ layout, padding, virtual fields, derived arrays
     ]);
   });
 
-  it("places per-element layout groups", { timeout: 600_000 }, async () => {
-    const lines = await run("groups");
-    // vol0 @3, its b @5 and a @6; vol1 @7, its b @9 and a @10.
-    expect(lines[0]).toBe("02" + "0307" + "0605" + "02" + "01" + "0a09" + "04" + "03" + " 1");
-    // Each volume's pieces, then its portal: vol0 pieces 1,2 portal 3; vol1 piece 4 portal 5.
-    expect(lines[1]).toBe(
-      "02" + "02" + "0809" + "0a" + "01" + "0b" + "0c" + "01" + "02" + "03" + "04" + "05"
-    );
-    expect(lines[2]).toBe(
-      '{"n":2,"vols":[{"np":2,"pieces":[{"v":1},{"v":2}],"portal":{"v":3}},{"np":1,"pieces":[{"v":4}],"portal":{"v":5}}]}'
-    );
-  });
-
-  it("writes stream slices", { timeout: 600_000 }, async () => {
-    expect(await run("slices")).toEqual([
-      '{"hdr":{"a":1,"b":2},"foot":{"c":1027}}',
-      "01020304",
-      '{"hdr":{"a":1,"b":2},"foot":{"c":1027}} 01020304'
+  it("lowers pointers to placements", { timeout: 600_000 }, async () => {
+    expect(await run("pointers")).toEqual([
+      // n, the three slots (the null one 0), `one` null, then the two leaves
+      "03050006000102" + ' {"n":3,"items":[{"v":1},null,{"v":2}],"one":null}',
+      // the slot `_ptr_one` is reported as `one`
+      "EOF one",
+      "1 1 2",
+      // an empty list is stored as null and read back as empty
+      "000009 02030901000200" + ' {"n":0,"list":[],"tail":9}',
+      // `name` is the second value, at 2 past the origin (the values' start)
+      "020761006200" + ' {"name":"b","pad":7,"values":["a","b"]}',
+      "REF name"
     ]);
   });
 });

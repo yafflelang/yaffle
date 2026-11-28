@@ -352,4 +352,10 @@ Bytes join_pieces(const C& elements, F&& piece_of) {
   return out;
 }
 
+/// Returns a copy of `b` with each `[start, end)` range zeroed (`@verify` self-checksums).
+Bytes zero_ranges(BytesView b, const std::vector<std::pair<std::int64_t, std::int64_t>>& ranges);
+
+/// `expr[start..stop]` on a byte buffer (RANGE if out of bounds).
+Bytes slice_bytes(BytesView b, i128 start, std::optional<i128> stop);
+
 }  // namespace yaffle

@@ -63,11 +63,25 @@ std::vector<LEntry> resolve_path(const LEntry& s, const std::vector<std::string>
   return cur;
 }
 
-/// The elements of the arrays a group's path reaches (through pointer targets).
-std::vector<LEntry> elements_of(const std::vector<LEntry>& reached) {
-  std::vector<LEntry> out;
-  for (const LEntry& e : reached) push_elements(content_of(e), out);
-  return out;
+struct Requirement {
+  std::int64_t align = 1;
+  std::vector<std::pair<std::int64_t, std::int64_t>> residues;
+};
+
+bool meets_constraint(const Placeable* p, std::int64_t pos) {
+  if (!p->constraint || p->constraint->modulus <= 1) return true;
+  std::int64_t m = p->constraint->modulus;
+  return mod(pos, m) == mod(p->constraint->remainder, m);
+}
+
+bool meets_residues(const Requirement& req, std::int64_t pos) {
+  for (const auto& r : req.residues)
+    if (mod(pos, r.first) != r.second) return false;
+  return true;
+}
+
+bool fits(const Placeable* p, const Requirement& req, std::int64_t pos) {
+  return (req.align <= 1 || pos % req.align == 0) && meets_residues(req, pos) && meets_constraint(p, pos);
 }
 
 class Engine {
@@ -81,6 +95,7 @@ class Engine {
   std::vector<Range> reserved;
   std::unordered_set<Placeable*> claimed;
   std::unordered_set<Placeable*> visiting;
+  std::unordered_map<Placeable*, Requirement> trailer_reqs;
   /// Hook for sticky mode: called for every block placed (first time only).
   std::function<void(Placeable*, const Layers&)> on_place;
   std::unordered_set<Placeable*> seen;
@@ -134,37 +149,44 @@ class Engine {
     fail(ErrorCode::Overlap, "no room for " + p->name);
   }
 
+  Requirement requirement(const Placeable* p, const Layers& layers) const {
+    Requirement req{p->block->align, {}};
+    for (const auto& l : layers) {
+      if (l.kind != LayoutLayer::Kind::Align) continue;
+      if (l.file) {
+        std::int64_t origin = file_start(region.root, l.n);
+        req.residues.emplace_back(l.n, mod(-origin, l.n));
+      } else
+        req.align = lcm(req.align, l.n);
+    }
+    return req;
+  }
+
+  std::int64_t find_pos_for(const Placeable* p, const Requirement& req, std::int64_t from) {
+    std::int64_t pos = find_pos(p, req.align, from);
+    for (std::int64_t guard = 0; !meets_residues(req, pos); guard++) {
+      if (guard > (1 << 20)) fail(ErrorCode::Derive, "no position satisfies the alignment of " + p->name);
+      pos = find_pos(p, req.align, pos + 1);
+    }
+    return pos;
+  }
+
   void place_block(Placeable* p, const Layers& layers) {
     if (on_place && seen.insert(p).second) on_place(p, layers);
+    if (p->trailer) {
+      if (!trailer_reqs.count(p)) trailer_reqs.emplace(p, requirement(p, layers));
+      return;
+    }
     if (p->placed()) {
       // Reaching a fixed placement moves the running position past it.
       if (p->fixed) cursor = std::max(cursor, p->block->pos + p->block->size());
       return;
     }
-    std::int64_t align = p->block->align;
+    Requirement req = requirement(p, layers);
     std::int64_t c = cursor;
-    // `@align(n, offset: k)` / `from: file` items: a residue instead of a plain alignment.
-    std::vector<std::pair<std::int64_t, std::int64_t>> residues;
-    for (const auto& l : layers) {
-      if (l.kind == LayoutLayer::Kind::Align) {
-        if (l.offset || l.file) {
-          std::int64_t origin = l.file ? file_start(region.root, l.n) : 0;
-          residues.emplace_back(l.n, mod(-(origin + l.offset), l.n));
-        } else
-          align = lcm(align, l.n);
-      } else if (l.kind == LayoutLayer::Kind::PadBefore)
-        c += l.n;
-    }
-    std::int64_t pos = find_pos(p, align, c);
-    auto unmet = [&] {
-      for (const auto& r : residues)
-        if (mod(pos, r.first) != r.second) return true;
-      return false;
-    };
-    for (std::int64_t guard = 0; unmet(); guard++) {
-      if (guard > (1 << 20)) fail(ErrorCode::Derive, "no position satisfies the alignment of " + p->name);
-      pos = find_pos(p, align, pos + 1);
-    }
+    for (const auto& l : layers)
+      if (l.kind == LayoutLayer::Kind::PadBefore) c += l.n;
+    std::int64_t pos = find_pos_for(p, req, c);
     p->block->pos = pos;
     c = pos + p->block->size();
     for (const auto& l : layers) {
@@ -225,16 +247,11 @@ class Engine {
     for (const auto& f : s->fields) place_remaining(f.second, inherited);
   }
 
-  /// Claims every placeable the items name (group items: for every element of their array).
+  /// Claims every placeable the items name.
   void claim_items(const LEntry& s, const Layout& items, std::vector<Placeable*>& mine) {
     for (const auto& item : items) {
       if (item.is_this) continue;
-      std::vector<LEntry> reached = resolve_path(s, item.path);
-      if (item.grouped) {
-        for (const auto& el : elements_of(reached)) claim_items(el, item.group, mine);
-        continue;
-      }
-      for (const auto& e : reached) {
+      for (const LEntry& e : resolve_path(s, item.path)) {
         if (auto pp = std::get_if<Placeable*>(&e)) {
           Placeable* p = *pp;
           if (!claimed.count(p) && !p->placed()) {
@@ -255,22 +272,7 @@ class Engine {
         if (self) place_block(self, layers);
         continue;
       }
-      std::vector<LEntry> reached = resolve_path(s, item.path);
-      if (item.grouped) {
-        // For each element, its items in order (claims stay until the container is done).
-        // An element that is itself a target comes first, like `this` in a unit, unless named.
-        bool names_this = false;
-        for (const auto& g : item.group)
-          if (g.is_this) names_this = true;
-        for (const auto& el : elements_of(reached)) {
-          Placeable* el_self = nullptr;
-          if (auto pp = std::get_if<Placeable*>(&el)) el_self = *pp;
-          if (el_self && !names_this) place_block(el_self, layers);
-          place_items(el, item.group, el_self, layers, mine);
-        }
-        continue;
-      }
-      for (const auto& e : reached) {
+      for (const LEntry& e : resolve_path(s, item.path)) {
         if (auto pp = std::get_if<Placeable*>(&e)) {
           Placeable* p = *pp;
           if (std::find(mine.begin(), mine.end(), p) != mine.end()) {
@@ -289,44 +291,122 @@ class Engine {
   void run_default() {
     if (region.lroot) process_struct(region.lroot, region.layout, nullptr, {});
     for (const auto& p : region.placeables)
-      if (!p->placed()) place_unit(p.get(), {});
+      if (!p->trailer && !p->placed()) place_unit(p.get(), {});
   }
 };
 
-/// Default placement order and the alignment each placeable gets in it (sticky mode).
-void default_order(Region& region, std::vector<Placeable*>& order, std::unordered_map<Placeable*, std::int64_t>& aligns) {
+void place_trailers(Region& region, const Engine& engine, const StickyPolicy* policy) {
+  std::vector<Placeable*> trailers;
+  for (const auto& p : region.placeables)
+    if (p->trailer) trailers.push_back(p.get());
+  if (trailers.empty()) return;
+  for (Placeable* p : trailers) {
+    std::int64_t k = *p->trailer;
+    if (k < 0) fail(ErrorCode::Range, "invalid trailer offset $end - " + std::to_string(k) + " for " + p->name);
+    if (p->block->size() > k)
+      fail(ErrorCode::Overlap, "trailer " + p->name + " encodes to " + std::to_string(p->block->size()) +
+                                   " bytes, exceeding $end - " + std::to_string(k));
+  }
+  for (std::size_t i = 0; i < trailers.size(); i++) {
+    Placeable* a = trailers[i];
+    if (a->block->size() == 0) continue;
+    std::int64_t a_start = -*a->trailer;
+    std::int64_t a_end = a_start + a->block->size();
+    for (std::size_t j = i + 1; j < trailers.size(); j++) {
+      Placeable* b = trailers[j];
+      if (b->block->size() == 0) continue;
+      std::int64_t b_start = -*b->trailer;
+      std::int64_t b_end = b_start + b->block->size();
+      if (a_start < b_end && b_start < a_end)
+        fail(ErrorCode::Overlap, "trailers " + a->name + " and " + b->name + " overlap");
+    }
+  }
+  std::vector<Range> occupied;
+  std::int64_t max_end = region.root->size();
+  if (region.root->size() > 0) occupied.push_back(Range{0, region.root->size(), "base"});
+  for (const auto& p : region.placeables) {
+    if (p->trailer || p->block->pos < 0) continue;
+    if (p->block->size() > 0 || !p->block->kept) max_end = std::max(max_end, p->block->pos + p->block->size());
+    if (p->block->size() > 0) occupied.push_back(Range{p->block->pos, p->block->pos + p->block->size(), p->name});
+  }
+  if (policy && policy->grow != Grow::Splice && policy->orig_size) max_end = std::max(max_end, *policy->orig_size);
+  std::int64_t region_end = max_end;
+  for (Placeable* p : trailers) {
+    std::int64_t k = *p->trailer;
+    region_end = std::max({region_end, k, p->min.value_or(0) + k});
+    if (region.root->size() > 0) region_end = std::max(region_end, region.root->size() + k);
+  }
+  for (int guard = 0; guard < (1 << 16); guard++) {
+    region_end = align_region_end_size(region, region_end);
+    bool bumped = false;
+    for (Placeable* p : trailers) {
+      std::int64_t k = *p->trailer;
+      std::int64_t pos = region_end - k;
+      std::int64_t pmin = p->min.value_or(0);
+      if (pos < pmin) {
+        region_end = pmin + k;
+        bumped = true;
+        break;
+      }
+      if (p->block->size() > 0) {
+        std::int64_t end = pos + p->block->size();
+        const Range* hit = nullptr;
+        for (const auto& r : occupied) {
+          if (pos < r.end && r.start < end) {
+            hit = &r;
+            break;
+          }
+        }
+        if (hit) {
+          region_end = std::max(region_end + 1, hit->end + k);
+          bumped = true;
+          break;
+        }
+      }
+      auto it = engine.trailer_reqs.find(p);
+      Requirement req = it != engine.trailer_reqs.end() ? it->second : Requirement{p->block->align, {}};
+      if (!fits(p, req, pos)) {
+        region_end++;
+        bumped = true;
+        break;
+      }
+    }
+    if (!bumped) {
+      for (Placeable* p : trailers) p->block->pos = region_end - *p->trailer;
+      region.min_size = std::max(region.min_size, region_end);
+      return;
+    }
+  }
+  fail(ErrorCode::Derive, "no region size satisfies all trailer alignments and constraints");
+}
+
+/// Default placement order and the requirement each placeable gets in it (sticky mode).
+void default_order(Region& region, std::vector<Placeable*>& order,
+                   std::unordered_map<Placeable*, Requirement>& reqs) {
   std::vector<std::int64_t> saved;
   for (const auto& p : region.placeables) saved.push_back(p->block->pos);
-  for (const auto& p : region.placeables) p->block->pos = p->fixed ? *p->fixed : -1;
+  for (const auto& p : region.placeables) p->block->pos = p->fixed && !p->trailer ? *p->fixed : -1;
   Engine engine(region);
   engine.on_place = [&](Placeable* p, const Layers& layers) {
     order.push_back(p);
-    std::int64_t a = p->block->align;
-    for (const auto& l : layers)
-      if (l.kind == LayoutLayer::Kind::Align) a = lcm(a, l.n);
-    aligns[p] = a;
+    if (!p->placed()) reqs.emplace(p, engine.requirement(p, layers));
   };
   engine.run_default();
   for (std::size_t i = 0; i < region.placeables.size(); i++) region.placeables[i]->block->pos = saved[i];
 }
 
-bool fits(const Placeable* p, std::int64_t align, std::int64_t pos) {
-  if (align > 1 && pos % align != 0) return false;
-  if (p->constraint && p->constraint->modulus > 1) {
-    std::int64_t m = p->constraint->modulus;
-    if (mod(pos, m) != mod(p->constraint->remainder, m)) return false;
-  }
-  return true;
-}
-
 void sticky_layout(Region& region, const StickyPolicy& policy) {
   std::vector<Placeable*> order;
-  std::unordered_map<Placeable*, std::int64_t> aligns;
-  default_order(region, order, aligns);
+  std::unordered_map<Placeable*, Requirement> reqs;
+  default_order(region, order, reqs);
+  auto req_of = [&](const Placeable* p) {
+    auto it = reqs.find(const_cast<Placeable*>(p));
+    return it != reqs.end() ? it->second : Requirement{p->block->align, {}};
+  };
   for (const auto& p : region.placeables) p->block->pos = -1;
   Engine engine(region);
   for (const auto& p : region.placeables)
-    if (p->fixed) engine.place_fixed(p.get());
+    if (p->fixed && !p->trailer) engine.place_fixed(p.get());
 
   std::int64_t orig_root = *policy.orig_root_size;
   if (policy.grow == Grow::Error && region.root->size() != orig_root)
@@ -334,16 +414,14 @@ void sticky_layout(Region& region, const StickyPolicy& policy) {
                                 std::to_string(region.root->size()) + " bytes (grow: \"error\")");
   std::vector<Placeable*> old;
   for (const auto& p : region.placeables)
-    if (p->orig && !p->fixed) old.push_back(p.get());
+    if (p->orig && !p->fixed && !p->trailer) old.push_back(p.get());
   std::stable_sort(old.begin(), old.end(), [](Placeable* a, Placeable* b) { return *a->orig < *b->orig; });
   std::vector<Placeable*> to_end;
   std::int64_t orig_cursor = orig_root;
   std::int64_t orig_end = policy.orig_size.value_or(orig_root);
-  for (Placeable* p : old) orig_end = std::max(orig_end, *p->orig + p->orig_size.value_or(0));
-  auto align_of = [&](Placeable* p) {
-    auto it = aligns.find(p);
-    return it != aligns.end() ? it->second : p->block->align;
-  };
+  auto past_end = [&](const Placeable* p) { return p->orig_size && *p->orig_size == 0 && *p->orig > orig_end; };
+  for (Placeable* p : old)
+    if (!past_end(p)) orig_end = std::max(orig_end, *p->orig + p->orig_size.value_or(0));
 
   for (Placeable* p : old) {
     std::int64_t size = p->block->size();
@@ -352,30 +430,36 @@ void sticky_layout(Region& region, const StickyPolicy& policy) {
     if (policy.grow == Grow::Error && size != orig_size)
       fail(ErrorCode::Derive, p->name + " changed size from " + std::to_string(orig_size) + " to " +
                                   std::to_string(size) + " (grow: \"error\")");
-    std::int64_t align = align_of(p);
+    Requirement req = req_of(p);
+    if (size == 0 && orig_size == 0 && policy.grow != Grow::Splice && fits(p, req, *p->orig)) {
+      p->block->pos = *p->orig;
+      p->block->kept = past_end(p);
+      continue;
+    }
     if (grows && (policy.grow == Grow::Default || policy.grow == Grow::Append)) {
       to_end.push_back(p);
       orig_cursor = std::max(orig_cursor, *p->orig + orig_size);
       continue;
     }
     // The part of the original gap that alignment does not explain is kept.
-    std::int64_t extra = std::max<std::int64_t>(0, *p->orig - align_up(orig_cursor, align));
+    std::int64_t extra = std::max<std::int64_t>(0, *p->orig - align_up(orig_cursor, req.align));
     std::int64_t pos;
-    bool keep = fits(p, align, *p->orig);
+    bool keep = fits(p, req, *p->orig);
     if (policy.grow == Grow::Splice) {
-      pos = engine.cursor == orig_cursor && keep ? *p->orig : engine.find_pos(p, align, engine.cursor + extra);
+      pos = engine.cursor == orig_cursor && keep ? *p->orig
+                                                 : engine.find_pos_for(p, req, engine.cursor + extra);
     } else if (engine.cursor <= *p->orig && keep) {
       pos = *p->orig;
       bool clash = false;
       for (const auto& r : engine.reserved)
         if (pos < r.end && r.start < pos + size) clash = true;
-      if (clash) pos = engine.find_pos(p, align, pos);
+      if (clash) pos = engine.find_pos_for(p, req, pos);
     } else if (policy.grow == Grow::Append || !keep) {
       to_end.push_back(p);
       orig_cursor = std::max(orig_cursor, *p->orig + orig_size);
       continue;
     } else {
-      pos = engine.find_pos(p, align, engine.cursor + extra);
+      pos = engine.find_pos_for(p, req, engine.cursor + extra);
     }
     p->block->pos = pos;
     engine.cursor = std::max(engine.cursor, pos + size);
@@ -385,18 +469,19 @@ void sticky_layout(Region& region, const StickyPolicy& policy) {
   if (policy.grow != Grow::Splice) engine.cursor = std::max(engine.cursor, orig_end);
   std::unordered_set<Placeable*> rest(to_end.begin(), to_end.end());
   for (const auto& p : region.placeables)
-    if (!p->placed()) rest.insert(p.get());
+    if (!p->placed() && !p->trailer) rest.insert(p.get());
   for (Placeable* p : order) {
-    if (!rest.count(p) || p->placed()) continue;
-    p->block->pos = engine.find_pos(p, align_of(p), engine.cursor);
+    if (!rest.count(p) || p->placed() || p->trailer) continue;
+    p->block->pos = engine.find_pos_for(p, req_of(p), engine.cursor);
     engine.cursor = p->block->pos + p->block->size();
   }
   for (const auto& p : region.placeables) {
-    if (!p->placed()) {
+    if (!p->placed() && !p->trailer) {
       p->block->pos = engine.find_pos(p.get(), p->block->align, engine.cursor);
       engine.cursor = p->block->pos + p->block->size();
     }
   }
+  place_trailers(region, engine, &policy);
 }
 
 }  // namespace
@@ -409,8 +494,9 @@ void layout_region(Region& region) {
   for (const auto& p : region.placeables) p->block->pos = -1;
   Engine engine(region);
   for (const auto& p : region.placeables)
-    if (p->fixed) engine.place_fixed(p.get());
+    if (p->fixed && !p->trailer) engine.place_fixed(p.get());
   engine.run_default();
+  place_trailers(region, engine, nullptr);
 }
 
 }  // namespace yaffle

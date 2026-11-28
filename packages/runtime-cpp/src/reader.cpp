@@ -60,9 +60,9 @@ std::int64_t Reader::window(std::int64_t n) {
   return saved;
 }
 
-void Reader::close_window(std::int64_t saved, bool strict_pad) {
+void Reader::close_window(std::int64_t saved, bool strict_pad, const Fill& fill) {
   std::int64_t left = end_ - pos;
-  if (left > 0) pad(left, Fill(0), strict_pad);
+  if (left > 0) pad(left, fill, strict_pad);
   end_ = saved;
 }
 
@@ -82,7 +82,7 @@ std::int64_t Reader::count(i128 v, int unit, const char* what) {
   return static_cast<std::int64_t>(v);
 }
 
-std::int64_t Reader::find_unit(std::int64_t unit, std::uint8_t byte) {
+std::int64_t Reader::find_unit(int unit, std::uint32_t term, bool le) {
   // Searches window by window (a store reader refills as it goes), unit-aligned from pos.
   std::int64_t at = pos;
   for (;;) {
@@ -93,25 +93,39 @@ std::int64_t Reader::find_unit(std::int64_t unit, std::uint8_t byte) {
     const std::uint8_t* w = wptr_ + (at - wstart_);
     std::int64_t n = (stop - at) / unit;
     if (unit == 1) {
-      const void* hit = n > 0 ? std::memchr(w, byte, static_cast<std::size_t>(n)) : nullptr;
+      const void* hit = n > 0 ? std::memchr(w, static_cast<int>(term & 0xffu), static_cast<std::size_t>(n))
+                              : nullptr;
       if (hit) return at + (static_cast<const std::uint8_t*>(hit) - w) - pos;
-    } else {
+    } else if (term == 0) {
       std::int64_t i = find_nul_unit(w, n, unit);
       if (i >= 0) return at + i * unit - pos;
+    } else {
+      for (std::int64_t i = 0; i < n; i++) {
+        if (load_uint(w + i * unit, unit, le) == static_cast<std::uint64_t>(term))
+          return at + i * unit - pos;
+      }
     }
     at += std::max<std::int64_t>(n, 1) * unit;
   }
 }
 
 Bytes Reader::bytes_until(i128 term) {
-  std::uint8_t t = static_cast<std::uint8_t>(static_cast<std::uint64_t>(term) & 0xff);
-  std::int64_t n = find_unit(1, t);
+  std::uint32_t t = static_cast<std::uint32_t>(static_cast<std::uint64_t>(term) & 0xffu);
+  std::int64_t n = find_unit(1, t, true);
   if (n < 0) fail(ErrorCode::Eof, "terminator not found before the region end");
   need(n + 1);
   const std::uint8_t* p = here();
   Bytes out(p, p + n);
   pos += n + 1;
   return out;
+}
+
+Bytes Reader::bytes_rest(std::int64_t reserve_end) {
+  std::int64_t avail = end() - pos;
+  if (avail < reserve_end)
+    fail(ErrorCode::Eof, "need " + std::to_string(reserve_end) + " trailing bytes at " + hex(pos) +
+                             ", only " + std::to_string(avail) + " left");
+  return bytes(avail - reserve_end);
 }
 
 std::string Reader::str(std::int64_t n_units, int unit, Encoding enc, bool le, bool exact) {
@@ -126,12 +140,25 @@ std::string Reader::str(std::int64_t n_units, int unit, Encoding enc, bool le, b
   return s;
 }
 
-std::string Reader::str_until(int unit, Encoding enc, bool le) {
-  std::int64_t i = find_unit(unit, 0);
+std::string Reader::str_until(int unit, Encoding enc, bool le, i128 term) {
+  std::uint32_t t = static_cast<std::uint32_t>(static_cast<std::uint64_t>(term));
+  if (unit == 1)
+    t &= 0xffu;
+  else if (unit == 2)
+    t &= 0xffffu;
+  std::int64_t i = find_unit(unit, t, le);
   if (i < 0) fail(ErrorCode::Eof, "terminator not found before the region end");
-  std::string s = str(i / unit, unit, enc, le);
+  std::string s = str(i / unit, unit, enc, le, term != 0);
   pos += unit;
   return s;
+}
+
+std::string Reader::str_rest(int unit, Encoding enc, bool le, std::int64_t reserve_end, bool exact) {
+  std::int64_t avail = end() - pos;
+  if (avail < reserve_end)
+    fail(ErrorCode::Eof, "need " + std::to_string(reserve_end) + " trailing bytes at " + hex(pos) +
+                             ", only " + std::to_string(avail) + " left");
+  return str((avail - reserve_end) / unit, unit, enc, le, exact);
 }
 
 void Reader::pad(std::int64_t n, const Fill& fill, bool strict_pad) {
@@ -148,21 +175,11 @@ void Reader::pad(std::int64_t n, const Fill& fill, bool strict_pad) {
   pos += n;
 }
 
-void Reader::align_at(i128 to, std::int64_t origin, i128 offset, const Fill& fill, bool strict_pad) {
+void Reader::align_at(i128 to, std::int64_t origin, const Fill& fill, bool strict_pad) {
   if (to <= 0 || to > (static_cast<i128>(1) << 62)) fail(ErrorCode::Range, "invalid alignment " + to_string(to));
-  if (offset < -(static_cast<i128>(1) << 62) || offset > (static_cast<i128>(1) << 62))
-    fail(ErrorCode::Range, "invalid alignment offset " + to_string(offset));
   std::int64_t t = static_cast<std::int64_t>(to);
-  std::int64_t rel = (((pos - origin + static_cast<std::int64_t>(offset)) % t) + t) % t;
+  std::int64_t rel = (((pos - origin) % t) + t) % t;
   pad((t - rel) % t, fill, strict_pad);
-}
-
-void Reader::pad_until(std::int64_t start, i128 size, const Fill& fill, bool strict_pad) {
-  std::int64_t used = pos - start;
-  if (size < used)
-    fail_at(ErrorCode::Check, "content of " + std::to_string(used) + " bytes exceeds padUntil(" + to_string(size) + ")",
-            start);
-  pad(size - used, fill, strict_pad);
 }
 
 void Reader::union_fail(std::vector<Error> errors, std::int64_t start) const {

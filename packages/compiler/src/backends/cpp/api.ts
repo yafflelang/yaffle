@@ -95,9 +95,9 @@ export function emitEnumHelpers(code: Code, model: Model, id: string): void {
   code.line("");
 }
 
-/** Root parameters that options set (not the endianness, not outer parameters). */
+/** Root parameters that options set (not the endianness). */
 function optionParams(s: IrStruct): IrStruct["params"] {
-  return s.params.filter(p => p.origin !== "endian" && p.origin !== "outer");
+  return s.params.filter(p => p.origin !== "endian");
 }
 
 /** An expression context for constants (parameter defaults). */
@@ -111,6 +111,7 @@ function constCtx(): ExprCtx {
     it: no,
     lambda: no,
     builtin: no,
+    peek: no,
     sizeof: no,
     offsetof: no,
     encodedSize: no,
@@ -155,8 +156,12 @@ export class ApiEmitter {
         // gets a member of its own (`value2`).
         for (const f of model.uniqueFields(s)) {
           const t = f.field ? f.field.type : f.bit!.type;
-          const init = model.isOptionalMember(s, f.slot) ? "" : types.defaultInit(t);
-          code.line(`${types.memberType(s, f.slot, t)} ${model.member(f.slot)}${init};`);
+          const init = model.isOptionalMember(s, f.slot)
+            ? ""
+            : types.defaultInit(t, s, f.field, f.frames);
+          code.line(
+            `${types.memberType(s, f.slot, f.field, f.frames, t)} ${model.member(f.slot)}${init};`
+          );
           if (f.field && isOneWay(f.field.type)) {
             const tt = stripLayers(f.field.type) as Extract<IrType, { kind: "transform" }>;
             code.line(
@@ -341,6 +346,7 @@ export class ApiEmitter {
         endian: e,
         le: `(${e} == yaffle::Endian::le)`,
         index: "-1",
+        count: "-1",
         depth: 0,
         slot: s.id
       };

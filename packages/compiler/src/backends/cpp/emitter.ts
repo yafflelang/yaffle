@@ -12,6 +12,8 @@ export interface EmitCtx {
   le: string;
   /** Code of `$index`. */
   index: string;
+  /** Code of `$count`. */
+  count: string;
   /** Array nesting depth (the frame's index slot). */
   depth: number;
   it?: { code: string; type: IrValueType } | undefined;
@@ -193,9 +195,7 @@ export abstract class Emitter<C extends EmitCtx> {
       members(ms, bctx);
     };
     const parts: [string, () => void][] = m.cases.map((cs, i) => {
-      const conds = cs.values.map(v =>
-        this.x.equality("==", dExpr, this.x.literal(v, m.discriminant.type))
-      );
+      const conds = cs.values.map(v => this.x.switchCaseCond(dExpr, v, m.discriminant.type));
       return [`${i ? "else if" : "if"} (${conds.join(" || ")})`, branch(cs.members, i)];
     });
     const last = m.default ? branch(m.default, m.cases.length) : () => c.line(noMatch);

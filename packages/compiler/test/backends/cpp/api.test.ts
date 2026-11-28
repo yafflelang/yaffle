@@ -40,7 +40,7 @@ export struct Choice { Shape v }
 
 export struct Versioned(u32 $version) {
   u8 n
-  u8 data[n] @padUntil(4)
+  u8 data[n] @size(4)
   if ($version >= 2) { u16 extra }
 }
 `;

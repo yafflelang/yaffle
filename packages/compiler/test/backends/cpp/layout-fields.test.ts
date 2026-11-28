@@ -1,7 +1,7 @@
 /**
  * C++ backend, layout items that read fields (docs/IR.md §4.4): item arguments
  * are evaluated in the write context of the struct owning the layout (fields, parameters,
- * `$index`), through paths, groups and nested bases, in serialize and in view commits. An
+ * `$index`), through paths and nested bases, in serialize and in view commits. An
  * alignment below 1 is a RANGE error.
  */
 import { describe, expect, it } from "vitest";
@@ -35,13 +35,13 @@ export struct Records {
   layout { recs[*].body @align(align * 2) }
 }
 
-// A per-element group item aligned by the container's field.
+// Paths through the elements, one aligned by the container's field.
 struct Vol { Leaf *a : u8  Leaf *b : u8 }
 export struct Groups {
   u8  align
   u8  n
   Vol vols[n]
-  layout { vols[*] { b @align(align)  a } }
+  layout { vols[*].b @align(align)  vols[*].a }
 }
 
 // Nested and root bases.
@@ -144,7 +144,7 @@ describe.skipIf(!toolchain)("C++ layout items that read fields", () => {
     ]);
   });
 
-  it("applies through paths and groups", { timeout: 600_000 }, async () => {
+  it("applies through paths", { timeout: 600_000 }, async () => {
     expect(await run("paths")).toEqual([
       // align * 2 = 4: body 0 at 4, body 1 at 8.
       "02" +
@@ -154,16 +154,16 @@ describe.skipIf(!toolchain)("C++ layout items that read fields", () => {
         "000000" +
         "02" +
         ' {"align":2,"count":2,"recs":[{"body":{"v":1}},{"body":{"v":2}}]}',
-      // Per volume: b aligned to 4, then a: vol 0 b @8 a @9, vol 1 b @12 a @13.
+      // Every b aligned to 4 (vol 0 @8, vol 1 @12), then every a (@13, @14).
       "04" +
         "02" +
-        "0908" +
-        "0d0c" +
+        "0d08" +
+        "0e0c" +
         "0000" +
         "02" +
-        "01" +
-        "0000" +
+        "000000" +
         "04" +
+        "01" +
         "03" +
         ' {"align":4,"n":2,"vols":[{"a":{"v":1},"b":{"v":2}},{"a":{"v":3},"b":{"v":4}}]}',
       "RANGE"
