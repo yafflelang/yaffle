@@ -2,6 +2,7 @@ package org.yafflelang.runtime;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.math.BigInteger;
 import java.nio.ByteOrder;
 
 /** Low-level primitive encodings over byte arrays (both byte orders), IEEE half precision. */
@@ -95,6 +96,25 @@ public final class Bytes {
     if (bits >= 64) return v;
     int s = 64 - bits;
     return (v << s) >> s;
+  }
+
+  /** Dynamic-width integer of {@code width} bytes ({@code 0..8}) as a {@link BigInteger}. */
+  public static BigInteger readDynInt(
+      byte[] b, int off, int width, boolean signed, boolean le) {
+    if (width == 0) return BigInteger.ZERO;
+    if (width == 8) {
+      long v = i64(b, off, le);
+      return signed ? BigInteger.valueOf(v) : Ints.u64(v);
+    }
+    long v = readUInt(b, off, width, le);
+    return BigInteger.valueOf(signed ? signExtend(v, width * 8) : v);
+  }
+
+  /** Writes the low {@code width} bytes ({@code 0..8}) of {@code v}. */
+  public static void writeDynInt(
+      byte[] b, int off, int width, boolean signed, BigInteger v, boolean le) {
+    if (width == 0) return;
+    writeUInt(b, off, width, v.longValue(), le);
   }
 
   // ── half precision ──────────────────────────────────────────────────────────

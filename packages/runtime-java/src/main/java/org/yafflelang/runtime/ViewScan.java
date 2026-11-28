@@ -81,7 +81,8 @@ public final class ViewScan {
   public Object child(Reader r, StructInfo info, Object[] args, Frame fr, String window) {
     ViewNode n =
         root.node(
-            space, r.pos, info, args, r.base, r.end, r.index, r.strict, node, pathOf(fr), window);
+            space, r.pos, info, args, r.base, r.end, r.index, r.arrayCount, r.strict, node,
+            pathOf(fr), window);
     if (info.staticSize >= 0 && !info.base) {
       if ((long) r.pos + info.staticSize > r.end) {
         // Too short: scanning it now raises the error parsing would (at the field that crosses).
@@ -120,6 +121,18 @@ public final class ViewScan {
   /** An array whose elements were read already (variable-size elements). */
   public Object arrayOf(List<Object> items, Frame fr) {
     return new ListView<>(root, space, node, pathOf(fr), items, null);
+  }
+
+  /** Bytes to the end of the region (leaving {@code reserveEnd} trailing bytes), read on access. */
+  public Object lazyRest(Reader r, int reserveEnd) {
+    int avail = r.end - r.pos;
+    if (avail < reserveEnd) {
+      throw r.error(
+          ErrorCode.EOF,
+          "need " + reserveEnd + " trailing bytes at 0x" + Integer.toHexString(r.pos) + ", only "
+              + avail + " left");
+    }
+    return lazyBytes(r, avail - reserveEnd);
   }
 
   /** Bytes read on access. */

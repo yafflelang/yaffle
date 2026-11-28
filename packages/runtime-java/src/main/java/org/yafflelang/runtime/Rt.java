@@ -389,4 +389,15 @@ public final class Rt {
     }
     return Arrays.copyOf(b, n);
   }
+
+  /** Returns a copy of {@code b} with each {@code [start, end)} byte range zeroed. */
+  public static byte[] zeroRanges(byte[] b, int[]... ranges) {
+    byte[] out = b.clone();
+    for (int[] r : ranges) {
+      int lo = Math.max(0, r[0]);
+      int hi = Math.min(out.length, r[1]);
+      for (int i = lo; i < hi; i++) out[i] = 0;
+    }
+    return out;
+  }
 }

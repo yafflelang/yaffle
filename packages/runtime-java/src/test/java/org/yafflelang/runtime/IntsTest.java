@@ -76,5 +76,20 @@ public final class IntsTest {
     fails(ErrorCode.RANGE, () -> Ints.maxOf(List.of()));
     eq(List.of(2L, 0L, 1L), Ints.lengths(java.util.Arrays.asList(List.of(1, 2), null, List.of(3))));
     check(Ints.sumDouble(List.of(0.5, 0.25)) == 0.75, "sum of floats");
+    check(Lists.isSorted(List.of(1, 2, 2, 5), x -> x), "isSorted");
+    check(!Lists.isSorted(List.of(2, 1), x -> x), "unsorted");
+    eq(List.of(1, 2, 3), Lists.flatten(List.of(List.of(1, 2), List.of(3))));
+    eq(Hex.decode("010203"), Lists.flattenBytes(List.of(Hex.decode("01"), Hex.decode("0203"))));
+    eq(1, Lists.findIndex(List.of(10, 20, 30), x -> x == 20));
+    eq(-1, Lists.findIndex(List.of(10, 20), x -> x == 99));
+    check(Lists.contains(List.of(10, 20), 20L), "contains");
+    eq(Hex.decode("0203"), Lists.sliceBytes(Hex.decode("01020304"), 1, 3));
+    eq(List.of(20, 30), Lists.sliceArr(List.of(10, 20, 30, 40), 1, 3));
+    eq(Hex.decode("01000004"), Rt.zeroRanges(Hex.decode("01020304"), new int[] {1, 3}));
+    eq(BigInteger.ZERO, Ints.checkDynInt(0, 0, false));
+    fails(ErrorCode.RANGE, () -> Ints.checkDynInt(1, 0, false));
+    fails(ErrorCode.RANGE, () -> Ints.checkDynInt(0, 9, false));
+    eq(BigInteger.valueOf(-1), Ints.checkDynInt(-1, 3, true));
+    fails(ErrorCode.RANGE, () -> Ints.checkDynInt(-1, 3, false));
   }
 }

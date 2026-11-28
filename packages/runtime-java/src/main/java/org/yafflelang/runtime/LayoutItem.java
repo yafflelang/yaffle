@@ -2,15 +2,12 @@ package org.yafflelang.runtime;
 
 /**
  * One item of a struct's {@code layout { … }}: a path ({@code null} for {@code this}; field names
- * with {@code "*"} for {@code [*]}) and the layers applied to everything it places. A group item
- * ({@code volumes[*] { pieces[*]  portals[*].points }}) names an array and places its {@link
- * #group} items, relative to each element, element by element.
+ * with {@code "*"} for {@code [*]}) and the layers applied to everything it places.
  *
  * @param path field names and {@code "*"}, or null for {@code this}
  * @param layers item layers ({@code align}, {@code padBefore}, {@code padAfter}, {@code alignEnd})
- * @param group per-element items, or null
  */
-public record LayoutItem(String[] path, Layer[] layers, LayoutItem[] group) {
+public record LayoutItem(String[] path, Layer... layers) {
   public enum Kind {
     ALIGN,
     PAD_BEFORE,
@@ -23,18 +20,16 @@ public record LayoutItem(String[] path, Layer[] layers, LayoutItem[] group) {
    *
    * @param kind which layer
    * @param n its argument
-   * @param offset {@code align} with an offset: the start satisfies {@code (start -
-   *     origin + offset) % n == 0}
    * @param file {@code align(from: file)}: the origin is the start of the byte space
    */
-  public record Layer(Kind kind, long n, long offset, boolean file) {
+  public record Layer(Kind kind, long n, boolean file) {
     public Layer(Kind kind, long n) {
-      this(kind, n, 0, false);
+      this(kind, n, false);
     }
 
-    /** True for an alignment with an origin or offset (a residue rather than a plain alignment). */
+    /** True for an alignment with a {@code from: file} origin (a residue rather than a plain alignment). */
     public boolean residue() {
-      return kind == Kind.ALIGN && (offset != 0 || file);
+      return kind == Kind.ALIGN && file;
     }
   }
 
@@ -49,12 +44,7 @@ public record LayoutItem(String[] path, Layer[] layers, LayoutItem[] group) {
   }
 
   public static LayoutItem of(String[] path, Layer... layers) {
-    return new LayoutItem(path, layers, null);
-  }
-
-  /** A per-element group: for each element of the array at {@code path}, {@code items} in order. */
-  public static LayoutItem group(String[] path, LayoutItem[] items, Layer... layers) {
-    return new LayoutItem(path, layers, items);
+    return new LayoutItem(path, layers);
   }
 
   /** {@code @align(n)}; an alignment below 1, constant or computed, is a RANGE error. */
@@ -62,9 +52,9 @@ public record LayoutItem(String[] path, Layer[] layers, LayoutItem[] group) {
     return new Layer(Kind.ALIGN, alignment(n));
   }
 
-  /** {@code @align(n, offset: k)} / {@code @align(n, from: file)} on a layout item. */
-  public static Layer alignAt(long n, long offset, boolean file) {
-    return new Layer(Kind.ALIGN, alignment(n), offset, file);
+  /** {@code @align(n, from: file)} on a layout item. */
+  public static Layer alignAt(long n, boolean file) {
+    return new Layer(Kind.ALIGN, alignment(n), file);
   }
 
   public static Layer padBefore(long n) {

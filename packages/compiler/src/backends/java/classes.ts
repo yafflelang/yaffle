@@ -79,6 +79,8 @@ export class ClassEmitter {
       field && (derived.has(field) || relayout.has(field))
         ? undefined
         : e.writer.elementEncoder(st, t, le);
+    e.reader.exprEncoder = (st, t, valCode, endian, le, plain) =>
+      e.writer.exprEncoder(st, t, valCode, endian, le, plain);
     const methods = new Code();
     e.reader.emitStruct(methods, s);
     methods.line("");
@@ -552,7 +554,7 @@ export class ClassEmitter {
   }
 }
 
-/** Root parameters set through the options (not `$endian` or outer bindings). */
+/** Root parameters set through the options (not `$endian`). */
 function optionParams(s: IrStruct): IrStruct["params"] {
-  return s.params.filter(p => p.origin !== "endian" && p.origin !== "outer");
+  return s.params.filter(p => p.origin !== "endian");
 }

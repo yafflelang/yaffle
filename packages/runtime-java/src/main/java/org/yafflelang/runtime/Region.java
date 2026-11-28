@@ -2,11 +2,11 @@ package org.yafflelang.runtime;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** A base region: the base's own block at offset 0, plus everything placed in it. */
@@ -14,34 +14,24 @@ public final class Region {
   /** A value written in this region that a {@code @ref} pointer may point at. */
   record RefSite(String key, Block block, int start, int end, Object value) {}
 
+  /** Placed target range for {@code @ref} resolution. */
+  private record SiteSpan(int abs, int len) {}
+
   /**
-   * A {@code @ref} pointer waiting for resolution: written at {@code markAt} of {@code markBlock},
-   * relative to its base at {@code baseAt} of {@code baseBlock} (null: this region's start).
-   * Object targets match by identity first ({@code value}), then by encoding ({@code encode},
-   * computed lazily; scalars carry their {@code encoding}).
+   * A {@code @ref} target waiting for resolution against {@link #refSites}, relative to its base
+   * at {@code baseAt} of {@code baseBlock} (null: this region's start). Object targets match by
+   * identity first ({@code value}), then by encoding ({@code encode}, computed lazily; scalars
+   * carry their {@code encoding}).
    */
-  record RefUse(
+  record RefResolve(
+      RefTarget target,
       String key,
       List<Object> path,
       Object value,
       Supplier<byte[]> encode,
       byte[] encoding,
-      LongSupplier origin,
-      Block markBlock,
-      int markAt,
       Block baseBlock,
-      int baseAt,
-      Prim kind,
-      boolean le,
-      boolean relative,
-      Long nullValue) {
-    /** The same pointer, now written into another region's block. */
-    RefUse moved(Block markBlock, int markAt, Block baseBlock, int baseAt) {
-      return new RefUse(
-          key, path, value, encode, encoding, origin, markBlock, markAt, baseBlock, baseAt, kind, le,
-          relative, nullValue);
-    }
-  }
+      int baseAt) {}
 
   final Block root;
   final List<Block> blocks = new ArrayList<>();
@@ -49,16 +39,19 @@ public final class Region {
   final List<Fixup> fixups = new ArrayList<>();
   final IdentityHashMap<Object, Map<String, Placeable>> identity = new IdentityHashMap<>();
   final List<RefSite> refSites = new ArrayList<>();
-  final List<RefUse> refUses = new ArrayList<>();
-  /** {@code @ref} pointers a nested base could not resolve (handed to the enclosing base). */
-  final List<RefUse> unresolved = new ArrayList<>();
+  final List<RefResolve> refResolves = new ArrayList<>();
+  /** Unresolved {@code @ref} targets and fixups handed up from a nested {@code @base}. */
+  final List<RefResolve> unresolvedRefs = new ArrayList<>();
+  final List<Fixup> unresolvedFixups = new ArrayList<>();
   LStruct lroot;
   LayoutItem[] layout;
+  /** Minimum total region size (set by trailer layout). */
+  long minSize;
   /** The region's total size is padded to a multiple of this (a base's {@code @alignEnd}). */
   long alignEnd = 1;
   /**
-   * A base's {@code @alignEnd} with an origin or offset: {to, file ? 1 : 0, offset}; the total
-   * size is padded until {@code (start + size + offset) % to == 0}.
+   * A base's {@code @alignEnd} with {@code from: file}: {to, file ? 1 : 0}; the total size is
+   * padded until {@code (start + size) % to == 0}.
    */
   final List<long[]> alignEnds = new ArrayList<>();
   /** A nested {@code @base} region: unresolved {@code @ref}s are handed to the enclosing base. */
@@ -94,9 +87,6 @@ public final class Region {
   boolean pending(Block block, int start, int end) {
     for (Fixup f : fixups)
       if (f.block() == block && f.at() < end && f.at() + f.width() > start) return true;
-    for (RefUse u : refUses)
-      if (u.markBlock() == block && u.markAt() < end && u.markAt() + u.kind().size > start)
-        return true;
     return false;
   }
 
@@ -137,47 +127,60 @@ public final class Region {
       }
     }
     output = out;
-    for (Fixup f : fixups) if (f.phase() == 0) run(f, out);
+    for (Fixup f : fixups) if (f.phase() == 0) run(f, out, false);
     resolveRefs(out);
-    // Content-dependent values, innermost first (an outer checksum covers inner ones).
+    for (Fixup f : fixups) if (f.phase() == 1) run(f, out, escalate);
+    // Content-dependent values and self-zeroing fixups, ascending phase then innermost first.
     List<Fixup> late = new ArrayList<>();
-    for (Fixup f : fixups) if (f.phase() == 2) late.add(f);
-    late.sort((a, b) -> Integer.compare(b.depth(), a.depth()));
-    for (Fixup f : late) run(f, out);
+    for (Fixup f : fixups) if (f.phase() >= 2) late.add(f);
+    late.sort(
+        Comparator.comparingInt(Fixup::phase)
+            .thenComparing((a, b) -> Integer.compare(b.depth(), a.depth())));
+    for (Fixup f : late) run(f, out, escalate);
     return out;
   }
 
   /** The end of the last block, padded by the region's {@code @alignEnd}s. */
   private long paddedSize() {
-    long size = 0;
+    long size = minSize;
     // an empty target kept at its stored offset (view commits) doesn't extend the region
     for (Block b : blocks) {
       if (b.pos >= 0 && (b.size > 0 || !b.kept)) size = Math.max(size, (long) b.pos + b.size);
     }
-    size = Layout.alignUp(size, alignEnd);
-    // Several alignments with offsets: pad until all hold (they may need several rounds).
-    boolean changed = !alignEnds.isEmpty();
+    return alignEndSize(this, size);
+  }
+
+  /** Rounds {@code size} up to satisfy the region's {@code @alignEnd} rules. */
+  static long alignEndSize(Region region, long size) {
+    size = Layout.alignUp(size, region.alignEnd);
+    boolean changed = !region.alignEnds.isEmpty();
     for (int guard = 0; changed && guard < 64; guard++) {
       changed = false;
-      for (long[] a : alignEnds) {
-        long start = a[1] != 0 ? fileStart(root, a[0]) : 0;
-        long pad = Math.floorMod(-(start + size + a[2]), a[0]);
+      for (long[] a : region.alignEnds) {
+        long start = a[1] != 0 ? fileStart(region.root, a[0]) : 0;
+        long pad = Math.floorMod(-(start + size), a[0]);
         if (pad != 0) {
           size += pad;
           changed = true;
         }
       }
-      if (alignEnd > 1 && size % alignEnd != 0) {
-        size = Layout.alignUp(size, alignEnd);
+      if (region.alignEnd > 1 && size % region.alignEnd != 0) {
+        size = Layout.alignUp(size, region.alignEnd);
         changed = true;
       }
     }
     return size;
   }
 
-  private static void run(Fixup f, byte[] out) {
+  private void run(Fixup f, byte[] out, boolean allowEscalate) {
     try {
       f.run().run(out, f.block().pos + f.at());
+    } catch (RefTarget.UnresolvedRefException e) {
+      if (allowEscalate) {
+        unresolvedFixups.add(f);
+        return;
+      }
+      throw new YaffleException(ErrorCode.REF, "unresolved @ref target");
     } catch (YaffleException e) {
       throw sealPath(e, f.path());
     }
@@ -211,57 +214,59 @@ public final class Region {
   private record EncKey(String key, Content enc) {}
 
   /** The first (lowest) position of each placed value: by identity and type key. */
-  private Map<Object, Map<String, Integer>> sitesByIdentity() {
-    IdentityHashMap<Object, Map<String, Integer>> out = new IdentityHashMap<>();
+  private Map<Object, Map<String, SiteSpan>> sitesByIdentity() {
+    IdentityHashMap<Object, Map<String, SiteSpan>> out = new IdentityHashMap<>();
     for (RefSite s : refSites) {
       if (s.block().pos < 0 || s.value() == null) continue;
-      out.computeIfAbsent(s.value(), k -> new HashMap<>()).merge(s.key(), s.block().pos + s.start(), Math::min);
+      int abs = s.block().pos + s.start();
+      int len = s.end() - s.start();
+      out.computeIfAbsent(s.value(), k -> new HashMap<>())
+          .merge(s.key(), new SiteSpan(abs, len), (a, b) -> a.abs() <= b.abs() ? a : b);
     }
     return out;
   }
 
   /** The first (lowest) position of each placed encoding. */
-  private Map<EncKey, Integer> sitesByEncoding(byte[] out) {
-    Map<EncKey, Integer> m = new HashMap<>();
+  private Map<EncKey, SiteSpan> sitesByEncoding(byte[] out) {
+    Map<EncKey, SiteSpan> m = new HashMap<>();
     for (RefSite s : refSites) {
       if (s.block().pos < 0) continue;
       int abs = s.block().pos + s.start();
+      int len = s.end() - s.start();
       byte[] enc = Arrays.copyOfRange(out, abs, s.block().pos + s.end());
-      m.merge(new EncKey(s.key(), new Content(enc)), abs, Math::min);
+      m.merge(new EncKey(s.key(), new Content(enc)), new SiteSpan(abs, len), (a, b) -> a.abs() <= b.abs() ? a : b);
     }
     return m;
   }
 
   private void resolveRefs(byte[] out) {
-    if (refUses.isEmpty()) return;
-    Map<Object, Map<String, Integer>> byIdentity = sitesByIdentity();
-    Map<EncKey, Integer> byEncoding = null;
-    for (RefUse u : refUses) {
+    if (refResolves.isEmpty()) return;
+    Map<Object, Map<String, SiteSpan>> byIdentity = sitesByIdentity();
+    Map<EncKey, SiteSpan> byEncoding = null;
+    for (RefResolve u : refResolves) {
       try {
-        Integer target = null;
+        SiteSpan hit = null;
         if (u.value() != null) {
-          Map<String, Integer> m = byIdentity.get(u.value());
-          if (m != null) target = m.get(u.key());
+          Map<String, SiteSpan> m = byIdentity.get(u.value());
+          if (m != null) hit = m.get(u.key());
         }
-        if (target == null) {
+        if (hit == null) {
           byte[] enc = u.encoding() != null ? u.encoding() : u.encode().get();
           if (byEncoding == null) byEncoding = sitesByEncoding(out);
-          target = byEncoding.get(new EncKey(u.key(), new Content(enc)));
+          hit = byEncoding.get(new EncKey(u.key(), new Content(enc)));
         }
-        if (target == null) {
+        if (hit == null) {
           if (escalate) {
-            unresolved.add(u);
+            unresolvedRefs.add(u);
             continue;
           }
           throw new YaffleException(
               ErrorCode.REF, "no equal value is placed in this base for a @ref pointer");
         }
-        int abs = u.markBlock().pos + u.markAt();
         int base = u.baseBlock() != null ? u.baseBlock().pos + u.baseAt() : 0;
-        long value =
-            (long) (u.relative() ? target - abs : target - base)
-                - (u.origin() != null ? u.origin().getAsLong() : 0);
-        Writer.writeOffset(out, abs, u.kind(), u.le(), value, u.nullValue());
+        u.target().resolved = true;
+        u.target().resolvedPos = hit.abs() - base;
+        u.target().resolvedSize = hit.len();
       } catch (YaffleException e) {
         throw sealPath(e, u.path());
       }

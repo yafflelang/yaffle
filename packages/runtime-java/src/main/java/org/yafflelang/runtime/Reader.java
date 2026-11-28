@@ -23,6 +23,7 @@ public final class Reader {
   public int base;
   public int end;
   public int index = -1;
+  public int arrayCount = -1;
   public boolean strict;
   /** Furthest position read inside the current base (a base struct consumes it all). */
   public int maxEnd;
@@ -163,8 +164,13 @@ public final class Reader {
 
   /** Skips the rest of the window (padding, strict: zero) and restores the outer end. */
   public void closeWindow(int saved, boolean strict) {
+    closeWindow(saved, strict, Fill.ZERO);
+  }
+
+  /** Skips the rest of the window (padding with {@code fill}) and restores the outer end. */
+  public void closeWindow(int saved, boolean strict, Fill fill) {
     int left = end - pos;
-    if (left > 0) pad(left, Fill.ZERO, strict);
+    if (left > 0) pad(left, fill, strict);
     end = saved;
   }
 
@@ -221,6 +227,19 @@ public final class Reader {
   /** Signed N-byte integer (N = 5, 6, 7). */
   public long iN(int size, boolean le) {
     return Bytes.signExtend(uN(size, le), size * 8);
+  }
+
+  /** Dynamic-width integer ({@code 0..8} bytes) as a {@link BigInteger}. */
+  public BigInteger dynInt(long width, boolean signed, boolean le) {
+    if (width < 0 || width > 8) {
+      throw error(ErrorCode.RANGE, "dynamic integer width " + width + " must be in 0..8");
+    }
+    int w = (int) width;
+    if (w == 0) return BigInteger.ZERO;
+    need(w);
+    BigInteger v = Bytes.readDynInt(buf, pos, w, signed, le);
+    pos += w;
+    return v;
   }
 
   /** u64 as its unsigned bit pattern. */
@@ -328,14 +347,26 @@ public final class Reader {
 
   /** Bytes to the end of the region. */
   public byte[] bytesRest() {
-    return bytes(end - pos);
+    return bytesRest(0);
   }
 
-  /** Units from {@code pos} up to the first NUL unit (EOF if there is none before the end). */
-  private int findNulUnit(int unit) {
+  /** Bytes to the end of the region, leaving {@code reserveEnd} trailing bytes untouched. */
+  public byte[] bytesRest(int reserveEnd) {
+    int avail = end - pos;
+    if (avail < reserveEnd) {
+      throw error(
+          ErrorCode.EOF,
+          "need " + reserveEnd + " trailing bytes at 0x" + Integer.toHexString(pos) + ", only "
+              + avail + " left");
+    }
+    return bytes(avail - reserveEnd);
+  }
+
+  /** Units from {@code pos} up to the first unit matching {@code term} (EOF if none before end). */
+  private int findUnit(int unit, long term, boolean le) {
     int avail = (end - pos) / unit;
     if (store == null) {
-      int i = Encoding.findNul(buf, pos, avail, unit);
+      int i = Encoding.findUnit(buf, pos, avail, unit, term, le);
       if (i < 0) throw error(ErrorCode.EOF, "terminator not found before the region end");
       return i;
     }
@@ -349,7 +380,7 @@ public final class Reader {
         store.ensure(at, unit);
         n = 1;
       }
-      int k = Encoding.findNul(buf, at, n, unit);
+      int k = Encoding.findUnit(buf, at, n, unit, term, le);
       if (k >= 0) return done + k;
       done += n;
     }
@@ -378,14 +409,31 @@ public final class Reader {
 
   /** NUL-terminated: units up to a NUL unit (consumed). */
   public String strUntil(int unit, Encoding enc, boolean le) {
-    String s = str(findNulUnit(unit), unit, enc, le);
+    return strUntil(unit, enc, le, 0);
+  }
+
+  /** Terminated by code unit {@code term} (0 = NUL; consumed). */
+  public String strUntil(int unit, Encoding enc, boolean le, long term) {
+    String s = str(findUnit(unit, term, le), unit, enc, le, term != 0);
     pos += unit;
     return s;
   }
 
   /** To the end of the region (the value stops at the first NUL unit). */
   public String strRest(int unit, Encoding enc, boolean le) {
-    return str((end - pos) / unit, unit, enc, le);
+    return strRest(unit, enc, le, 0, false);
+  }
+
+  /** To the end of the region, leaving {@code reserveEnd} bytes untouched. */
+  public String strRest(int unit, Encoding enc, boolean le, int reserveEnd, boolean exact) {
+    int avail = end - pos;
+    if (avail < reserveEnd) {
+      throw error(
+          ErrorCode.EOF,
+          "need " + reserveEnd + " trailing bytes at 0x" + Integer.toHexString(pos) + ", only "
+              + avail + " left");
+    }
+    return str((avail - reserveEnd) / unit, unit, enc, le, exact);
   }
 
   // ── padding ─────────────────────────────────────────────────────────────────
@@ -412,28 +460,18 @@ public final class Reader {
 
   /** {@code align(to)}: pads until {@code (pos - base) % to == 0}. */
   public void align(long to, Fill fill, boolean strict) {
-    alignAt(to, false, 0, fill, strict);
+    alignAt(to, false, fill, strict);
   }
 
   /**
-   * {@code align(to, from: …, offset: k)}: pads until {@code (pos - origin + k) % to == 0}, where
-   * the origin is the base or, with {@code file}, the start of this byte space (the source, a
-   * codec's decoded region or a stream: position 0 of this reader).
+   * {@code align(to, from: …)}: pads until {@code (pos - origin) % to == 0}, where the origin is
+   * the base or, with {@code file}, the start of this byte space (the source, a codec's decoded
+   * region or a stream: position 0 of this reader).
    */
-  public void alignAt(long to, boolean file, long offset, Fill fill, boolean strict) {
+  public void alignAt(long to, boolean file, Fill fill, boolean strict) {
     if (to <= 0) throw error(ErrorCode.RANGE, "invalid alignment " + to);
-    long rel = pos - (file ? 0 : base) + offset;
+    long rel = pos - (file ? 0 : base);
     pad(Math.floorMod(-rel, to), fill, strict);
-  }
-
-  /** {@code padUntil(size)} after content that started at {@code start}. */
-  public void padUntil(int start, long size, Fill fill, boolean strict) {
-    int used = pos - start;
-    if (used > size) {
-      throw error(
-          ErrorCode.CHECK, "content of " + used + " bytes exceeds padUntil(" + size + ")", start);
-    }
-    pad(size - used, fill, strict);
   }
 
   // ── targets ─────────────────────────────────────────────────────────────────
@@ -476,16 +514,18 @@ public final class Reader {
 
   /** A target already read: its value (and where it ended). */
   @SuppressWarnings("unchecked")
-  private <T> T known(Key k) {
-    lastTargetEnd = identEnd.getOrDefault(k, k.addr);
+  private <T> T known(Key k, boolean ref) {
+    int targetEnd = identEnd.getOrDefault(k, k.addr);
+    lastTargetEnd = targetEnd;
+    if (!ref && targetEnd > maxEnd) maxEnd = targetEnd;
     return (T) ident.get(k);
   }
 
   /** Bookkeeping after a target at {@code a} was read: its end, the base's extent, its origin. */
-  private void readTarget(Key k, int a, Object v) {
+  private void readTarget(Key k, int a, Object v, boolean ref) {
     identEnd.put(k, pos);
     lastTargetEnd = pos;
-    if (pos > maxEnd) maxEnd = pos;
+    if (!ref && pos > maxEnd) maxEnd = pos;
     if (origins != null && v != null) origins.put(v, new int[] {a, pos - a});
   }
 
@@ -494,23 +534,30 @@ public final class Reader {
    * same address and type key give the same value object within this region.
    */
   public <T> T target(long addr, String key, Supplier<T> read) {
+    return target(addr, key, read, false);
+  }
+
+  public <T> T target(long addr, String key, Supplier<T> read, boolean ref) {
     Key k = key(addr, key);
-    if (ident.containsKey(k)) return known(k);
+    if (ident.containsKey(k)) return known(k, ref);
     int a = checkAddr(addr);
     if (inProgress.contains(k)) {
       throw error(ErrorCode.CHECK, "pointer cycle at 0x" + Integer.toHexString(a));
     }
+    int saveMax = maxEnd;
     int savePos = pos;
     int saveIndex = index;
+    int saveCount = arrayCount;
     int saveEnd = end;
     inProgress.add(k);
     end = targetEnd(a);
     pos = a;
     index = -1;
+    arrayCount = -1;
     try {
       T v = read.get();
       ident.put(k, v);
-      readTarget(k, a, v);
+      readTarget(k, a, v, ref);
       return v;
     } catch (RuntimeException e) {
       throw targetFailed(a, savePos, e);
@@ -518,7 +565,9 @@ public final class Reader {
       inProgress.remove(k);
       pos = savePos;
       index = saveIndex;
+      arrayCount = saveCount;
       end = saveEnd;
+      if (ref) maxEnd = saveMax;
     }
   }
 
@@ -527,21 +576,29 @@ public final class Reader {
    * its contents are read, so pointers back to it (cycles) get the same object.
    */
   public <T> T targetStruct(long addr, String key, Supplier<?> make, Supplier<T> read) {
+    return targetStruct(addr, key, make, read, false);
+  }
+
+  public <T> T targetStruct(
+      long addr, String key, Supplier<?> make, Supplier<T> read, boolean ref) {
     Key k = key(addr, key);
-    if (ident.get(k) != null) return known(k);
+    if (ident.get(k) != null) return known(k, ref);
     int a = checkAddr(addr);
+    int saveMax = maxEnd;
     ident.put(k, make.get());
     identEnd.put(k, a);
     int savePos = pos;
     int saveIndex = index;
+    int saveCount = arrayCount;
     int saveEnd = end;
     end = targetEnd(a);
     pos = a;
     index = -1;
+    arrayCount = -1;
     into = ident.get(k);
     try {
       T v = read.get();
-      readTarget(k, a, v);
+      readTarget(k, a, v, ref);
       return v;
     } catch (RuntimeException e) {
       ident.remove(k);
@@ -550,7 +607,9 @@ public final class Reader {
       into = null;
       pos = savePos;
       index = saveIndex;
+      arrayCount = saveCount;
       end = saveEnd;
+      if (ref) maxEnd = saveMax;
     }
   }
 
@@ -578,22 +637,48 @@ public final class Reader {
     }
   }
 
-  /** Runs {@code read} at absolute {@code addr} and restores {@code pos} (no identity tracking). */
-  public <T> T peekAt(long addr, Supplier<T> read) {
+  /** {@code peek<T>(delta)}: reads at {@code pos + delta} without advancing {@code pos} or expanding {@code maxEnd}. */
+  public <T> T peek(long delta, Supplier<T> read) {
     int savePos = pos;
     int saveEnd = end;
+    long target = (long) savePos + delta;
+    if (target < 0 || target > end) {
+      throw error(
+          ErrorCode.EOF,
+          "peek offset 0x" + Long.toHexString(target) + " is outside the region",
+          savePos);
+    }
+    pos = (int) target;
+    try {
+      return read.get();
+    } finally {
+      pos = savePos;
+      end = saveEnd;
+    }
+  }
+
+  /** Runs {@code read} at absolute {@code addr} and restores {@code pos} (no identity tracking). */
+  public <T> T peekAt(long addr, Supplier<T> read) {
+    return peekAt(addr, read, false);
+  }
+
+  public <T> T peekAt(long addr, Supplier<T> read, boolean ref) {
+    int savePos = pos;
+    int saveEnd = end;
+    int saveMax = maxEnd;
     int a = checkAddr(addr);
     end = targetEnd(a);
     pos = a;
     try {
       T v = read.get();
-      if (pos > maxEnd) maxEnd = pos;
+      if (!ref && pos > maxEnd) maxEnd = pos;
       return v;
     } catch (RuntimeException e) {
       throw targetFailed(a, savePos, e);
     } finally {
       pos = savePos;
       end = saveEnd;
+      if (ref) maxEnd = saveMax;
     }
   }
 

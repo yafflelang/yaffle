@@ -9,7 +9,6 @@ import {
   exprHas,
   forEachDerive,
   forEachMember,
-  forEachOrigin,
   forEachReadExpr,
   layoutExprs,
   unlayer
@@ -17,7 +16,7 @@ import {
 import type { Model } from "./model.ts";
 
 /**
- * Fields read-side expressions, origins or checks need as plain values. Stream sources are not
+ * Fields read-side expressions or checks need as plain values. Stream sources are not
  * among them: a `from` stream reads its source's view value (lazy bytes, a codec region, the
  * element nodes of `arr[*].field`), so pieces are decoded only when the stream is read.
  */
@@ -25,7 +24,6 @@ export function neededFields(s: IrStruct): Set<string> {
   const out = new Set<string>();
   const add = (e: IrExpr): void => addFieldRefs(e, out);
   forEachReadExpr(s, add);
-  forEachOrigin(s, add);
   forEachMember(s.members, m => {
     if (m.kind === "field" && m.checks.length) out.add(m.name);
   });
@@ -38,7 +36,6 @@ export function lazyType(t: IrType): boolean {
     case "layered":
       return t.layers.some(l => l.kind === "via") || lazyType(t.inner);
     case "struct":
-    case "pointer":
       return true;
     case "array":
       // Terminated elements need values to find their end: read eagerly. Placed struct
@@ -46,7 +43,9 @@ export function lazyType(t: IrType): boolean {
       if (t.length.kind !== "count" && t.length.kind !== "rest") return false;
       return !t.elementPlacement || unlayer(t.element).kind === "struct";
     case "bytes":
-      return t.length.kind !== "until";
+      return (
+        t.length.kind !== "until" && t.length.kind !== "while" && t.length.kind !== "untilPredicate"
+      );
     default:
       return false;
   }
@@ -64,8 +63,7 @@ export function viewFields(s: IrStruct, model: Model): Set<string> {
   }
   forEachMember(s.members, m => {
     if (m.kind !== "field") return;
-    let st = m.from?.stream;
-    while (st?.kind === "slice") st = st.stream;
+    const st = m.from?.stream;
     if (st?.kind === "field") streamy.add(st.field);
     if (st?.kind === "each") streamy.add(st.array);
   });
@@ -133,6 +131,7 @@ export function childSafe(s: IrStruct): boolean {
         x.kind === "member" ||
         x.kind === "index" ||
         x.kind === "map" ||
+        x.kind === "slice" ||
         (x.kind === "call" &&
           (x.callee.kind === "extern" ||
             ["bytesof", "encode", "crc32", "adler32"].includes(x.callee.name)))
@@ -142,19 +141,16 @@ export function childSafe(s: IrStruct): boolean {
   return safe;
 }
 
-/** The struct a view getter wraps plain values with (struct fields, arrays of structs, targets). */
+/** The struct a view getter wraps plain values with (struct fields, arrays of structs). */
 export function elemStruct(t: IrType): string | undefined {
   const u = unlayer(t);
   switch (u.kind) {
     case "struct":
       return u.struct;
     case "array": {
-      let e = unlayer(u.element);
-      if (e.kind === "pointer") e = unlayer(e.target);
+      const e = unlayer(u.element);
       return e.kind === "struct" ? e.struct : undefined;
     }
-    case "pointer":
-      return elemStruct(u.target);
     default:
       return undefined;
   }

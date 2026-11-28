@@ -4,7 +4,7 @@ import { describeJava } from "./harness.ts";
 /** An archive: a 0x80-byte header, a table of 0x18-byte entries, then each entry's aligned data. */
 const archive = `
 export struct Archive {
-  @strict @padUntil(0x80) {
+  @strict @size(0x80) {
     char tag[4] = "ARCV"
     u32  count                    // written as entries.length
   }

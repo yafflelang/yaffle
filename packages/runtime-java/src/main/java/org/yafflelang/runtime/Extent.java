@@ -19,12 +19,15 @@ public final class Extent {
   boolean emptyIsNull;
   /** The plain encoding (before any codec), if a {@code via} layer recorded it. */
   byte[] plain;
+  /** Pre-encoded bytes before emission (for variable-width {@code @size} lengths). */
+  byte[] preEncoded;
   /** {@code this} of a base struct: the whole region. */
   Region regionOf;
 
   public int size() {
+    if (preEncoded != null) return preEncoded.length;
     if (regionOf != null) return regionOf.output != null ? regionOf.output.length : regionOf.root.size;
-    if (placeable != null) return placeable.block.size;
+    if (placeable != null) return placeable.size();
     if (block == null) throw new YaffleException(ErrorCode.DERIVE, "size of a field that was not written");
     // While the field is still being written (its own size layer asks), the bytes so far.
     if (end < 0) return block.size - start;
@@ -35,7 +38,7 @@ public final class Extent {
   public int pos() {
     if (regionOf != null) return 0;
     if (placeable != null) {
-      return emptyIsNull && placeable.block.size == 0 ? 0 : (int) placeable.pos();
+      return emptyIsNull && placeable.size() == 0 ? 0 : (int) placeable.pos();
     }
     if (block == null || block.pos < 0) {
       throw new YaffleException(ErrorCode.DERIVE, "position used before layout");
@@ -57,7 +60,7 @@ public final class Extent {
   public int stage(int k) {
     int v = k < stages.length ? stages[k] : -1;
     if (v < 0) {
-      if (k >= stages.length && (end >= 0 || placeable != null)) return size();
+      if (k >= stages.length && (end >= 0 || preEncoded != null || placeable != null)) return size();
       throw new YaffleException(ErrorCode.DERIVE, "encoded size at layer " + k + " is not available yet");
     }
     return v;
@@ -69,6 +72,7 @@ public final class Extent {
 
   /** The field's bytes in the finished region (content-dependent fixups only). */
   public byte[] bytes() {
+    if (preEncoded != null) return preEncoded;
     Region region = regionOf != null ? regionOf : (placeable != null ? placeable.block : block).region;
     byte[] out = region.output;
     if (out == null) {

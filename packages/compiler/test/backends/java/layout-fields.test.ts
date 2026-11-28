@@ -1,6 +1,6 @@
 /**
  * Layout items that read fields (IR.md §4.4): layer arguments are evaluated in the owning
- * struct's write context (fields, parameters, `$index`), through paths, groups and nested bases,
+ * struct's write context (fields, parameters, `$index`), through paths and nested bases,
  * in serialize and in view commits (sticky layout). Alignments below 1 are RANGE errors.
  */
 import { describe, expect, it } from "vitest";
@@ -37,7 +37,10 @@ export struct GroupByField {
   u8   al
   u8   n
   Item items[n]
-  layout { items[*] @align(al) { b  a @align(al * 2) } }
+  layout {
+    items[*].b @align(al)
+    items[*].a @align(al * 2)
+  }
 }
 
 struct Sub @base {
@@ -66,7 +69,7 @@ export struct Residue {
   u8 ofs2
   u8 data[n] at ofs
   u8 more[m] at ofs2
-  layout { data @align(4, offset: 1) }
+  layout { data @align(4) }
 }
 `;
 
@@ -88,10 +91,10 @@ const tests: Record<string, string> = {
     eq("020201060208aa00bbcc", hex(b));
     eq(hex(b), hex(Params.serialize(Params.parse(b))));
   `,
-  "group layers read the container's fields": `
+  "paths into elements read the container's fields": `
     byte[] b = GroupByField.serialize(GroupByField.fromJson(${json('{"al":2,"items":[{"a":{"v":1},"b":{"v":2}},{"a":{"v":3},"b":{"v":4}}]}')}));
-    // per item: b aligned to 2, then a aligned to 4
-    eq("020208060c0a02000100040003", hex(b));
+    // every b aligned to 2, then every a aligned to 4
+    eq("02020c0610080200040000000100000003", hex(b));
   `,
   "a nested base computes its own layout": `
     byte[] b = WithBase.serialize(WithBase.fromJson(${json('{"tag":119,"sub":{"al":4,"data":"aabb"}}')}));
@@ -122,10 +125,10 @@ const tests: Record<string, string> = {
     eq("0202030a02080000bbcc010203", hex(v.commit()));
   `,
   "views: sticky layout checks layout-item residues": `
-    // data must start at 3 mod 4; the original has it at 4
-    Residue.View v = Residue.view(org.yafflelang.runtime.Hex.decode("01040105aabb"));
+    // data must start at 0 mod 4; the original has it at 5
+    Residue.View v = Residue.view(org.yafflelang.runtime.Hex.decode("01050104bbaa"));
     v.setMore(new byte[] {(byte) 0xbb, (byte) 0xcc});
-    eq("01070208000000aabbcc", hex(v.commit()));
+    eq("0108020900000000aabbcc", hex(v.commit()));
   `
 };
 

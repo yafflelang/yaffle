@@ -91,7 +91,8 @@ public final class ViewRoot {
 
   private ViewNode makeRoot() {
     return new ViewNode(
-        this, space, spec.info(), 0, spec.args(), 0, space.length(), -1, spec.strict(), null, List.of());
+        this, space, spec.info(), 0, spec.args(), 0, space.length(), -1, -1, spec.strict(), null,
+        List.of());
   }
 
   /** The node of a struct at {@code pos} of a space (one per position, type and arguments). */
@@ -103,6 +104,7 @@ public final class ViewRoot {
       int base,
       int end,
       int index,
+      int arrayCount,
       boolean strict,
       ViewNode parent,
       List<Object> path,
@@ -116,7 +118,10 @@ public final class ViewRoot {
     boolean zero = hit != null && (hit.info.staticSize == 0 || hit.extentEnd == hit.pos);
     if (zero && !hit.path.equals(path)) k += "@" + path;
     return nodes.computeIfAbsent(
-        k, x -> new ViewNode(this, sp, info, pos, args, base, end, index, strict, parent, path));
+        k,
+        x ->
+            new ViewNode(
+                this, sp, info, pos, args, base, end, index, arrayCount, strict, parent, path));
   }
 
   void markStructural() {

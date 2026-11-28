@@ -10,6 +10,7 @@ import type {
   IrValueType
 } from "../../ir/index.ts";
 import { Code, ident, str, stripParens } from "./code.ts";
+import { usesCount } from "./analysis.ts";
 import type { ClassCtx } from "./ctx.ts";
 import type { CExpr, ExprCompiler, ExprCtx } from "./expr.ts";
 import { inFrame, type Frame, type Model } from "./model.ts";
@@ -23,8 +24,12 @@ export interface EmitCtx {
   le: string;
   /** Code of `$index` (long). */
   index: string;
+  /** Code of `$count` (long). */
+  count: string;
   /** Array nesting depth (frame index slots). */
   depth: number;
+  /** Array local being read or written (for self-prefix references). */
+  selfArray?: { name: string; local: string } | undefined;
   /** Code and type of `it` (checks, transforms, terminator predicates). */
   it?: { code: string; type: IrValueType } | undefined;
   /** Fill lambda parameters → code. */
@@ -196,6 +201,11 @@ export abstract class Emitter<C extends EmitCtx> {
     return s.base ? s.layers.filter(l => l.kind !== "alignEnd") : s.layers;
   }
 
+  /** True if a struct needs `$count` set when it is an array element. */
+  protected structUsesCount(s: IrStruct): boolean {
+    return usesCount(s);
+  }
+
   /** True if elements of type `t` need `$index` set while they are read or written. */
   protected elementUsesIndex(t: IrType): boolean {
     switch (t.kind) {
@@ -204,10 +214,23 @@ export abstract class Emitter<C extends EmitCtx> {
       case "layered":
       case "transform":
         return this.elementUsesIndex(t.inner);
-      case "pointer":
-        return this.elementUsesIndex(t.target);
       case "union":
         return t.variants.some(v => this.elementUsesIndex(v.type));
+      default:
+        return false;
+    }
+  }
+
+  /** True if elements of type `t` need `$count` set while they are read or written. */
+  protected elementUsesCount(t: IrType): boolean {
+    switch (t.kind) {
+      case "struct":
+        return this.structUsesCount(this.model.struct(t.struct));
+      case "layered":
+      case "transform":
+        return this.elementUsesCount(t.inner);
+      case "union":
+        return t.variants.some(v => this.elementUsesCount(v.type));
       default:
         return false;
     }
@@ -236,9 +259,7 @@ export abstract class Emitter<C extends EmitCtx> {
     const dExpr: CExpr = { ...disc, code: d };
     const ectx = this.exprCtx(ctx);
     const parts: [string, () => void][] = m.cases.map((cs, i) => {
-      const conds = cs.values.map(v =>
-        this.x.equality("==", dExpr, this.x.literal(v, m.discriminant.type, ectx), ectx)
-      );
+      const conds = cs.values.map(v => this.x.switchCaseCond(dExpr, v, m.discriminant.type, ectx));
       return [
         `${i ? "else if" : "if"} (${conds.join(" || ")})`,
         () => branch(cs.members, inBranch(ctx, m, i))

@@ -3,15 +3,14 @@ package org.yafflelang.runtime;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
 /**
- * Derived arrays: {@code indicesWhere}, {@code sortedBy}, {@code unique}, {@code concat}
- * (generated code does {@code map} and {@code filter} with streams), key ordering, and
- * conversions of computed lists to a field's element type.
+ * Derived arrays: {@code indicesWhere}, {@code isSorted}, {@code flatten}, {@code findIndex}, {@code
+ * contains}, {@code sliceBytes}, {@code sliceArr}, {@code concat}, key ordering, and conversions of
+ * computed lists to a field's element type.
  */
 public final class Lists {
   /** {@code len(x)} of a nullable array (a list or bytes): a null pointer's array counts as empty. */
@@ -31,27 +30,89 @@ public final class Lists {
     return out;
   }
 
-  /** A stable sort by key (numbers by value, strings by code points, bytes lexicographically). */
-  public static <T> List<T> sortedBy(List<T> a, Function<? super T, Object> key) {
-    List<Object> keys = new ArrayList<>(a.size());
-    for (T x : a) keys.add(key.apply(x));
-    Integer[] order = new Integer[a.size()];
-    for (int i = 0; i < order.length; i++) order[i] = i;
-    Arrays.sort(order, Comparator.comparing((Integer i) -> keys.get(i), Lists::compareKeys));
-    List<T> out = new ArrayList<>(a.size());
-    for (Integer i : order) out.add(a.get(i));
+  /** True if every consecutive pair satisfies {@code key(a[i]) <= key(a[i + 1])}. */
+  public static <T> boolean isSorted(List<T> a, Function<? super T, Object> key) {
+    if (a.size() < 2) return true;
+    Object prev = key.apply(a.get(0));
+    for (int i = 1; i < a.size(); i++) {
+      Object cur = key.apply(a.get(i));
+      if (compareKeys(prev, cur) > 0) return false;
+      prev = cur;
+    }
+    return true;
+  }
+
+  /** Flattens an array of arrays by one level. */
+  public static <T> List<T> flatten(List<? extends List<? extends T>> a) {
+    List<T> out = new ArrayList<>();
+    for (List<? extends T> sub : a) {
+      if (sub != null) out.addAll(sub);
+    }
     return out;
   }
 
-  /** The array without later duplicates (value equality, first occurrence kept). */
-  public static <T> List<T> unique(List<T> a) {
-    List<T> out = new ArrayList<>();
-    outer:
-    for (T x : a) {
-      for (T y : out) if (Rt.equals(x, y)) continue outer;
-      out.add(x);
+  /** Flattens an array of byte arrays into a single {@code byte[]}. */
+  public static byte[] flattenBytes(List<byte[]> a) {
+    int total = 0;
+    for (byte[] b : a) if (b != null) total += b.length;
+    byte[] out = new byte[total];
+    int off = 0;
+    for (byte[] b : a) {
+      if (b != null) {
+        System.arraycopy(b, 0, out, off, b.length);
+        off += b.length;
+      }
     }
     return out;
+  }
+
+  /** First index where {@code p} holds, or {@code -1} if none. */
+  public static <T> int findIndex(List<T> a, Predicate<? super T> p) {
+    for (int i = 0; i < a.size(); i++) if (p.test(a.get(i))) return i;
+    return -1;
+  }
+
+  /** True if any element equals {@code v}. */
+  public static boolean contains(List<?> a, Object v) {
+    for (Object x : a) if (Rt.equals(x, v)) return true;
+    return false;
+  }
+
+  /** True if any unsigned byte equals {@code v}. */
+  public static boolean contains(byte[] a, Object v) {
+    for (byte b : a) if (Rt.equals(b & 0xff, v)) return true;
+    return false;
+  }
+
+  /** Slice of a byte array ({@code RANGE} if bounds are invalid). */
+  public static byte[] sliceBytes(byte[] b, long start) {
+    if (b == null) throw new YaffleException(ErrorCode.INPUT, "expected bytes, got null");
+    return sliceBytes(b, start, b.length);
+  }
+
+  /** Slice {@code b[start..end)} of a byte array ({@code RANGE} if bounds are invalid). */
+  public static byte[] sliceBytes(byte[] b, long start, long end) {
+    if (b == null) throw new YaffleException(ErrorCode.INPUT, "expected bytes, got null");
+    if (start < 0 || start > end || end > b.length) {
+      throw Ints.range("slice [" + start + ", " + end + ") out of bounds for " + b.length + " bytes");
+    }
+    return Arrays.copyOfRange(b, (int) start, (int) end);
+  }
+
+  /** Slice of a list ({@code RANGE} if bounds are invalid). */
+  public static <T> List<T> sliceArr(List<T> a, long start) {
+    if (a == null) throw new YaffleException(ErrorCode.INPUT, "expected an array, got null");
+    return sliceArr(a, start, a.size());
+  }
+
+  /** Slice {@code a[start..end)} of a list ({@code RANGE} if bounds are invalid). */
+  public static <T> List<T> sliceArr(List<T> a, long start, long end) {
+    if (a == null) throw new YaffleException(ErrorCode.INPUT, "expected an array, got null");
+    if (start < 0 || start > end || end > a.size()) {
+      throw Ints.range(
+          "slice [" + start + ", " + end + ") out of bounds for length " + a.size());
+    }
+    return new ArrayList<>(a.subList((int) start, (int) end));
   }
 
   /** Arrays joined in order. */
@@ -124,6 +185,13 @@ public final class Lists {
   public static List<Long> longs(List<?> l, Prim p) {
     List<Long> out = new ArrayList<>(l.size());
     for (Object o : l) out.add(Ints.check(Ints.bigOf(o), p));
+    return out;
+  }
+
+  /** A computed integer list as {@link BigInteger} elements. */
+  public static List<BigInteger> bigs(List<?> l) {
+    List<BigInteger> out = new ArrayList<>(l.size());
+    for (Object o : l) out.add(Ints.bigOf(o));
     return out;
   }
 }

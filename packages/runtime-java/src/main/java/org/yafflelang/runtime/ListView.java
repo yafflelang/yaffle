@@ -121,6 +121,7 @@ public final class ListView<E> extends AbstractList<E> implements RandomAccess {
     if (hit != null) return hit;
     Reader r = space.reader(start + i * size, base, end, strict);
     r.index = i;
+    r.arrayCount = size();
     List<Object> p = new ArrayList<>(path);
     p.add(i);
     ViewScan vs = new ViewScan(root, space, owner, p);

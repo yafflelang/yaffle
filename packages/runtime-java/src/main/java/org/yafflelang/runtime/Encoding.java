@@ -36,15 +36,37 @@ public enum Encoding {
 
   /** Index (in units, relative to {@code start}) of the first NUL unit, or -1. */
   public static int findNul(byte[] b, int start, int nUnits, int unit) {
+    return findUnit(b, start, nUnits, unit, 0, false);
+  }
+
+  /**
+   * Index (in units, relative to {@code start}) of the first code unit matching {@code term}, or
+   * {@code -1}.
+   */
+  public static int findUnit(byte[] b, int start, int nUnits, int unit, long term, boolean le) {
     if (unit == 1) {
-      for (int i = 0; i < nUnits; i++) if (b[start + i] == 0) return i;
+      byte t = (byte) term;
+      for (int i = 0; i < nUnits; i++) if (b[start + i] == t) return i;
       return -1;
     }
-    outer:
+    if (unit == 2) {
+      int t = (int) term & 0xffff;
+      for (int i = 0; i < nUnits; i++) if (Bytes.u16(b, start + i * 2, le) == t) return i;
+      return -1;
+    }
+    if (unit == 4) {
+      long t = term & 0xffffffffL;
+      for (int i = 0; i < nUnits; i++) {
+        if ((Bytes.i32(b, start + i * 4, le) & 0xffffffffL) == t) return i;
+      }
+      return -1;
+    }
     for (int i = 0; i < nUnits; i++) {
       int p = start + i * unit;
-      for (int k = 0; k < unit; k++) if (b[p + k] != 0) continue outer;
-      return i;
+      long u = 0;
+      if (le) for (int k = unit - 1; k >= 0; k--) u = (u << 8) | (b[p + k] & 0xff);
+      else for (int k = 0; k < unit; k++) u = (u << 8) | (b[p + k] & 0xff);
+      if (u == term) return i;
     }
     return -1;
   }

@@ -6,6 +6,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BinaryOperator;
 import java.util.function.Function;
+import java.util.function.IntFunction;
+import java.util.function.IntToLongFunction;
 import java.util.function.Supplier;
 
 /**
@@ -86,6 +88,37 @@ public final class Ints {
       throw range(v + " is out of range for " + p.irName());
     }
     return v.longValue();
+  }
+
+  /** Validates a value for a dynamic-width integer ({@code 0..8} bytes). */
+  public static BigInteger checkDynInt(Object v, long width, boolean signed) {
+    if (width < 0 || width > 8) {
+      throw range("dynamic integer width " + width + " must be in 0..8");
+    }
+    int w = (int) width;
+    BigInteger b = bigOf(v);
+    if (w == 0) {
+      if (b.signum() != 0) throw range(b + " does not fit in 0 bytes");
+      return BigInteger.ZERO;
+    }
+    if (w == 8) {
+      if (signed) {
+        if (b.bitLength() > 63) throw range(b + " is out of range for 8-byte integer");
+      } else if (b.signum() < 0 || b.compareTo(U64_MAX) > 0) {
+        throw range(b + " is out of range for 8-byte integer");
+      }
+      return b;
+    }
+    int bits = w * 8;
+    BigInteger lo = signed ? BigInteger.ONE.shiftLeft(bits - 1).negate() : BigInteger.ZERO;
+    BigInteger hi =
+        signed
+            ? BigInteger.ONE.shiftLeft(bits - 1).subtract(BigInteger.ONE)
+            : BigInteger.ONE.shiftLeft(bits).subtract(BigInteger.ONE);
+    if (b.compareTo(lo) < 0 || b.compareTo(hi) > 0) {
+      throw range(b + " is out of range for " + w + "-byte integer");
+    }
+    return b;
   }
 
   /** A length or count (non-negative int). */
@@ -263,10 +296,55 @@ public final class Ints {
 
   /** The length of each element of an array of arrays (null counts as empty). */
   /** {@code offsets(items)}: the base-relative positions of element placeables (after layout). */
-  public static List<Long> offsets(List<Placeable> ps) {
-    List<Long> out = new ArrayList<>(ps.size());
-    for (Placeable p : ps) out.add(p.pos());
+  public static List<BigInteger> offsets(List<Placeable> ps) {
+    return offsets(ps, (IntFunction<BigInteger>) null, null);
+  }
+
+  /** {@code offsets(items, origin[, nullVal])}: element offsets minus origin, with null sentinel. */
+  public static List<BigInteger> offsets(
+      List<Placeable> ps, IntFunction<BigInteger> origin, BigInteger nullVal) {
+    List<BigInteger> out = new ArrayList<>(ps.size());
+    for (int i = 0; i < ps.size(); i++) {
+      Placeable p = ps.get(i);
+      if (p == null) {
+        out.add(nullVal != null ? nullVal : BigInteger.ZERO);
+        continue;
+      }
+      BigInteger orig = origin != null ? origin.apply(i) : BigInteger.ZERO;
+      BigInteger v = BigInteger.valueOf(p.pos()).subtract(orig);
+      if (nullVal != null && v.equals(nullVal)) {
+        throw new YaffleException(
+            ErrorCode.DERIVE, "pointer offset " + v + " equals the null value");
+      }
+      out.add(v);
+    }
     return out;
+  }
+
+  public static List<BigInteger> offsets(
+      List<Placeable> ps, BigInteger origin, BigInteger nullVal) {
+    return offsets(ps, origin == null ? null : i -> origin, nullVal);
+  }
+
+  public static List<BigInteger> offsets(List<Placeable> ps, IntToLongFunction origin) {
+    return offsets(ps, i -> BigInteger.valueOf(origin.applyAsLong(i)), null);
+  }
+
+  public static List<BigInteger> offsets(
+      List<Placeable> ps, IntToLongFunction origin, long nullVal) {
+    return offsets(ps, i -> BigInteger.valueOf(origin.applyAsLong(i)), BigInteger.valueOf(nullVal));
+  }
+
+  public static void checkNotNullSentinel(long v, long nullVal) {
+    if (v == nullVal) {
+      throw new YaffleException(ErrorCode.DERIVE, "pointer offset " + v + " equals the null value");
+    }
+  }
+
+  public static void checkNotNullSentinel(BigInteger v, BigInteger nullVal) {
+    if (v.equals(nullVal)) {
+      throw new YaffleException(ErrorCode.DERIVE, "pointer offset " + v + " equals the null value");
+    }
   }
 
   /** Element {@code k} of an array value (a list or a primitive array). */

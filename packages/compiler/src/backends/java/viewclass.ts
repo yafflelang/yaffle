@@ -46,16 +46,13 @@ export class ViewClassEmitter {
         return `${this.model.className(u.struct)}.View`;
       case "array":
         return `${this.use("ListView")}<${this.viewElem(u.element)}>`;
-      case "pointer":
-        return this.viewType(u.target);
       default:
         return this.model.javaType(u, true);
     }
   }
 
   private viewElem(t: IrType): string {
-    let x = unlayer(t);
-    if (x.kind === "pointer") x = unlayer(x.target);
+    const x = unlayer(t);
     if (x.kind === "struct") return `${this.model.className(x.struct)}.View`;
     return this.model.javaType(t, true);
   }
@@ -189,8 +186,7 @@ export class ViewClassEmitter {
         if (refInput(f) === "absent") continue;
         const setterName = fi.raw ? `set${cap(fi.raw.java)}` : `set${N}`;
         setter(setterName, fi.raw ? fi.raw.type : fi.type, f.name);
-        let st = unlayer(t);
-        if (st.kind === "pointer") st = unlayer(st.target);
+        const st = unlayer(t);
         if (composite && st.kind === "struct") {
           setter(setterName, `${model.className(st.struct)}.View`, f.name);
         }

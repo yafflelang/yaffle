@@ -27,6 +27,7 @@ public final class ViewNode {
   final int base;
   final int end;
   final int index;
+  final int arrayCount;
   final boolean strict;
   final ViewNode parent;
   final List<Object> path;
@@ -63,6 +64,7 @@ public final class ViewNode {
       int base,
       int end,
       int index,
+      int arrayCount,
       boolean strict,
       ViewNode parent,
       List<Object> path) {
@@ -74,6 +76,7 @@ public final class ViewNode {
     this.base = base;
     this.end = end;
     this.index = index;
+    this.arrayCount = arrayCount;
     this.strict = strict;
     this.parent = parent;
     this.path = path;
@@ -90,6 +93,7 @@ public final class ViewNode {
     this.base = 0;
     this.end = 0;
     this.index = -1;
+    this.arrayCount = -1;
     this.strict = false;
     this.parent = parent;
     this.path = parent != null ? parent.path : List.of();
@@ -127,6 +131,7 @@ public final class ViewNode {
     if (shallow != null && (frozen || version == space.version)) return;
     Reader r = space.reader(pos, base, end, strict);
     r.index = index;
+    r.arrayCount = arrayCount;
     ViewScan vs = new ViewScan(root, space, this, path);
     Object s;
     try {

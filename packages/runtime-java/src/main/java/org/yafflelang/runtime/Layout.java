@@ -79,6 +79,7 @@ public final class Layout {
     final Region region;
     final Set<Placeable> claimed = Collections.newSetFromMap(new IdentityHashMap<>());
     final Set<Placeable> visiting = Collections.newSetFromMap(new IdentityHashMap<>());
+    final Map<Placeable, TrailerReq> trailerReqs = new IdentityHashMap<>();
     PlaceHook hook;
 
     Engine(Region region) {
@@ -148,6 +149,16 @@ public final class Layout {
     }
 
     void placeBlock(Placeable p, List<LayoutItem.Layer> layers) {
+      if (p.trailer != null) {
+        if (!trailerReqs.containsKey(p)) {
+          long align = p.block.align;
+          for (LayoutItem.Layer l : layers) {
+            if (l.kind() == LayoutItem.Kind.ALIGN && !l.residue()) align = lcm(align, l.n());
+          }
+          trailerReqs.put(p, new TrailerReq(align, residues(region, layers)));
+        }
+        return;
+      }
       if (hook != null) hook.before(p, layers);
       if (p.placed()) {
         if (p.fixed != null) cursor = Math.max(cursor, (long) p.block.pos + p.block.size);
@@ -171,15 +182,15 @@ public final class Layout {
     }
 
     /**
-     * {@code @align(n, offset: k)} / {@code from: file} item layers: residues {n, r} the
-     * start must satisfy ({@code start % n == r}) instead of alignments.
+     * {@code @align(n, from: file)} item layers: residues {@code {n, r}} the start must satisfy
+     * ({@code start % n == r}) instead of alignments.
      */
     static List<long[]> residues(Region region, List<LayoutItem.Layer> layers) {
       List<long[]> out = new ArrayList<>();
       for (LayoutItem.Layer l : layers) {
         if (!l.residue()) continue;
         long origin = l.file() ? Region.fileStart(region.root, l.n()) : 0;
-        out.add(new long[] {l.n(), Math.floorMod(-(origin + l.offset()), l.n())});
+        out.add(new long[] {l.n(), Math.floorMod(-origin, l.n())});
       }
       return out;
     }
@@ -197,10 +208,12 @@ public final class Layout {
       return pos;
     }
 
-    /** The default order: the root struct's layout, then every placeable not placed yet. */
+    /** The default order: the root struct's layout, then every non-trailer placeable not placed yet. */
     void placeAll() {
       if (region.lroot != null) processStruct(region.lroot, region.layout, null, List.of());
-      for (Placeable p : region.placeables) if (!p.placed()) placeUnit(p, List.of());
+      for (Placeable p : region.placeables) {
+        if (p.trailer == null && !p.placed()) placeUnit(p, List.of());
+      }
     }
 
     void placeUnit(Placeable p, List<LayoutItem.Layer> layers) {
@@ -247,20 +260,13 @@ public final class Layout {
       for (LEntry e : s.fields.values()) placeRemaining(e, inherited);
     }
 
-    /**
-     * Claims every placeable the items name, so no other unit places it first; group items claim
-     * what their items name in every element of their array.
-     */
+    /** Claims every placeable the items name, so no other unit places it first. */
     void claimItems(LEntry s, LayoutItem[] items, List<Placeable> mine, Set<Placeable> mineSet) {
       for (LayoutItem item : items) {
         if (item.isThis()) continue;
         List<LEntry> reached = resolvePath(s, item.path());
-        if (item.group() != null) {
-          for (LEntry el : elementsOf(reached)) claimItems(el, item.group(), mine, mineSet);
-          continue;
-        }
         for (LEntry e : reached) {
-          if (e instanceof Placeable p && !claimed.contains(p) && !p.placed()) {
+          if (e instanceof Placeable p && !claimed.contains(p) && !p.placed() && p.trailer == null) {
             claimed.add(p);
             mine.add(p);
             mineSet.add(p);
@@ -284,18 +290,6 @@ public final class Layout {
           continue;
         }
         List<LEntry> reached = resolvePath(s, item.path());
-        if (item.group() != null) {
-          // For each element, its items in order. An element that is itself a target comes
-          // first, like `this` in a unit, unless an item names it.
-          boolean namesThis = false;
-          for (LayoutItem g : item.group()) if (g.isThis()) namesThis = true;
-          for (LEntry el : elementsOf(reached)) {
-            Placeable elSelf = el instanceof Placeable p ? p : null;
-            if (elSelf != null && !namesThis) placeBlock(elSelf, layers);
-            placeItems(el, item.group(), elSelf, layers, mineSet);
-          }
-          continue;
-        }
         for (LEntry e : reached) {
           if (e instanceof Placeable p) {
             if (mineSet.contains(p)) {
@@ -308,21 +302,7 @@ public final class Layout {
     }
   }
 
-  /** The elements of the arrays a group's path reaches (through pointer targets). */
-  static List<LEntry> elementsOf(List<LEntry> reached) {
-    List<LEntry> out = new ArrayList<>();
-    for (LEntry e0 : reached) {
-      LEntry e = e0;
-      if (e instanceof Placeable p) {
-        if (p.content == null) continue;
-        e = p.content;
-      }
-      if (e instanceof LArray a) {
-        for (LEntry it : a.items) if (it != null) out.add(it);
-      }
-    }
-    return out;
-  }
+  private record TrailerReq(long align, List<long[]> residues) {}
 
   /** Entries a layout path reaches from struct {@code s} (descending through placeables' contents). */
   static List<LEntry> resolvePath(LEntry s, String[] path) {
@@ -347,6 +327,108 @@ public final class Layout {
     return cur;
   }
 
+  /** Places all trailer ({@code at $end - K}) placeables relative to the finished region end. */
+  private static void placeTrailers(
+      Region region, Map<Placeable, TrailerReq> trailerReqs, StickyPolicy policy) {
+    List<Placeable> trailers = new ArrayList<>();
+    for (Placeable p : region.placeables) if (p.trailer != null) trailers.add(p);
+    if (trailers.isEmpty()) return;
+    for (Placeable p : trailers) {
+      long k = p.trailer;
+      if (k < 0) {
+        throw new YaffleException(
+            ErrorCode.RANGE, "invalid trailer offset $end - " + k + " for " + p.name);
+      }
+      if (p.block.size > k) {
+        throw new YaffleException(
+            ErrorCode.OVERLAP,
+            "trailer " + p.name + " encodes to " + p.block.size + " bytes, exceeding $end - " + k);
+      }
+    }
+    for (int i = 0; i < trailers.size(); i++) {
+      Placeable a = trailers.get(i);
+      if (a.block.size == 0) continue;
+      long aStart = -a.trailer;
+      long aEnd = aStart + a.block.size;
+      for (int j = i + 1; j < trailers.size(); j++) {
+        Placeable b = trailers.get(j);
+        if (b.block.size == 0) continue;
+        long bStart = -b.trailer;
+        long bEnd = bStart + b.block.size;
+        if (aStart < bEnd && bStart < aEnd) {
+          throw new YaffleException(
+              ErrorCode.OVERLAP, "trailers " + a.name + " and " + b.name + " overlap");
+        }
+      }
+    }
+    List<Range> occupied = new ArrayList<>();
+    long maxEnd = region.root.size;
+    if (region.root.size > 0) occupied.add(new Range(0, region.root.size, "base"));
+    for (Placeable p : region.placeables) {
+      if (p.trailer != null || p.block.pos < 0) continue;
+      if (p.block.size > 0 || !p.block.kept) {
+        maxEnd = Math.max(maxEnd, (long) p.block.pos + p.block.size);
+      }
+      if (p.block.size > 0) {
+        occupied.add(new Range(p.block.pos, (long) p.block.pos + p.block.size, p.name));
+      }
+    }
+    if (policy != null && policy.grow() != Grow.SPLICE && policy.origSize() >= 0) {
+      maxEnd = Math.max(maxEnd, policy.origSize());
+    }
+    long regionEnd = maxEnd;
+    for (Placeable p : trailers) {
+      long k = p.trailer;
+      long min = p.min != null ? p.min : 0;
+      regionEnd = Math.max(regionEnd, Math.max(k, min + k));
+      if (region.root.size > 0) regionEnd = Math.max(regionEnd, region.root.size + k);
+    }
+    for (int guard = 0; guard < (1 << 16); guard++) {
+      regionEnd = Region.alignEndSize(region, regionEnd);
+      boolean bumped = false;
+      for (Placeable p : trailers) {
+        long k = p.trailer;
+        long pos = regionEnd - k;
+        long min = p.min != null ? p.min : 0;
+        if (pos < min) {
+          regionEnd = min + k;
+          bumped = true;
+          break;
+        }
+        if (p.block.size > 0) {
+          long end = pos + p.block.size;
+          Range hit = null;
+          for (Range r : occupied) {
+            if (pos < r.end && r.start < end) {
+              hit = r;
+              break;
+            }
+          }
+          if (hit != null) {
+            regionEnd = Math.max(regionEnd + 1, hit.end + k);
+            bumped = true;
+            break;
+          }
+        }
+        TrailerReq req = trailerReqs.get(p);
+        long align = req != null ? req.align() : p.block.align;
+        List<long[]> res = req != null ? req.residues() : List.of();
+        if (!fits(p, align, res, pos)) {
+          regionEnd++;
+          bumped = true;
+          break;
+        }
+      }
+      if (!bumped) {
+        for (Placeable p : trailers) p.block.pos = (int) (regionEnd - p.trailer);
+        region.minSize = Math.max(region.minSize, regionEnd);
+        return;
+      }
+    }
+    throw new YaffleException(
+        ErrorCode.DERIVE, "no region size satisfies all trailer alignments and constraints");
+  }
+
   /** Assigns positions to every block of the region. */
   static void layoutRegion(Region region) {
     if (region.sticky != null && region.sticky.origRootSize() >= 0) {
@@ -355,14 +437,17 @@ public final class Layout {
     }
     for (Placeable p : region.placeables) p.block.pos = -1;
     Engine engine = new Engine(region);
-    for (Placeable p : region.placeables) if (p.fixed != null) engine.placeFixed(p);
+    for (Placeable p : region.placeables) {
+      if (p.fixed != null && p.trailer == null) engine.placeFixed(p);
+    }
     engine.placeAll();
+    placeTrailers(region, engine.trailerReqs, null);
   }
 
   // ── sticky layout (view commits) ──────────────────────────────────────────────
 
   /** Runs the default engine on scratch positions, reporting every placement to {@code hook}. */
-  private static void dryRun(Region region, PlaceHook hook) {
+  private static Map<Placeable, TrailerReq> dryRun(Region region, PlaceHook hook) {
     int[] saved = new int[region.placeables.size()];
     for (int i = 0; i < saved.length; i++) saved[i] = region.placeables.get(i).block.pos;
     for (Placeable p : region.placeables) p.block.pos = p.fixed != null ? (int) (long) p.fixed : -1;
@@ -370,6 +455,7 @@ public final class Layout {
     engine.hook = hook;
     engine.placeAll();
     for (int i = 0; i < saved.length; i++) region.placeables.get(i).block.pos = saved[i];
+    return engine.trailerReqs;
   }
 
   private static boolean residuesHold(List<long[]> residues, long pos) {
@@ -393,22 +479,25 @@ public final class Layout {
     Map<Placeable, List<long[]>> residues = new IdentityHashMap<>();
     List<Placeable> order = new ArrayList<>();
     Set<Placeable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-    dryRun(
-        region,
-        (p, layers) -> {
-          if (!aligns.containsKey(p)) {
-            long a = p.block.align;
-            for (LayoutItem.Layer l : layers) {
-              if (l.kind() == LayoutItem.Kind.ALIGN && !l.residue()) a = lcm(a, l.n());
-            }
-            aligns.put(p, a);
-            residues.put(p, Engine.residues(region, layers));
-          }
-          if (seen.add(p)) order.add(p);
-        });
+    Map<Placeable, TrailerReq> trailerReqs =
+        dryRun(
+            region,
+            (p, layers) -> {
+              if (!aligns.containsKey(p)) {
+                long a = p.block.align;
+                for (LayoutItem.Layer l : layers) {
+                  if (l.kind() == LayoutItem.Kind.ALIGN && !l.residue()) a = lcm(a, l.n());
+                }
+                aligns.put(p, a);
+                residues.put(p, Engine.residues(region, layers));
+              }
+              if (seen.add(p)) order.add(p);
+            });
     for (Placeable p : region.placeables) p.block.pos = -1;
     Engine engine = new Engine(region);
-    for (Placeable p : region.placeables) if (p.fixed != null) engine.placeFixed(p);
+    for (Placeable p : region.placeables) {
+      if (p.fixed != null && p.trailer == null) engine.placeFixed(p);
+    }
 
     int origRoot = policy.origRootSize();
     if (policy.grow() == Grow.ERROR && region.root.size != origRoot) {
@@ -417,7 +506,9 @@ public final class Layout {
           "the base grew from " + origRoot + " to " + region.root.size + " bytes (grow: \"error\")");
     }
     List<Placeable> old = new ArrayList<>();
-    for (Placeable p : region.placeables) if (p.orig >= 0 && p.fixed == null) old.add(p);
+    for (Placeable p : region.placeables) {
+      if (p.orig >= 0 && p.fixed == null && p.trailer == null) old.add(p);
+    }
     old.sort((a, b) -> Integer.compare(a.orig, b.orig));
     Set<Placeable> toEnd = new LinkedHashSet<>();
     long origCursor = origRoot;
@@ -479,19 +570,22 @@ public final class Layout {
     engine.cursor = Math.max(engine.cursor, policy.grow() == Grow.SPLICE ? engine.cursor : origEnd);
     Set<Placeable> rest = Collections.newSetFromMap(new IdentityHashMap<>());
     rest.addAll(toEnd);
-    for (Placeable p : region.placeables) if (!p.placed()) rest.add(p);
+    for (Placeable p : region.placeables) {
+      if (!p.placed() && p.trailer == null) rest.add(p);
+    }
     for (Placeable p : order) {
-      if (!rest.contains(p) || p.placed()) continue;
+      if (!rest.contains(p) || p.placed() || p.trailer != null) continue;
       long align = aligns.getOrDefault(p, p.block.align);
       List<long[]> res = residues.getOrDefault(p, List.of());
       p.block.pos = (int) engine.findPos(p, align, res, engine.cursor);
       engine.cursor = (long) p.block.pos + p.block.size;
     }
     for (Placeable p : region.placeables) {
-      if (!p.placed()) {
+      if (!p.placed() && p.trailer == null) {
         p.block.pos = (int) engine.findPos(p, p.block.align, engine.cursor);
         engine.cursor = (long) p.block.pos + p.block.size;
       }
     }
+    placeTrailers(region, trailerReqs, policy);
   }
 }

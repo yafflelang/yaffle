@@ -32,6 +32,8 @@ public final class Writer {
   int depth;
   /** {@code $index} of the element being written. */
   public int index = -1;
+  /** {@code $count} of the array being written. */
+  public int count = -1;
   private final List<Frame> frames = new ArrayList<>();
 
   // ── commit mode (views) ─────────────────────────────────────────────────────
@@ -135,12 +137,49 @@ public final class Writer {
     }
   }
 
+  public Extent pendingExtent() {
+    return new Extent();
+  }
+
+  /** Marks an extent with pre-encoded bytes (before its bytes are emitted). */
+  public void setPreEncoded(Extent e, byte[] bytes) {
+    e.preEncoded = bytes;
+  }
+
+  /** Rebinds a pre-encoded extent to where its bytes sit in the current block. */
+  public void rebindExtent(Extent e, int start) {
+    rebindExtent(e, start, b.size);
+  }
+
+  /** Rebinds a pre-encoded extent to {@code [start, end)} in the current block. */
+  public void rebindExtent(Extent e, int start, int end) {
+    e.block = b;
+    e.start = start;
+    e.end = end;
+    e.preEncoded = null;
+  }
+
+  /**
+   * Moves an extent written inside a pre-encoded block (a sub-region) to where the block's bytes
+   * landed: {@code at} in the current block. An extent of a field the block didn't write (a branch
+   * not taken) stays unbound.
+   */
+  public void rebaseExtent(Extent e, int at) {
+    if (e.block == null || e.placeable != null || e.regionOf != null) return;
+    rebindExtent(e, at + e.start, at + e.end);
+  }
+
   /** Starts an extent at the current position. */
   public void start(Extent e) {
     e.block = b;
     e.start = b.size;
     e.end = -1;
     e.placeable = null;
+  }
+
+  /** Anchors an extent inside a placed block before {@code bindExtent} attaches its placeable. */
+  public void anchorExtent(Extent e) {
+    start(e);
   }
 
   public void close(Extent e) {
@@ -155,6 +194,12 @@ public final class Writer {
 
   public void prim(Prim p, BigInteger v, boolean le) {
     b.uint(p.size, Ints.check(v, p), le);
+  }
+
+  /** Writes a dynamic-width integer ({@code 0..8} bytes). */
+  public void dynInt(long width, boolean signed, Object v, boolean le) {
+    BigInteger val = Ints.checkDynInt(v, width, signed);
+    b.dynInt((int) width, signed, val, le);
   }
 
   /** A u64 bit pattern (any value is valid). */
@@ -221,8 +266,13 @@ public final class Writer {
   }
 
   /** Writes an extern type through its host {@code write}. */
-  @SuppressWarnings("unchecked")
   public void extern(ExternType<?> host, Object value, Object[] args, int fixedSize) {
+    b.bytes(encodeExtern(host, value, args, fixedSize), null);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static byte[] encodeExtern(
+      ExternType<?> host, Object value, Object[] args, int fixedSize) {
     byte[] out;
     try {
       out = ((ExternType<Object>) host).write(value, args);
@@ -237,7 +287,7 @@ public final class Writer {
           ErrorCode.DERIVE,
           "extern type wrote " + out.length + " bytes, its fixed size is " + fixedSize);
     }
-    b.bytes(out, null);
+    return out;
   }
 
   /** {@code this} of a base struct: its whole region (size known once the region is finished). */
@@ -276,8 +326,32 @@ public final class Writer {
 
   /** NUL-terminated text: the units, then one NUL unit. */
   public void strUntil(String v, int unit, Encoding enc, boolean le) {
-    b.bytes(enc.encode(v, le), null);
-    b.fill(unit, Fill.ZERO);
+    strUntil(v, unit, enc, le, 0);
+  }
+
+  /** Terminated text: the units, then the delimiter code unit {@code term} (0 = NUL). */
+  public void strUntil(String v, int unit, Encoding enc, boolean le, long term) {
+    if (term == 0) {
+      b.bytes(enc.encode(v, le), null);
+      b.fill(unit, Fill.ZERO);
+      return;
+    }
+    byte[] bytes = enc.encode(v, le, true);
+    int units = bytes.length / unit;
+    for (int i = 0; i < units; i++) {
+      int p = i * unit;
+      long u = 0;
+      if (unit == 1) u = bytes[p] & 0xffL;
+      else if (le) for (int k = unit - 1; k >= 0; k--) u = (u << 8) | (bytes[p + k] & 0xffL);
+      else for (int k = 0; k < unit; k++) u = (u << 8) | (bytes[p + k] & 0xffL);
+      if (u == term) {
+        throw input("string contains delimiter 0x" + Long.toHexString(term));
+      }
+    }
+    b.bytes(bytes, null);
+    if (unit == 1) b.u8((int) term & 0xff);
+    else if (unit == 2) b.uint(2, term & 0xffffL, le);
+    else b.uint(4, term & 0xffffffffL, le);
   }
 
   /** Text to the end of the region. */
@@ -315,22 +389,16 @@ public final class Writer {
   }
 
   /**
-   * {@code align(to, from: …, offset: k)}: pads until {@code (position + k) % to == 0}, the
-   * position counting from the nearest base or, with {@code file}, from the start of the byte
-   * space (the output, a codec's decoded side, a stream; nested {@code @base} regions count from
-   * where they are written). Block starts not known yet are required to be multiples of {@code
-   * to}, and the padding is computed from the known part.
+   * {@code align(to, from: …)}: pads until {@code position % to == 0}, the position counting from
+   * the nearest base or, with {@code file}, from the start of the byte space (the output, a
+   * codec's decoded side, a stream; nested {@code @base} regions count from where they are
+   * written). Block starts not known yet are required to be multiples of {@code to}, and the
+   * padding is computed from the known part.
    */
-  public void alignAt(long to, Fill fill, boolean file, long offset) {
+  public void alignAt(long to, Fill fill, boolean file) {
     if (to <= 0) throw Ints.range("invalid alignment " + to);
     long start = file ? Region.fileStart(b, to) : knownStart(to);
-    b.fill((int) Math.floorMod(-(start + (long) b.size + offset), to), fill);
-  }
-
-  public void padUntil(int start, long size, Fill fill) {
-    int used = b.size - start;
-    if (used > size) throw input("content of " + used + " bytes exceeds padUntil(" + size + ")");
-    pad(size - used, fill);
+    b.fill((int) Math.floorMod(-(start + (long) b.size), to), fill);
   }
 
   /** An open {@code size(n)} window: {@code $end} inside it is its end ({@code size} once closed). */
@@ -371,14 +439,18 @@ public final class Writer {
    * content is DERIVE, shorter is padded.
    */
   public void sizeWindow(int start, long n, SizeWindow win) {
-    sizeWindow(start, n, win, false);
+    sizeWindow(start, n, win, false, Fill.ZERO);
+  }
+
+  public void sizeWindow(int start, long n, SizeWindow win, boolean fills) {
+    sizeWindow(start, n, win, fills, Fill.ZERO);
   }
 
   /**
-   * Closes a window whose content reads to its end ({@code fills}): padding would read back as
-   * content, so shorter content is DERIVE too.
+   * Closes a window whose content may read to its end ({@code fills}): shorter content is DERIVE
+   * when {@code fills}, otherwise padded with {@code fill}.
    */
-  public void sizeWindow(int start, long n, SizeWindow win, boolean fills) {
+  public void sizeWindow(int start, long n, SizeWindow win, boolean fills, Fill fill) {
     win.size = n;
     window = win.outer;
     int used = b.size - start;
@@ -386,17 +458,21 @@ public final class Writer {
       throw new YaffleException(
           ErrorCode.DERIVE, "content of " + used + " bytes reads to the end of its window: shorter than size " + n);
     }
-    sizeWindow(start, n);
+    sizeWindow(start, n, fill);
   }
 
   /** Closes a {@code size(n)} window opened at {@code start}: longer content is DERIVE, shorter is padded. */
   public void sizeWindow(int start, long n) {
+    sizeWindow(start, n, Fill.ZERO);
+  }
+
+  public void sizeWindow(int start, long n, Fill fill) {
     if (n < 0 || n > Integer.MAX_VALUE) throw Ints.range("invalid size " + n);
     int used = b.size - start;
     if (used > n) {
       throw new YaffleException(ErrorCode.DERIVE, "content of " + used + " bytes does not fit size " + n);
     }
-    b.fill((int) n - used, Fill.ZERO);
+    b.fill((int) n - used, fill);
   }
 
   // ── fixups ──────────────────────────────────────────────────────────────────
@@ -432,6 +508,34 @@ public final class Writer {
         kind.size,
         phase,
         (out, abs) -> Bytes.writeUInt(out, abs, kind.size, primBits(compute.get(), kind), le));
+  }
+
+  /** Reserves a dynamic-width integer whose value is computed after layout. */
+  public void deferDynInt(
+      long width, boolean signed, boolean le, Supplier<Object> compute, int phase) {
+    if (width < 0 || width > 8) {
+      throw Ints.range("dynamic integer width " + width + " must be in 0..8");
+    }
+    int w = (int) width;
+    defer(
+        w,
+        phase,
+        (out, abs) -> {
+          BigInteger v = Ints.checkDynInt(compute.get(), w, signed);
+          if (w > 0) Bytes.writeDynInt(out, abs, w, signed, v, le);
+        });
+  }
+
+  /** Reserves a fixed-size extern type whose value is computed after layout. */
+  public void deferExtern(
+      ExternType<?> host, Object[] args, int fixedSize, Supplier<Object> compute, int phase) {
+    defer(
+        fixedSize,
+        phase,
+        (out, abs) -> {
+          byte[] res = encodeExtern(host, compute.get(), args, fixedSize);
+          System.arraycopy(res, 0, out, abs, fixedSize);
+        });
   }
 
   /** Reserves {@code n} bytes whose content is computed after layout. */
@@ -576,85 +680,37 @@ public final class Writer {
     region.placeables.add(p);
     Block saveB = b;
     int saveIndex = index;
+    int saveCount = count;
     b = p.block;
     index = -1;
+    count = -1;
     try {
       p.content = write.get();
     } finally {
       b = saveB;
       index = saveIndex;
+      count = saveCount;
     }
-  }
-
-  static void writeOffset(byte[] out, int abs, Prim kind, boolean le, long value, Long nullValue) {
-    if (nullValue != null && value == nullValue && (kind != Prim.U64 || value >= 0)) {
-      throw new YaffleException(ErrorCode.DERIVE, "pointer offset " + value + " equals the null value");
-    }
-    if (!kind.signed && value < 0) {
-      throw Ints.range("negative offset " + value + " for " + kind.irName());
-    }
-    Bytes.writeUInt(out, abs, kind.size, Ints.check(value, kind), le);
-  }
-
-  /** Writes an owned pointer: the offset of {@code p} (null → {@code nullValue}). */
-  public void pointer(
-      Prim kind, boolean le, Placeable p, boolean relative, Long nullValue, LongSupplier origin) {
-    if (p == null) {
-      if (nullValue == null) throw input("null for a pointer that is not nullable");
-      long nv = nullValue;
-      defer(kind.size, 0, (out, abs) -> Bytes.writeUInt(out, abs, kind.size, nv, le));
-      return;
-    }
-    defer(
-        kind.size,
-        0,
-        (out, abs) -> {
-          if (p.pos() < 0) {
-            throw new YaffleException(ErrorCode.DERIVE, "target " + p.name + " was not placed");
-          }
-          long o = origin != null ? origin.getAsLong() : 0;
-          long target = relative ? p.pos() - abs : p.pos();
-          writeOffset(out, abs, kind, le, target - o, nullValue);
-        });
   }
 
   /**
-   * Writes a {@code @ref} pointer: resolved after layout to the first placed value in this base
-   * (or an enclosing one) that is the same object or has the same encoding.
+   * Creates a {@code @ref} placement target resolved after layout to the first placed value in
+   * this base (or an enclosing base) matching identity or encoded bytes.
    */
-  public void refPointer(
-      Prim kind,
-      boolean le,
-      String key,
-      Object value,
-      Supplier<byte[]> encode,
-      boolean relative,
-      Long nullValue,
-      LongSupplier origin) {
-    if (value == null) {
-      pointer(kind, le, null, relative, nullValue, null);
-      return;
-    }
-    Block mark = b;
-    int markAt = b.size;
-    b.fill(kind.size, Fill.ZERO);
+  public RefTarget refTarget(String key, Object value, String name, Supplier<byte[]> encode) {
+    RefTarget target = new RefTarget(region, name, region.escalate);
     boolean isObj = Codecs.trackable(value);
-    region.refUses.add(
-        new Region.RefUse(
+    region.refResolves.add(
+        new Region.RefResolve(
+            target,
             key,
             path(),
             isObj ? value : null,
             isObj ? encode : null,
             isObj ? null : encode.get(),
-            origin,
-            mark,
-            markAt,
             null,
-            0,
-            kind,
-            le,
-            relative,
-            nullValue));
+            0));
+    return target;
   }
 
   /** Registers an encoded value as a possible {@code @ref} target. */
@@ -666,11 +722,14 @@ public final class Writer {
   // ── regions ─────────────────────────────────────────────────────────────────
 
   /** Writer state to restore after a nested region. */
-  private record Saved(Block b, Region region, int index, int originBase, SizeWindow window) {}
+  private record Saved(
+      Block b, Region region, int index, int count, int originBase, SizeWindow window) {}
 
   private Saved enterRegion(LayoutItem[] layout, Object value) {
-    Saved saved = new Saved(b, region, index, originBase, window);
+    Saved saved = new Saved(b, region, index, count, originBase, window);
     window = null;
+    index = -1;
+    count = -1;
     Region nr = new Region();
     nr.layout = layout;
     int[] o = value != null && region.sticky != null && origins != null ? origins.ofRegion(value) : null;
@@ -689,6 +748,7 @@ public final class Writer {
     b = s.b();
     region = s.region();
     index = s.index();
+    count = s.count();
     originBase = s.originBase();
     window = s.window();
   }
@@ -744,10 +804,24 @@ public final class Writer {
     Block block = b;
     int at = block.size;
     raw(out);
-    // Its unresolved @refs now point from inside this block.
-    for (Region.RefUse u : nr.unresolved) {
+    // Escalate unresolved @ref targets and dependent fixups to this region.
+    for (Region.RefResolve u : nr.unresolvedRefs) {
       int inner = u.baseBlock() != null ? u.baseBlock().pos + u.baseAt() : 0;
-      region.refUses.add(u.moved(block, at + u.markBlock().pos + u.markAt(), block, at + inner));
+      u.target().escalate = region.escalate;
+      region.refResolves.add(
+          new Region.RefResolve(
+              u.target(), u.key(), u.path(), u.value(), u.encode(), u.encoding(), block, at + inner));
+    }
+    for (Fixup f : nr.unresolvedFixups) {
+      region.fixups.add(
+          new Fixup(
+              block,
+              at + f.block().pos + f.at(),
+              f.width(),
+              f.phase() < 2 ? 1 : f.phase(),
+              f.depth(),
+              f.path(),
+              f.run()));
     }
   }
 
@@ -757,13 +831,13 @@ public final class Writer {
   }
 
   /**
-   * A base's {@code @alignEnd(to, from: …, offset: k)}: pads the whole region until {@code (start
-   * + size + k) % to == 0}, start being 0 or the region's start in its byte space.
+   * A base's {@code @alignEnd(to, from: …)}: pads the whole region until {@code (start + size) %
+   * to == 0}, start being 0 or the region's start in its byte space.
    */
-  public void regionAlignEnd(long to, boolean file, long offset) {
+  public void regionAlignEnd(long to, boolean file) {
     if (to <= 0) throw Ints.range("invalid alignment " + to);
-    if (!file && offset == 0) regionAlignEnd(to);
-    else region.alignEnds.add(new long[] {to, file ? 1 : 0, offset});
+    if (!file) regionAlignEnd(to);
+    else region.alignEnds.add(new long[] {to, 1});
   }
 
   /** Encodes a value standalone (its plain encoding as a fresh region). */

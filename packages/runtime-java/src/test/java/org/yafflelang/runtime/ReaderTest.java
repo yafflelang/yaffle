@@ -30,6 +30,14 @@ public final class ReaderTest {
     r2.pos = 1;
     r2.align(4, Fill.ZERO, false);
     eq(4, r2.pos);
+    Reader r3 = new Reader(Hex.decode("0a5555"));
+    int s3 = r3.window(3);
+    eq(0x0a, r3.u8());
+    r3.closeWindow(s3, true, Fill.of(0x55));
+    Reader r3b = new Reader(Hex.decode("0a55aa"));
+    int s3b = r3b.window(3);
+    r3b.u8();
+    fails(ErrorCode.CHECK, () -> r3b.closeWindow(s3b, true, Fill.of(0x55)));
   }
 
   public static void testStringsStopAtNul() {
@@ -39,6 +47,25 @@ public final class ReaderTest {
     eq("f", r.strRest(1, Encoding.UTF8, true));
     Reader r2 = new Reader(Hex.decode("6162"));
     fails(ErrorCode.EOF, () -> r2.strUntil(1, Encoding.UTF8, true));
+    Reader r3 = new Reader(Hex.decode("6100623a6364"));
+    eq("a\0b", r3.strUntil(1, Encoding.UTF8, true, ':'));
+    eq("cd", r3.strRest(1, Encoding.UTF8, true, 0, true));
+  }
+
+  public static void testDynIntPeekAndReserveEnd() {
+    Reader r = new Reader(Hex.decode("abcdef010203"));
+    eq(java.math.BigInteger.valueOf(0xefcdabL), r.peek(0, () -> r.dynInt(3, false, true)));
+    eq(0, r.pos);
+    eq(java.math.BigInteger.ZERO, r.dynInt(0, true, true));
+    eq(java.math.BigInteger.valueOf(0xefcdabL), r.dynInt(3, false, true));
+    eq(Hex.decode("01"), r.bytesRest(2));
+    eq(2, r.end - r.pos);
+    fails(ErrorCode.EOF, () -> r.bytesRest(5));
+    Reader r4 = new Reader(Hex.decode("ffffff"));
+    eq(java.math.BigInteger.valueOf(-1), r4.dynInt(3, true, true));
+    eq(0xffffffL, r4.peek(-3, () -> r4.dynInt(3, false, true)).longValue());
+    fails(ErrorCode.EOF, () -> r4.peek(-4, r4::u8));
+    fails(ErrorCode.EOF, () -> r4.peek(10, r4::u8));
   }
 
   public static void testTargetsShareIdentityAndRestorePosition() {

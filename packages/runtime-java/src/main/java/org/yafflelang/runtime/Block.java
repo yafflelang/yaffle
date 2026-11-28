@@ -67,6 +67,15 @@ public final class Block {
     size += n;
   }
 
+  /** Writes a validated dynamic-width integer ({@code 0..8} bytes). */
+  void dynInt(int width, boolean signed, java.math.BigInteger v, boolean le) {
+    if (width == 0) return;
+    ensure(width);
+    Bytes.writeDynInt(cur, curLen, width, signed, v, le);
+    curLen += width;
+    size += width;
+  }
+
   /** Appends bytes. Large arrays are referenced, not copied (the caller must not modify them). */
   void bytes(byte[] b, Provenance prov) {
     if (b.length >= SHARE || prov != null) {

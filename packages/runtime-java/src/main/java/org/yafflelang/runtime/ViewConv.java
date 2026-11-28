@@ -108,11 +108,13 @@ final class ViewConv implements Writer.Origins {
     int base = r.base;
     int end = r.end;
     int index = r.index;
+    int arrayCount = r.arrayCount;
     boolean strict = r.strict;
     r.pos = n.pos;
     r.base = n.base;
     r.end = n.end;
     r.index = n.index;
+    r.arrayCount = n.arrayCount;
     r.strict = n.strict;
     try {
       return r.inline(key(n), n.info.make, () -> n.info.read.read(r, n.args));
@@ -123,6 +125,7 @@ final class ViewConv implements Writer.Origins {
       r.base = base;
       r.end = end;
       r.index = index;
+      r.arrayCount = arrayCount;
       r.strict = strict;
     }
   }
