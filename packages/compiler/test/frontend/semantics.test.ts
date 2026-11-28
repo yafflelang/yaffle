@@ -303,6 +303,22 @@ export struct S @base {
     expect(printIrExpr(n.derive!)).toBe("v > 0 ? d.length : it");
   });
 
+  it("a length measured in nested branches, also from inside a branch (decision 3)", () => {
+    const inIf = ok(
+      "export struct S { u8 t  u8 k  if (t != 0) { u8 n  switch (k) { case 1: u8 a[n]  default: u8 b[n] } } }"
+    );
+    const n = (s: typeof inIf): IrField =>
+      (s.structs[0]!.members.find(m => m.kind === "block") as { members: IrField[] }).members[0]!;
+    expect(n(inIf)).toMatchObject({ input: "absent", deriveKind: "auto" });
+    expect(printIrExpr(n(inIf).derive!)).toBe("k == 1 ? a.length : b.length");
+    const nested = ok(
+      "export struct S { u8 k  u8 j  u8 n  if (k == 1) { if (j == 1) { u8 x } else { u8 d[n] } } }"
+    );
+    const m = field(struct(nested, "S"), "n");
+    expect(m.input).toBe("optional");
+    expect(printIrExpr(m.derive!)).toBe("k == 1 ? !(j == 1) ? d.length : it : it");
+  });
+
   it("a size that is its block's condition (decision 3, N6)", () => {
     const p = ok("export struct S { u8 n  if (n != 0) { u8 d[] @size(n) } }");
     const n = field(struct(p, "S"), "n");

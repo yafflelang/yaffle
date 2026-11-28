@@ -297,6 +297,48 @@ add(
   )
 );
 
+// A length used in nested branches
+add(
+  parse("length in every case inside an if", "NestedSwitchLen", "01 01 02 aabb", {
+    t: 1,
+    k: 1,
+    n: 2,
+    a: "aabb"
+  }),
+  ser(
+    "length in every case inside an if, derived",
+    "NestedSwitchLen",
+    { t: 1, k: 2, b: "cc" },
+    "01 02 01 cc"
+  ),
+  ser("length in every case inside an untaken if", "NestedSwitchLen", { t: 0, k: 5 }, "00 05"),
+  parse("length in a nested branch", "NestedOneBranchLen", "01 02 02 aabb", {
+    k: 1,
+    j: 2,
+    n: 2,
+    d: "aabb"
+  }),
+  ser(
+    "length in a nested branch, derived",
+    "NestedOneBranchLen",
+    { k: 1, j: 2, d: "aabb" },
+    "01 02 02 aabb"
+  ),
+  ser(
+    "length in a nested branch, given",
+    "NestedOneBranchLen",
+    { k: 1, j: 1, n: 7, x: 5 },
+    "01 01 07 05"
+  ),
+  serr(
+    "length in a nested branch, left out where unmeasured",
+    "NestedOneBranchLen",
+    { k: 1, j: 1, x: 5 },
+    "INPUT",
+    ["n"]
+  )
+);
+
 export default area(
   "conditionals",
   "if/else, if without else, nested ifs, switch (strings, integers, multi-value cases, default), unions.",

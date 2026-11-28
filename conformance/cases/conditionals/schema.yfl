@@ -155,3 +155,24 @@ export struct OptSelfGuard { u8 n  if (n != 0) { u8 d[] @size(n) } }
 export struct OptSelfGuardCount { u8 n  if (n > 0) { u8 items[n] } }
 // An offset used in both branches stays as given (files keep their gaps); left out, it is derived.
 export struct OptOffsetBothBranches { u8 k  u8 o  if (k == 1) { u8 a[2] at o } else { u8 b[1] at o } }
+// A length used in nested branches, also by a field inside a branch: derived when every branch
+// measures it, else an optional input (decision 3).
+export struct NestedSwitchLen {
+  u8 t
+  u8 k
+  if (t != 0) {
+    u8 n
+    switch (k) {
+      case 1:  u8 a[n]
+      default: u8 b[n]
+    }
+  }
+}
+export struct NestedOneBranchLen {
+  u8 k
+  u8 j
+  u8 n
+  if (k == 1) {
+    if (j == 1) { u8 x } else { u8 d[n] }
+  }
+}

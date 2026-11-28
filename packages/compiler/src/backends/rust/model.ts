@@ -138,6 +138,8 @@ export interface SwitchModel {
   outer?: SwitchModel;
   /** Optional (inside a conditional block) where it is declared. */
   optional: boolean;
+  /** The blocks and switches it sits in. */
+  frames: Frame[];
 }
 
 export interface VariantModel {
@@ -749,7 +751,8 @@ export class Model {
             tuple: false,
             fieldNames: [],
             nested: [],
-            optional
+            optional,
+            frames
           };
           const outer = switches[switches.length - 1];
           if (outer) {

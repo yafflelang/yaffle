@@ -8,6 +8,7 @@ import {
   localPlace,
   walkExpr,
   type FieldInfo,
+  type Frame,
   type Model,
   type RMember,
   type Shape,
@@ -311,6 +312,25 @@ class FromJsonGen {
     }
   }
 
+  /**
+   * A test that the conditional blocks of `frames` are taken, over the fields read so far (true
+   * when it can't be evaluated); undefined if it doesn't compile or there are none.
+   */
+  private blocksTaken(frames: readonly Frame[]): string | undefined {
+    try {
+      const ctx = this.ctx();
+      const parts = frames.flatMap(fr => {
+        if (fr.member.kind !== "block" || !fr.member.condition) return [];
+        const c = asBool(compile(ctx, fr.member.condition));
+        return [fr.branch === 0 ? c : `!${c}`];
+      });
+      if (!parts.length) return undefined;
+      return `(|| -> yr::Result<bool> { Ok(${parts.join(" && ")}) })().unwrap_or(true)`;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** The statements reading a member group, and the struct (or variant) initializers. */
   members(members: RMember[]): { lines: string[]; inits: string[] } {
     const lines: string[] = [];
@@ -362,7 +382,9 @@ class FromJsonGen {
     const cv = tmp("case");
     const disc = this.discriminant(sw, optional);
     if (disc) {
-      lines.push(`let ${cv}: i32 = ${disc};`);
+      // inside an `if` that isn't taken, the input has none of its fields
+      const taken = optional ? this.blocksTaken(sw.frames) : undefined;
+      lines.push(`let ${cv}: i32 = ${taken ? `if ${taken} { ${disc} } else { -2 }` : disc};`);
     } else {
       // The case whose fields are present (all required ones, then the most present).
       const scores = sw.variants.map(v => {

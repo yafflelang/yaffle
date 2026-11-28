@@ -226,96 +226,60 @@ export function markExactParamStrings(
  * A parameter used only in the branches of one if/else or switch (`switch (type) { case A: u8
  * data[n]  case B: u8 data[] @size(n) … }`): the measure of the branch taken, as a conditional
  * over the branches. Where no branch with a use is taken, `it` (the argument stays as given).
+ * Branches nest (an if/else inside an `if`); `depth` skips the frames the derived field itself
+ * sits in (its uses are inside its block).
  */
 function branchDerivation(
   result: StructResult,
   uses: Source[],
-  linOf: (e: IrExpr) => { a: bigint; b: bigint } | undefined = linearParam
+  linOf: (e: IrExpr) => { a: bigint; b: bigint } | undefined = linearParam,
+  depth = 0
 ): IrExpr | undefined {
   if (!uses.length) return undefined;
-  const framesOf = uses.map(u => {
+  const framesOf: Frame[][] = [];
+  for (const u of uses) {
     const f = result.fields.get(u.field)?.ir;
-    return f && isIrField(f) ? irFrames(result.ir.members, f) : undefined;
-  });
-  const m = framesOf[0]?.[0]?.member;
-  if (!m || framesOf.some(fr => !fr || fr.length !== 1 || fr[0]!.member !== m)) return undefined;
-  const branches: { test: IrExpr | undefined }[] = [];
-  if (m.kind === "block") {
-    branches.push({ test: m.condition! });
-    if (m.else)
-      branches.push({ test: { kind: "unary", op: "!", operand: m.condition!, type: BOOL } });
-  } else {
-    const disc = m.discriminant;
-    const eq = (v: IrSwitchCaseValue): IrExpr => {
-      if ("kind" in v && v.kind === "range") {
-        return {
-          kind: "binary",
-          op: "&&",
-          left: {
-            kind: "binary",
-            op: "<=",
-            left: { kind: "literal", value: v.low, type: disc.type },
-            right: disc,
-            type: BOOL
-          },
-          right: {
-            kind: "binary",
-            op: "<=",
-            left: disc,
-            right: { kind: "literal", value: v.high, type: disc.type },
-            type: BOOL
-          },
-          type: BOOL
-        };
-      }
-      return {
-        kind: "binary",
-        op: "==",
-        left: disc,
-        right: { kind: "literal", value: v, type: disc.type },
-        type: BOOL
-      };
-    };
-    for (const c of m.cases) {
-      const tests = c.values.map(eq);
-      if (!tests.length) return undefined;
-      branches.push({
-        test: tests.reduce((a, b) => ({ kind: "binary", op: "||", left: a, right: b, type: BOOL }))
-      });
-    }
-    // the default: no case matches
-    const any = branches.map(b => b.test!);
-    if (m.default)
-      branches.push({
-        test: any.length
-          ? {
-              kind: "unary",
-              op: "!",
-              operand: any.reduce((a, b) => ({
-                kind: "binary",
-                op: "||",
-                left: a,
-                right: b,
-                type: BOOL
-              })),
-              type: BOOL
-            }
-          : undefined
-      });
+    const fr = f && isIrField(f) ? irFrames(result.ir.members, f) : undefined;
+    if (!fr || fr.length <= depth) return undefined;
+    framesOf.push(fr.slice(depth));
   }
+  return nestedDerivation(uses, framesOf, linOf);
+}
+
+type Frame = { member: IrBlock | IrSwitch; branch: number };
+
+/** `branchDerivation` over the uses under one member (`frames`: from that member down). */
+function nestedDerivation(
+  uses: Source[],
+  frames: Frame[][],
+  linOf: (e: IrExpr) => { a: bigint; b: bigint } | undefined
+): IrExpr | undefined {
+  const m = frames[0]![0]!.member;
+  if (frames.some(fr => fr[0]!.member !== m)) return undefined;
+  const branches = branchTests(m);
+  if (!branches) return undefined;
   const value = (b: number): IrExpr | undefined => {
-    const i = framesOf.findIndex(fr => fr![0]!.branch === b);
-    if (i < 0) return undefined;
-    const lin = linOf(uses[i]!.expr);
-    return lin && invertLinear({ a: lin.a, b: lin.b }, uses[i]!.measure);
+    // a use right in the branch, else the branches nested in it
+    const direct = frames.findIndex(fr => fr[0]!.branch === b && fr.length === 1);
+    if (direct >= 0) {
+      const lin = linOf(uses[direct]!.expr);
+      return lin && invertLinear({ a: lin.a, b: lin.b }, uses[direct]!.measure);
+    }
+    const inner = frames.flatMap((fr, i) => (fr[0]!.branch === b ? [i] : []));
+    if (!inner.length) return undefined;
+    return nestedDerivation(
+      inner.map(i => uses[i]!),
+      inner.map(i => frames[i]!.slice(1)),
+      linOf
+    );
   };
+  const values = branches.map((_, b) => value(b));
   // the last branch is the else (a switch without default: no match is an error on write)
-  const covered = branches.every((_, b) => value(b));
+  const covered = values.every(v => v);
   const exhaustive = m.kind === "switch" ? true : m.else !== undefined;
-  let acc: IrExpr =
-    covered && exhaustive ? value(branches.length - 1)! : { kind: "it", type: BIGINT };
+  let acc: IrExpr = covered && exhaustive ? values.at(-1)! : { kind: "it", type: BIGINT };
   for (let b = branches.length - (covered && exhaustive ? 2 : 1); b >= 0; b--) {
-    const v = value(b);
+    const v = values[b];
     const t = branches[b]!.test;
     if (!v || !t) continue;
     acc = { kind: "cond", test: t, then: v, else: acc, type: BIGINT };
@@ -323,11 +287,77 @@ function branchDerivation(
   return acc;
 }
 
+/** The condition of each branch of an if/else or switch (the default's: no case matches). */
+function branchTests(m: IrBlock | IrSwitch): { test: IrExpr | undefined }[] | undefined {
+  const branches: { test: IrExpr | undefined }[] = [];
+  if (m.kind === "block") {
+    branches.push({ test: m.condition! });
+    if (m.else)
+      branches.push({ test: { kind: "unary", op: "!", operand: m.condition!, type: BOOL } });
+    return branches;
+  }
+  const disc = m.discriminant;
+  const eq = (v: IrSwitchCaseValue): IrExpr => {
+    if ("kind" in v && v.kind === "range") {
+      return {
+        kind: "binary",
+        op: "&&",
+        left: {
+          kind: "binary",
+          op: "<=",
+          left: { kind: "literal", value: v.low, type: disc.type },
+          right: disc,
+          type: BOOL
+        },
+        right: {
+          kind: "binary",
+          op: "<=",
+          left: disc,
+          right: { kind: "literal", value: v.high, type: disc.type },
+          type: BOOL
+        },
+        type: BOOL
+      };
+    }
+    return {
+      kind: "binary",
+      op: "==",
+      left: disc,
+      right: { kind: "literal", value: v, type: disc.type },
+      type: BOOL
+    };
+  };
+  for (const c of m.cases) {
+    const tests = c.values.map(eq);
+    if (!tests.length) return undefined;
+    branches.push({
+      test: tests.reduce((a, b) => ({ kind: "binary", op: "||", left: a, right: b, type: BOOL }))
+    });
+  }
+  // the default: no case matches
+  const any = branches.map(b => b.test!);
+  if (m.default)
+    branches.push({
+      test: any.length
+        ? {
+            kind: "unary",
+            op: "!",
+            operand: any.reduce((a, b) => ({
+              kind: "binary",
+              op: "||",
+              left: a,
+              right: b,
+              type: BOOL
+            })),
+            type: BOOL
+          }
+        : undefined
+    });
+  return branches;
+}
+
 /** The if/else blocks and switches `target` sits in (with the branch), outermost first. */
-function irFrames(
-  members: readonly IrMember[],
-  target: IrField
-): { member: IrBlock | IrSwitch; branch: number }[] | undefined {
+function irFrames(members: readonly IrMember[], target: IrField): Frame[] | undefined {
   for (const m of members) {
     if (m === target) return [];
     if (m.kind === "block") {
@@ -560,8 +590,10 @@ function deriveFromBranches(
   fixedFields: Set<FieldSym>
 ): void {
   for (const x of fields) {
-    if (!x.sym.name || x.sym.frames.length || !derivable(x, fixedFields) || x.ir.derive) continue;
+    if (!x.sym.name || !derivable(x, fixedFields) || x.ir.derive) continue;
     if (x.ir.input !== "required") continue;
+    // a field inside branches: its uses are in its own block, under more branches
+    const depth = x.sym.frames.length;
     const uses = sources.filter(src => {
       if (src.kind !== "len" && src.kind !== "size" && src.kind !== "at") return false;
       const lin = linear(src.expr);
@@ -569,20 +601,29 @@ function deriveFromBranches(
       if (src.kind === "at" && (lin?.a !== 1n || lin.b !== 0n)) return false;
       return lin?.x?.name === x.sym.name && lin.a !== 0n && src.field.order > x.sym.order;
     });
-    if (!uses.length || uses.some(u => !u.field.frames.length)) continue;
+    if (
+      !uses.length ||
+      uses.some(u => u.field.frames.length <= depth || !isPrefix(x.sym.frames, u.field.frames))
+    )
+      continue;
     // offsets and lengths don't mix
     const at = uses.filter(u => u.kind === "at");
     if (at.length && at.length !== uses.length) continue;
-    const d = branchDerivation(result, uses, e => {
-      const lin = linear(e);
-      return lin && lin.x?.name === x.sym.name ? lin : undefined;
-    });
+    const d = branchDerivation(
+      result,
+      uses,
+      e => {
+        const lin = linear(e);
+        return lin && lin.x?.name === x.sym.name ? lin : undefined;
+      },
+      depth
+    );
     if (!d) continue;
     const it: IrExpr = { kind: "convert", operand: { kind: "it", type: x.value }, type: BIGINT };
     let derive: IrExpr | undefined;
     if (fieldRefs(d).has(x.sym.name)) {
       // a condition on the field itself (`if (n != 0) { u8 d[] @size(n) }`)
-      if (at.length) continue;
+      if (at.length || depth) continue;
       derive = selfGuardDerivation(result, x, uses, it);
       if (!derive) continue;
     } else if (!containsIt(d) && !at.length) {

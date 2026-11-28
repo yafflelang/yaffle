@@ -548,6 +548,48 @@
       "root": "OptOffsetBothBranches",
       "input": { "k": 2, "b": "cc" },
       "bytes": "02 02 cc"
+    },
+    {
+      "name": "length in every case inside an if",
+      "root": "NestedSwitchLen",
+      "bytes": "01 01 02 aabb",
+      "json": { "t": 1, "k": 1, "n": 2, "a": "aabb" }
+    },
+    {
+      "name": "length in every case inside an if, derived",
+      "root": "NestedSwitchLen",
+      "input": { "t": 1, "k": 2, "b": "cc" },
+      "bytes": "01 02 01 cc"
+    },
+    {
+      "name": "length in every case inside an untaken if",
+      "root": "NestedSwitchLen",
+      "input": { "t": 0, "k": 5 },
+      "bytes": "00 05"
+    },
+    {
+      "name": "length in a nested branch",
+      "root": "NestedOneBranchLen",
+      "bytes": "01 02 02 aabb",
+      "json": { "k": 1, "j": 2, "n": 2, "d": "aabb" }
+    },
+    {
+      "name": "length in a nested branch, derived",
+      "root": "NestedOneBranchLen",
+      "input": { "k": 1, "j": 2, "d": "aabb" },
+      "bytes": "01 02 02 aabb"
+    },
+    {
+      "name": "length in a nested branch, given",
+      "root": "NestedOneBranchLen",
+      "input": { "k": 1, "j": 1, "n": 7, "x": 5 },
+      "bytes": "01 01 07 05"
+    },
+    {
+      "name": "length in a nested branch, left out where unmeasured",
+      "root": "NestedOneBranchLen",
+      "input": { "k": 1, "j": 1, "x": 5 },
+      "error": { "phase": "serialize", "code": "INPUT", "path": ["n"] }
     }
   ]
 }
