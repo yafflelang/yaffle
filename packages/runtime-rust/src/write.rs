@@ -4,7 +4,7 @@
 //!
 //! 1. Generated code encodes values into **units**: the inline bytes of a base or of a
 //!    placeable (a pointer or `at` target). Bytes whose size depends on the final position
-//!    (`@align`, `@padUntil` around such content) are **pads**, sized at placement. Values that
+//!    (`@align`, `@size` around such content) are **pads**, sized at placement. Values that
 //!    depend on positions, sizes or final bytes (derived offsets, sizes, checksums, pointers)
 //!    are **fixups**: reserved bytes plus a closure evaluated after layout.
 //! 2. While encoding, generated code mirrors the value structure as **scopes** (struct fields,
@@ -61,7 +61,7 @@ enum PadKind {
     Until { start: Mark, size: u64, exact: bool },
 }
 
-/// An alignment: pad until `(pos - origin + offset) % to == 0`, where the origin is the base
+/// An alignment: pad until `(pos - origin) % to == 0`, where the origin is the base
 /// (default) or, with `file`, the start of the byte space: the file, a codec's decoded region or
 /// a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,16 +69,15 @@ pub struct Align {
     pub to: u64,
     pub fill: u8,
     pub file: bool,
-    pub offset: i128,
 }
 
 impl Align {
     /// A computed alignment; below 1 is `RANGE`.
-    pub fn checked(to: i128, fill: u8, file: bool, offset: i128) -> Result<Self> {
+    pub fn checked(to: i128, fill: u8, file: bool) -> Result<Self> {
         if to < 1 {
             return Err(YaffleError::range(format!("alignment of {to}, must be at least 1")));
         }
-        Ok(Align { to: super::int::to::<u64>(to)?, fill, file, offset })
+        Ok(Align { to: super::int::to::<u64>(to)?, fill, file })
     }
     /// The padding before `pos` (from the base), given where the base is in its byte space.
     pub fn pad(&self, pos: u64, origin: Option<u64>) -> Result<u64> {
@@ -93,7 +92,7 @@ impl Align {
         } else {
             pos as i128
         };
-        let r = (at + self.offset).rem_euclid(self.to as i128) as u64;
+        let r = at.rem_euclid(self.to as i128) as u64;
         Ok((self.to - r) % self.to)
     }
 }
@@ -117,6 +116,8 @@ struct Unit<'a> {
     start: Option<u64>,
     /// A fixed placement's start, known before layout (`$offset` inside it while encoding).
     fixed: Option<u64>,
+    /// Nested `@base` or `preEncode` sub-region embedded inline at `anchor` in an outer unit.
+    anchor: Option<Mark>,
     pad_prefix: Vec<u64>,
     size: u64,
 }
@@ -126,9 +127,9 @@ struct Unit<'a> {
 pub enum Span {
     /// Bytes between two marks of one unit.
     Marks(Mark, Mark),
-    /// Bytes that are not in any unit (a codec's decoded side).
+    /// Bytes that are not in any unit (a codec's decoded side or `preEncode` staging buffer).
     Data(Rc<Vec<u8>>),
-    /// A placeable (its `this` bytes).
+    /// A placeable (its `this` bytes), including resolved `@ref` targets.
     Place(PlaceId),
     /// An empty `@nullable(empty)` target, not placed: offset 0, no bytes.
     Null,
@@ -145,6 +146,8 @@ pub struct PlaceOpts {
     pub fixed: Option<u64>,
     /// Laid out no lower than this offset (`at base + start`, `start` unsigned).
     pub min: Option<u64>,
+    /// Trailer placement (`at $end - K`).
+    pub trailer: Option<u64>,
 }
 
 /// A scope key: a field name or an array index.
@@ -168,9 +171,6 @@ pub struct LayoutItem {
     pub path: Option<Vec<LSeg>>,
     /// The item's `@align`.
     pub align: Option<Align>,
-    /// A per-element group: for each element of the array at `path`, these items (paths relative
-    /// to the element; `None` = the element itself) in order.
-    pub group: Option<Vec<LayoutItem>>,
 }
 
 /// A child of a layout scope: an inline value's scope or a placeable.
@@ -194,15 +194,26 @@ struct Place {
     /// An inline struct value a pointer or `at` field refers to: it sits where it was written
     /// (never laid out on its own).
     anchor: Option<Mark>,
+    /// `@ref` pseudo-placeable (resolved by identity/equality/encoding against candidates).
+    is_ref: bool,
+    /// Resolved signed position (relative to original base) and byte length of a `@ref` target.
+    ref_resolved: Option<(i128, u64)>,
+    /// Base mark where this `@ref`'s enclosing nested `@base` started (if escalated).
+    ref_base_mark: Option<Mark>,
+    /// Whether an unresolved `@ref` can still escalate to an enclosing `@base`.
+    ref_escalate: bool,
 }
 
 type IdKey = (usize, &'static str);
 type FixFn<'a> = Box<dyn Fn(&Resolver) -> Result<Vec<u8>> + 'a>;
 type CheckFn<'a> = Box<dyn Fn(&Resolver) -> Result<()> + 'a>;
+type EncodeFn<'a> = Box<dyn Fn() -> Result<Vec<u8>> + 'a>;
 
 struct Fixup<'a> {
     at: Mark,
     width: usize,
+    /// `0` = layout/owned offsets; `1` = `@ref` pointers; `2+` = content/self-zeroing fixups.
+    phase: u32,
     reads: Vec<SlotId>,
     path: Vec<PathSeg>,
     f: FixFn<'a>,
@@ -213,61 +224,23 @@ struct LateCheck<'a> {
     f: CheckFn<'a>,
 }
 
-/// How a pointer is stored: its width and byte order, whether it is signed, and whether it
-/// counts from its own position (relative) rather than from its base.
-#[derive(Clone, Copy, Debug)]
-pub struct PtrFormat {
-    pub width: usize,
-    pub endian: Endian,
-    pub signed: bool,
-    pub relative: bool,
-}
-
-impl PtrFormat {
-    /// The stored bytes of an offset (relative offsets are signed).
-    pub fn encode(self, v: i128) -> Result<Vec<u8>> {
-        enc_int(v, self.width, self.endian, self.signed || self.relative)
-    }
-}
-
-struct RefFixup<'a> {
-    at: Mark,
-    fmt: PtrFormat,
+struct RefResolve<'a> {
+    place: PlaceId,
+    base_mark: Option<Mark>,
     key: &'static str,
     value: &'a dyn Any,
     /// The target object's identity (0: none): an equal identity wins over an equal value.
     ident: u64,
-    eq: fn(&dyn Any, &dyn Any) -> bool,
+    eq: Option<fn(&dyn Any, &dyn Any) -> bool>,
+    encode: Option<EncodeFn<'a>>,
     path: Vec<PathSeg>,
-    /// What an absolute pointer counts from.
-    origin: RefOrigin<'a>,
-}
-
-/// The position an absolute pointer counts from.
-enum RefOrigin<'a> {
-    /// Its own base's start.
-    Base,
-    /// A position in this base (a pointer handed up from a nested base: that base's start).
-    Mark(Mark),
-    /// `@origin(expr)`: base + expr, evaluated after layout.
-    Expr(OriginFn<'a>),
-}
-
-/// A pointer's `@origin` expression, evaluated after layout (relative to its base).
-pub type OriginFn<'a> = Box<dyn Fn(&Resolver) -> Result<i128> + 'a>;
-
-/// A `@ref` pointer a nested base couldn't resolve, handed to the enclosing base: its position
-/// and origin within the nested region.
-struct Escaped<'a> {
-    rf: RefFixup<'a>,
-    pos: u64,
-    origin: u64,
 }
 
 struct Cand<'a> {
     value: &'a dyn Any,
     ident: u64,
     at: Mark,
+    end: Mark,
 }
 
 struct Base<'a> {
@@ -279,14 +252,24 @@ struct Base<'a> {
     places: Vec<PlaceId>,
     fixups: Vec<Fixup<'a>>,
     checks: Vec<LateCheck<'a>>,
-    refs: Vec<RefFixup<'a>>,
+    refs: Vec<RefResolve<'a>>,
     cands: HashMap<&'static str, Vec<Cand<'a>>>,
     /// `@alignEnd` of a `@base` struct: pads the whole region (after its targets).
     align_end: Vec<Align>,
     /// Where the base starts in its byte space, if known (`@align(from: file)`).
     origin: Option<u64>,
+    /// Whether unresolved `@ref`s and `@ref`-dependent fixups escalate to the enclosing `@base`.
+    escalate: bool,
     /// The innermost open `@size` window of the enclosing region.
     prev_window: Option<usize>,
+    prev_index: Option<usize>,
+    prev_array_count: Option<usize>,
+}
+
+struct Escaped<'a> {
+    refs: Vec<RefResolve<'a>>,
+    fixups: Vec<(Fixup<'a>, u64)>,
+    checks: Vec<LateCheck<'a>>,
 }
 
 /// A `@size(n)` window: `$end` inside it is its end, set when it closes: its size, or (a size
@@ -311,6 +294,8 @@ pub struct Writer<'a> {
     pub path: Vec<PathSeg>,
     /// `$index`.
     pub index: Option<usize>,
+    /// `$count`.
+    pub array_count: Option<usize>,
     pieces: HashMap<u32, VecDeque<Vec<u8>>>,
     /// Views: positions (from the base) of the next placeables and `@ref` targets, which are
     /// then not encoded or laid out ("external"), in registration order.
@@ -340,12 +325,12 @@ impl<'a> Default for Writer<'a> {
     }
 }
 
-fn no_ref(rf: &RefFixup) -> YaffleError {
+fn no_ref(path: &[PathSeg]) -> YaffleError {
     YaffleError::new(ErrorCode::Ref, "no equal value is placed in this base or an enclosing one for the @ref pointer")
-        .or_path(&rf.path)
+        .or_path(path)
 }
 
-fn eq_any<T: PartialEq + 'static>(a: &dyn Any, b: &dyn Any) -> bool {
+pub(crate) fn eq_any<T: PartialEq + 'static>(a: &dyn Any, b: &dyn Any) -> bool {
     match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
         (Some(x), Some(y)) => x == y,
         _ => false,
@@ -360,6 +345,13 @@ fn path_key(path: &[PathSeg]) -> String {
 
 /// Encodes an integer into `width` bytes with a range check.
 pub fn enc_int(v: i128, width: usize, e: Endian, signed: bool) -> Result<Vec<u8>> {
+    if width == 0 {
+        return if v == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(YaffleError::range(format!("value {v} out of range for 0-byte integer")))
+        };
+    }
     let bits = (width * 8) as u32;
     let ok = if signed {
         let lo = -(1i128 << (bits - 1));
@@ -379,6 +371,14 @@ pub fn enc_int(v: i128, width: usize, e: Endian, signed: bool) -> Result<Vec<u8>
     Ok(out)
 }
 
+/// Encodes a dynamic-width integer (`uint(n)` / `int(n)`, `0..=8` bytes) with a range check.
+pub fn enc_dyn_int(v: i128, width: usize, signed: bool, e: Endian) -> Result<Vec<u8>> {
+    let raw = super::int::to_dyn_int(v, width, signed)?;
+    let mut out = Vec::with_capacity(width);
+    put_uint(&mut out, raw, width, e);
+    Ok(out)
+}
+
 impl<'a> Writer<'a> {
     pub fn new() -> Self {
         let mut w = Writer {
@@ -391,6 +391,7 @@ impl<'a> Writer<'a> {
             scope_stack: Vec::new(),
             path: Vec::new(),
             index: None,
+            array_count: None,
             pieces: HashMap::new(),
             presets: None,
             sticky: None,
@@ -445,6 +446,7 @@ impl<'a> Writer<'a> {
             scope,
             start: None,
             fixed: None,
+            anchor: None,
             pad_prefix: Vec::new(),
             size: 0,
         });
@@ -462,7 +464,7 @@ impl<'a> Writer<'a> {
     /// Starts a byte space: the root, a codec's decoded side, or a stream. `@align(from:
     /// file)` counts from its start.
     pub fn begin_space(&mut self) {
-        self.begin_region(Some(0));
+        self.begin_region(Some(0), false);
     }
 
     /// Starts a `@base` struct's region (inside the current byte space).
@@ -475,14 +477,16 @@ impl<'a> Writer<'a> {
                 b.origin.and_then(|o| self.mark_now(here).map(|p| o + p))
             }
         };
-        self.begin_region(origin);
+        let escalate = !self.bases.is_empty();
+        self.begin_region(origin, escalate);
     }
 
-    fn begin_region(&mut self, origin: Option<u64>) {
+    fn begin_region(&mut self, origin: Option<u64>, escalate: bool) {
         let scope = self.new_scope();
         let unit = self.new_unit(scope);
         self.bases.push(Base {
             origin,
+            escalate,
             this_unit: unit,
             root_scope: scope,
             prev_unit: self.cur,
@@ -495,6 +499,8 @@ impl<'a> Writer<'a> {
             cands: HashMap::new(),
             align_end: Vec::new(),
             prev_window: self.window.take(),
+            prev_index: self.index.take(),
+            prev_array_count: self.array_count.take(),
         });
         self.cur = unit;
         self.scope_stack.push(scope);
@@ -509,36 +515,83 @@ impl<'a> Writer<'a> {
 
     /// Ends the current base: layout, assembly, fixups, checks. Returns the region's bytes.
     pub fn end_base(&mut self) -> Result<Vec<u8>> {
-        let (region, escaped) = self.pop_base()?;
-        match escaped.first() {
-            Some(e) => Err(no_ref(&e.rf)),
-            None => Ok(region),
+        let (region, escaped, _) = self.pop_base()?;
+        Self::check_no_escaped(&escaped)?;
+        Ok(region)
+    }
+
+    /// Ends a `preEncode` / nested standalone sub-region, returning its encoded bytes and its
+    /// unit ids so [`Writer::attach_units`] can anchor inner spans once appended.
+    pub fn end_sub_region(&mut self) -> Result<(Vec<u8>, Vec<UnitId>)> {
+        let (region, escaped, units) = self.pop_base()?;
+        Self::check_no_escaped(&escaped)?;
+        Ok((region, units))
+    }
+
+    /// Attaches a sub-region's units to `at` so any recorded spans inside them resolve at their
+    /// enclosing-region offsets.
+    pub fn attach_units(&mut self, at: Mark, units: &[UnitId]) {
+        for &u in units {
+            if self.units[u].anchor.is_none() {
+                self.units[u].anchor = Some(at);
+            }
         }
     }
 
+    fn check_no_escaped(escaped: &Escaped<'a>) -> Result<()> {
+        if let Some(u) = escaped.refs.first() {
+            return Err(no_ref(&u.path));
+        }
+        if let Some((f, _)) = escaped.fixups.first() {
+            return Err(no_ref(&f.path));
+        }
+        if let Some(c) = escaped.checks.first() {
+            return Err(no_ref(&c.path));
+        }
+        Ok(())
+    }
+
     /// Ends an `@base` struct's region and writes it inline into the enclosing unit. `@ref`
-    /// pointers the region can't resolve are resolved in the enclosing bases, still counting
-    /// from the region's start.
+    /// pointers and dependent fixups the region can't resolve are resolved in the enclosing bases,
+    /// still counting from the region's start.
     pub fn end_base_inline(&mut self) -> Result<()> {
-        let (region, escaped) = self.pop_base()?;
-        if let Some(e) = escaped.first().filter(|_| self.bases.is_empty()) {
-            return Err(no_ref(&e.rf));
+        let (region, escaped, units) = self.pop_base()?;
+        if self.bases.is_empty() {
+            Self::check_no_escaped(&escaped)?;
         }
         let m0 = self.mark();
-        let at = |off: u64| Mark { off: m0.off + off as usize, ..m0 };
-        for e in escaped {
-            let rf = RefFixup { at: at(e.pos), origin: RefOrigin::Mark(at(e.origin)), ..e.rf };
-            self.base()?.refs.push(rf);
+        self.attach_units(m0, &units);
+        let enclose_escalate = self.base()?.escalate;
+        for mut u in escaped.refs {
+            if u.base_mark.is_none() {
+                u.base_mark = Some(m0);
+            }
+            self.places[u.place].ref_base_mark = u.base_mark;
+            self.places[u.place].ref_escalate = enclose_escalate;
+            self.base()?.refs.push(u);
+        }
+        for (mut f, pos) in escaped.fixups {
+            f.at = Mark { off: m0.off + pos as usize, ..m0 };
+            f.phase = f.phase.max(1);
+            self.base()?.fixups.push(f);
+        }
+        for c in escaped.checks {
+            self.base()?.checks.push(c);
         }
         self.byte_vec(region);
         Ok(())
     }
 
-    fn pop_base(&mut self) -> Result<(Vec<u8>, Vec<Escaped<'a>>)> {
-        let base = self.bases.pop().ok_or_else(|| YaffleError::input("end_base without begin_base"))?;
+    fn pop_base(&mut self) -> Result<(Vec<u8>, Escaped<'a>, Vec<UnitId>)> {
+        let mut base = self.bases.pop().ok_or_else(|| YaffleError::input("end_base without begin_base"))?;
         self.cur = base.prev_unit;
         self.scope_stack.truncate(base.prev_scopes);
         self.window = base.prev_window;
+        self.index = base.prev_index;
+        self.array_count = base.prev_array_count;
+        if self.bases.is_empty() {
+            base.escalate = false;
+        }
         self.finish(base)
     }
 
@@ -595,12 +648,20 @@ impl<'a> Writer<'a> {
     pub fn f64(&mut self, v: f64, e: Endian) {
         self.uint(v.to_bits(), 8, e);
     }
+    /// Dynamic-width integer (`uint(n)` / `int(n)`, `0..=8` bytes).
+    #[inline]
+    pub fn dyn_int(&mut self, v: i128, width: usize, signed: bool, e: Endian) -> Result<()> {
+        let raw = super::int::to_dyn_int(v, width, signed)?;
+        put_uint(&mut self.units[self.cur].buf, raw, width, e);
+        Ok(())
+    }
 
     /// Text in an encoding with a length rule (docs/IR.md, IrStringType).
     pub fn string(&mut self, s: &str, enc: Encoding, e: Endian, len: StrLen) -> Result<()> {
         let b = match len {
             // An exact counted string keeps its NULs.
-            StrLen::Exact(_) | StrLen::RestExact => encode_units(s, enc, e),
+            StrLen::Exact(_) | StrLen::RestExact(_) => encode_units(s, enc, e),
+            StrLen::Until(term) => super::strings::encode_until(s, enc, e, term),
             _ => encode(s, enc, e),
         }
         .map_err(YaffleError::input)?;
@@ -618,12 +679,16 @@ impl<'a> Writer<'a> {
                 let buf = &mut self.units[self.cur].buf;
                 buf.resize(buf.len() + (max - b.len()), 0);
             }
-            StrLen::Until => {
+            StrLen::Until(term) => {
                 self.bytes(&b);
-                let buf = &mut self.units[self.cur].buf;
-                buf.resize(buf.len() + unit, 0);
+                if term == 0 {
+                    let buf = &mut self.units[self.cur].buf;
+                    buf.resize(buf.len() + unit, 0);
+                } else {
+                    self.uint(term, unit, e);
+                }
             }
-            StrLen::Rest | StrLen::RestExact => self.bytes(&b),
+            StrLen::Rest(_) | StrLen::RestExact(_) => self.bytes(&b),
         }
         Ok(())
     }
@@ -644,9 +709,9 @@ impl<'a> Writer<'a> {
         }
         Ok(())
     }
-    /// Padding until `(pos - origin + offset) % to == 0`, the origin being the base or (`file`)
-    /// the start of the byte space; sized at placement.
-    pub fn align(&mut self, to: u64, file: bool, offset: i128, fill: WFill<'a>) -> Result<()> {
+    /// Padding until `(pos - origin) % to == 0`, the origin being the base or (`file`) the
+    /// start of the byte space; sized at placement.
+    pub fn align(&mut self, to: u64, file: bool, fill: WFill<'a>) -> Result<()> {
         if to == 0 {
             return Err(YaffleError::range("alignment of 0"));
         }
@@ -654,28 +719,26 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         let path = self.path.clone();
-        let a = Align { to, fill: 0, file, offset };
+        let a = Align { to, fill: 0, file };
         let u = &mut self.units[self.cur];
         u.pads.push(Pad { at: u.buf.len(), kind: PadKind::Align(a), fill, path });
         Ok(())
     }
-    /// Padding after content starting at `start` until it occupies `size` bytes.
-    pub fn pad_until(&mut self, start: Mark, size: u64, fill: WFill<'a>) -> Result<()> {
-        self.pad_until_exact(start, size, fill, false)
-    }
 
-    fn pad_until_exact(&mut self, start: Mark, size: u64, fill: WFill<'a>, exact: bool) -> Result<()> {
+    fn size_pad_exact(&mut self, start: Mark, size: u64, fill: WFill<'a>, exact: bool) -> Result<()> {
         let now = self.mark();
         if start.unit == now.unit && start.pads == now.pads {
             // No variable padding in between: size it now.
             let used = (now.off - start.off) as u64;
             if used > size {
-                return Err(YaffleError::input(format!(
-                    "content is {used} bytes, larger than the padded size {size}"
+                return Err(YaffleError::derive(format!(
+                    "content is {used} bytes, larger than the @size {size}"
                 )));
             }
             if exact && used < size {
-                return Err(YaffleError::derive(format!("content of {used} bytes reads to the end of its window: shorter than size {size}")));
+                return Err(YaffleError::derive(format!(
+                    "content of {used} bytes reads to the end of its window: shorter than size {size}"
+                )));
             }
             return self.fill((size - used) as usize, &fill);
         }
@@ -685,8 +748,6 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Ends a `@size(n)` window started at `start` whose size comes from the input: content
-    /// larger than `n` is a `DERIVE` error, a shorter content is padded with zeros.
     /// Opens a `@size(n)` window here: `$end` inside it is its end.
     pub fn open_window(&mut self) -> usize {
         let start = self.mark();
@@ -709,23 +770,10 @@ impl<'a> Writer<'a> {
         self.window
     }
 
-    pub fn size_end(&mut self, start: Mark, size: u64) -> Result<()> {
-        self.size_end_exact(start, size, false)
-    }
-
-    /// Ends a `@size(n)` window whose content reads to its end: padding would read back as
-    /// content, so content shorter than `n` is a `DERIVE` error too.
-    pub fn size_end_filled(&mut self, start: Mark, size: u64) -> Result<()> {
-        self.size_end_exact(start, size, true)
-    }
-
-    fn size_end_exact(&mut self, start: Mark, size: u64, exact: bool) -> Result<()> {
-        self.pad_until_exact(start, size, WFill::Byte(0), exact).map_err(|mut e| {
-            if e.code == ErrorCode::Input {
-                e.code = ErrorCode::Derive;
-            }
-            e
-        })
+    /// Ends a `@size(n, fill?, strict?)` window started at `start`: overflow is `DERIVE`,
+    /// shorter content is padded with `fill` (unless `filled`, in which case shorter is `DERIVE`).
+    pub fn size_end(&mut self, start: Mark, size: u64, fill: WFill<'a>, filled: bool) -> Result<()> {
+        self.size_pad_exact(start, size, fill, filled)
     }
 
     // ─── Measurements ────────────────────────────────────────────────────────
@@ -746,9 +794,14 @@ impl<'a> Writer<'a> {
     /// A mark's position while encoding: known in the current base's own unit, which always
     /// starts at 0, so its padding can be sized before layout.
     fn mark_now(&self, m: Mark) -> Option<u64> {
+        let u = &self.units[m.unit];
+        if let Some(a) = u.anchor {
+            let base = self.mark_now(a)?;
+            return Some(base + u.start.unwrap_or(0) + m.off as u64 + u.pad_prefix.get(m.pads).copied().unwrap_or(0));
+        }
         let base = self.bases.last()?;
         // the base's own bytes start at 0; a fixed placement's where its offset says
-        let start = if m.unit == base.this_unit { 0 } else { self.units[m.unit].fixed? };
+        let start = if m.unit == base.this_unit { 0 } else { u.fixed? };
         let prefix = self.pad_prefix(m.unit, start, base.origin, m.pads).ok()?;
         Some(start + m.off as u64 + prefix.get(m.pads).copied()?)
     }
@@ -782,9 +835,7 @@ impl<'a> Writer<'a> {
             Span::Null => Ok(Vec::new()),
             Span::Marks(s, e) if s.unit == e.unit && s.pads == e.pads => {
                 let overlaps = |at: Mark, width: usize| at.unit == s.unit && at.off < e.off && at.off + width > s.off;
-                let pending = self.bases.iter().any(|b| {
-                    b.fixups.iter().any(|f| overlaps(f.at, f.width)) || b.refs.iter().any(|f| overlaps(f.at, f.fmt.width))
-                });
+                let pending = self.bases.iter().any(|b| b.fixups.iter().any(|f| overlaps(f.at, f.width)));
                 if pending {
                     return Err(unknown());
                 }
@@ -816,17 +867,22 @@ impl<'a> Writer<'a> {
     pub fn index_value(&self) -> Result<i128> {
         self.index.map(|i| i as i128).ok_or_else(|| YaffleError::range("$index used outside an array"))
     }
+    /// `$count`.
+    pub fn array_count_value(&self) -> Result<i128> {
+        self.array_count.map(|c| c as i128).ok_or_else(|| YaffleError::range("$count used outside an array"))
+    }
 
     // ─── Fixups and late checks ──────────────────────────────────────────────
 
-    /// Reserves `width` bytes, filled after layout by `f`. `reads` lists slots whose final bytes
-    /// `f` reads (checksums), so it runs after fixups inside them.
-    pub fn fixup(&mut self, width: usize, reads: Vec<SlotId>, f: FixFn<'a>) -> Result<()> {
+    /// Reserves `width` bytes, filled after layout by `f` in `phase` (`0` = offsets/sizes,
+    /// `1` = `@ref`, `2 + zeroSelf` = content/self-zeroing fixups). `reads` lists slots whose
+    /// final bytes `f` reads (checksums), so it runs after fixups inside them.
+    pub fn fixup(&mut self, width: usize, phase: u32, reads: Vec<SlotId>, f: FixFn<'a>) -> Result<()> {
         let at = self.mark();
         let path = self.path.clone();
         let buf = &mut self.units[self.cur].buf;
         buf.resize(buf.len() + width, 0);
-        self.base()?.fixups.push(Fixup { at, width, reads, path, f });
+        self.base()?.fixups.push(Fixup { at, width, phase, reads, path, f });
         Ok(())
     }
     /// A consistency check evaluated after layout and fixups.
@@ -877,10 +933,14 @@ impl<'a> Writer<'a> {
         let unit = self.places[pid].unit;
         let saved_unit = std::mem::replace(&mut self.cur, unit);
         let saved_scopes = self.scope_stack.len();
+        let saved_idx = self.index.take();
+        let saved_cnt = self.array_count.take();
         self.scope_stack.push(self.units[unit].scope);
         let r = f(self);
         self.cur = saved_unit;
         self.scope_stack.truncate(saved_scopes);
+        self.index = saved_idx;
+        self.array_count = saved_cnt;
         r.map(|_| pid)
     }
 
@@ -914,6 +974,10 @@ impl<'a> Writer<'a> {
             path: self.path.clone(),
             external: false,
             anchor: Some(m),
+            is_ref: false,
+            ref_resolved: None,
+            ref_base_mark: None,
+            ref_escalate: false,
         });
         self.base()?.ids.insert(ident, pid);
         Ok(())
@@ -925,7 +989,17 @@ impl<'a> Writer<'a> {
         let unit = self.new_unit(scope);
         self.units[unit].fixed = opts.fixed;
         let pid = self.places.len();
-        self.places.push(Place { unit, opts, path: self.path.clone(), external, anchor: None });
+        self.places.push(Place {
+            unit,
+            opts,
+            path: self.path.clone(),
+            external,
+            anchor: None,
+            is_ref: false,
+            ref_resolved: None,
+            ref_base_mark: None,
+            ref_escalate: false,
+        });
         let parent = self.scope_now();
         self.scopes[parent].children.push((key, Node::Place(pid)));
         self.base()?.places.push(pid);
@@ -936,6 +1010,13 @@ impl<'a> Writer<'a> {
     /// or written, only pointed at.
     fn external(&mut self, pos: u64, key: Key) -> Result<PlaceId> {
         self.new_place(key, PlaceOpts { fixed: Some(pos), ..Default::default() }, true)
+    }
+
+    /// Registers a placed child unit's scope under `key` in the current scope (`_ptr_<name>`
+    /// placement registered under `<name>` for layout items).
+    pub fn alias_place(&mut self, pid: PlaceId, key: Key) {
+        let parent = self.scope_now();
+        self.scopes[parent].children.push((key, Node::Place(pid)));
     }
 
     /// Views: the next placeables and `@ref` targets are already at these positions (from the
@@ -962,50 +1043,62 @@ impl<'a> Writer<'a> {
         self.recorded.take().unwrap_or_default()
     }
 
-    /// An owned pointer to a placeable: reserved bytes, filled after layout with `target - base`,
-    /// `target - field` when relative, or `target - base - origin` with an `@origin`.
-    pub fn pointer(&mut self, target: PlaceId, fmt: PtrFormat, origin: Option<OriginFn<'a>>) -> Result<()> {
-        let at = self.mark();
-        self.fixup(
-            fmt.width,
-            Vec::new(),
-            Box::new(move |r: &Resolver| {
-                let t = r.place_pos(target)? as i128;
-                match &origin {
-                    Some(o) => enc_int(t - o(r)?, fmt.width, fmt.endian, fmt.signed),
-                    None if fmt.relative => fmt.encode(t - r.mark_pos(at) as i128),
-                    None => fmt.encode(t),
-                }
-            }),
-        )
-    }
-
-    /// A `@ref` pointer: resolved after layout to the identical, else an equal value placed in
-    /// the same base (or an enclosing one).
-    pub fn ref_pointer<T: PartialEq + 'static>(
+    /// Registers a `@ref` target: resolved after layout against candidates in this base (or
+    /// enclosing ones), returning a [`PlaceId`] whose position (`Resolver::place_pos`) and extent
+    /// (`Span::Place`) become available at `phase >= 1`.
+    pub fn ref_target<T: PartialEq + 'static>(
         &mut self,
         value: &'a T,
         ident: u64,
         key: &'static str,
-        fmt: PtrFormat,
-        origin: Option<OriginFn<'a>>,
-    ) -> Result<()> {
-        if let Some(pos) = self.next_preset() {
-            let pid = self.external(pos, Key::Field(""))?;
-            return self.pointer(pid, fmt, origin);
-        }
-        let at = self.mark();
-        let path = self.path.clone();
-        let buf = &mut self.units[self.cur].buf;
-        buf.resize(buf.len() + fmt.width, 0);
-        let origin = origin.map_or(RefOrigin::Base, RefOrigin::Expr);
-        self.base()?.refs.push(RefFixup { at, fmt, key, value, ident, eq: eq_any::<T>, path, origin });
-        Ok(())
+        encode: Option<EncodeFn<'a>>,
+    ) -> Result<PlaceId> {
+        self.ref_target_raw(value, ident, key, Some(eq_any::<T>), encode)
     }
 
-    /// Registers a value written at `start` as a candidate target for `@ref` pointers.
-    pub fn candidate<T: PartialEq + 'static>(&mut self, value: &'a T, ident: u64, key: &'static str, start: Mark) -> Result<()> {
-        self.base()?.cands.entry(key).or_default().push(Cand { value, ident, at: start });
+    /// Untyped/custom-equality variant of [`Writer::ref_target`] (e.g. when equality compares
+    /// encoded bytes via `encode`).
+    pub fn ref_target_raw(
+        &mut self,
+        value: &'a dyn Any,
+        ident: u64,
+        key: &'static str,
+        eq: Option<fn(&dyn Any, &dyn Any) -> bool>,
+        encode: Option<EncodeFn<'a>>,
+    ) -> Result<PlaceId> {
+        if let Some(pos) = self.next_preset() {
+            return self.external(pos, Key::Field(""));
+        }
+        let pid = self.places.len();
+        let escalate = self.base()?.escalate;
+        let path = self.path.clone();
+        self.places.push(Place {
+            unit: 0,
+            opts: PlaceOpts::default(),
+            path: path.clone(),
+            external: false,
+            anchor: None,
+            is_ref: true,
+            ref_resolved: None,
+            ref_base_mark: None,
+            ref_escalate: escalate,
+        });
+        self.base()?.refs.push(RefResolve {
+            place: pid,
+            base_mark: None,
+            key,
+            value,
+            ident,
+            eq,
+            encode,
+            path,
+        });
+        Ok(pid)
+    }
+
+    /// Registers a value written at `[start, end)` as a candidate target for `@ref` pointers.
+    pub fn candidate<T: 'static>(&mut self, value: &'a T, ident: u64, key: &'static str, start: Mark, end: Mark) -> Result<()> {
+        self.base()?.cands.entry(key).or_default().push(Cand { value, ident, at: start, end });
         Ok(())
     }
 
@@ -1107,7 +1200,8 @@ impl<'a> Writer<'a> {
 
     fn mark_pos(&self, m: Mark) -> u64 {
         let u = &self.units[m.unit];
-        u.start.unwrap_or(0) + m.off as u64 + u.pad_prefix.get(m.pads).copied().unwrap_or(0)
+        let base = u.anchor.map_or(0, |a| self.mark_pos(a));
+        base + u.start.unwrap_or(0) + m.off as u64 + u.pad_prefix.get(m.pads).copied().unwrap_or(0)
     }
 
     fn write_unit_into(&self, uid: UnitId, region: &mut [u8]) -> Result<()> {
@@ -1130,65 +1224,102 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Lays out, assembles and fixes up a base's region. Returns its bytes and the `@ref`
-    /// pointers that have no target in it.
-    fn finish(&mut self, base: Base<'a>) -> Result<(Vec<u8>, Vec<Escaped<'a>>)> {
+    /// Lays out, assembles and fixes up a base's region. Returns its bytes and any escalated
+    /// `@ref`s, fixups, or checks that depend on an enclosing base.
+    fn finish(&mut self, mut base: Base<'a>) -> Result<(Vec<u8>, Escaped<'a>, Vec<UnitId>)> {
         let (size, gaps) = self.lay_out(&base)?;
         let mut region = vec![0u8; size];
         for &(a, b, fill) in &gaps {
             region[a as usize..b as usize].fill(fill);
         }
         let units: Vec<UnitId> = std::iter::once(base.this_unit)
-            .chain(base.places.iter().filter(|&&p| !self.places[p].external).map(|&p| self.places[p].unit))
+            .chain(
+                base.places
+                    .iter()
+                    .filter(|&&p| !self.places[p].external && !self.places[p].is_ref)
+                    .map(|&p| self.places[p].unit),
+            )
             .collect();
         for &u in &units {
             self.write_unit_into(u, &mut region)?;
         }
 
-        let (plain, reading): (Vec<_>, Vec<_>) = base.fixups.into_iter().partition(|f| f.reads.is_empty());
-        for f in &plain {
-            self.run_fixup(f, &mut region)?;
+        let escalate = base.escalate;
+        let mut p0 = Vec::new();
+        let mut p1 = Vec::new();
+        let mut p2 = Vec::new();
+        for f in std::mem::take(&mut base.fixups) {
+            if f.phase == 0 {
+                p0.push(f);
+            } else if f.phase == 1 {
+                p1.push(f);
+            } else {
+                p2.push(f);
+            }
         }
-        let escaped = self.resolve_refs(base.refs, &base.cands, &mut region)?;
-        self.run_reading_fixups(&reading, &mut region)?;
-        for c in &base.checks {
-            (c.f)(&Resolver { w: self, region: &region }).map_err(|e| e.or_path(&c.path))?;
+        let mut escaped_fixups = Vec::new();
+        for f in p0 {
+            if let Some(esc) = self.run_fixup_maybe(f, &mut region, escalate)? {
+                escaped_fixups.push(esc);
+            }
+        }
+        let escaped_refs = self.resolve_refs(std::mem::take(&mut base.refs), &base.cands, &region, escalate)?;
+        for f in p1 {
+            if let Some(esc) = self.run_fixup_maybe(f, &mut region, escalate)? {
+                escaped_fixups.push(esc);
+            }
+        }
+        self.run_reading_fixups(p2, &mut region, escalate, &mut escaped_fixups)?;
+        let mut escaped_checks = Vec::new();
+        for c in std::mem::take(&mut base.checks) {
+            if let Err(e) = (c.f)(&Resolver { w: self, region: &region }) {
+                if escalate && e.escalate {
+                    escaped_checks.push(c);
+                } else {
+                    return Err(e.or_path(&c.path));
+                }
+            }
         }
 
         if let Some(rec) = self.recorded.as_mut() {
             for &p in &base.places {
                 let pl = &self.places[p];
-                if !pl.external {
+                if !pl.external && !pl.is_ref {
                     let u = &self.units[pl.unit];
                     rec.push((path_key(&pl.path), u.start.unwrap_or(0), u.size));
                 }
             }
         }
         // The units' bytes are in the region now.
-        for u in units {
+        for &u in &units {
             self.units[u].buf = Vec::new();
             self.units[u].pads = Vec::new();
         }
-        Ok((region, escaped))
+        Ok((region, Escaped { refs: escaped_refs, fixups: escaped_fixups, checks: escaped_checks }, units))
     }
 
     /// Positions every unit of a base. Returns the region's size and its filled gaps.
     fn lay_out(&mut self, base: &Base<'a>) -> Result<(usize, Vec<Gap>)> {
         let mut lay = Layout { origin: base.origin, ..Default::default() };
         // The base's own bytes are first.
-        lay.cursor = self.resolve_unit(base.this_unit, 0, base.origin)?;
+        let this_size = self.resolve_unit(base.this_unit, 0, base.origin)?;
+        lay.cursor = this_size;
         lay.ranges.push((0, lay.cursor));
-        // External placeables (views) are already in the document: positions only.
+        // Ref targets and external placeables (views): skip layout (`is_ref` has no unit).
         for &p in &base.places {
-            if self.places[p].external {
+            if self.places[p].is_ref {
+                lay.placed.insert(p);
+            } else if self.places[p].external {
                 let off = self.places[p].opts.fixed.unwrap_or(0);
                 self.resolve_unit(self.places[p].unit, off, base.origin)?;
                 lay.placed.insert(p);
             }
         }
-        // Fixed placements go exactly where they say.
+        // Fixed non-trailer placements go exactly where they say.
         for &p in &base.places {
-            let Some(off) = self.places[p].opts.fixed.filter(|_| !self.places[p].external) else { continue };
+            let Some(off) = self.places[p].opts.fixed.filter(|_| !self.places[p].external && !self.places[p].is_ref && self.places[p].opts.trailer.is_none()) else {
+                continue;
+            };
             let size = self.resolve_unit(self.places[p].unit, off, base.origin)?;
             if let Some((a, b)) = lay.overlap(off, size) {
                 return Err(YaffleError::new(
@@ -1202,11 +1333,12 @@ impl<'a> Writer<'a> {
         // Sticky placements (view commits): at their old position when they still fit there.
         if let Some(sticky) = self.sticky.take() {
             for &p in &base.places {
-                if self.places[p].external || self.places[p].opts.fixed.is_some() {
+                let pl = &self.places[p];
+                if pl.is_ref || pl.external || pl.opts.fixed.is_some() || pl.opts.trailer.is_some() {
                     continue;
                 }
-                let Some(&(pos, old)) = sticky.get(&path_key(&self.places[p].path)) else { continue };
-                let size = self.resolve_unit(self.places[p].unit, pos, base.origin)?;
+                let Some(&(pos, old)) = sticky.get(&path_key(&pl.path)) else { continue };
+                let size = self.resolve_unit(pl.unit, pos, base.origin)?;
                 if size <= old && lay.overlap(pos, size).is_none() {
                     lay.reserve(p, pos, size);
                     lay.sticky.insert(p);
@@ -1218,101 +1350,278 @@ impl<'a> Writer<'a> {
         }
         lay.reserved.sort();
         self.emit_scope(&mut lay, base.root_scope, None, None)?;
-        // Anything left over (should not happen) goes at the end.
+        // Anything left over (except trailers, placed at region end) goes at the end.
         for &p in &base.places {
-            if !lay.placed.contains(&p) {
+            if !lay.placed.contains(&p) && self.places[p].opts.trailer.is_none() {
                 self.place_this(&mut lay, p, None)?;
             }
         }
-        let mut size = lay.end();
-        for a in &base.align_end {
-            let pad = a.pad(size, base.origin)?;
-            lay.gap(size, size + pad, a.fill);
-            size += pad;
-        }
-        Ok((size as usize, lay.gaps))
+        self.place_trailers(base, &mut lay, this_size)
     }
 
-    fn run_fixup(&self, f: &Fixup<'a>, region: &mut [u8]) -> Result<()> {
-        let pos = self.mark_pos(f.at) as usize;
-        let bytes = (f.f)(&Resolver { w: self, region: &*region }).map_err(|e| e.or_path(&f.path))?;
-        if bytes.len() != f.width {
-            return Err(YaffleError::derive("fixup produced the wrong number of bytes").or_path(&f.path));
+    fn place_trailers(&mut self, base: &Base<'a>, lay: &mut Layout, this_size: u64) -> Result<(usize, Vec<Gap>)> {
+        let trailers: Vec<(PlaceId, u64)> = base
+            .places
+            .iter()
+            .copied()
+            .filter_map(|p| {
+                let pl = &self.places[p];
+                if pl.is_ref || pl.external {
+                    None
+                } else {
+                    pl.opts.trailer.map(|k| (p, k))
+                }
+            })
+            .collect();
+        if trailers.is_empty() {
+            let mut size = lay.end();
+            for a in &base.align_end {
+                let pad = a.pad(size, base.origin)?;
+                lay.gap(size, size + pad, a.fill);
+                size += pad;
+            }
+            return Ok((size as usize, lay.gaps.clone()));
         }
-        region[pos..pos + f.width].copy_from_slice(&bytes);
-        Ok(())
+        for &(p, k) in &trailers {
+            let size = self.resolve_unit(self.places[p].unit, 0, base.origin)?;
+            if size > k {
+                return Err(YaffleError::new(
+                    ErrorCode::Overlap,
+                    format!("trailer encodes to {size} bytes, exceeding $end - {k}"),
+                )
+                .or_path(&self.places[p].path));
+            }
+        }
+        let occupied: Vec<(u64, u64)> = lay.ranges.iter().copied().filter(|&(a, b)| b > a).collect();
+        let mut region_end = lay.end().max(this_size);
+        for &(p, k) in &trailers {
+            let min = self.places[p].opts.min.unwrap_or(0);
+            region_end = region_end.max(k).max(min + k);
+            if this_size > 0 {
+                region_end = region_end.max(this_size + k);
+            }
+        }
+        for _ in 0..(1 << 16) {
+            if !base.align_end.is_empty() {
+                for _ in 0..64 {
+                    let mut changed = false;
+                    for a in &base.align_end {
+                        let pad = a.pad(region_end, base.origin)?;
+                        if pad > 0 {
+                            region_end += pad;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+            let mut bumped = false;
+            for &(p, k) in &trailers {
+                let pos = region_end - k;
+                let min = self.places[p].opts.min.unwrap_or(0);
+                if pos < min {
+                    region_end = min + k;
+                    bumped = true;
+                    break;
+                }
+                let size = self.resolve_unit(self.places[p].unit, pos, base.origin)?;
+                if size > k {
+                    return Err(YaffleError::new(
+                        ErrorCode::Overlap,
+                        format!("trailer encodes to {size} bytes, exceeding $end - {k}"),
+                    )
+                    .or_path(&self.places[p].path));
+                }
+                if size > 0 {
+                    let end = pos + size;
+                    if let Some(&(_, hb)) = occupied.iter().find(|&&(a, b)| pos < b && a < end) {
+                        region_end = (region_end + 1).max(hb + k);
+                        bumped = true;
+                        break;
+                    }
+                }
+                if !self.aligned_at(lay, p, lay.trailer_aligns.get(&p).copied(), pos)? {
+                    region_end += 1;
+                    bumped = true;
+                    break;
+                }
+            }
+            if !bumped {
+                // Verify pairwise trailer ranges don't overlap.
+                for i in 0..trailers.len() {
+                    let (pa, ka) = trailers[i];
+                    let sa = self.units[self.places[pa].unit].size;
+                    if sa == 0 {
+                        continue;
+                    }
+                    let a_start = region_end - ka;
+                    let a_end = a_start + sa;
+                    for &(pb, kb) in &trailers[i + 1..] {
+                        let sb = self.units[self.places[pb].unit].size;
+                        if sb == 0 {
+                            continue;
+                        }
+                        let b_start = region_end - kb;
+                        let b_end = b_start + sb;
+                        if a_start < b_end && b_start < a_end {
+                            return Err(YaffleError::new(
+                                ErrorCode::Overlap,
+                                "trailers overlap",
+                            )
+                            .or_path(&self.places[pa].path));
+                        }
+                    }
+                }
+                return Ok((region_end as usize, lay.gaps.clone()));
+            }
+        }
+        Err(YaffleError::derive("no region size satisfies all trailer alignments and constraints"))
     }
 
-    /// Runs fixups that read final bytes (checksums), each after every fixup inside the bytes it
-    /// reads.
-    fn run_reading_fixups(&self, fixups: &[Fixup<'a>], region: &mut [u8]) -> Result<()> {
+    fn run_fixup_maybe(&self, f: Fixup<'a>, region: &mut [u8], escalate: bool) -> Result<Option<(Fixup<'a>, u64)>> {
+        let pos = self.mark_pos(f.at);
+        match (f.f)(&Resolver { w: self, region: &*region }) {
+            Ok(bytes) => {
+                if bytes.len() != f.width {
+                    return Err(YaffleError::derive("fixup produced the wrong number of bytes").or_path(&f.path));
+                }
+                region[pos as usize..pos as usize + f.width].copy_from_slice(&bytes);
+                Ok(None)
+            }
+            Err(e) if escalate && e.escalate => Ok(Some((f, pos))),
+            Err(e) => Err(e.or_path(&f.path)),
+        }
+    }
+
+    /// Runs phase >= 2 fixups (content and self-zeroing checksums) in ascending phase and byte-dependency order.
+    fn run_reading_fixups(
+        &self,
+        mut fixups: Vec<Fixup<'a>>,
+        region: &mut [u8],
+        escalate: bool,
+        escaped: &mut Vec<(Fixup<'a>, u64)>,
+    ) -> Result<()> {
+        if fixups.is_empty() {
+            return Ok(());
+        }
+        fixups.sort_by_key(|f| f.phase);
+        let phases: Vec<u32> = fixups.iter().map(|f| f.phase).collect();
+        let widths: Vec<usize> = fixups.iter().map(|f| f.width).collect();
         let reads: Vec<Vec<(usize, usize)>> = {
             let r = Resolver { w: self, region: &*region };
             fixups.iter().map(|f| f.reads.iter().filter_map(|&s| r.range(s).ok().flatten()).collect()).collect()
         };
         let at: Vec<usize> = fixups.iter().map(|f| self.mark_pos(f.at) as usize).collect();
-        let waits = |i: usize, j: usize| reads[i].iter().any(|&(a, b)| at[j] < b && at[j] + fixups[j].width > a);
-        let mut todo: Vec<usize> = (0..fixups.len()).collect();
+        let waits = |i: usize, j: usize| {
+            phases[j] <= phases[i]
+                && reads[i].iter().any(|&(a, b)| at[j] < b && at[j] + widths[j] > a)
+        };
+        let mut slots: Vec<Option<Fixup<'a>>> = fixups.into_iter().map(Some).collect();
+        let mut todo: Vec<usize> = (0..slots.len()).collect();
         while !todo.is_empty() {
             let next = todo
                 .iter()
                 .position(|&i| todo.iter().all(|&j| j == i || !waits(i, j)))
                 .ok_or_else(|| YaffleError::derive("cyclic dependency between checksums"))?;
             let i = todo.remove(next);
-            self.run_fixup(&fixups[i], region)?;
+            let f = slots[i].take().unwrap();
+            if let Some(esc) = self.run_fixup_maybe(f, region, escalate)? {
+                escaped.push(esc);
+            }
         }
         Ok(())
     }
 
-    /// Resolves `@ref` pointers to the identical, else the first equal, value placed in this
-    /// base; returns the ones that have no target here (for the enclosing base).
+    /// Resolves `@ref` targets to the identical, else the first equal, value placed in this
+    /// base; returns the ones that have no target here (for the enclosing base when `escalate`).
     fn resolve_refs(
-        &self,
-        refs: Vec<RefFixup<'a>>,
+        &mut self,
+        refs: Vec<RefResolve<'a>>,
         cands: &HashMap<&'static str, Vec<Cand<'a>>>,
-        region: &mut [u8],
-    ) -> Result<Vec<Escaped<'a>>> {
+        region: &[u8],
+        escalate: bool,
+    ) -> Result<Vec<RefResolve<'a>>> {
         let mut escaped = Vec::new();
         if refs.is_empty() {
             return Ok(escaped);
         }
-        // String candidates are indexed by value; others are compared one by one.
-        let mut by_str: HashMap<&'static str, HashMap<&str, u64>> = HashMap::new();
+        // Index candidates by identity (`ident != 0`), `String` value, and encoded bytes lazily.
+        let mut by_str: HashMap<&'static str, HashMap<&str, (u64, u64)>> = HashMap::new();
         for (k, list) in cands {
             if list.first().is_some_and(|c| c.value.is::<String>()) {
                 let m = by_str.entry(k).or_default();
                 for c in list {
                     if let Some(s) = c.value.downcast_ref::<String>() {
                         let pos = self.mark_pos(c.at);
-                        m.entry(s.as_str()).and_modify(|p| *p = (*p).min(pos)).or_insert(pos);
+                        let len = self.mark_pos(c.end).saturating_sub(pos);
+                        m.entry(s.as_str()).and_modify(|e| {
+                            if pos < e.0 {
+                                *e = (pos, len);
+                            }
+                        }).or_insert((pos, len));
                     }
                 }
             }
         }
-        let first = |rf: &RefFixup, hit: &dyn Fn(&Cand) -> bool| {
-            cands.get(rf.key).into_iter().flatten().filter(|c| hit(c)).map(|c| self.mark_pos(c.at)).min()
-        };
+        let mut by_enc: Option<HashMap<(&'static str, &[u8]), (u64, u64)>> = None;
+        let mut resolved = Vec::new();
         for rf in refs {
-            let by_ident = if rf.ident != 0 { first(&rf, &|c| c.ident == rf.ident) } else { None };
-            let found = by_ident.or_else(|| match (by_str.get(rf.key), rf.value.downcast_ref::<String>()) {
+            let cand_span = |c: &Cand| -> (u64, u64) {
+                let pos = self.mark_pos(c.at);
+                let len = self.mark_pos(c.end).saturating_sub(pos);
+                (pos, len)
+            };
+            let first = |hit: &dyn Fn(&Cand) -> bool| -> Option<(u64, u64)> {
+                cands
+                    .get(rf.key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| hit(c))
+                    .map(&cand_span)
+                    .min_by_key(|&(pos, _)| pos)
+            };
+            let by_ident = if rf.ident != 0 { first(&|c| c.ident == rf.ident) } else { None };
+            let mut found = by_ident.or_else(|| match (by_str.get(rf.key), rf.value.downcast_ref::<String>()) {
                 (Some(m), Some(s)) => m.get(s.as_str()).copied(),
-                _ => first(&rf, &|c| (rf.eq)(rf.value, c.value)),
+                _ => rf.eq.and_then(|eq| first(&|c| eq(rf.value, c.value))),
             });
-            let pos = self.mark_pos(rf.at);
-            let origin: i128 = match &rf.origin {
-                RefOrigin::Base => 0,
-                RefOrigin::Mark(m) => self.mark_pos(*m) as i128,
-                RefOrigin::Expr(f) => f(&Resolver { w: self, region: &*region }).map_err(|e| e.or_path(&rf.path))?,
+            if found.is_none() {
+                if let Some(enc_fn) = &rf.encode {
+                    let enc = enc_fn().map_err(|e| e.or_path(&rf.path))?;
+                    let idx = by_enc.get_or_insert_with(|| {
+                        let mut map: HashMap<(&'static str, &[u8]), (u64, u64)> = HashMap::new();
+                        for (&k, list) in cands {
+                            for c in list {
+                                let (pos, len) = cand_span(c);
+                                let slice = &region[pos as usize..(pos + len) as usize];
+                                map.entry((k, slice)).and_modify(|e| {
+                                    if pos < e.0 {
+                                        *e = (pos, len);
+                                    }
+                                }).or_insert((pos, len));
+                            }
+                        }
+                        map
+                    });
+                    found = idx.get(&(rf.key, enc.as_slice())).copied();
+                }
+            }
+            let Some((target, len)) = found else {
+                if escalate {
+                    escaped.push(rf);
+                    continue;
+                }
+                return Err(no_ref(&rf.path));
             };
-            let origin = u64::try_from(origin)
-                .map_err(|_| YaffleError::derive("a pointer origin before its base").or_path(&rf.path))?;
-            let Some(target) = found else {
-                escaped.push(Escaped { rf, pos, origin });
-                continue;
-            };
-            let from = if rf.fmt.relative { pos } else { origin };
-            let bytes = rf.fmt.encode(target as i128 - from as i128).map_err(|e| e.or_path(&rf.path))?;
-            region[pos as usize..pos as usize + rf.fmt.width].copy_from_slice(&bytes);
+            let base_abs = rf.base_mark.map_or(0, |m| self.mark_pos(m) as i128);
+            resolved.push((rf.place, target as i128 - base_abs, len));
+        }
+        for (place, rel_pos, len) in resolved {
+            let pl = &mut self.places[place];
+            pl.ref_resolved = Some((rel_pos, len));
+            pl.ref_escalate = false;
         }
         Ok(escaped)
     }
@@ -1322,6 +1631,16 @@ impl<'a> Writer<'a> {
     /// Places a placeable's own bytes at the cursor (aligned by `align`, its layout item's, then
     /// by its own placement alignments and constraint).
     fn place_this(&mut self, lay: &mut Layout, p: PlaceId, align: Option<Align>) -> Result<()> {
+        if self.places[p].is_ref {
+            lay.placed.insert(p);
+            return Ok(());
+        }
+        if self.places[p].opts.trailer.is_some() {
+            if let Some(a) = align {
+                lay.trailer_aligns.entry(p).or_insert(a);
+            }
+            return Ok(());
+        }
         if lay.sticky.remove(&p) {
             // A sticky placement stays only where it is still aligned (alignments can read edited
             // fields); otherwise it goes after everything.
@@ -1420,26 +1739,15 @@ impl<'a> Writer<'a> {
             }
             Some(path) => {
                 for t in self.resolve_from(from, path) {
-                    match &item.group {
-                        Some(group) => {
-                            for e in self.elements(t) {
-                                for gi in group {
-                                    self.claim_item(lay, e, gi, key);
-                                }
-                            }
-                        }
-                        None => {
-                            if let Node::Place(p) = t {
-                                claim(lay, p);
-                            }
-                        }
+                    if let Node::Place(p) = t {
+                        claim(lay, p);
                     }
                 }
             }
         }
     }
 
-    /// Places what an item names, from `from` (a scope, or an element of a group).
+    /// Places what an item names, from `from` (a scope).
     fn emit_item(
         &mut self,
         lay: &mut Layout,
@@ -1452,7 +1760,6 @@ impl<'a> Writer<'a> {
         let a = item.align.or(align);
         match &item.path {
             None => match from {
-                // `this` of a group's element: the element's own bytes.
                 Node::Place(p) => {
                     if lay.claims.get(&p).is_none_or(|&c| c == key) && self.unreached(lay, p) {
                         self.place_this(lay, p, a)?;
@@ -1466,32 +1773,15 @@ impl<'a> Writer<'a> {
             },
             Some(path) => {
                 for t in self.resolve_from(from, path) {
-                    match &item.group {
-                        Some(group) => {
-                            // An element that is itself a target comes first, like `this` in a
-                            // unit, unless an item names it.
-                            let names_this = group.iter().any(|g| g.path.is_none());
-                            for e in self.elements(t) {
-                                if let (Node::Place(p), false) = (e, names_this) {
-                                    if self.unreached(lay, p) {
-                                        self.place_this(lay, p, a)?;
-                                    }
-                                }
-                                for gi in group {
-                                    self.emit_item(lay, e, None, gi, key, a)?;
-                                }
+                    match t {
+                        Node::Place(p) => {
+                            let ok = lay.claims.get(&p).is_none_or(|&c| c == key);
+                            if ok && self.unreached(lay, p) {
+                                lay.claims.remove(&p);
+                                self.emit_unit(lay, p, a)?;
                             }
                         }
-                        None => match t {
-                            Node::Place(p) => {
-                                let ok = lay.claims.get(&p).is_none_or(|&c| c == key);
-                                if ok && self.unreached(lay, p) {
-                                    lay.claims.remove(&p);
-                                    self.emit_unit(lay, p, a)?;
-                                }
-                            }
-                            Node::Scope(s) => self.emit_scope(lay, s, None, a)?,
-                        },
+                        Node::Scope(s) => self.emit_scope(lay, s, None, a)?,
                     }
                 }
             }
@@ -1537,11 +1827,6 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// The elements of an array node (its indexed children), in order.
-    fn elements(&self, t: Node) -> Vec<Node> {
-        self.resolve_from(t, &[LSeg::Each])
-    }
-
     /// The nodes a layout path names, from `from`.
     fn resolve_from(&self, from: Node, path: &[LSeg]) -> Vec<Node> {
         let mut cur = vec![from];
@@ -1584,6 +1869,8 @@ struct Layout {
     reached: HashSet<PlaceId>,
     /// Sticky placements (view commits) whose alignment is checked when the layout order reaches them.
     sticky: HashSet<PlaceId>,
+    /// Layout item alignments captured for trailer placeables.
+    trailer_aligns: HashMap<PlaceId, Align>,
 }
 
 impl Layout {
@@ -1632,39 +1919,68 @@ impl<'r, 'a> Resolver<'r, 'a> {
     pub fn mark_pos(&self, m: Mark) -> u64 {
         self.w.mark_pos(m)
     }
-    /// Final position of a placeable's `this`.
-    pub fn place_pos(&self, p: PlaceId) -> Result<u64> {
-        if let Some(m) = self.w.places[p].anchor {
-            return Ok(self.w.mark_pos(m));
+    /// Final signed position of a placeable's `this` (may be negative for escalated `@ref`s).
+    pub fn place_pos(&self, p: PlaceId) -> Result<i128> {
+        let pl = &self.w.places[p];
+        if pl.is_ref {
+            return match pl.ref_resolved {
+                Some((pos, _)) => Ok(pos),
+                None if pl.ref_escalate => Err(YaffleError::unresolved_ref()),
+                None => Err(no_ref(&pl.path)),
+            };
         }
-        let u = &self.w.units[self.w.places[p].unit];
-        u.start.ok_or_else(|| YaffleError::derive("pointer target was not placed"))
+        if let Some(m) = pl.anchor {
+            return Ok(self.w.mark_pos(m) as i128);
+        }
+        let u = &self.w.units[pl.unit];
+        u.start.map(|x| x as i128).ok_or_else(|| YaffleError::derive("pointer target was not placed"))
     }
     fn span(&self, slot: SlotId) -> Result<&'r Span> {
         self.w.get_slot(slot)
     }
-    /// Region range of a slot (None for codec data).
+    /// Region range of a slot (`None` for codec data / unplaced data).
     fn range(&self, slot: SlotId) -> Result<Option<(usize, usize)>> {
         Ok(match self.span(slot)? {
             Span::Marks(s, e) => Some((self.mark_pos(*s) as usize, self.mark_pos(*e) as usize)),
             Span::Place(p) => {
-                let u = &self.w.units[self.w.places[*p].unit];
-                let s = u.start.unwrap_or(0) as usize;
-                Some((s, s + u.size as usize))
+                let pl = &self.w.places[*p];
+                if pl.is_ref {
+                    let (pos, len) = match pl.ref_resolved {
+                        Some(v) => v,
+                        None if pl.ref_escalate => return Err(YaffleError::unresolved_ref()),
+                        None => return Err(no_ref(&pl.path)),
+                    };
+                    let base = pl.ref_base_mark.map_or(0, |m| self.mark_pos(m) as i128);
+                    let s = usize::try_from(base + pos).map_err(|_| YaffleError::derive("negative resolved ref offset"))?;
+                    Some((s, s + len as usize))
+                } else {
+                    let u = &self.w.units[pl.unit];
+                    let s = u.start.unwrap_or(0) as usize;
+                    Some((s, s + u.size as usize))
+                }
             }
             Span::Data(_) => None,
             Span::Null => Some((0, 0)),
         })
     }
-    /// `offsets(items)`: the positions (from the base) of an array's element placeables.
-    pub fn offsets(&self, ps: &[PlaceId]) -> Result<Vec<i128>> {
-        ps.iter().map(|p| self.place_pos(*p).map(|x| x as i128)).collect()
+    /// `offsets(items[, origin[, null_val]])`: the positions (from the base) of an array's
+    /// element placeables (`None` elements emit `null_val`).
+    pub fn offsets(&self, ps: &[Option<PlaceId>], null_val: Option<i128>) -> Result<Vec<i128>> {
+        ps.iter()
+            .map(|p| match p {
+                Some(pid) => self.place_pos(*pid),
+                None => null_val.ok_or_else(|| YaffleError::derive("null element in offsets() without null value")),
+            })
+            .collect()
     }
-    /// `offsetof`: position from the base.
+    /// `offsetof`: signed position from the base.
     pub fn offset(&self, slot: SlotId) -> Result<i128> {
-        match self.range(slot)? {
-            Some((a, _)) => Ok(a as i128),
-            None => Err(YaffleError::derive("offsetof a value that has no position")),
+        match self.span(slot)? {
+            Span::Place(p) if self.w.places[*p].is_ref => self.place_pos(*p),
+            _ => match self.range(slot)? {
+                Some((a, _)) => Ok(a as i128),
+                None => Err(YaffleError::derive("offsetof a value that has no position")),
+            },
         }
     }
     /// `sizeof` / `encodedSize`.
@@ -1686,6 +2002,25 @@ impl<'r, 'a> Resolver<'r, 'a> {
                 Ok(&self.region[a..b])
             }
         }
+    }
+    /// `bytesof` / `encode` with `zero_slots` zeroed out (`zeroSelf` self-zeroing checks).
+    pub fn bytes_zeroed(&self, slot: SlotId, zero_slots: &[SlotId]) -> Result<Vec<u8>> {
+        let mut out = self.bytes(slot)?.to_vec();
+        if zero_slots.is_empty() {
+            return Ok(out);
+        }
+        if let Some((base_start, _)) = self.range(slot)? {
+            for &zs in zero_slots {
+                if let Some((za, zb)) = self.range(zs)? {
+                    let rs = za.saturating_sub(base_start).min(out.len());
+                    let re = zb.saturating_sub(base_start).min(out.len());
+                    if rs < re {
+                        out[rs..re].fill(0);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
     /// `$offset` at a mark.
     pub fn offset_at(&self, m: Mark) -> i128 {
@@ -1711,11 +2046,16 @@ mod tests {
     use super::*;
 
     fn al(to: u64) -> Align {
-        Align { to, fill: 0, file: false, offset: 0 }
+        Align { to, fill: 0, file: false }
     }
 
-    fn ptr(width: usize) -> PtrFormat {
-        PtrFormat { width, endian: Endian::Le, signed: false, relative: false }
+    fn emit_ptr(w: &mut Writer, p: PlaceId, width: usize, signed: bool) -> Result<()> {
+        w.fixup(width, 0, vec![], Box::new(move |r| enc_int(r.place_pos(p)?, width, Endian::Le, signed)))
+    }
+
+    fn emit_rel_ptr(w: &mut Writer, p: PlaceId, width: usize) -> Result<()> {
+        let at = w.mark();
+        w.fixup(width, 0, vec![], Box::new(move |r| enc_int(r.place_pos(p)? - r.mark_pos(at) as i128, width, Endian::Le, true)))
     }
 
     fn finish(w: &mut Writer) -> Vec<u8> {
@@ -1727,21 +2067,21 @@ mod tests {
         let mut w = Writer::new();
         w.begin_base();
         w.u8(1);
-        w.align(4, false, 0, WFill::Byte(0xcc)).unwrap();
+        w.align(4, false, WFill::Byte(0xcc)).unwrap();
         w.u8(2);
         let s = w.mark();
         w.u8(3);
-        w.pad_until(s, 3, WFill::Byte(0)).unwrap();
-        assert_eq!(finish(&mut w), vec![1, 0xcc, 0xcc, 0xcc, 2, 3, 0, 0]);
+        w.size_end(s, 3, WFill::Byte(0xaa), false).unwrap();
+        assert_eq!(finish(&mut w), vec![1, 0xcc, 0xcc, 0xcc, 2, 3, 0xaa, 0xaa]);
     }
 
     #[test]
-    fn pad_until_overflow_is_input_error() {
+    fn size_end_overflow_is_derive_error() {
         let mut w = Writer::new();
         w.begin_base();
         let s = w.mark();
         w.bytes(&[1, 2, 3]);
-        assert_eq!(w.pad_until(s, 2, WFill::Byte(0)).unwrap_err().code, ErrorCode::Input);
+        assert_eq!(w.size_end(s, 2, WFill::Byte(0), false).unwrap_err().code, ErrorCode::Derive);
     }
 
     #[test]
@@ -1756,21 +2096,21 @@ mod tests {
                     w.u8(0xcc);
                     Ok(())
                 })?;
-                w.pointer(pc, ptr(1), None)
+                emit_ptr(w, pc, 1, false)
             })
             .unwrap();
-        w.pointer(pa, ptr(1), None).unwrap();
+        emit_ptr(&mut w, pa, 1, false).unwrap();
         let pb = w
             .place(Some((2, "T")), Key::Field("b"), PlaceOpts::default(), |w| {
                 w.u8(0xbb);
                 Ok(())
             })
             .unwrap();
-        w.pointer(pb, ptr(1), None).unwrap();
+        emit_ptr(&mut w, pb, 1, false).unwrap();
         // shared: same ident gives the same placeable
         let pa2 = w.place(Some((1, "T")), Key::Field("a2"), PlaceOpts::default(), |_| panic!()).unwrap();
         assert_eq!(pa, pa2);
-        w.pointer(pa2, ptr(1), None).unwrap();
+        emit_ptr(&mut w, pa2, 1, false).unwrap();
         // root = [pa, pb, pa] (3 bytes) then a(aa, ptr c) c(cc) b(bb)
         assert_eq!(finish(&mut w), vec![3, 6, 3, 0xaa, 5, 0xcc, 0xbb]);
     }
@@ -1780,7 +2120,7 @@ mod tests {
         // root scope: items[2] each with a placeable `m` and `n`; layout { items[*].n @align(4), this-default }
         let mut w = Writer::new();
         w.begin_base();
-        w.set_layout(vec![LayoutItem { path: Some(vec![LSeg::Field("items"), LSeg::Each, LSeg::Field("n")]), align: Some(al(4)), group: None }]);
+        w.set_layout(vec![LayoutItem { path: Some(vec![LSeg::Field("items"), LSeg::Each, LSeg::Field("n")]), align: Some(al(4)) }]);
         w.enter(Key::Field("items"));
         for i in 0..2u8 {
             w.enter(Key::Index(i as usize));
@@ -1789,13 +2129,13 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            w.pointer(m, ptr(1), None).unwrap();
+            emit_ptr(&mut w, m, 1, false).unwrap();
             let n = w.place(None, Key::Field("n"), PlaceOpts::default(), |w| {
                 w.u8(0x20 + i);
                 Ok(())
             })
             .unwrap();
-            w.pointer(n, ptr(1), None).unwrap();
+            emit_ptr(&mut w, n, 1, false).unwrap();
             w.leave();
         }
         w.leave();
@@ -1811,19 +2151,19 @@ mod tests {
         let p = w
             .place(None, Key::Field("c"), PlaceOpts::default(), |w| {
                 w.set_layout(vec![
-                    LayoutItem { path: Some(vec![LSeg::Field("x")]), align: None, group: None },
-                    LayoutItem { path: None, align: None, group: None },
+                    LayoutItem { path: Some(vec![LSeg::Field("x")]), align: None },
+                    LayoutItem { path: None, align: None },
                 ]);
                 let x = w.place(None, Key::Field("x"), PlaceOpts::default(), |w| {
                     w.bytes(&[0xee, 0xee]);
                     Ok(())
                 })?;
-                w.pointer(x, ptr(1), None)?;
+                emit_ptr(w, x, 1, false)?;
                 w.u8(0xcc);
                 Ok(())
             })
             .unwrap();
-        w.pointer(p, ptr(1), None).unwrap();
+        emit_ptr(&mut w, p, 1, false).unwrap();
         assert_eq!(finish(&mut w), vec![3, 0xee, 0xee, 1, 0xcc]);
     }
 
@@ -1869,7 +2209,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        w.pointer(p, ptr(1), None).unwrap();
+        emit_ptr(&mut w, p, 1, false).unwrap();
         assert_eq!(finish(&mut w), vec![1, 2, 5]);
     }
 
@@ -1879,9 +2219,9 @@ mod tests {
         w.begin_base();
         let s_body = w.slot();
         // size field before the body
-        w.fixup(1, vec![], Box::new(move |r| Ok(vec![r.size(s_body)? as u8]))).unwrap();
+        w.fixup(1, 0, vec![], Box::new(move |r| Ok(vec![r.size(s_body)? as u8]))).unwrap();
         // crc of the body (reads its bytes, which contain a pointer)
-        w.fixup(4, vec![s_body], Box::new(move |r| Ok(super::super::checksum::crc32(r.bytes(s_body)?).to_le_bytes().to_vec())))
+        w.fixup(4, 2, vec![s_body], Box::new(move |r| Ok(super::super::checksum::crc32(r.bytes(s_body)?).to_le_bytes().to_vec())))
             .unwrap();
         let start = w.mark();
         let p = w
@@ -1891,7 +2231,7 @@ mod tests {
             })
             .unwrap();
         w.u8(7);
-        w.pointer(p, ptr(1), None).unwrap();
+        emit_ptr(&mut w, p, 1, false).unwrap();
         let sp = w.span_from(start);
         w.set_slot(s_body, sp);
         w.late_check(Box::new(move |r| {
@@ -1917,17 +2257,20 @@ mod tests {
         let missing = "zz".to_string();
         let mut w = Writer::new();
         w.begin_base();
-        w.ref_pointer(&want, 0, "str", ptr(1), None).unwrap();
+        let rp = w.ref_target(&want, 0, "str", None).unwrap();
+        w.fixup(1, 1, vec![], Box::new(move |r| enc_int(r.place_pos(rp)?, 1, Endian::Le, false))).unwrap();
         for s in &pool {
             let m = w.mark();
-            w.string(s, Encoding::Utf8, Endian::Le, StrLen::Until).unwrap();
-            w.candidate(s, 0, "str", m).unwrap();
+            w.string(s, Encoding::Utf8, Endian::Le, StrLen::Until(0)).unwrap();
+            let e = w.mark();
+            w.candidate(s, 0, "str", m, e).unwrap();
         }
         assert_eq!(finish(&mut w), vec![4, b'a', b'b', 0, b'c', b'd', 0]);
 
         let mut w = Writer::new();
         w.begin_base();
-        w.ref_pointer(&missing, 0, "str", ptr(1), None).unwrap();
+        let rp_missing = w.ref_target(&missing, 0, "str", None).unwrap();
+        w.fixup(1, 1, vec![], Box::new(move |r| enc_int(r.place_pos(rp_missing)?, 1, Endian::Le, false))).unwrap();
         assert_eq!(w.end_base().unwrap_err().code, ErrorCode::Ref);
         // @origin: the pointer counts from base + origin.
         let pool2 = String::from("ab");
@@ -1935,15 +2278,17 @@ mod tests {
         let mut w = Writer::new();
         w.begin_base();
         let m = w.mark();
-        w.string(&pool2, Encoding::Utf8, Endian::Le, StrLen::Until).unwrap();
-        w.candidate(&pool2, 0, "str", m).unwrap();
-        w.ref_pointer(&want2, 0, "str", PtrFormat { signed: true, ..ptr(1) }, Some(Box::new(|_: &Resolver| Ok(2)))).unwrap();
+        w.string(&pool2, Encoding::Utf8, Endian::Le, StrLen::Until(0)).unwrap();
+        let e = w.mark();
+        w.candidate(&pool2, 0, "str", m, e).unwrap();
+        let rp2 = w.ref_target(&want2, 0, "str", None).unwrap();
+        w.fixup(1, 1, vec![], Box::new(move |r| enc_int(r.place_pos(rp2)? - 2, 1, Endian::Le, true))).unwrap();
         let t = w.place(None, Key::Field("t"), PlaceOpts::default(), |w| {
             w.u8(5);
             Ok(())
         })
         .unwrap();
-        w.pointer(t, PtrFormat { signed: true, ..ptr(1) }, Some(Box::new(|_: &Resolver| Ok(1)))).unwrap();
+        w.fixup(1, 0, vec![], Box::new(move |r| enc_int(r.place_pos(t)? - 1, 1, Endian::Le, true))).unwrap();
         assert_eq!(finish(&mut w), vec![b'a', b'b', 0, 0xfe, 4, 5]);
     }
 
@@ -1959,7 +2304,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        w.pointer(p, ptr(1), None).unwrap();
+        emit_ptr(&mut w, p, 1, false).unwrap();
         let inner = w.end_base().unwrap();
         assert_eq!(inner, vec![1, 0x42]);
         w.bytes(&inner);
@@ -1977,7 +2322,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        w.pointer(p, PtrFormat { signed: true, relative: true, ..ptr(1) }, None).unwrap();
+        emit_rel_ptr(&mut w, p, 1).unwrap();
         assert_eq!(finish(&mut w), vec![0, 1, 0x42]);
         assert!(enc_int(256, 1, Endian::Le, false).is_err());
         assert!(enc_int(-129, 1, Endian::Le, true).is_err());
@@ -1989,9 +2334,11 @@ mod tests {
         let mut w = Writer::new();
         w.begin_base();
         w.string("ab", Encoding::Utf8, Endian::Le, StrLen::Count(4)).unwrap();
-        w.string("x", Encoding::Utf16, Endian::Be, StrLen::Until).unwrap();
+        w.string("x", Encoding::Utf16, Endian::Be, StrLen::Until(0)).unwrap();
+        w.string("a\0b", Encoding::Utf8, Endian::Le, StrLen::Until(0x0a)).unwrap();
         assert_eq!(w.string("abcde", Encoding::Utf8, Endian::Le, StrLen::Count(4)).unwrap_err().code, ErrorCode::Input);
-        assert_eq!(finish(&mut w), vec![b'a', b'b', 0, 0, 0, b'x', 0, 0]);
+        assert_eq!(w.string("a\nb", Encoding::Utf8, Endian::Le, StrLen::Until(0x0a)).unwrap_err().code, ErrorCode::Input);
+        assert_eq!(finish(&mut w), vec![b'a', b'b', 0, 0, 0, b'x', 0, 0, b'a', 0, b'b', 0x0a]);
     }
 
     #[test]
@@ -2001,20 +2348,23 @@ mod tests {
         let mut w = Writer::new();
         w.begin_base();
         let m = w.mark();
-        w.string(&pool, Encoding::Utf8, Endian::Le, StrLen::Until).unwrap();
-        w.candidate(&pool, 0, "str", m).unwrap();
+        w.string(&pool, Encoding::Utf8, Endian::Le, StrLen::Until(0)).unwrap();
+        let e = w.mark();
+        w.candidate(&pool, 0, "str", m, e).unwrap();
         w.u8(9);
         // A nested base at 4 whose pointer counts from its own start: 0 - 4.
         w.begin_base();
         w.u8(7);
-        w.ref_pointer(&want, 0, "str", PtrFormat { signed: true, ..ptr(1) }, None).unwrap();
+        let rp = w.ref_target(&want, 0, "str", None).unwrap();
+        w.fixup(1, 1, vec![], Box::new(move |r| enc_int(r.place_pos(rp)?, 1, Endian::Le, true))).unwrap();
         w.end_base_inline().unwrap();
         assert_eq!(finish(&mut w), vec![b'a', b'b', 0, 9, 7, 0xfc]);
         // Without an enclosing base to search, it's a REF error.
         let mut w = Writer::new();
         w.begin_base();
         w.begin_base();
-        w.ref_pointer(&want, 0, "str", PtrFormat { signed: true, ..ptr(1) }, None).unwrap();
+        let rp2 = w.ref_target(&want, 0, "str", None).unwrap();
+        w.fixup(1, 1, vec![], Box::new(move |r| enc_int(r.place_pos(rp2)?, 1, Endian::Le, true))).unwrap();
         w.end_base_inline().unwrap();
         assert_eq!(w.end_base().unwrap_err().code, ErrorCode::Ref);
     }
@@ -2032,14 +2382,14 @@ mod tests {
         assert_eq!(w.bytes_now(s).unwrap(), vec![1, 2, 3]);
         assert_eq!(w.offset_now().unwrap(), 3);
         // The base's own unit starts at 0: its padding is known while encoding.
-        w.align(8, false, 0, WFill::Byte(0)).unwrap();
+        w.align(8, false, WFill::Byte(0)).unwrap();
         assert_eq!(w.offset_now().unwrap(), 8);
         let s2 = w.slot();
         assert!(w.size_now(s2).is_err());
         // Inside a placeable, padding depends on the layout.
         w.place(None, Key::Field("p"), PlaceOpts::default(), |w| {
             w.u8(1);
-            w.align(4, false, 0, WFill::Byte(0))?;
+            w.align(4, false, WFill::Byte(0))?;
             assert!(w.offset_now().is_err());
             Ok(())
         })
@@ -2047,56 +2397,55 @@ mod tests {
     }
 
     #[test]
-    fn layout_groups_place_per_element() {
-        // vols[2], each with placeables a and b; layout { vols[*]-group { b, a } } → b0 a0 b1 a1.
+    fn trailers_and_zero_self() {
         let mut w = Writer::new();
-        w.begin_space();
-        let group = LayoutItem {
-            path: Some(vec![LSeg::Field("vols")]),
-            align: None,
-            group: Some(vec![
-                LayoutItem { path: Some(vec![LSeg::Field("b")]), align: None, group: None },
-                LayoutItem { path: Some(vec![LSeg::Field("a")]), align: None, group: None },
-            ]),
-        };
-        w.set_layout(vec![group]);
-        w.enter(Key::Field("vols"));
-        for i in 0..2u8 {
-            w.enter(Key::Index(i as usize));
-            for (name, v) in [("a", 0xa0 + i), ("b", 0xb0 + i)] {
-                let p = w.place(None, Key::Field(name), PlaceOpts::default(), |w| {
-                    w.u8(v);
-                    Ok(())
-                })
-                .unwrap();
-                w.pointer(p, ptr(1), None).unwrap();
-            }
-            w.leave();
-        }
-        w.leave();
-        // this = [a0 b0 a1 b1] pointers; then b0 @4, a0 @5, b1 @6, a1 @7.
-        assert_eq!(finish(&mut w), vec![5, 4, 7, 6, 0xb0, 0xa0, 0xb1, 0xa1]);
+        w.begin_base();
+        w.u8(1);
+        let tp = w.place(None, Key::Field("t"), PlaceOpts { trailer: Some(3), ..Default::default() }, |w| {
+            w.bytes(&[0xaa, 0xbb]);
+            Ok(())
+        }).unwrap();
+        emit_ptr(&mut w, tp, 1, false).unwrap();
+        assert_eq!(finish(&mut w), vec![1, 2, 0xaa, 0xbb, 0]);
+
+        // Self-zeroing phases: inner (phase 2) runs before outer (phase 3).
+        let mut w = Writer::new();
+        w.begin_base();
+        let s_all = w.slot();
+        let s_in = w.slot();
+        let s_out = w.slot();
+        let m0 = w.mark();
+        let mi0 = w.mark();
+        w.fixup(1, 2, vec![s_all], Box::new(move |r| {
+            let b = r.bytes_zeroed(s_all, &[s_in, s_out])?;
+            Ok(vec![b.iter().copied().fold(0u8, |a, x| a.wrapping_add(x))])
+        })).unwrap();
+        let si = w.span_from(mi0);
+        w.set_slot(s_in, si);
+        w.u8(5);
+        let mo0 = w.mark();
+        w.fixup(1, 3, vec![s_all], Box::new(move |r| {
+            let b = r.bytes_zeroed(s_all, &[s_out])?;
+            Ok(vec![b.iter().copied().fold(0u8, |a, x| a.wrapping_add(x))])
+        })).unwrap();
+        let so = w.span_from(mo0);
+        w.set_slot(s_out, so);
+        let sa = w.span_from(m0);
+        w.set_slot(s_all, sa);
+        // inner = 0 + 5 + 0 = 5; outer = 5 + 5 + 0 = 10
+        assert_eq!(finish(&mut w), vec![5, 5, 10]);
     }
 
     #[test]
-    fn alignment_origins_and_offsets() {
-        // @align(4, offset: 3) at 1: (1 + 3 + 0) % 4 == 0 → no padding; at 2 → 3 bytes.
-        let mut w = Writer::new();
-        w.begin_space();
-        w.u8(1);
-        w.align(4, false, 3, WFill::Byte(0xee)).unwrap();
-        w.u8(2);
-        w.align(4, false, 3, WFill::Byte(0xee)).unwrap();
-        w.u8(3);
-        assert_eq!(finish(&mut w), vec![1, 2, 0xee, 0xee, 0xee, 3]);
+    fn alignment_origins() {
         // From the file: a @base at 3 aligning to 4 from the file pads 1 byte, from the base 0.
         let mut w = Writer::new();
         w.begin_space();
         w.bytes(&[9, 9, 9]);
         w.begin_base();
-        w.align(4, true, 0, WFill::Byte(0xcc)).unwrap();
+        w.align(4, true, WFill::Byte(0xcc)).unwrap();
         w.u8(1);
-        w.align(4, false, 0, WFill::Byte(0xdd)).unwrap();
+        w.align(4, false, WFill::Byte(0xdd)).unwrap();
         w.u8(2);
         w.end_base_inline().unwrap();
         assert_eq!(finish(&mut w), vec![9, 9, 9, 0xcc, 1, 0xdd, 0xdd, 2]);
@@ -2112,7 +2461,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        w.pointer(p, ptr(1), None).unwrap();
+        emit_ptr(&mut w, p, 1, false).unwrap();
         w.end_base_inline().unwrap();
         // The base is at 2: its target goes at file offset 8 = base offset 6.
         assert_eq!(finish(&mut w), vec![7, 7, 1, 6, 0, 0, 0, 0, 5]);
@@ -2121,7 +2470,7 @@ mod tests {
         w.begin_space();
         w.place(None, Key::Field("t"), PlaceOpts::default(), |w| {
             w.begin_base();
-            w.align(4, true, 0, WFill::Byte(0))?;
+            w.align(4, true, WFill::Byte(0))?;
             w.u8(1);
             w.end_base_inline()
         })
@@ -2130,9 +2479,9 @@ mod tests {
 
     #[test]
     fn computed_alignments_must_be_positive() {
-        assert_eq!(Align::checked(8, 0, false, 0).unwrap(), al(8));
-        assert_eq!(Align::checked(0, 0, false, 0).unwrap_err().code, ErrorCode::Range);
-        assert_eq!(Align::checked(-4, 0, false, 0).unwrap_err().code, ErrorCode::Range);
+        assert_eq!(Align::checked(8, 0, false).unwrap(), al(8));
+        assert_eq!(Align::checked(0, 0, false).unwrap_err().code, ErrorCode::Range);
+        assert_eq!(Align::checked(-4, 0, false).unwrap_err().code, ErrorCode::Range);
         assert_eq!(al(0).pad(3, None).unwrap_err().code, ErrorCode::Range);
     }
 
@@ -2144,7 +2493,7 @@ mod tests {
         }
         w.record_places();
         w.begin_base();
-        w.set_layout(vec![LayoutItem { path: Some(vec![LSeg::Field("d")]), align: Some(al(to)), group: None }]);
+        w.set_layout(vec![LayoutItem { path: Some(vec![LSeg::Field("d")]), align: Some(al(to)) }]);
         w.push_field("d");
         let d = w
             .place(None, Key::Field("d"), PlaceOpts::default(), |w| {
@@ -2152,7 +2501,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        w.pointer(d, ptr(1), None).unwrap();
+        emit_ptr(&mut w, d, 1, false).unwrap();
         w.pop_path();
         let out = finish(&mut w);
         (out, w.take_recorded())

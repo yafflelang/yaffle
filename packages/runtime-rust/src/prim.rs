@@ -24,9 +24,12 @@ impl Endian {
     }
 }
 
-/// Reads an unsigned `n`-byte integer (1 ≤ n ≤ 8) from the start of `b`.
+/// Reads an unsigned `n`-byte integer (0 ≤ n ≤ 8) from the start of `b`.
 #[inline]
 pub fn get_uint(b: &[u8], n: usize, e: Endian) -> u64 {
+    if n == 0 {
+        return 0;
+    }
     let mut v: u64 = 0;
     match e {
         Endian::Le => {
@@ -46,6 +49,9 @@ pub fn get_uint(b: &[u8], n: usize, e: Endian) -> u64 {
 /// Sign-extends the low `bits` bits of `v`.
 #[inline]
 pub fn sign_extend(v: u64, bits: u32) -> i64 {
+    if bits == 0 {
+        return 0;
+    }
     if bits >= 64 {
         return v as i64;
     }

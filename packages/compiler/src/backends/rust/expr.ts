@@ -4,7 +4,7 @@
  * Integers are computed exactly in `i128` (fallible operations use `?`), floats in `f64`.
  * Heavier values are borrowed: `&str`, `&[u8]`, `&Struct`, `&Vec<T>`.
  */
-import type { IrExpr, IrLiteral, IrValueType } from "../../ir/index.ts";
+import type { IrExpr, IrLiteral, IrSwitchCaseValue, IrType, IrValueType } from "../../ir/index.ts";
 import {
   BackendError,
   argName,
@@ -61,6 +61,16 @@ export interface ExprCtx {
   offset(): string;
   end(): string;
   index(): string;
+  /** `$count`: the element count of the enclosing array. */
+  count?: (() => string) | undefined;
+  /** Read modes: `peek<T>(delta)`. */
+  peek?: ((targetType: IrType, offset: CExpr | undefined) => CExpr) | undefined;
+  /** Write modes: the bytes of a slot with `zeroSelf` fields zeroed (`bytesof(this)`). */
+  zeroBytes?: ((slot: string) => string) | undefined;
+  /** Read modes: the raw bytes of the struct with `zeroSelf` fields zeroed. */
+  zeroReadBytes?: ((raw: string) => string) | undefined;
+  /** Generalized `sizeof`/`bytesof`/`encode` of an expression under `argType`. */
+  encodeExpr?: ((val: CExpr, argType: IrType, plain: boolean) => string) | undefined;
 }
 
 const I128: Shape = { k: "int", rust: "i128", bits: 128, signed: true };
@@ -261,12 +271,49 @@ export function compile(ctx: ExprCtx, e: IrExpr): CExpr {
     }
     case "lambda":
       throw new BackendError(
-        "a lambda is only allowed as an argument of map, filter, indicesWhere or sortedBy"
+        "a lambda is only allowed as an argument of map, filter, indicesWhere, isSorted or findIndex"
       );
     case "builtinValue":
       if (e.name === "offset") return { code: ctx.offset(), t: { k: "int" } };
       if (e.name === "end") return { code: ctx.end(), t: { k: "int" } };
+      if (e.name === "count") {
+        if (!ctx.count) throw new BackendError("$count is only available inside an array");
+        return { code: ctx.count(), t: { k: "int" } };
+      }
       return { code: ctx.index(), t: { k: "int" } };
+    case "peek": {
+      if (!ctx.peek) throw new BackendError("peek() is only available when reading");
+      const offset = e.offset ? compile(ctx, e.offset) : undefined;
+      return ctx.peek(e.targetType, offset);
+    }
+    case "slice": {
+      const obj = compile(ctx, e.object);
+      const start = e.start ? asInt(compile(ctx, e.start)) : "0_i128";
+      const end = e.end ? `Some(${asInt(compile(ctx, e.end))})` : "None";
+      const o = tmp("sl");
+      if (obj.t.k === "bytes") {
+        return {
+          code: `(&({ let ${o} = ${obj.code}; ${o}[yr::slice_range(${o}.len(), ${start}, ${end})?].to_vec() })[..])`,
+          t: { k: "bytes" }
+        };
+      }
+      if (obj.t.k === "ref" && obj.t.shape.k === "array") {
+        return {
+          code: `(&({ let ${o} = ${obj.code}; ${o}[yr::slice_range(${o}.len(), ${start}, ${end})?].to_vec() }))`,
+          t: obj.t
+        };
+      }
+      throw new BackendError(`slice of ${obj.t.k}`);
+    }
+    case "isVariant": {
+      const op = compile(ctx, e.value);
+      const shape = op.t.k === "ref" ? op.t.shape : undefined;
+      if (shape?.k !== "union") throw new BackendError("`is Variant` on a non-union value");
+      const u = [...ctx.m.unions.values()].find(x => x.name === shape.name);
+      const v = u?.variants.find(x => x.irName === e.variant);
+      if (!u || !v) throw new BackendError(`unknown union variant ${e.variant}`);
+      return { code: `matches!(*(${op.code}), ${u.name}::${v.name}(_))`, t: { k: "bool" } };
+    }
     case "member":
       return memberAccess(ctx, compile(ctx, e.object), e.name);
     case "index": {
@@ -416,7 +463,7 @@ function call(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr {
     case "bytesof":
     case "encode":
     case "encodedSize":
-      return measureCall(ctx, n, e.args);
+      return measureCall(ctx, n, e);
     case "crc32":
     case "adler32": {
       const arg = e.args[0];
@@ -464,12 +511,6 @@ function call(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr {
               : int(`std::cmp::${n}(${asInt(acc)}, ${asInt(x)})`),
           args[0]!
         );
-    }
-    case "abs": {
-      const a = compile(ctx, e.args[0]!);
-      return a.t.k === "float"
-        ? { code: `${a.code}.abs()`, t: { k: "float" } }
-        : int(`yr::int::abs(${asInt(a)})?`);
     }
     case "round": {
       const a = compile(ctx, e.args[0]!);
@@ -525,16 +566,24 @@ function call(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr {
 }
 
 /** `sizeof`, `offsetof`, `bytesof`, `encode` and `encodedSize`, per expression context. */
-function measureCall(ctx: ExprCtx, n: string, args: IrExpr[]): CExpr {
+function measureCall(ctx: ExprCtx, n: string, e: Extract<IrExpr, { kind: "call" }>): CExpr {
+  if (e.argType) {
+    if (!ctx.encodeExpr) throw new BackendError(`${n}(expr) is not available here`);
+    const val = compile(ctx, e.args[0]!);
+    const bytes = ctx.encodeExpr(val, e.argType, n === "encode");
+    if (n === "sizeof") return int(`(${bytes}.len() as i128)`);
+    return { code: bytes, t: { k: "bytes" } };
+  }
+  const args = e.args;
   const f = fieldArg(args[0], n);
   const level: number | "all" =
     n === "encode" ? 0 : n === "encodedSize" ? Number(literalInt(args[1]) ?? 0) : "all";
   if (f === "$this") {
     // The current struct: a `@base` struct starts at 0 and its size is its whole region.
     if (n === "offsetof" && ctx.sm.ir.base) return int("0_i128");
-    if (ctx.mode === "read" || ctx.mode === "json") {
-      if (n === "offsetof") return int("__this_o");
-      throw new BackendError(`${n}(this) is only available in computed fields`);
+    if (ctx.mode === "read" && n === "offsetof") return int("__this_o");
+    if (ctx.mode === "json") {
+      throw new BackendError(`${n}(this) is not available in JSON`);
     }
     if (n === "sizeof" && ctx.sm.ir.base && ctx.mode === "late") return int("__r.region_len()");
   }
@@ -543,13 +592,20 @@ function measureCall(ctx: ExprCtx, n: string, args: IrExpr[]): CExpr {
     const ms = ctx.measure(f);
     if (n === "sizeof" || n === "encodedSize") return int(ms.s);
     if (n === "offsetof") return int(ms.o);
-    return { code: `r.slice_rel(${ms.o}, ${ms.s})?`, t: { k: "bytes" } };
+    const raw = `r.slice_rel(${ms.o}, ${ms.s})?`;
+    if (f === "$this" && ctx.zeroReadBytes) {
+      return { code: `(&${ctx.zeroReadBytes(raw)}[..])`, t: { k: "bytes" } };
+    }
+    return { code: raw, t: { k: "bytes" } };
   }
   if (!ctx.slot) throw new BackendError(`${n} is not available here`);
   const slot = ctx.slot(f, level);
   if (ctx.mode === "late") {
     if (n === "sizeof" || n === "encodedSize") return int(`__r.size(${slot})?`);
     if (n === "offsetof") return int(`__r.offset(${slot})?`);
+    if (f === "$this" && ctx.zeroBytes) {
+      return { code: `(&${ctx.zeroBytes(slot)}[..])`, t: { k: "bytes" } };
+    }
     return { code: `__r.bytes(${slot})?`, t: { k: "bytes" } };
   }
   if (n === "sizeof" || n === "encodedSize") return int(`w.size_now(${slot})?`);
@@ -612,7 +668,7 @@ function vecResult(block: string, elem: Shape, bytes: boolean): CExpr {
   return { code: `(&${block})`, t: { k: "ref", shape: { k: "array", elem } } };
 }
 
-/** `map`, `filter`, `indicesWhere`, `sortedBy`, `unique`, `concat`. */
+/** `map`, `filter`, `indicesWhere`, `concat`, `flatten`. */
 function derivedArray(ctx: ExprCtx, n: string, e: Extract<IrExpr, { kind: "call" }>): CExpr {
   const lambda = (k: number) => {
     const l = e.args[k];
@@ -672,21 +728,21 @@ function derivedArray(ctx: ExprCtx, n: string, e: Extract<IrExpr, { kind: "call"
         false
       );
     }
-    case "sortedBy": {
-      const l = lambda(1);
-      const key = owned(compile(withParam(l.param, it.elem(x)), l.body));
+    case "flatten": {
+      const unwrapSeq = (s: Shape): Shape => {
+        if (s.k === "rc" || s.k === "box") return unwrapSeq(s.inner);
+        if (s.k === "bytes") return U8;
+        if (s.k === "array") return s.elem;
+        throw new BackendError(`flatten needs an array of arrays or bytes, got ${s.k}`);
+      };
+      const subElem = unwrapSeq(it.shape);
+      const isBytes = e.type.kind === "bytes";
       return vecResult(
-        `{ let ${src} = ${it.src}; let mut __k: Vec<(${ctx.m.rustType(key.shape)}, usize)> = Vec::with_capacity(${src}.len()); for (__i, ${x}) in ${src}.iter().enumerate() { __k.push((${key.code}, __i)); } __k.sort_by(|__a, __b| __a.0.partial_cmp(&__b.0).unwrap_or(std::cmp::Ordering::Equal)); __k.into_iter().map(|(_, __i)| ${src}[__i].clone()).collect::<Vec<${ctx.m.rustType(it.shape)}>>() }`,
-        it.shape,
-        bytes
+        `{ let ${src} = ${it.src}; let mut __o: Vec<${ctx.m.rustType(subElem)}> = Vec::new(); for ${x} in ${src}.iter() { __o.extend(${x}.iter().cloned()); } __o }`,
+        subElem,
+        isBytes
       );
     }
-    case "unique":
-      return vecResult(
-        `{ let ${src} = ${it.src}; let mut __o: Vec<${ctx.m.rustType(it.shape)}> = Vec::new(); for ${x} in ${src}.iter() { if !__o.contains(${x}) { __o.push((*${x}).clone()); } } __o }`,
-        it.shape,
-        bytes
-      );
   }
   throw new BackendError(`unsupported builtin ${n}`);
 }
@@ -712,11 +768,49 @@ function compositeEq(a: CExpr, b: CExpr): string | undefined {
   return `(${a.code} == ${b.code})`;
 }
 
-/** Derived arrays, `isNull`, `sum` and `lengths`. */
+/** Derived arrays, `isNull`, `sum`, `lengths`, `offsets`, `findIndex`, `contains`, `isSorted`. */
 function extraBuiltin(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr {
   const n = (e.callee as { name: string }).name;
-  if (["map", "filter", "indicesWhere", "sortedBy", "unique", "concat"].includes(n))
+  if (["map", "filter", "indicesWhere", "concat", "flatten"].includes(n))
     return derivedArray(ctx, n, e);
+  if (n === "findIndex") {
+    const arr = compile(ctx, e.args[0]!);
+    const it = elements(arr, "findIndex");
+    const l = e.args[1];
+    if (!l || l.kind !== "lambda") throw new BackendError("findIndex needs a lambda argument");
+    const x = tmp("lx");
+    const pred = asBool(
+      compile({ ...ctx, lambdaVals: { ...(ctx.lambdaVals ?? {}), [l.param]: it.elem(x) } }, l.body)
+    );
+    return int(`yr::find_index(${it.src}, |${x}| Ok(${pred}))?`);
+  }
+  if (n === "contains") {
+    const arr = compile(ctx, e.args[0]!);
+    const it = elements(arr, "contains");
+    const val = compile(ctx, e.args[1]!);
+    const vx = tmp("cv");
+    const x = tmp("cx");
+    const item = it.elem(x);
+    const eq = compositeEq(item, { code: vx, t: val.t }) ?? eqExpr(item, { code: vx, t: val.t });
+    return {
+      code: `({ let ${vx} = ${val.code}; let mut __hit = false; for ${x} in ${it.src}.iter() { if ${eq} { __hit = true; break; } } __hit })`,
+      t: { k: "bool" }
+    };
+  }
+  if (n === "isSorted") {
+    const arr = compile(ctx, e.args[0]!);
+    const it = elements(arr, "isSorted");
+    const l = e.args[1];
+    if (!l || l.kind !== "lambda") throw new BackendError("isSorted needs a lambda argument");
+    const x = tmp("lx");
+    const key = owned(
+      compile({ ...ctx, lambdaVals: { ...(ctx.lambdaVals ?? {}), [l.param]: it.elem(x) } }, l.body)
+    );
+    return {
+      code: `yr::is_sorted(${it.src}, |${x}| Ok(${key.code}))?`,
+      t: { k: "bool" }
+    };
+  }
   if (n === "written") {
     // a field of another struct's value rebuilt by a `from` stream: what the writer wrote
     const m = e.args[0]!;
@@ -749,9 +843,25 @@ function extraBuiltin(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr
     const f = fieldArg(e.args[0], n);
     if (!ctx.offsets || (ctx.mode !== "late" && ctx.mode !== "eager"))
       throw new BackendError("offsets() is only known on write");
+    if (ctx.mode === "eager") {
+      return { code: `(&w.offsets_now(&[])?)`, t: { k: "ref", shape: { k: "array", elem: I128 } } };
+    }
     const list = `&${ctx.offsets(f)}.borrow()`;
+    const origArg = e.args[1];
+    const nullArg = e.args[2];
+    const nullOpt = nullArg ? `Some(${asInt(compile(ctx, nullArg))})` : "None";
+    if (!origArg) {
+      return {
+        code: `(&__r.offsets(${list}, ${nullOpt})?)`,
+        t: { k: "ref", shape: { k: "array", elem: I128 } }
+      };
+    }
+    const oi = tmp("oi");
+    const origCode = asInt(compile({ ...ctx, index: () => `(${oi} as i128)` }, origArg));
+    const ps = tmp("ps");
+    const nv = tmp("nv");
     return {
-      code: ctx.mode === "late" ? `(&__r.offsets(${list})?)` : `(&w.offsets_now(${list})?)`,
+      code: `(&({ let ${ps} = ${list}; let ${nv}: Option<i128> = ${nullOpt}; ${ps}.iter().enumerate().map(|(${oi}, __p)| match __p { Some(__pid) => yr::int::sub(__r.place_pos(*__pid)?, ${origCode}), None => ${nv}.ok_or_else(|| yr::YaffleError::derive("null element in offsets() without null value")) }).collect::<yr::Result<Vec<i128>>>()? }))`,
       t: { k: "ref", shape: { k: "array", elem: I128 } }
     };
   }
@@ -921,4 +1031,15 @@ export function eqExpr(a: CExpr, b: CExpr): string {
     return `yr::float_close(${asFloat(a)}, ${asFloat(b)}, true)`;
   const [x, y] = cmpOperands(a, b);
   return `(${x} == ${y})`;
+}
+
+/** Condition testing a switch discriminant variable `dv` against one `IrSwitchCaseValue` (literal or range). */
+export function switchCaseCond(ctx: ExprCtx, dv: string, dTy: ETy, v: IrSwitchCaseValue): string {
+  const lhs: CExpr = { code: dv, t: dTy };
+  if (v.kind === "range") {
+    const [x0, lo] = cmpOperands(lhs, literal(ctx, v.low));
+    const [x1, hi] = cmpOperands(lhs, literal(ctx, v.high));
+    return `(${x0} >= ${lo} && ${x1} <= ${hi})`;
+  }
+  return eqExpr(lhs, literal(ctx, v));
 }

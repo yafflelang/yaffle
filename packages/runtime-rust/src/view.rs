@@ -17,10 +17,10 @@ use std::rc::Rc;
 
 use super::error::{ErrorCode, Result, YaffleError};
 use super::helpers::Ident;
-use super::prim::{get_uint, sign_extend, Endian};
+use super::prim::Endian;
 use super::read::{follow_in, Reader, RegionKey, Shared, SharedCell, Stub};
 use super::space::{Filler, LazyBuf, Source, Space, SpaceData, Src};
-use super::write::{constrained, Align, PtrFormat, WFill, Writer};
+use super::write::{constrained, Align, WFill, Writer};
 
 /// An edit of the document: at `at`, `remove` bytes were replaced by `insert`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +84,7 @@ pub struct Loc {
     pub end: usize,
     pub strict: bool,
     pub index: Option<usize>,
+    pub array_count: Option<usize>,
     /// The region the struct is in (0: the document).
     pub region: u32,
     /// The end of the `@size` window of the target the struct is the value of, if it is one (part
@@ -100,6 +101,7 @@ impl Loc {
             end: limit_of(r.region(), r.end, r.src().len()),
             strict: r.strict,
             index: r.index,
+            array_count: r.array_count,
             region: r.region(),
             window,
         }
@@ -453,19 +455,6 @@ pub const fn tag(s: &str) -> u32 {
     h | 0x100
 }
 
-/// The absolute target of a pointer stored at `at` (`None` for the null value).
-pub fn pointer_target(src: Src<'_>, at: usize, fmt: PtrFormat, base: usize, null: Option<i128>) -> Option<usize> {
-    let b = src.get(at, at + fmt.width).ok()?;
-    let u = get_uint(b, fmt.width, fmt.endian);
-    let s = sign_extend(u, (fmt.width * 8) as u32) as i128;
-    let raw = if fmt.signed { s } else { u as i128 };
-    if null == Some(raw) {
-        return None;
-    }
-    let addr = if fmt.relative { at as i128 + s } else { base as i128 + raw };
-    usize::try_from(addr).ok()
-}
-
 /// Encodes a value as if it started `prefix` bytes after its base (so alignment padding comes
 /// out right), and returns the bytes after the prefix.
 pub fn encode_at<'a>(prefix: usize, f: impl FnOnce(&mut Writer<'a>) -> Result<()>) -> Result<Vec<u8>> {
@@ -514,10 +503,6 @@ pub fn not_in_doc(name: &str) -> YaffleError {
 mod tests {
     use super::*;
 
-    fn fmt(width: usize, signed_relative: bool) -> PtrFormat {
-        PtrFormat { width, endian: Endian::Le, signed: signed_relative, relative: signed_relative }
-    }
-
     #[test]
     fn patches() {
         let d = ViewRoot::from_bytes(vec![1, 2, 3, 4], false);
@@ -533,19 +518,9 @@ mod tests {
     }
 
     #[test]
-    fn pointers() {
-        let b = [0u8, 4, 0xff, 0, 0];
-        let s = Src::Bytes(&b);
-        assert_eq!(pointer_target(s, 1, fmt(1, false), 0, Some(0)), Some(4));
-        assert_eq!(pointer_target(s, 0, fmt(1, false), 0, Some(0)), None);
-        assert_eq!(pointer_target(s, 2, fmt(1, true), 0, None), Some(1));
-        assert_eq!(pointer_target(s, 4, fmt(2, false), 0, None), None);
-    }
-
-    #[test]
     fn appends() {
         let d = ViewRoot::from_bytes(vec![1, 2, 3], false);
-        let p = d.append(1, &[Align { to: 4, fill: 0xee, file: false, offset: 0 }], None, &[9, 9]).unwrap();
+        let p = d.append(1, &[Align { to: 4, fill: 0xee, file: false }], None, &[9, 9]).unwrap();
         assert_eq!(p, 5);
         assert_eq!(d.bytes().unwrap(), vec![1, 2, 3, 0xee, 0xee, 9, 9]);
         let p2 = d.append(0, &[], Some((8, 1)), &[7]).unwrap();
@@ -561,7 +536,7 @@ mod tests {
         // A pointer to an external target at 0x40, written at offset 2 from the base.
         let out = encode_inline(2, vec![0x40], |w| {
             let p = w.place(None, crate::write::Key::Field("t"), Default::default(), |_| panic!("not encoded"))?;
-            w.pointer(p, fmt(1, false), None)
+            w.fixup(1, 0, vec![], Box::new(move |r| crate::write::enc_int(r.place_pos(p)?, 1, Endian::Le, false)))
         })
         .unwrap();
         assert_eq!(out, vec![0x40]);
@@ -570,7 +545,7 @@ mod tests {
     #[test]
     fn encoding_at_an_offset() {
         let out = encode_at(3, |w| {
-            w.align(4, false, 0, WFill::Byte(0xcc))?;
+            w.align(4, false, WFill::Byte(0xcc))?;
             w.u8(7);
             Ok(())
         })

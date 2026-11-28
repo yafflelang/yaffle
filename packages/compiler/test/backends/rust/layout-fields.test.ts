@@ -1,7 +1,7 @@
 /**
  * Rust backend: layout items that read fields (IR.md §4.4). Item arguments are
  * evaluated in the write context of the struct that owns the layout (input and derived fields,
- * parameters, `$index`), through paths and groups, and in view commits; below 1 is `RANGE`.
+ * parameters, `$index`), through paths, and in view commits; below 1 is `RANGE`.
  */
 import { beforeAll, describe, expect, it } from "vitest";
 import { compileSource } from "../../../src/index.ts";
@@ -58,7 +58,8 @@ export struct Grp {
   u8  n
   Vol vols[n]
   layout {
-    vols[*] { b @align(al)  a }
+    vols[*].b @align(al)
+    vols[*].a
   }
 }
 `;
@@ -178,13 +179,14 @@ describe.skipIf(!hasRust)("rust backend: layout items that read fields", () => {
     });
   });
 
-  it("aligns group items by the owning struct's field", async () => {
+  it("aligns items through paths by the owning struct's field", async () => {
     const vols = [
       { a: { v: 1 }, b: { v: 2 } },
       { a: { v: 3 }, b: { v: 4 } }
     ];
-    await rt("Grp", "0202" + "0706" + "0908" + "02010403", { al: 2, n: 2, vols });
-    await rt("Grp", "0402" + "0908" + "0d0c" + "0000" + "0201" + "0000" + "0403", {
+    // every b (aligned), then every a
+    await rt("Grp", "0202" + "0906" + "0a08" + "02" + "00" + "04" + "0103", { al: 2, n: 2, vols });
+    await rt("Grp", "0402" + "0d08" + "0e0c" + "0000" + "02" + "000000" + "04" + "0103", {
       al: 4,
       n: 2,
       vols

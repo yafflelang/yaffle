@@ -53,6 +53,8 @@ pub type SharedCell = RefCell<Shared>;
 pub struct Shared {
     /// Pointer targets read so far, and the ones being read.
     targets: HashMap<IdKey, Rc<dyn Any>>,
+    /// Where each cached target finished reading (for `@base` `max_end` on cached hits).
+    target_ends: HashMap<IdKey, usize>,
     in_progress: HashSet<IdKey>,
     idents: IdentMap<IdKey>,
     /// Targets and identities registered, in order (union attempts roll them back).
@@ -114,6 +116,7 @@ impl Shared {
     /// Forgets the targets read so far (views: after an edit, targets are read again).
     pub fn forget_targets(&mut self) {
         self.targets.clear();
+        self.target_ends.clear();
         self.journal.clear();
     }
 }
@@ -126,6 +129,8 @@ pub struct Snapshot {
     end: usize,
     strict: bool,
     index: Option<usize>,
+    array_count: Option<usize>,
+    max_end: usize,
     journal: usize,
     ident_journal: usize,
 }
@@ -137,12 +142,12 @@ pub enum StrLen {
     Count(usize),
     /// Exactly n code units, NULs included (a counted string whose length is derived from it).
     Exact(usize),
-    /// Code units up to and including a NUL unit.
-    Until,
-    /// Code units up to the region end.
-    Rest,
-    /// Code units up to the region end, NULs included (its window size is derived from it).
-    RestExact,
+    /// Code units up to and including a delimiter code unit (`0` = NUL; non-zero keeps NULs before it).
+    Until(u64),
+    /// Code units up to the region end (leaving `reserve_end` trailing bytes untouched).
+    Rest(usize),
+    /// Code units up to the region end, NULs included, leaving `reserve_end` trailing bytes untouched.
+    RestExact(usize),
 }
 
 pub struct Reader<'a> {
@@ -156,11 +161,27 @@ pub struct Reader<'a> {
     pub strict: bool,
     /// `$index`.
     pub index: Option<usize>,
+    /// `$count`.
+    pub array_count: Option<usize>,
+    /// Highest non-`@ref` target end reached in the current `@base` struct.
+    pub max_end: usize,
+    /// Absolute position immediately after the last entered target.
+    pub last_target_end: usize,
     region: u32,
     shared: &'a SharedCell,
     /// The struct read next is the value of a target with its own `@size` window (see
     /// [`Reader::take_window`]).
     window: bool,
+}
+
+/// Saved reader state across entering an `at` placement ([`Reader::enter_rel`] / [`Reader::leave`]).
+#[derive(Clone, Copy)]
+pub struct RelSave {
+    pos: usize,
+    end: usize,
+    index: Option<usize>,
+    array_count: Option<usize>,
+    max_end: usize,
 }
 
 /// The identity parts of a struct value: its arguments' (`parts`), plus the end of the `@size`
@@ -181,12 +202,29 @@ impl<'a> Reader<'a> {
 
     /// A reader over a space's bytes, in region `region` (views).
     pub fn over(src: Src<'a>, region: u32, shared: &'a SharedCell, strict: bool) -> Self {
-        Reader { src, pos: 0, base: 0, end: src.len(), strict, index: None, region, shared, window: false }
+        Reader {
+            src,
+            pos: 0,
+            base: 0,
+            end: src.len(),
+            strict,
+            index: None,
+            array_count: None,
+            max_end: 0,
+            last_target_end: 0,
+            region,
+            shared,
+            window: false,
+        }
     }
 
     /// A reader over a decoded region or a stream (base 0, end = its length).
     pub fn sub_space<'b>(&'b mut self, space: &'b Space) -> Reader<'b> {
-        Reader { index: self.index, ..Reader::over(space.src(), space.region, self.shared, self.strict) }
+        Reader {
+            index: self.index,
+            array_count: self.array_count,
+            ..Reader::over(space.src(), space.region, self.shared, self.strict)
+        }
     }
 
     /// The bytes being read.
@@ -228,6 +266,11 @@ impl<'a> Reader<'a> {
     pub fn index_value(&self) -> Result<i128> {
         self.index.map(|i| i as i128).ok_or_else(|| YaffleError::range("$index used outside an array"))
     }
+    /// `$count`.
+    #[inline]
+    pub fn array_count_value(&self) -> Result<i128> {
+        self.array_count.map(|c| c as i128).ok_or_else(|| YaffleError::range("$count used outside an array"))
+    }
 
     #[inline]
     pub fn need(&self, n: usize) -> Result<()> {
@@ -256,18 +299,38 @@ impl<'a> Reader<'a> {
     }
 
     /// Moves to `base + offset` (a placement) with the end a target there is read against
-    /// ([`Reader::target_end`]); returns the position and end [`Reader::leave`] restores.
-    pub fn enter_rel(&mut self, offset: i128) -> Result<(usize, usize)> {
+    /// ([`Reader::target_end`]); returns the saved state [`Reader::leave`] / [`Reader::leave_target`] restores.
+    pub fn enter_rel(&mut self, offset: i128) -> Result<RelSave> {
         let saved_end = self.end;
-        let pos = self.seek_rel(offset)?;
+        let saved_max = self.max_end;
+        let saved_idx = self.index.take();
+        let saved_cnt = self.array_count.take();
+        let pos = match self.seek_rel(offset) {
+            Ok(p) => p,
+            Err(e) => {
+                self.index = saved_idx;
+                self.array_count = saved_cnt;
+                return Err(e);
+            }
+        };
         self.end = self.target_end(self.pos);
-        Ok((pos, saved_end))
+        Ok(RelSave { pos, end: saved_end, index: saved_idx, array_count: saved_cnt, max_end: saved_max })
     }
 
     /// Back from a placement entered with [`Reader::enter_rel`].
-    pub fn leave(&mut self, (pos, end): (usize, usize)) {
-        self.pos = pos;
-        self.end = end;
+    pub fn leave(&mut self, saved: RelSave) {
+        self.leave_target(saved, false);
+    }
+
+    /// Back from a placement entered with [`Reader::enter_rel`]; updates `max_end` unless `ref_target`.
+    pub fn leave_target(&mut self, saved: RelSave, ref_target: bool) {
+        let end_pos = self.pos;
+        self.last_target_end = end_pos;
+        self.pos = saved.pos;
+        self.end = saved.end;
+        self.index = saved.index;
+        self.array_count = saved.array_count;
+        self.max_end = if ref_target { saved.max_end } else { saved.max_end.max(self.max_end).max(end_pos) };
     }
 
     /// Moves to `base + offset` (a placement), returning the old position.
@@ -298,6 +361,8 @@ impl<'a> Reader<'a> {
             end: self.end,
             strict: self.strict,
             index: self.index,
+            array_count: self.array_count,
+            max_end: self.max_end,
             journal: sh.journal.len(),
             ident_journal: sh.ident_journal.len(),
         }
@@ -308,10 +373,13 @@ impl<'a> Reader<'a> {
         self.end = s.end;
         self.strict = s.strict;
         self.index = s.index;
+        self.array_count = s.array_count;
+        self.max_end = s.max_end;
         let mut guard = self.shared.borrow_mut();
         let sh = &mut *guard;
         for k in sh.journal.drain(s.journal..) {
             sh.targets.remove(&k);
+            sh.target_ends.remove(&k);
         }
         for k in sh.ident_journal.drain(s.ident_journal..) {
             sh.idents.remove(&k);
@@ -384,6 +452,47 @@ impl<'a> Reader<'a> {
     pub fn f64(&mut self, e: Endian) -> Result<f64> {
         Ok(f64::from_bits(self.uint(8, e)?))
     }
+    /// Dynamic-width unsigned integer (`uint(n)`, `0..=8` bytes).
+    pub fn dyn_uint(&mut self, width: i128, e: Endian) -> Result<u64> {
+        if !(0..=8).contains(&width) {
+            return Err(YaffleError::range(format!("dynamic integer width {width} must be in 0..8")));
+        }
+        let w = width as usize;
+        if w == 0 {
+            return Ok(0);
+        }
+        self.uint(w, e)
+    }
+    /// Dynamic-width signed integer (`int(n)`, `0..=8` bytes).
+    pub fn dyn_sint(&mut self, width: i128, e: Endian) -> Result<i64> {
+        if !(0..=8).contains(&width) {
+            return Err(YaffleError::range(format!("dynamic integer width {width} must be in 0..8")));
+        }
+        let w = width as usize;
+        if w == 0 {
+            return Ok(0);
+        }
+        self.sint(w, e)
+    }
+    /// `peek<T>(delta)`: reads at `pos + delta` without advancing `pos` or expanding `max_end`.
+    pub fn peek<T>(&mut self, delta: i128, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved_pos = self.pos;
+        let saved_end = self.end;
+        let saved_max = self.max_end;
+        let target = saved_pos as i128 + delta;
+        if target < 0 || target > self.end as i128 {
+            return Err(YaffleError::eof(
+                saved_pos,
+                format!("peek offset 0x{:x} is outside the region", target),
+            ));
+        }
+        self.pos = target as usize;
+        let r = f(self);
+        self.pos = saved_pos;
+        self.end = saved_end;
+        self.max_end = saved_max;
+        r
+    }
     /// One byte: nonzero is true. Strict: only 0 or 1.
     pub fn bool(&mut self) -> Result<bool> {
         let at = self.pos;
@@ -411,10 +520,16 @@ impl<'a> Reader<'a> {
             None => Err(YaffleError::eof(self.end, format!("no terminator 0x{term:02x} before the region end"))),
         }
     }
-    /// Bytes up to the region end.
-    pub fn bytes_rest(&mut self) -> Result<Vec<u8>> {
-        let n = self.end.saturating_sub(self.pos);
-        self.bytes(n)
+    /// Bytes up to the region end (leaving `reserve_end` trailing bytes untouched).
+    pub fn bytes_rest(&mut self, reserve_end: usize) -> Result<Vec<u8>> {
+        let avail = self.end.saturating_sub(self.pos);
+        if avail < reserve_end {
+            return Err(YaffleError::eof(
+                self.pos,
+                format!("need {reserve_end} trailing bytes at 0x{:x}, only {avail} left", self.pos),
+            ));
+        }
+        self.bytes(avail - reserve_end)
     }
 
     pub fn string(&mut self, enc: Encoding, e: Endian, len: StrLen) -> Result<String> {
@@ -430,9 +545,15 @@ impl<'a> Reader<'a> {
                 let n = n.checked_mul(unit).ok_or_else(|| YaffleError::range("string length too large"))?;
                 self.take(n)?
             }
-            StrLen::Until => {
+            StrLen::Until(term) => {
                 let from = self.pos.min(self.end);
-                match self.src.find(from, self.end, unit, |u| u.iter().all(|&x| x == 0))? {
+                match self.src.find(from, self.end, unit, |u| {
+                    if term == 0 {
+                        u.iter().all(|&x| x == 0)
+                    } else {
+                        get_uint(u, unit, e) == term
+                    }
+                })? {
                     Some(p) => {
                         let b = self.src.get(from, p)?;
                         self.pos = p + unit;
@@ -441,13 +562,20 @@ impl<'a> Reader<'a> {
                     None => return Err(YaffleError::eof(self.end, "unterminated string")),
                 }
             }
-            StrLen::Rest | StrLen::RestExact => {
-                let n = self.end.saturating_sub(self.pos);
+            StrLen::Rest(reserve_end) | StrLen::RestExact(reserve_end) => {
+                let avail = self.end.saturating_sub(self.pos);
+                if avail < reserve_end {
+                    return Err(YaffleError::eof(
+                        self.pos,
+                        format!("need {reserve_end} trailing bytes at 0x{:x}, only {avail} left", self.pos),
+                    ));
+                }
+                let n = avail - reserve_end;
                 if !n.is_multiple_of(unit) {
                     return Err(YaffleError::eof(self.end, "region end splits a code unit"));
                 }
                 let b = self.take(n)?;
-                if matches!(len, StrLen::RestExact) {
+                if matches!(len, StrLen::RestExact(_)) {
                     b
                 } else {
                     &b[..find_nul(b, unit).unwrap_or(b.len())]
@@ -477,22 +605,14 @@ impl<'a> Reader<'a> {
         }
         Ok(())
     }
-    /// Skips until `(pos - origin + offset) % to == 0` (`@align(to, from: …, offset: …)`, the
-    /// origin being the base or the start of the bytes).
-    pub fn align(&mut self, to: usize, origin: usize, offset: i128, fill: Fill, check: bool) -> Result<()> {
+    /// Skips until `(pos - origin) % to == 0` (`@align(to, from: …)`, the origin being the base
+    /// or the start of the bytes).
+    pub fn align(&mut self, to: usize, origin: usize, fill: Fill, check: bool) -> Result<()> {
         if to == 0 {
             return Err(YaffleError::range("alignment of 0"));
         }
-        let rel = (self.pos as i128 - origin as i128 + offset).rem_euclid(to as i128) as usize;
+        let rel = (self.pos as i128 - origin as i128).rem_euclid(to as i128) as usize;
         self.pad((to - rel) % to, fill, check)
-    }
-    /// After content starting at `start`, skips until it occupies `size` bytes.
-    pub fn pad_until(&mut self, start: usize, size: usize, fill: Fill, check: bool) -> Result<()> {
-        let used = self.pos - start;
-        if used > size {
-            return Err(YaffleError::check(start, format!("content is {used} bytes, larger than the padded size {size}")));
-        }
-        self.pad(size - used, fill, check)
     }
     /// Narrows the region to the next `n` bytes; returns the old end.
     pub fn narrow(&mut self, n: usize) -> Result<usize> {
@@ -501,11 +621,10 @@ impl<'a> Reader<'a> {
         self.end = self.pos + n;
         Ok(old)
     }
-    /// Ends a window: the rest is padding (zero in strict mode); restores the old end.
-    pub fn close_window(&mut self, old_end: usize) -> Result<()> {
+    /// Ends a window: the rest is padding (checked against `fill` when `check`); restores `old_end`.
+    pub fn close_window(&mut self, old_end: usize, fill: Fill, check: bool) -> Result<()> {
         let n = self.end - self.pos.min(self.end);
-        let strict = self.strict;
-        self.pad(n, Fill::Byte(0), strict)?;
+        self.pad(n, fill, check)?;
         self.end = old_end;
         Ok(())
     }
@@ -639,7 +758,18 @@ impl<'a> Reader<'a> {
         stub: Option<Stub<T>>,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<Rc<T>> {
-        self.follow_keyed(addr, key, &[], stub, f)
+        self.follow_keyed_opt(addr, key, &[], stub, false, f)
+    }
+
+    /// [`Reader::follow`] for `@ref` targets (does not expand the enclosing `@base`'s `max_end`).
+    pub fn follow_ref<T: 'static>(
+        &mut self,
+        addr: i128,
+        key: &'static str,
+        stub: Option<Stub<T>>,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Rc<T>> {
+        self.follow_keyed_opt(addr, key, &[], stub, true, f)
     }
 
     /// [`Reader::follow`] with run-time parts of the target's type in its identity: the length of
@@ -652,24 +782,99 @@ impl<'a> Reader<'a> {
         stub: Option<Stub<T>>,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<Rc<T>> {
+        self.follow_keyed_opt(addr, key, parts, stub, false, f)
+    }
+
+    /// [`Reader::follow_keyed`] for `@ref` targets (does not expand the enclosing `@base`'s `max_end`).
+    pub fn follow_keyed_ref<T: 'static>(
+        &mut self,
+        addr: i128,
+        key: &'static str,
+        parts: &[i128],
+        stub: Option<Stub<T>>,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Rc<T>> {
+        self.follow_keyed_opt(addr, key, parts, stub, true, f)
+    }
+
+    /// [`Reader::follow_keyed`] with explicit `ref_target` control.
+    pub fn follow_keyed_opt<T: 'static>(
+        &mut self,
+        addr: i128,
+        key: &'static str,
+        parts: &[i128],
+        stub: Option<Stub<T>>,
+        ref_target: bool,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Rc<T>> {
         if addr < 0 || addr > self.target_end(addr.min(usize::MAX as i128) as usize) as i128 {
             return Err(YaffleError::eof(self.pos, format!("pointer target 0x{addr:x} is outside the region")));
         }
         let addr = addr as usize;
-        follow_in(self.shared, self.region, addr, key, parts, stub, || {
+        let saved_max = self.max_end;
+        let (rc, target_end) = follow_in_target(self.shared, self.region, addr, key, parts, stub, || {
             let end = self.target_end(addr);
             let saved_end = std::mem::replace(&mut self.end, end);
             let saved = std::mem::replace(&mut self.pos, addr);
+            let saved_idx = self.index.take();
+            let saved_cnt = self.array_count.take();
             let r = f(self);
+            let end_pos = self.pos;
             self.pos = saved;
             self.end = saved_end;
-            r
-        })
+            self.index = saved_idx;
+            self.array_count = saved_cnt;
+            r.map(|v| (v, end_pos))
+        })?;
+        self.last_target_end = target_end;
+        self.max_end = if ref_target { saved_max } else { saved_max.max(self.max_end).max(target_end) };
+        Ok(rc)
     }
 }
 
 /// A struct target's identity key and its placeholder maker (a stub for a cycle).
 pub type Stub<T> = (&'static str, fn(Ident) -> T);
+
+fn follow_in_target<T: 'static>(
+    shared: &SharedCell,
+    region: u32,
+    addr: usize,
+    key: &'static str,
+    parts: &[i128],
+    stub: Option<Stub<T>>,
+    f: impl FnOnce() -> Result<(T, usize)>,
+) -> Result<(Rc<T>, usize)> {
+    let id: IdKey = (region, addr, key, parts.into());
+    {
+        let sh = shared.borrow();
+        if let Some(v) = sh.targets.get(&id) {
+            let rc = v.clone().downcast::<T>().map_err(|_| YaffleError::check(addr, "pointer target type mismatch"))?;
+            let end = sh.target_ends.get(&id).copied().unwrap_or(addr);
+            return Ok((rc, end));
+        }
+        if let Some((skey, mk)) = stub {
+            if let Some(i) = sh.idents.stub(&(region, addr, skey, parts.into())) {
+                return Ok((Rc::new(mk(i)), addr));
+            }
+        }
+    }
+    if !shared.borrow_mut().in_progress.insert(id.clone()) {
+        return Err(YaffleError::check(addr, "cyclic pointer to a value that is not a struct"));
+    }
+    let r = f();
+    let mut sh = shared.borrow_mut();
+    sh.in_progress.remove(&id);
+    match r {
+        Ok((val, end)) => {
+            let rc = Rc::new(val);
+            sh.targets.insert(id.clone(), rc.clone() as Rc<dyn Any>);
+            sh.target_ends.insert(id.clone(), end);
+            sh.journal.push(id);
+            Ok((rc, end))
+        }
+        Err(e) => Err(e),
+    }
+}
 
 /// Reads a target with identity in `shared`: a target already read at `(region, addr)` with type
 /// key `key` and run-time type parts `parts` is shared, a struct whose read is in progress (a cycle) gets a stub (`stub`), and
@@ -683,29 +888,7 @@ pub fn follow_in<T: 'static>(
     stub: Option<Stub<T>>,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<Rc<T>> {
-    let id: IdKey = (region, addr, key, parts.into());
-    {
-        let sh = shared.borrow();
-        if let Some(v) = sh.targets.get(&id) {
-            return v.clone().downcast::<T>().map_err(|_| YaffleError::check(addr, "pointer target type mismatch"));
-        }
-        if let Some((skey, mk)) = stub {
-            if let Some(i) = sh.idents.stub(&(region, addr, skey, parts.into())) {
-                return Ok(Rc::new(mk(i)));
-            }
-        }
-    }
-    if !shared.borrow_mut().in_progress.insert(id.clone()) {
-        return Err(YaffleError::check(addr, "cyclic pointer to a value that is not a struct"));
-    }
-    let r = f().map(Rc::new);
-    let mut sh = shared.borrow_mut();
-    sh.in_progress.remove(&id);
-    if let Ok(rc) = &r {
-        sh.targets.insert(id.clone(), rc.clone() as Rc<dyn Any>);
-        sh.journal.push(id);
-    }
-    r
+    follow_in_target(shared, region, addr, key, parts, stub, || f().map(|v| (v, addr))).map(|(rc, _)| rc)
 }
 
 #[cfg(test)]
@@ -750,18 +933,25 @@ mod tests {
     fn strings() {
         rd(b"ab\0zzhi\0rest", |r| {
             assert_eq!(r.string(Encoding::Utf8, Endian::Le, StrLen::Count(5))?, "ab");
-            assert_eq!(r.string(Encoding::Utf8, Endian::Le, StrLen::Until)?, "hi");
-            assert_eq!(r.string(Encoding::Utf8, Endian::Le, StrLen::Rest)?, "rest");
+            assert_eq!(r.string(Encoding::Utf8, Endian::Le, StrLen::Until(0))?, "hi");
+            assert_eq!(r.string(Encoding::Utf8, Endian::Le, StrLen::Rest(0))?, "rest");
             Ok(())
         });
         rd(&[0x41, 0, 0x42, 0, 0, 0, 0x43, 0], |r| {
-            assert_eq!(r.string(Encoding::Utf16, Endian::Le, StrLen::Until)?, "AB");
+            assert_eq!(r.string(Encoding::Utf16, Endian::Le, StrLen::Until(0))?, "AB");
             assert_eq!(r.pos, 6);
-            assert!(r.string(Encoding::Utf16, Endian::Le, StrLen::Until).is_err());
+            assert!(r.string(Encoding::Utf16, Endian::Le, StrLen::Until(0)).is_err());
             Ok(())
         });
         rd(&[0xff, 0], |r| {
-            assert_eq!(r.string(Encoding::Utf8, Endian::Le, StrLen::Until).unwrap_err().code, ErrorCode::Check);
+            assert_eq!(r.string(Encoding::Utf8, Endian::Le, StrLen::Until(0)).unwrap_err().code, ErrorCode::Check);
+            Ok(())
+        });
+        // Arbitrary delimiter keeps internal NULs.
+        rd(b"a\0b\ncd", |r| {
+            assert_eq!(r.string(Encoding::Utf8, Endian::Le, StrLen::Until(0x0a))?, "a\0b");
+            assert_eq!(r.string(Encoding::Utf8, Endian::Le, StrLen::Rest(1))?, "c");
+            assert_eq!(r.u8()?, b'd');
             Ok(())
         });
     }
@@ -772,12 +962,12 @@ mod tests {
             let old = r.narrow(4)?;
             assert_eq!(r.u16(Endian::Le)?, 0x0201);
             assert_eq!(r.u32(Endian::Le).unwrap_err().code, ErrorCode::Eof);
-            r.close_window(old)?;
+            r.close_window(old, Fill::Byte(0), false)?;
             assert_eq!(r.pos, 4);
-            r.align(4, r.base, 0, Fill::Byte(0), false)?;
+            r.align(4, r.base, Fill::Byte(0), false)?;
             assert_eq!(r.pos, 4);
             r.pos = 5;
-            r.align(4, r.base, 0, Fill::Byte(0), false)?;
+            r.align(4, r.base, Fill::Byte(0), false)?;
             assert_eq!(r.pos, 8);
             Ok(())
         });
@@ -786,23 +976,23 @@ mod tests {
         r.pos = 1;
         assert_eq!(r.pad(2, Fill::Byte(0xcc), true).unwrap_err().offset, Some(2));
         let sh = Shared::cell();
-        let mut r = Reader::new(&[1, 2, 3], &sh, false);
-        r.pos = 3;
-        assert_eq!(r.pad_until(0, 2, Fill::Byte(0), false).unwrap_err().code, ErrorCode::Check);
+        let mut r = Reader::new(&[1, 2, 0xcc], &sh, false);
+        let old = r.narrow(3).unwrap();
+        assert_eq!(r.u16(Endian::Le).unwrap(), 0x0201);
+        assert_eq!(r.close_window(old, Fill::Byte(0xaa), true).unwrap_err().code, ErrorCode::Check);
     }
 
     #[test]
     fn alignment_origins_and_strict_padding() {
-        // (pos - origin + offset) % to == 0: at 0x19 with offset 0x19, 2 bytes (0x34 is aligned).
         let b = vec![0u8; 0x40];
         let sh = Shared::cell();
         let mut r = Reader::new(&b, &sh, false);
         r.pos = 0x19;
-        r.align(4, 0, 0x19, Fill::Byte(0), false).unwrap();
-        assert_eq!(r.pos, 0x1b);
+        r.align(4, 0, Fill::Byte(0), false).unwrap();
+        assert_eq!(r.pos, 0x1c);
         r.pos = 0x21;
         r.base = 0x20;
-        r.align(0x10, 0, 0, Fill::Byte(0), false).unwrap();
+        r.align(0x10, 0, Fill::Byte(0), false).unwrap();
         assert_eq!(r.pos, 0x30);
         // A strict padding layer checks even outside strict mode.
         let sh = Shared::cell();
@@ -885,10 +1075,34 @@ mod tests {
 
     #[test]
     fn bytes_until_and_rest() {
-        rd(&[1, 2, 0, 3, 4], |r| {
+        rd(&[1, 2, 0, 3, 4, 5], |r| {
             assert_eq!(r.bytes_until(0)?, vec![1, 2]);
-            assert_eq!(r.bytes_rest()?, vec![3, 4]);
+            assert_eq!(r.bytes_rest(1)?, vec![3, 4]);
+            assert_eq!(r.u8()?, 5);
+            assert_eq!(r.bytes_rest(1).unwrap_err().code, ErrorCode::Eof);
             assert_eq!(r.bytes_until(0).unwrap_err().code, ErrorCode::Eof);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn dyn_ints_peek_and_max_end() {
+        rd(&[0xfe, 0xff, 0x01, 0x02, 0x03, 0x04], |r| {
+            assert_eq!(r.dyn_uint(0, Endian::Le)?, 0);
+            assert_eq!(r.dyn_sint(0, Endian::Le)?, 0);
+            assert_eq!(r.peek(1, |r| r.u8())?, 0xff);
+            assert_eq!(r.pos, 0);
+            assert_eq!(r.max_end, 0);
+            assert_eq!(r.dyn_sint(2, Endian::Le)?, -2);
+            assert_eq!(r.dyn_uint(9, Endian::Le).unwrap_err().code, ErrorCode::Range);
+            // Non-ref target expands max_end; ref target does not; cached non-ref expands max_end.
+            let _ = r.follow_ref(4, "u16", None, |r| r.u16(Endian::Le))?;
+            assert_eq!(r.max_end, 0);
+            let _ = r.follow(2, "u16", None, |r| r.u16(Endian::Le))?;
+            assert_eq!(r.max_end, 4);
+            r.max_end = 1;
+            let _ = r.follow(2, "u16", None, |r| r.u16(Endian::Le))?;
+            assert_eq!(r.max_end, 4);
             Ok(())
         });
     }

@@ -1,7 +1,7 @@
 /** Canonical JSON (docs/CONFORMANCE.md §3): `to_json_with` / `from_json_with`. */
 
 import { indent } from "./emit.ts";
-import { asBool, compile, eqExpr, literal, tmp, type ExprCtx } from "./expr.ts";
+import { asBool, compile, switchCaseCond, tmp, type ExprCtx } from "./expr.ts";
 import {
   BackendError,
   fieldsAt,
@@ -349,7 +349,7 @@ class FromJsonGen {
       const dv = tmp("d");
       const conds = sw.ir.cases.map(
         (c, i) =>
-          `if ${c.values.map(v => eqExpr({ code: dv, t: d.t }, literal(ctx, v))).join(" || ") || "false"} { ${i} }`
+          `if ${c.values.map(v => switchCaseCond(ctx, dv, d.t, v)).join(" || ") || "false"} { ${i} }`
       );
       return `(|| -> yr::Result<i32> { let ${dv} = ${d.code}; Ok(${conds.length ? conds.join(" else ") + " else { -1 }" : "-1"}) })().unwrap_or(${none})`;
     } catch {

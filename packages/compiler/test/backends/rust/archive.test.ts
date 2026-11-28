@@ -3,7 +3,7 @@
  * entries, and each entry's data at the next multiple of its own alignment.
  *
  *   export struct Archive {
- *     @padUntil(0x80) { char tag[4] = "ARCV"  u32 count }
+ *     @size(0x80) { char tag[4] = "ARCV"  u32 count }
  *     Entry entries[count]
  *   }
  *   struct Entry {

@@ -11,13 +11,14 @@ import type {
   IrType
 } from "../../ir/index.ts";
 import { indent } from "./emit.ts";
+import { exprEncodeCode } from "./gen-write.ts";
 import {
   asBool,
   asInt,
   compile,
   eqExpr,
-  literal,
   load,
+  switchCaseCond,
   tmp,
   toParamValue,
   toStored,
@@ -29,10 +30,12 @@ import {
 } from "./expr.ts";
 import {
   BackendError,
+  arraySelfRefs,
   byReference,
   allFields,
   effectiveLayers,
   fieldAt,
+  fieldDisplayName,
   fieldsAt,
   inBranch,
   localPlace,
@@ -41,7 +44,6 @@ import {
   splitLeading,
   primInfo,
   typeKey,
-  walkExpr,
   type FieldInfo,
   type Frame,
   type Model,
@@ -73,12 +75,6 @@ export function endianCode(spec: "le" | "be" | "inherit", endianVar: string): st
   return endianVar;
 }
 
-/** The `yr::PtrFormat` of a pointer type. */
-export function ptrFormat(t: Extract<IrType, { kind: "pointer" }>, endianVar: string): string {
-  const pi = primInfo(t.storage);
-  return `yr::PtrFormat { width: ${pi.bytes}, endian: ${endianCode(t.storageEndian, endianVar)}, signed: ${pi.signed}, relative: ${t.relative} }`;
-}
-
 /** A param as an expression operand (references for non-Copy values). */
 export function paramRef(p: ParamModel): FieldRef {
   const s = p.shape;
@@ -108,6 +104,10 @@ export interface Env {
   field: string;
   /** The conditional branches being read (which declaration a field name means). */
   scope?: readonly Frame[] | undefined;
+  /** Enclosing field array self-reference (`arr[0..$index]`). */
+  selfArray?: { name: string; local: string; elemShape: Shape } | undefined;
+  /** Whether the enclosing field has a companion `_ptr_<name>` (element placements wrap in `Rc`). */
+  elemPtr?: boolean;
 }
 
 /** A field being read: its model and environments, and the locals the read uses. */
@@ -138,8 +138,9 @@ export interface ReadGenOptions {
 
 export class ReadGen {
   private measured: Set<string>;
-  /** Reads run after the struct's members (pointers whose `@origin` uses field offsets). */
+  private zeroFields: { name: string; rank: number }[] = [];
   private deferred: string[] = [];
+  private verifyChecks: string[] = [];
   private caseVars = new Map<SwitchModel, string>();
   private out: string[] = [];
   private scan: boolean;
@@ -152,11 +153,27 @@ export class ReadGen {
   constructor(m: Model, sm: StructModel, o: ReadGenOptions = {}) {
     this.m = m;
     this.sm = sm;
-    this.measured = new Set([...measuredFields(memberExprs(sm.ir.members, false)).keys()]);
-    this.measured.delete("$this");
+    const exprs = memberExprs(sm.ir.members, false);
+    this.measured = new Set([...measuredFields(exprs).keys()]);
+    this.zeroFields = allFields(sm.ir.members)
+      .filter(f => f.zeroSelf !== undefined)
+      .map(f => ({ name: f.name, rank: f.zeroSelf! }));
+    if (this.measured.has("$this") && this.zeroFields.length) {
+      for (const z of this.zeroFields) this.measured.add(z.name);
+    }
     this.scan = o.scan ?? false;
     this.wantScan = o.wantScan ?? false;
     allFields(sm.ir.members).forEach((f, i) => this.fieldIndex.set(f, i));
+  }
+
+  /** Whether `f` is a lowered pointer field (`_ptr_<name>` companion exists). */
+  isPtrTarget(name: string): boolean {
+    return this.sm.fields.has(`_ptr_${name}`);
+  }
+
+  /** Helper: unwraps `Option<...>` to test if the stored target uses `Rc`. */
+  private isRcShape(s: Shape): boolean {
+    return s.k === "rc" || (s.k === "option" && s.inner.k === "rc");
   }
 
   /** Rust type of a stored value (struct reads are `yr::Scan` when opening views). */
@@ -178,13 +195,20 @@ export class ReadGen {
     }
   }
 
-  ctx(env: Env, it?: ExprCtx["it"]): ExprCtx {
+  ctx(env: Env, it?: ExprCtx["it"], zeroSelf?: number): ExprCtx {
     const sm = this.sm;
     const ctx: ExprCtx = {
       m: this.m,
       sm,
       mode: "read",
       field: name => {
+        if (env.selfArray && env.selfArray.name === name) {
+          return {
+            kind: "place",
+            place: env.selfArray.local,
+            shape: { k: "array", elem: env.selfArray.elemShape }
+          };
+        }
         const f = fieldAt(sm, name, env.scope ?? []);
         if (!f) throw new BackendError(`${sm.name} has no field ${name}`);
         // Outside the branches of a name declared in several with different storage: the
@@ -207,7 +231,37 @@ export class ReadGen {
       measure: name => ({ o: `o_${sanitize(name)}`, s: `s_${sanitize(name)}` }),
       offset: () => `${env.rv}.offset()`,
       end: () => `${env.rv}.end_rel()`,
-      index: () => `${env.rv}.index_value()?`
+      // `$index`: the innermost array of this struct being read (its loop variable: following a
+      // placed element resets the reader's), else the element index the caller set
+      index: () =>
+        env.indices.length
+          ? `(${env.indices[env.indices.length - 1]} as i128)`
+          : `${env.rv}.index_value()?`,
+      count: () => `${env.rv}.array_count_value()?`,
+      peek: (targetType, offsetExpr) => {
+        const delta = offsetExpr ? asInt(offsetExpr) : "0_i128";
+        const p = tmp("pk");
+        const targetShape = this.m.shapeOfType(targetType, "", false);
+        const val = this.readType(targetType, { ...env, rv: p });
+        return load(`${env.rv}.peek(${delta}, |${p}| Ok(${val}))?`, targetShape);
+      },
+      zeroReadBytes:
+        zeroSelf !== undefined && this.zeroFields.length
+          ? raw => {
+              const fields = this.zeroFields.filter(z => z.rank >= zeroSelf);
+              if (!fields.length) return raw;
+              const ranges = fields
+                .map(z => {
+                  const sn = sanitize(z.name);
+                  return `(((o_${sn} - __this_o).max(0)) as usize, ((o_${sn} - __this_o + s_${sn}).max(0)) as usize)`;
+                })
+                .join(", ");
+              return `yr::zero_ranges(${raw}, &[${ranges}])`;
+            }
+          : undefined,
+      encodeExpr: (val, argType, plain) => {
+        return exprEncodeCode(this.m, sm, ctx, val, argType, plain, env.endian);
+      }
     };
     if (it) ctx.it = it;
     return ctx;
@@ -232,7 +286,14 @@ export class ReadGen {
         `let mut __spans: Vec<Option<yr::FieldSpan>> = vec![None; ${this.fieldIndex.size}];`
       );
     }
-    if (s.base) body.push("let __saved_base = r.base;", "r.base = r.pos;");
+    if (s.base) {
+      body.push(
+        "let __saved_base = r.base;",
+        "let __saved_max = r.max_end;",
+        "r.base = r.pos;",
+        "r.max_end = r.pos;"
+      );
+    }
     body.push("let __this_o: i128 = r.pos as i128 - r.base as i128;");
     // the arguments that are part of the identity, as `follow_keyed` gets them, and the window
     const idParts = "&__idp";
@@ -248,8 +309,16 @@ export class ReadGen {
       if (f.conditional)
         body.push(`let mut ${f.local}: Option<${this.m.rustType(f.shape)}> = None;`);
     }
-    for (const name of this.measured)
-      body.push(`let mut o_${sanitize(name)}: i128 = 0;`, `let mut s_${sanitize(name)}: i128 = 0;`);
+    for (const name of this.measured) {
+      if (name === "$this") {
+        body.push("let o__this: i128 = __this_o;", "let mut s__this: i128 = 0;");
+      } else {
+        body.push(
+          `let mut o_${sanitize(name)}: i128 = 0;`,
+          `let mut s_${sanitize(name)}: i128 = 0;`
+        );
+      }
+    }
     sm.switches.forEach((sw, i) => {
       const v = `__case${i}`;
       this.caseVars.set(sw, v);
@@ -264,15 +333,25 @@ export class ReadGen {
     };
     this.out = body;
     this.deferred = [];
+    this.verifyChecks = [];
     this.members(s.members, env, false);
     body.push(...this.deferred);
+    if (this.scan) body.push("let __inline_end = r.pos;");
     if (s.base) {
+      if (!this.scan) body.push("r.pos = r.pos.max(r.max_end);");
       for (const l of s.layers) {
         if (l.kind !== "alignEnd") continue;
         body.push(this.alignRead(l, env));
       }
-      body.push("r.base = __saved_base;");
+      body.push("r.base = __saved_base;", "r.max_end = __saved_max.max(r.pos);");
     }
+    if (this.measured.has("$this")) {
+      body.push(
+        "s__this = r.pos as i128 - r.base as i128 - __this_o;",
+        "let _ = (o__this, s__this);"
+      );
+    }
+    body.push(...this.verifyChecks);
     if (s.strict) body.push("r.strict = __saved_strict;");
     if (ident) body.push(`r.end_ident(__id_at, ${strLit(sm.name)}, ${idParts});`);
     body.push(this.scan ? "let __value = Self {" : "Ok(Self {");
@@ -283,7 +362,7 @@ export class ReadGen {
       body.push("};");
       const args = sm.params.map(p => `${p.v}: ${ownedArg(p)}`);
       body.push(
-        `Ok(yr::Scan { value: __value, spans: __spans, loc: __loc, end_pos: r.pos, args: ${sm.name}__Args { ${args.join(", ")} } })`
+        `Ok(yr::Scan { value: __value, spans: __spans, loc: __loc, end_pos: __inline_end, args: ${sm.name}__Args { ${args.join(", ")} } })`
       );
     } else body.push("})");
     lines.push(...indent(body));
@@ -372,7 +451,7 @@ export class ReadGen {
     const saved = this.out;
     let first = true;
     sw.cases.forEach((c, i) => {
-      const conds = c.values.map(v => eqExpr({ code: dv, t: d.t }, literal(this.ctx(env), v)));
+      const conds = c.values.map(v => switchCaseCond(this.ctx(env), dv, d.t, v));
       const body: string[] = [];
       this.out = body;
       this.emit(`${cv} = ${i};`);
@@ -415,22 +494,16 @@ export class ReadGen {
         this.blockLayers(rest, env, inner);
         this.emit(this.padRead(l, env));
         return;
-      case "padUntil": {
-        const s = tmp("s");
-        this.emit(`let ${s} = ${rv}.pos;`);
-        this.blockLayers(rest, env, inner);
-        this.emit(this.padUntilRead(l, s, env));
-        return;
-      }
       case "alignEnd":
         this.blockLayers(rest, env, inner);
         this.emit(this.alignRead(l, env));
         return;
       case "size": {
         const e = tmp("e");
+        const fill = l.fill ? this.fill(l.fill, env) : "yr::Fill::Byte(0)";
         this.emit(`let ${e} = ${rv}.narrow(yr::int::len(${asInt(compile(ctx, l.size))})?)?;`);
         this.blockLayers(rest, env, inner);
-        this.emit(`${rv}.close_window(${e})?;`);
+        this.emit(`${rv}.close_window(${e}, ${fill}, ${this.check(l, env)})?;`);
         return;
       }
       case "endian": {
@@ -464,20 +537,13 @@ export class ReadGen {
     const ctx = this.ctx(env);
     const to = `yr::int::len(${asInt(compile(ctx, l.to))})?`;
     const origin = l.from === "file" ? "0" : `${rv}.base`;
-    const off = l.offset ? asInt(compile(ctx, l.offset)) : "0";
-    return `${rv}.align(${to}, ${origin}, ${off}, ${this.fill(l.fill, env)}, ${this.check(l, env)})?;`;
+    return `${rv}.align(${to}, ${origin}, ${this.fill(l.fill, env)}, ${this.check(l, env)})?;`;
   }
 
   /** Skipping a `padBefore`/`padAfter` layer's padding. */
   private padRead(l: Extract<IrLayer, { kind: "padBefore" | "padAfter" }>, env: Env): string {
     const n = `yr::int::len(${asInt(compile(this.ctx(env), l.count))})?`;
     return `${env.rv}.pad(${n}, ${this.fill(l.fill, env)}, ${this.check(l, env)})?;`;
-  }
-
-  /** Skipping a `padUntil` layer's padding after content that started at `start`. */
-  private padUntilRead(l: Extract<IrLayer, { kind: "padUntil" }>, start: string, env: Env): string {
-    const n = `yr::int::len(${asInt(compile(this.ctx(env), l.size))})?`;
-    return `${env.rv}.pad_until(${start}, ${n}, ${this.fill(l.fill, env)}, ${this.check(l, env)})?;`;
   }
 
   private fill(f: IrFill, env: Env): string {
@@ -530,25 +596,52 @@ export class ReadGen {
     const info = this.sm.byDecl.get(f)!;
     const rv = env.rv;
     const fs = tmp("fs");
+    const isHiddenPtr = f.hidden && f.name.startsWith("_ptr_");
     // Views: spans of every field, with the read context there.
     if (this.scan) this.emit(`let ${fs} = ${rv}.pos;`);
     const r: FieldRead = {
       f,
       info,
       env,
-      fenv: { ...env, field: f.name },
+      fenv: { ...env, field: f.name, elemPtr: this.isPtrTarget(f.name) },
       o: tmp("o"),
       target: info.conditional ? tmp("v") : info.local,
       ty: this.m.rustType(info.shape),
       ms: this.measured.has(f.name) ? sanitize(f.name) : undefined
     };
+    const disp = strLit(fieldDisplayName(f.name));
+    if (!this.scan && f.placement?.deferred) {
+      // Deferred placed field (Rule 8): postpone target read until all inline members finish.
+      const saved = this.out;
+      const body: string[] = [];
+      this.out = body;
+      if (info.conditional) {
+        const flag = tmp("def_flag");
+        saved.push(`let mut ${flag} = false;`);
+        this.emit(`${flag} = true;`);
+        const dbody: string[] = [];
+        this.out = dbody;
+        this.placedRead({ ...r, target: "__dv" });
+        this.checks(f.checks, info, "__dv", r.o, env);
+        this.emit(`${info.local} = Some(__dv);`);
+        this.out = saved;
+        this.emit(`${flag} = true;`);
+        this.deferred.push(`if ${flag} {`, ...indent(dbody), "}");
+      } else {
+        this.placedRead(r);
+        this.checks(f.checks, info, r.target, r.o, env);
+        this.out = saved;
+        this.deferred.push(...body);
+      }
+      return;
+    }
     let spanTarget = "None";
     if (f.virtual) this.virtualRead(r);
     else if (this.scan && f.from)
       this.emit(`let ${r.o} = ${rv}.pos;`, `let ${r.target}: ${r.ty} = Default::default();`);
-    else if (this.scan && f.placement) spanTarget = this.placeholderAt(r);
+    else if (this.scan && f.placement && !isHiddenPtr) spanTarget = this.placeholderAt(r);
     else if (f.from) this.streamRead(r);
-    else if (f.placement) this.placedRead(r);
+    else if (f.placement) spanTarget = this.placedRead(r);
     else spanTarget = this.inlineRead(r);
     if (this.scan) {
       const idx = this.fieldIndex.get(f)!;
@@ -556,103 +649,175 @@ export class ReadGen {
         `__spans[${idx}] = Some(yr::FieldSpan::of(${rv}, ${fs}, ${rv}.pos, ${spanTarget}, ${env.endian}));`
       );
     }
-    // Placeholders (unread targets, codec regions, streams) can't be checked.
-    if (!(this.scan && this.m.lazyField(f))) this.checks(f.checks, info, r.target, r.o, env);
+    // Placeholders (unread targets, codec regions, streams) can't be checked during scan.
+    if (!(this.scan && this.m.lazyField(f) && !isHiddenPtr))
+      this.checks(f.checks, info, r.target, r.o, env);
     if (info.conditional) this.emit(`${info.local} = Some(${r.target});`);
+    void disp;
   }
 
   /** A virtual field: no bytes; the value is computed from earlier fields. */
   private virtualRead({ f, info, env, fenv, o, target, ty, ms }: FieldRead): void {
     const ctx = this.ctx(fenv);
+    const disp = strLit(fieldDisplayName(f.name));
     const val = toStored(ctx, compile(ctx, f.virtual!.read), info.shape);
     this.emit(
       `let ${o} = ${env.rv}.pos;`,
-      `let ${target}: ${ty} = (|| -> yr::Result<${ty}> { Ok(${val}) })().rf(${strLit(f.name)}, ${o})?;`
+      `let ${target}: ${ty} = (|| -> yr::Result<${ty}> { Ok(${val}) })().rf(${disp}, ${o})?;`
     );
     if (ms) this.emit(`o_${ms} = ${env.rv}.offset();`, `s_${ms} = 0;`);
   }
 
-  /** Scans: an `at` field's placeholder; returns its span's target address. */
-  private placeholderAt({ f, env, o, target, ty, ms }: FieldRead): string {
+  /** Scans: a placed field's placeholder; returns its span's target address. */
+  private placeholderAt({ f, info, env, o, target, ty, ms }: FieldRead): string {
     const rv = env.rv;
-    const off = asInt(compile(this.ctx(env), f.placement!.offset));
+    const disp = strLit(fieldDisplayName(f.name));
+    const pl = f.placement!;
+    const ctx = this.ctx(env);
+    const off = asInt(compile(ctx, pl.offset));
     const pt = tmp("pt");
+    this.emit(`let ${o} = ${rv}.pos;`);
+    if (pl.nullWhen) {
+      const isNull = asBool(compile(ctx, pl.nullWhen));
+      this.emit(
+        `let ${pt}: Option<i128> = (|| -> yr::Result<Option<i128>> { if ${isNull} { Ok(None) } else { Ok(Some(${rv}.base as i128 + ${off})) } })().rf(${disp}, ${o})?;`,
+        // a nullable target's placeholder is null exactly when the target is
+        info.shape.k === "option"
+          ? `let ${target}: ${ty} = ${pt}.map(|_| Default::default());`
+          : `let ${target}: ${ty} = Default::default();`
+      );
+      if (ms)
+        this.emit(`o_${ms} = match ${pt} { Some(__p) => __p - ${rv}.base as i128, None => 0 };`);
+      return `${pt}.and_then(|__p| usize::try_from(__p).ok())`;
+    }
     this.emit(
-      `let ${o} = ${rv}.pos;`,
-      `let ${pt}: i128 = (|| -> yr::Result<i128> { Ok(${rv}.base as i128 + ${off}) })().rf(${strLit(f.name)}, ${o})?;`,
+      `let ${pt}: i128 = (|| -> yr::Result<i128> { Ok(${rv}.base as i128 + ${off}) })().rf(${disp}, ${o})?;`,
       `let ${target}: ${ty} = Default::default();`
     );
     if (ms) this.emit(`o_${ms} = ${pt} - ${rv}.base as i128;`);
-    // `@nullable(empty)`: offset 0 is an empty value (no target).
-    return f.placement!.emptyIsNull
-      ? `(if ${pt} == ${rv}.base as i128 { None } else { usize::try_from(${pt}).ok() })`
-      : `usize::try_from(${pt}).ok()`;
+    return `usize::try_from(${pt}).ok()`;
   }
 
   /** A `from` field, read from its stream's bytes. */
   private streamRead({ f, info, env, fenv, o, target, ty, ms }: FieldRead): void {
     const rv = env.rv;
+    const disp = strLit(fieldDisplayName(f.name));
     const sub = tmp("fr");
     const ssp = tmp("ssp");
     const inner = this.readType(f.type, { ...fenv, rv: sub });
     this.emit(
       `let ${o} = ${rv}.pos;`,
-      `let ${ssp}: Rc<yr::Space> = ${this.stream(f, env)}.rf(${strLit(f.name)}, ${o})?;`,
-      `let ${target}: ${ty} = { let mut ${sub}_v = ${rv}.sub_space(&${ssp}); let ${sub} = &mut ${sub}_v; (|| -> yr::Result<${ty}> { Ok(${boxed(info.shape, inner)}) })() }.rf(${strLit(f.name)}, ${o})?;`
+      `let ${ssp}: Rc<yr::Space> = ${this.stream(f, env)}.rf(${disp}, ${o})?;`,
+      `let ${target}: ${ty} = { let mut ${sub}_v = ${rv}.sub_space(&${ssp}); let ${sub} = &mut ${sub}_v; (|| -> yr::Result<${ty}> { Ok(${boxed(info.shape, inner)}) })() }.rf(${disp}, ${o})?;`
     );
     if (ms) this.emit(`o_${ms} = 0;`, `s_${ms} = ${ssp}.len() as i128;`);
   }
 
-  /** A field `at` an offset, read there (the position is kept). `@nullable(empty)`: 0 is empty. */
-  private placedRead({ f, info, env, fenv, o, target, ty, ms }: FieldRead): void {
+  /** `follow` / `follow_keyed` (with `_ref` when `@ref`) for a placed `Rc` target at `addr`. */
+  private followTargetExpr(
+    targetType: IrType,
+    targetShape: Shape,
+    addr: string,
+    env: Env,
+    isRef: boolean
+  ): string {
     const rv = env.rv;
-    const name = strLit(f.name);
-    const off = asInt(compile(this.ctx(env), f.placement!.offset));
-    const saved = tmp("sp");
-    // a struct that is its own target (`N me at o`, read while N is being read): a stub with its
-    // identity, like a pointer cycle
-    const st = f.type.kind === "struct" ? f.type : undefined;
-    const stubbed = (e: string): string => {
-      if (!st || this.wantScan || !this.m.identStructs.has(st.struct)) return e;
-      const sn = this.m.struct(st.struct).name;
-      const parts = this.structIdParts(st, fenv).join(", ");
-      return `match ${rv}.stub_here(${strLit(sn)}, &[${parts}]) { Some(__i) => ${this.ty(this.m.shapeOfType(st, "", false))} { __id: __i, ..Default::default() }, None => ${e} }`;
-    };
-    // a struct target with its own @size window: the window is part of its identity
-    const windowed = isWindowedStruct(f.type);
-    const readIt = `(|| -> yr::Result<${ty}> { Ok(${boxed(info.shape, stubbed(this.readType(f.type, fenv)))}) })()`;
-    const read = (at: string, into: string) => [
-      `let ${at} = ${rv}.pos;`,
-      ...(ms ? [`o_${ms} = ${rv}.offset();`] : []),
-      `let ${into}: ${ty} = ${windowed ? `{ ${rv}.window_target(true); let __x = ${readIt}; ${rv}.window_target(false); __x }` : readIt}.map_err(|e| ${rv}.past_end(${at}, e)).rf(${name}, ${at})?;`,
-      ...(ms ? [`s_${ms} = (${rv}.pos - ${at}) as i128;`] : []),
-      `${rv}.leave(${saved});`
-    ];
-    if (!f.placement!.emptyIsNull) {
-      this.emit(
-        `let ${saved} = ${rv}.enter_rel(${off}).rf(${name}, ${rv}.pos)?;`,
-        ...read(o, target)
-      );
-      return;
+    const p = tmp("p");
+    const targetTy = this.ty(targetShape);
+    if (this.wantScan) {
+      const sv = tmp("sv");
+      const windowed = isWindowedStruct(targetType);
+      return `{ let __ad: i128 = ${addr}; if __ad < 0 || __ad > ${rv}.target_end(__ad.min(usize::MAX as i128) as usize) as i128 { return Err(yr::YaffleError::eof(${rv}.pos, format!("pointer target 0x{:x} is outside the region", __ad))); } let ${sv} = (${rv}.pos, ${rv}.end, ${rv}.index, ${rv}.array_count, ${rv}.max_end); ${rv}.end = ${rv}.target_end(__ad as usize); ${rv}.pos = __ad as usize; ${rv}.index = None; ${rv}.array_count = None; ${windowed ? `${rv}.window_target(true); ` : ""}let __x = ${this.readType(targetType, env)}; ${windowed ? `${rv}.window_target(false); ` : ""}let __end_pos = ${rv}.pos; ${rv}.last_target_end = __end_pos; ${rv}.pos = ${sv}.0; ${rv}.end = ${sv}.1; ${rv}.index = ${sv}.2; ${rv}.array_count = ${sv}.3; ${rv}.max_end = if ${isRef} { ${sv}.4 } else { ${sv}.4.max(${rv}.max_end).max(__end_pos) }; Rc::new(__x) }`;
     }
-    const pv = tmp("pv");
+    const stub =
+      targetShape.k === "struct" && this.m.identStructs.has(targetShape.id)
+        ? `Some((${strLit(this.m.struct(targetShape.id).name)}, |__i: yr::Ident| ${targetTy} { __id: __i, ..Default::default() }))`
+        : "None";
+    let tx: IrType = targetType;
+    while (tx.kind === "layered" || tx.kind === "transform") tx = tx.inner;
+    const ctx = this.ctx(env);
+    const parts: string[] = [];
+    if (
+      (tx.kind === "array" || tx.kind === "bytes" || tx.kind === "string") &&
+      tx.length.kind === "count"
+    )
+      parts.push(asInt(compile(ctx, tx.length.expr)));
+    if (tx.kind === "struct") parts.push(...this.structIdParts(tx, env));
+    const read = `|${p}| Ok(${this.readType(targetType, { ...env, rv: p })})`;
+    const fn = parts.length
+      ? isRef
+        ? "follow_keyed_ref"
+        : "follow_keyed"
+      : isRef
+        ? "follow_ref"
+        : "follow";
+    return parts.length
+      ? `${rv}.${fn}::<${targetTy}>(${addr}, ${strLit(typeHash(targetType))}, &[${parts.join(", ")}], ${stub}, ${read})?`
+      : `${rv}.${fn}::<${targetTy}>(${addr}, ${strLit(typeHash(targetType))}, ${stub}, ${read})?`;
+  }
+
+  /** A field `at` an offset, read there (the position is kept). Returns scan target expr. */
+  private placedRead({ f, info, env, fenv, o, target, ty, ms }: FieldRead): string {
+    const rv = env.rv;
+    const disp = strLit(fieldDisplayName(f.name));
+    const pl = f.placement!;
+    const isRef = pl.ownership === "ref";
+    const isRc = this.isRcShape(info.shape);
+    const ctx = this.ctx(env);
+    const off = asInt(compile(ctx, pl.offset));
+    const targetShape = this.m.shapeOfType(f.type, "", !isRc, false);
+    const targetExpr = (addrVar: string) => {
+      if (isRc) {
+        const inner = this.followTargetExpr(f.type, targetShape, addrVar, fenv, isRef);
+        return `{ let __ad = ${addrVar}; let __res = ${inner}; ${ms ? `o_${ms} = __ad - ${rv}.base as i128; s_${ms} = (${rv}.last_target_end as i128 - __ad).max(0);` : ""} __res }`;
+      }
+      const saved = tmp("sp");
+      const at = tmp("at");
+      const st = f.type.kind === "struct" ? f.type : undefined;
+      const stubbed = (e: string): string => {
+        if (!st || this.wantScan || !this.m.identStructs.has(st.struct)) return e;
+        const sn = this.m.struct(st.struct).name;
+        const parts = this.structIdParts(st, fenv).join(", ");
+        return `match ${rv}.stub_here(${strLit(sn)}, &[${parts}]) { Some(__i) => ${this.ty(this.m.shapeOfType(st, "", false))} { __id: __i, ..Default::default() }, None => ${e} }`;
+      };
+      const windowed = isWindowedStruct(f.type);
+      const valTy = this.ty(targetShape);
+      const readIt = `(|| -> yr::Result<${valTy}> { Ok(${boxed(targetShape, stubbed(this.readType(f.type, fenv)))}) })()`;
+      return `{ let ${saved} = ${rv}.enter_rel(${addrVar} - ${rv}.base as i128).rf(${disp}, ${rv}.pos)?; let ${at} = ${rv}.pos; ${ms ? `o_${ms} = ${rv}.offset();` : ""} let __res = ${windowed ? `{ ${rv}.window_target(true); let __x = ${readIt}; ${rv}.window_target(false); __x }` : readIt}.map_err(|e| ${rv}.past_end(${at}, e)).rf(${disp}, ${at})?; ${ms ? `s_${ms} = (${rv}.pos - ${at}) as i128;` : ""} ${rv}.leave_target(${saved}, ${isRef}); __res }`;
+    };
+    const ad = tmp("ad");
+    this.emit(`let ${o} = ${rv}.pos;`);
+    if (pl.nullWhen) {
+      const isNull = asBool(compile(ctx, pl.nullWhen));
+      const nullVal = pl.emptyIsNull
+        ? isRc
+          ? `Rc::new(<${this.ty(targetShape)}>::default())`
+          : "Default::default()"
+        : "None";
+      this.emit(
+        `let ${ad}: Option<i128> = (|| -> yr::Result<Option<i128>> { if ${isNull} { Ok(None) } else { Ok(Some(${rv}.base as i128 + ${off})) } })().rf(${disp}, ${o})?;`,
+        `let ${target}: ${ty} = match ${ad} {`,
+        `    None => { ${ms ? `o_${ms} = 0; s_${ms} = 0; ` : ""}${nullVal} }`,
+        `    Some(__addr) => {`,
+        // (an inline target adds the field to error paths itself)
+        `        let __v = (|| -> yr::Result<_> { Ok(${targetExpr("__addr")}) })()${isRc ? `.rf(${disp}, ${o})` : ""}?;`,
+        `        ${pl.emptyIsNull ? "__v" : "Some(__v)"}`,
+        "    }",
+        "};"
+      );
+      return `${ad}.and_then(|__p| usize::try_from(__p).ok())`;
+    }
     this.emit(
-      `let ${o} = ${rv}.pos;`,
-      `let ${pv}: i128 = (|| -> yr::Result<i128> { Ok(${off}) })().rf(${name}, ${o})?;`,
-      `let ${target}: ${ty} = if ${pv} == 0 {`,
-      ...(ms ? [`    o_${ms} = 0;`, `    s_${ms} = 0;`] : []),
-      "    Default::default()",
-      "} else {",
-      `    let ${saved} = ${rv}.enter_rel(${pv}).rf(${name}, ${rv}.pos)?;`,
-      ...indent([...read(tmp("o"), "__x"), "__x"]),
-      "};"
+      `let ${ad}: i128 = (|| -> yr::Result<i128> { Ok(${rv}.base as i128 + ${off}) })().rf(${disp}, ${o})?;`,
+      `let ${target}: ${ty} = (|| -> yr::Result<${ty}> { Ok(${targetExpr(ad)}) })()${isRc ? `.rf(${disp}, ${o})` : ""}?;`
     );
+    return `usize::try_from(${ad}).ok()`;
   }
 
   /** A field read at the position (leading padding first); returns its span's target address. */
   private inlineRead({ f, info, env, fenv, o, target, ty, ms }: FieldRead): string {
     const rv = env.rv;
-    const name = strLit(f.name);
+    const disp = strLit(fieldDisplayName(f.name));
     // Leading alignment and padding come before the field's measured span.
     const { inner, layers } = effectiveLayers(this.m, f.type);
     const { leading, rest } = splitLeading(layers);
@@ -663,41 +828,16 @@ export class ReadGen {
           : this.padRead(l as Extract<IrLayer, { kind: "padBefore" }>, env)
       );
       this.emit(
-        `{ let __lp = ${rv}.pos; (|| -> yr::Result<()> { ${pads.join(" ")} Ok(()) })().rf(${name}, __lp)?; }`
+        `{ let __lp = ${rv}.pos; (|| -> yr::Result<()> { ${pads.join(" ")} Ok(()) })().rf(${disp}, __lp)?; }`
       );
     }
     this.emit(`let ${o} = ${rv}.pos;`);
     if (ms) this.emit(`o_${ms} = ${rv}.offset();`);
-    const deferred =
-      !this.scan &&
-      inner.kind === "pointer" &&
-      inner.origin &&
-      originUsesFields(inner.origin) &&
-      rest.length === 0 &&
-      !info.conditional &&
-      rv === "r" &&
-      f.checks.length === 0;
-    if (deferred) {
-      // The origin uses field offsets (maybe of later fields): follow once the struct is read.
-      const praw = tmp("praw");
-      const pi = primInfo(inner.storage);
-      this.emit(
-        `let ${praw}: u64 = ${rv}.uint(${pi.bytes}, ${endianCode(inner.storageEndian, env.endian)}).rf(${name}, ${o})?;`
-      );
-      if (ms) this.emit(`s_${ms} = (${rv}.pos - ${o}) as i128;`);
-      this.deferred.push(
-        `let ${target}: ${ty} = (|| -> yr::Result<${ty}> { Ok(${this.pointer(inner, fenv, praw)}) })().rf(${name}, ${o})?;`
-      );
-      return "None";
-    }
     this.emit(
-      `let ${target}: ${ty} = (|| -> yr::Result<${ty}> { Ok(${boxed(info.shape, this.layered(inner, rest, fenv))}) })().rf(${name}, ${o})?;`
+      `let ${target}: ${ty} = (|| -> yr::Result<${ty}> { Ok(${boxed(info.shape, this.layered(inner, rest, fenv))}) })().rf(${disp}, ${o})?;`
     );
     if (ms) this.emit(`s_${ms} = (${rv}.pos - ${o}) as i128;`);
-    // Pointer targets (not with an `@origin`, which views evaluate when following).
-    if (!this.scan || inner.kind !== "pointer" || inner.origin) return "None";
-    const nullValue = inner.nullValue !== undefined ? `Some(${inner.nullValue}_i128)` : "None";
-    return `yr::view::pointer_target(${rv}.src(), ${o}, ${ptrFormat(inner, env.endian)}, ${rv}.base, ${nullValue})`;
+    return "None";
   }
 
   /** Views: statements checking a field read on demand (`place` holds the value). */
@@ -728,24 +868,25 @@ export class ReadGen {
     o: string,
     env: Env
   ): void {
+    const disp = strLit(fieldDisplayName(info.name));
+    const zeroSelf = info.ir?.zeroSelf;
     for (const c of checks) {
       if (c.deferred) {
-        // `@verify`: once the members are read (the formula may read later fields); a
-        // conditional field's value is in its `Option` local by then
+        // `@verify`: once all members (and `@base` `max_end`) are resolved.
         const at = info.conditional ? "(*__vf)" : place;
-        const ctx = this.ctx(env, { place: at, shape: info.shape });
+        const ctx = this.ctx(env, { place: at, shape: info.shape }, zeroSelf);
         const cond = asBool(compile(ctx, c.expr));
-        const check = `if !${cond} { return Err(yr::check_failed(${info.conditional ? `${env.rv}.pos` : o}, ${strLit(c.message)}).in_field(${strLit(info.name)})); }`;
-        this.deferred.push(
+        const check = `if !${cond} { return Err(yr::check_failed(${info.conditional ? `${env.rv}.pos` : o}, ${strLit(c.message)}).in_field(${disp})); }`;
+        this.verifyChecks.push(
           info.conditional ? `if let Some(__vf) = &${info.local} { ${check} }` : check
         );
         continue;
       }
-      const ctx = this.ctx(env, { place, shape: info.shape });
+      const ctx = this.ctx(env, { place, shape: info.shape }, zeroSelf);
       const cond = asBool(compile(ctx, c.expr));
       const guard = c.strictOnly ? `${env.rv}.strict && !${cond}` : `!${cond}`;
       this.emit(
-        `if ${guard} { return Err(yr::check_failed(${o}, ${strLit(c.message)}).in_field(${strLit(info.name)})); }`
+        `if ${guard} { return Err(yr::check_failed(${o}, ${strLit(c.message)}).in_field(${disp})); }`
       );
     }
   }
@@ -828,14 +969,6 @@ export class ReadGen {
         if (!ef) throw new BackendError(`${esm.name} has no field ${st.field}`);
         return `${localPlace(f, f.conditional)}.iter().flat_map(|__e| __e.${ef.ident}.iter().copied()).collect()`;
       }
-      case "slice": {
-        const inner = this.streamBytes(st.stream, env);
-        const ctx = this.ctx(env);
-        const s = `yr::int::len(${asInt(compile(ctx, st.start))})?`;
-        const e = st.end ? `yr::int::len(${asInt(compile(ctx, st.end))})?` : undefined;
-        const v = tmp("sl");
-        return `{ let ${v}: Vec<u8> = ${inner}; let __a = ${s}; let __b = ${e ?? `${v}.len()`}; if __a > __b || __b > ${v}.len() { return Err(yr::YaffleError::range("stream slice out of range")); } ${v}[__a..__b].to_vec() }`;
-      }
     }
   }
 
@@ -860,15 +993,12 @@ export class ReadGen {
         return `{ ${this.padRead(l, env)} ${this.layered(inner, rest, env)} }`;
       case "padAfter":
         return `{ let ${v} = ${this.layered(inner, rest, env)}; ${this.padRead(l, env)} ${v} }`;
-      case "padUntil": {
-        const s = tmp("s");
-        return `{ let ${s} = ${rv}.pos; let ${v} = ${this.layered(inner, rest, env)}; ${this.padUntilRead(l, s, env)} ${v} }`;
-      }
       case "alignEnd":
         return `{ let ${v} = ${this.layered(inner, rest, env)}; ${this.alignRead(l, env)} ${v} }`;
       case "size": {
         const e = tmp("e");
-        return `{ let ${e} = ${rv}.narrow(yr::int::len(${asInt(compile(ctx, l.size))})?)?; let ${v} = ${this.layered(inner, rest, env)}; ${rv}.close_window(${e})?; ${v} }`;
+        const fill = l.fill ? this.fill(l.fill, env) : "yr::Fill::Byte(0)";
+        return `{ let ${e} = ${rv}.narrow(yr::int::len(${asInt(compile(ctx, l.size))})?)?; let ${v} = ${this.layered(inner, rest, env)}; ${rv}.close_window(${e}, ${fill}, ${this.check(l, env)})?; ${v} }`;
       }
       case "endian": {
         const e = tmp("en");
@@ -906,6 +1036,10 @@ export class ReadGen {
     switch (t.kind) {
       case "prim":
         return readPrim(rv, t.prim, endianCode(t.endian, env.endian));
+      case "dynInt": {
+        const w = asInt(compile(this.ctx(env), t.width));
+        return `${rv}.${t.signed ? "dyn_sint" : "dyn_uint"}(${w}, ${endianCode(t.endian, env.endian)})?`;
+      }
       case "bool":
         return `${rv}.bool()?`;
       case "string": {
@@ -913,17 +1047,36 @@ export class ReadGen {
           t.length.kind === "count"
             ? `yr::StrLen::${t.exact ? "Exact" : "Count"}(${this.lengthOf(t.length.expr, env)})`
             : t.length.kind === "until"
-              ? "yr::StrLen::Until"
-              : t.exact
-                ? "yr::StrLen::RestExact"
-                : "yr::StrLen::Rest";
+              ? `yr::StrLen::Until(yr::int::to::<u64>(${asInt(compile(this.ctx(env), t.length.terminator))})?)`
+              : `yr::StrLen::${t.exact ? "RestExact" : "Rest"}(${t.length.kind === "rest" && t.length.reserveEnd ? `${t.length.reserveEnd}usize` : "0"})`;
         return `${rv}.string(${encodingRust(t.encoding)}, ${endianCode(t.endian, env.endian)}, ${len})?`;
       }
       case "bytes":
         if (t.length.kind === "count") return `${rv}.bytes(${this.lengthOf(t.length.expr, env)})?`;
-        if (t.length.kind === "until")
-          return `${rv}.bytes_until(${byteTerm(t.length.terminator)})?`;
-        return `${rv}.bytes_rest()?`;
+        if (t.length.kind === "until") {
+          const term = `yr::int::to::<u8>(${asInt(compile(this.ctx(env), t.length.terminator))})?`;
+          return `${rv}.bytes_until(${term})?`;
+        }
+        if (t.length.kind === "untilPredicate") {
+          const b = tmp("b");
+          const x = tmp("x");
+          const p = tmp("up");
+          const pred = asBool(
+            compile(
+              this.ctx(env, { place: x, shape: { k: "int", rust: "u8", bits: 8, signed: false } }),
+              t.length.predicate
+            )
+          );
+          return `{ let mut ${b}: Vec<u8> = Vec::new(); loop { let ${x} = ${rv}.u8()?; let ${p} = ${pred}; ${b}.push(${x}); if ${p} { break; } } ${b} }`;
+        }
+        if (t.length.kind === "while") {
+          const b = tmp("b");
+          const i = tmp("i");
+          const si = tmp("si");
+          const cond = asBool(compile(this.ctx(env), t.length.condition));
+          return `{ let mut ${b}: Vec<u8> = Vec::new(); let ${si} = ${rv}.index; for ${i} in 0usize.. { ${rv}.index = Some(${i}); if !${cond} { break; } ${b}.push(${rv}.u8()?); } ${rv}.index = ${si}; ${b} }`;
+        }
+        return `${rv}.bytes_rest(${t.length.reserveEnd ? `${t.length.reserveEnd}usize` : "0"})?`;
       case "array":
         return this.array(t, env);
       case "struct": {
@@ -947,8 +1100,6 @@ export class ReadGen {
         const st = en.ir.storage;
         return `{ let ${at} = ${rv}.pos; let ${raw} = ${readPrim(rv, st, endianCode(t.endian, env.endian))}; ${en.name}::from_raw(${raw}).ok_or_else(|| yr::YaffleError::check(${at}, format!("{} is not a member of ${en.name}", ${raw})))? }`;
       }
-      case "pointer":
-        return this.pointer(t, env);
       case "extern": {
         const ex = this.m.extern(t.extern);
         if (ex.kind !== "type") throw new BackendError(`${ex.name} is not an extern type`);
@@ -991,52 +1142,131 @@ export class ReadGen {
     const a = tmp("a");
     const i = tmp("i");
     const si = tmp("si");
-    const elemShape = this.m.shapeOfType(t.element, "", false);
-    const elemTy = this.ty(elemShape);
-    const eenv: Env = { ...env, indices: [...env.indices, i] };
-    const elem = `(|| -> yr::Result<${elemTy}> { Ok(${this.readType(t.element, eenv)}) })().ri(${i})?`;
-    const pre = `let mut ${a}: Vec<${elemTy}> = Vec::new(); let ${si} = ${rv}.index;`;
-    const post = `${rv}.index = ${si}; ${a}`;
-    if (t.elementPlacement) {
-      const off = tmp("off");
-      const sp = tmp("sp");
-      const offCode = asInt(compile(this.ctx(env), t.elementPlacement));
-      const head =
-        t.length.kind === "count"
-          ? `for ${i} in 0..${this.lengthOf(t.length.expr, env)} {`
-          : `for ${i} in 0usize.. {`;
-      const stop = t.length.kind === "rest" ? `if ${off} >= ${rv}.end_rel() { break; }` : "";
-      return `{ ${pre} ${head} ${rv}.index = Some(${i}); let ${off} = ${offCode}; ${stop} let ${sp} = ${rv}.enter_rel(${off}).ri(${i})?; let __x = ${elem}; ${rv}.leave(${sp}); ${a}.push(__x); } ${post} }`;
+    const sc = tmp("sc");
+    const ep = t.elementPlacement;
+    const isRc = Boolean(env.elemPtr || ep?.ownership === "ref");
+    const isNull = ep?.nullWhen !== undefined && !ep.emptyIsNull;
+    const rawElemShape = this.m.shapeOfType(t.element, "", !isRc, false);
+    const wrappedShape: Shape = ep
+      ? isNull
+        ? { k: "option", inner: isRc ? { k: "rc", inner: rawElemShape } : rawElemShape }
+        : isRc
+          ? { k: "rc", inner: rawElemShape }
+          : rawElemShape
+      : rawElemShape;
+    const elemTy = this.ty(wrappedShape);
+    const selfRef = arraySelfRefs(t, env.field);
+    const eenv: Env = {
+      ...env,
+      indices: [...env.indices, i],
+      elemPtr: false,
+      selfArray:
+        selfRef && env.field && !env.selfArray
+          ? {
+              name: env.field,
+              // views scan struct elements (`yr::Scan`): expressions see their values
+              local:
+                this.wantScan && wrappedShape.k === "struct"
+                  ? `(${a}.iter().map(|__s| __s.value.clone()).collect::<Vec<${this.m.rustType(wrappedShape)}>>())`
+                  : a,
+              elemShape: wrappedShape
+            }
+          : env.selfArray
+    };
+    const ectx = this.ctx(eenv);
+    const pre = `let mut ${a}: Vec<${elemTy}> = Vec::new(); let ${si} = ${rv}.index; let ${sc} = ${rv}.array_count;`;
+    const post = `${rv}.index = ${si}; ${rv}.array_count = ${sc}; ${a}`;
+    if (ep) {
+      const isRef = ep.ownership === "ref";
+      const readVal = (targetEnv: Env, targetIdx: string): string => {
+        const off = asInt(compile(this.ctx(targetEnv), ep.offset));
+        const resCheck =
+          t.length.kind === "rest"
+            ? `if ${off} >= ${rv}.end_rel()${t.length.reserveEnd ? ` - ${t.length.reserveEnd}_i128` : ""} { break; }`
+            : "";
+        const ad = tmp("ad");
+        const readOne = (): string => {
+          if (this.scan && !this.wantScan && isRc) {
+            return `Rc::new(<${this.ty(rawElemShape)}>::default())`;
+          }
+          if (isRc) {
+            return this.followTargetExpr(t.element, rawElemShape, ad, targetEnv, isRef);
+          }
+          const sp = tmp("sp");
+          const valTy = this.ty(rawElemShape);
+          const inner = `(|| -> yr::Result<${valTy}> { Ok(${this.readType(t.element, targetEnv)}) })()`;
+          return `{ let ${sp} = ${rv}.enter_rel(${ad} - ${rv}.base as i128).ri(${targetIdx})?; let __el = ${inner}.ri(${targetIdx})?; ${rv}.leave_target(${sp}, ${isRef}); __el }`;
+        };
+        if (ep.nullWhen) {
+          const isNullExpr = asBool(compile(this.ctx(targetEnv), ep.nullWhen));
+          const nullVal = ep.emptyIsNull
+            ? isRc
+              ? `Rc::new(<${this.ty(rawElemShape)}>::default())`
+              : "Default::default()"
+            : "None";
+          return `{ if ${isNullExpr} { ${nullVal} } else { let ${ad} = ${rv}.base as i128 + ${off}; ${resCheck} let __el = ${readOne()}; ${ep.emptyIsNull ? "__el" : "Some(__el)"} } }`;
+        }
+        return `{ let ${ad} = ${rv}.base as i128 + ${off}; ${resCheck} ${readOne()} }`;
+      };
+      if (t.length.kind === "count") {
+        const n = tmp("n");
+        return `{ let ${n} = ${this.lengthOf(t.length.expr, env)}; ${pre} ${rv}.array_count = Some(${n}); for ${i} in 0..${n} { ${rv}.index = Some(${i}); let __v = ${readVal(eenv, i)}; ${a}.push(__v); } ${post} }`;
+      }
+      if (t.length.kind === "rest") {
+        return `{ ${pre} ${rv}.array_count = None; for ${i} in 0usize.. { ${rv}.index = Some(${i}); let __v = ${readVal(eenv, i)}; ${a}.push(__v); } ${post} }`;
+      }
+      if (t.length.kind === "while") {
+        const cond = asBool(compile(ectx, t.length.condition));
+        return `{ ${pre} ${rv}.array_count = None; for ${i} in 0usize.. { ${rv}.index = Some(${i}); if !${cond} { break; } let __v = ${readVal(eenv, i)}; ${a}.push(__v); } ${post} }`;
+      }
+      if (t.length.kind === "until") {
+        const term = compile(this.ctx(env), t.length.terminator);
+        const x = tmp("x");
+        const innerPlace = isNull ? `${x}.as_ref()` : x;
+        const eq = eqExpr(load(innerPlace, rawElemShape), term);
+        return `{ ${pre} ${rv}.array_count = None; for ${i} in 0usize.. { ${rv}.index = Some(${i}); let ${x}: ${elemTy} = ${readVal(eenv, i)}; if ${eq} { break; } ${a}.push(${x}); } ${post} }`;
+      }
+      const x = tmp("x");
+      const itPlace = this.wantScan && rawElemShape.k === "struct" ? `${x}.value` : x;
+      const stop = asBool(
+        compile(this.ctx(eenv, { place: itPlace, shape: rawElemShape }), t.length.predicate)
+      );
+      return `{ ${pre} ${rv}.array_count = None; for ${i} in 0usize.. { ${rv}.index = Some(${i}); let ${x}: ${elemTy} = ${readVal(eenv, i)}; let __stop = ${stop}; ${a}.push(${x}); if __stop { break; } } ${post} }`;
     }
+    const rawElemTy = this.ty(rawElemShape);
+    const elem = `(|| -> yr::Result<${rawElemTy}> { Ok(${this.readType(t.element, eenv)}) })().ri(${i})?`;
     switch (t.length.kind) {
       case "count": {
         const n = tmp("n");
-        return `{ let ${n} = ${this.lengthOf(t.length.expr, env)}; ${pre} ${a}.reserve(${n}.min(1 << 16)); for ${i} in 0..${n} { ${rv}.index = Some(${i}); ${a}.push(${elem}); } ${post} }`;
+        return `{ let ${n} = ${this.lengthOf(t.length.expr, env)}; ${pre} ${rv}.array_count = Some(${n}); ${a}.reserve(${n}.min(1 << 16)); for ${i} in 0..${n} { ${rv}.index = Some(${i}); ${a}.push(${elem}); } ${post} }`;
       }
       case "until": {
         const term = compile(this.ctx(env), t.length.terminator);
         const x = tmp("x");
-        const eq = eqExpr(load(x, elemShape), term);
-        return `{ ${pre} let mut ${i}: usize = 0; loop { ${rv}.index = Some(${i}); let ${x}: ${elemTy} = ${elem}; if ${eq} { break; } ${a}.push(${x}); ${i} += 1; } ${post} }`;
+        const eq = eqExpr(load(x, rawElemShape), term);
+        return `{ ${pre} ${rv}.array_count = None; let mut ${i}: usize = 0; loop { ${rv}.index = Some(${i}); let ${x}: ${rawElemTy} = ${elem}; if ${eq} { break; } ${a}.push(${x}); ${i} += 1; } ${post} }`;
       }
-      case "rest":
-        return `{ ${pre} let mut ${i}: usize = 0; while ${rv}.pos < ${rv}.end { ${rv}.index = Some(${i}); ${a}.push(${elem}); ${i} += 1; } ${post} }`;
-      case "before": {
-        // Stop before an element equal to the terminator (not consumed), or at the region end.
-        const term = compile(this.ctx(env), t.length.terminator);
-        const x = tmp("x");
-        const snap = tmp("snap");
-        const eq = eqExpr(load(x, elemShape), term);
-        return `{ ${pre} let mut ${i}: usize = 0; loop { if ${rv}.pos >= ${rv}.end { break; } ${rv}.index = Some(${i}); let ${snap} = ${rv}.snapshot(); let ${x}: ${elemTy} = ${elem}; if ${eq} { ${rv}.restore(${snap}); break; } ${a}.push(${x}); ${i} += 1; } ${post} }`;
+      case "rest": {
+        if (t.length.reserveEnd) {
+          const res = tmp("res");
+          const avail = tmp("av");
+          const rw = tmp("rw");
+          return `{ let ${res}: usize = ${t.length.reserveEnd}; let ${avail} = ${rv}.end.saturating_sub(${rv}.pos); if ${avail} < ${res} { return Err(yr::YaffleError::eof(${rv}.pos, format!("need {} trailing bytes at 0x{:x}, only {} left", ${res}, ${rv}.pos, ${avail}))); } let ${rw} = ${rv}.narrow(${avail} - ${res})?; ${pre} ${rv}.array_count = None; let mut ${i}: usize = 0; while ${rv}.pos < ${rv}.end { ${rv}.index = Some(${i}); ${a}.push(${elem}); ${i} += 1; } ${rv}.end = ${rw}; ${post} }`;
+        }
+        return `{ ${pre} ${rv}.array_count = None; let mut ${i}: usize = 0; while ${rv}.pos < ${rv}.end { ${rv}.index = Some(${i}); ${a}.push(${elem}); ${i} += 1; } ${post} }`;
+      }
+      case "while": {
+        const cond = asBool(compile(ectx, t.length.condition));
+        return `{ ${pre} ${rv}.array_count = None; let mut ${i}: usize = 0; loop { ${rv}.index = Some(${i}); if !${cond} { break; } ${a}.push(${elem}); ${i} += 1; } ${post} }`;
       }
       case "untilPredicate": {
         // Stop after the first element satisfying the predicate (`it` = that element).
         const x = tmp("x");
-        const itPlace = this.wantScan && elemShape.k === "struct" ? `${x}.value` : x;
+        const itPlace = this.wantScan && rawElemShape.k === "struct" ? `${x}.value` : x;
         const stop = asBool(
-          compile(this.ctx(env, { place: itPlace, shape: elemShape }), t.length.predicate)
+          compile(this.ctx(eenv, { place: itPlace, shape: rawElemShape }), t.length.predicate)
         );
-        return `{ ${pre} let mut ${i}: usize = 0; loop { ${rv}.index = Some(${i}); let ${x}: ${elemTy} = ${elem}; let __stop = ${stop}; ${a}.push(${x}); if __stop { break; } ${i} += 1; } ${post} }`;
+        return `{ ${pre} ${rv}.array_count = None; let mut ${i}: usize = 0; loop { ${rv}.index = Some(${i}); let ${x}: ${rawElemTy} = ${elem}; let __stop = ${stop}; ${a}.push(${x}); if __stop { break; } ${i} += 1; } ${post} }`;
       }
     }
   }
@@ -1048,68 +1278,6 @@ export class ReadGen {
       const a = t.args[i];
       return (a && identityPart(pm, toParamValue(ctx, compile(ctx, a), pm.shape))) ?? [];
     });
-  }
-
-  /** A pointer read here, or from its stored value `rawVar` (read earlier). */
-  pointer(t: Extract<IrType, { kind: "pointer" }>, env: Env, rawVar?: string): string {
-    const rv = env.rv;
-    const pi = primInfo(t.storage);
-    const fa = tmp("fa");
-    const u = tmp("pu");
-    const p = tmp("p");
-    const e = endianCode(t.storageEndian, env.endian);
-    const signedRaw = `(yr::prim::sign_extend(${u}, ${pi.bits}) as i128)`;
-    const raw = pi.signed ? signedRaw : `(${u} as i128)`;
-    const off = t.relative ? signedRaw : raw;
-    const targetShape = this.m.shapeOfType(t.target, "", false);
-    const targetTy = this.ty(targetShape);
-    let follow: string;
-    if (this.scan) {
-      // Scans don't follow pointers: the target is a placeholder, its address is in the span.
-      follow = `Rc::new(<${targetTy}>::default())`;
-    } else {
-      if (t.origin && originUsesFields(t.origin) && !rawVar)
-        throw new BackendError(
-          "@origin using field offsets is supported on plain pointer fields only (not in arrays, conditionals or layers) by the Rust target"
-        );
-      // `@origin(expr)`: target = base + origin + value.
-      const origin = t.origin ? ` + ${asInt(compile(this.ctx(env), t.origin))}` : "";
-      const addr = t.relative ? `${fa} as i128 + ${off}` : `${rv}.base as i128${origin} + ${off}`;
-      if (this.wantScan) {
-        // Views of targets: scanned where they are (identity comes when they are materialized).
-        const sv = tmp("sv");
-        follow = `{ let __ad: i128 = ${addr}; if __ad < 0 || __ad > ${rv}.target_end(__ad.min(usize::MAX as i128) as usize) as i128 { return Err(yr::YaffleError::eof(${rv}.pos, format!("pointer target 0x{:x} is outside the region", __ad))); } let ${sv} = (${rv}.pos, ${rv}.end); ${rv}.end = ${rv}.target_end(__ad as usize); ${rv}.pos = __ad as usize; let __x = ${this.readType(t.target, env)}; ${rv}.leave(${sv}); Rc::new(__x) }`;
-      } else {
-        const stub =
-          targetShape.k === "struct" && this.m.identStructs.has(targetShape.id)
-            ? `Some((${strLit(this.m.struct(targetShape.id).name)}, |__i: yr::Ident| ${targetTy} { __id: __i, ..Default::default() }))`
-            : "None";
-        // Same address, same type: lengths and struct arguments are part of the type.
-        let tx: IrType = t.target;
-        while (tx.kind === "layered" || tx.kind === "transform") tx = tx.inner;
-        const ctx = this.ctx(env);
-        const parts: string[] = [];
-        if (
-          (tx.kind === "array" || tx.kind === "bytes" || tx.kind === "string") &&
-          tx.length.kind === "count"
-        )
-          parts.push(asInt(compile(ctx, tx.length.expr)));
-        if (tx.kind === "struct") parts.push(...this.structIdParts(tx, env));
-        const read = `|${p}| Ok(${this.readType(t.target, { ...env, rv: p })})`;
-        follow = parts.length
-          ? `${rv}.follow_keyed::<${targetTy}>(${addr}, ${strLit(typeHash(t.target))}, &[${parts.join(", ")}], ${stub}, ${read})?`
-          : `${rv}.follow::<${targetTy}>(${addr}, ${strLit(typeHash(t.target))}, ${stub}, ${read})?`;
-      }
-    }
-    const head = rawVar
-      ? `let ${fa} = 0usize; let _ = ${fa}; let ${u}: u64 = ${rawVar};`
-      : `let ${fa} = ${rv}.pos; let ${u} = ${rv}.uint(${pi.bytes}, ${e})?;`;
-    if (t.nullValue !== undefined && t.emptyIsNull)
-      return `{ ${head} if ${raw} == ${t.nullValue}_i128 { Rc::new(<${targetTy}>::default()) } else { ${follow} } }`;
-    if (t.nullValue !== undefined) {
-      return `{ ${head} if ${raw} == ${t.nullValue}_i128 { None } else { Some(${follow}) } }`;
-    }
-    return `{ ${head} ${follow} }`;
   }
 }
 
@@ -1142,11 +1310,6 @@ export function readPrim(rv: string, p: string, e: string): string {
   }
 }
 
-function byteTerm(e: IrExpr): string {
-  if (e.kind === "literal" && e.value.kind === "int") return `${Number(e.value.value) & 0xff}u8`;
-  throw new BackendError("bytes terminator must be an integer literal");
-}
-
 export function codecArg(c: CExpr, kind: string | undefined): string {
   switch (c.t.k) {
     case "int":
@@ -1166,18 +1329,6 @@ export function codecArg(c: CExpr, kind: string | undefined): string {
     default:
       throw new BackendError(`unsupported codec argument (${c.t.k}${kind ? ", " + kind : ""})`);
   }
-}
-
-/** Does an `@origin` expression measure fields (other than `this`)? */
-function originUsesFields(e: IrExpr): boolean {
-  let uses = false;
-  walkExpr(e, x => {
-    if (x.kind === "call" && x.callee.kind === "builtin") {
-      const a = x.args[0];
-      if (a && a.kind === "field") uses = true;
-    }
-  });
-  return uses;
 }
 
 /** Wraps a read value for a boxed (recursive) field. */

@@ -273,67 +273,63 @@ pub fn split_fit(
     Ok(out)
 }
 
-/// One `from raw[start..end]` field's encoding, for [`assemble_slices`].
-pub struct SlicePart<'b> {
-    /// Field name (error messages).
-    pub name: &'static str,
-    pub start: i128,
-    /// Slice end (exclusive); `None`: to the end of the stream.
-    pub end: Option<i128>,
-    pub bytes: &'b [u8],
+/// Bounds check for `expr[start..end]` (`RANGE` on invalid bounds).
+#[inline]
+pub fn slice_range(len: usize, start: i128, end: Option<i128>) -> Result<std::ops::Range<usize>> {
+    let e = end.unwrap_or(len as i128);
+    if start < 0 || e < start || e > len as i128 {
+        return Err(YaffleError::range(format!("slice [{start}, {e}) out of bounds for length {len}")));
+    }
+    Ok((start as usize)..(e as usize))
 }
 
-/// Write side of stream slices: the sliced bytes are a zero-filled buffer of `length` bytes
-/// (`None`: the largest slice end) with every slice field's encoding written at its start. An
-/// encoding longer than its slice, or overlapping slices whose bytes differ, is a `DERIVE` error.
-pub fn assemble_slices(length: Option<usize>, parts: &[SlicePart]) -> Result<Vec<u8>> {
-    let mut size = 0usize;
-    let mut starts = Vec::with_capacity(parts.len());
-    for p in parts {
-        let start = usize::try_from(p.start)
-            .map_err(|_| YaffleError::range(format!("slice start {} of {} is invalid", p.start, p.name)))?;
-        let mut end = start + p.bytes.len();
-        if let Some(e) = p.end {
-            let e = usize::try_from(e)
-                .ok()
-                .filter(|&e| e >= start)
-                .ok_or_else(|| YaffleError::range(format!("slice [{}, {e}) of {} is invalid", p.start, p.name)))?;
-            if p.bytes.len() > e - start {
-                return Err(YaffleError::derive(format!(
-                    "{} encodes to {} bytes, its slice [{start}, {e}) has {}",
-                    p.name,
-                    p.bytes.len(),
-                    e - start
-                )));
-            }
-            end = e;
-        }
-        size = size.max(end);
-        starts.push(start);
-    }
-    if let Some(n) = length {
-        if size > n {
-            return Err(YaffleError::derive(format!("the slices need {size} bytes, the sliced field has {n}")));
-        }
-        size = n;
-    }
-    let mut out = vec![0u8; size];
-    let mut owner: Vec<Option<usize>> = vec![None; size];
-    for (k, (p, &start)) in parts.iter().zip(&starts).enumerate() {
-        for (at, &b) in (start..).zip(p.bytes) {
-            if let Some(prev) = owner[at] {
-                if out[at] != b {
-                    return Err(YaffleError::derive(format!(
-                        "{} and {} overlap at byte {at} and disagree",
-                        parts[prev].name, p.name
-                    )));
-                }
-            }
-            out[at] = b;
-            owner[at] = Some(k);
+/// Zeroes `[a, b)` byte subranges inside a byte slice (`zeroSelf` checksum masking).
+pub fn zero_ranges(bytes: &[u8], ranges: &[(usize, usize)]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    for &(a, b) in ranges {
+        let s = a.min(out.len());
+        let e = b.min(out.len());
+        if s < e {
+            out[s..e].fill(0);
         }
     }
-    Ok(out)
+    out
+}
+
+/// `isSorted(arr, x => key)`: true if every consecutive pair satisfies `key(a[i]) <= key(a[i+1])`.
+pub fn is_sorted<T, K: PartialOrd>(arr: &[T], mut key: impl FnMut(&T) -> Result<K>) -> Result<bool> {
+    if arr.len() < 2 {
+        return Ok(true);
+    }
+    let mut prev = key(&arr[0])?;
+    for item in &arr[1..] {
+        let cur = key(item)?;
+        if !(prev <= cur) {
+            return Ok(false);
+        }
+        prev = cur;
+    }
+    Ok(true)
+}
+
+/// `findIndex(arr, x => pred)`: first index where `pred` holds, or `-1`.
+pub fn find_index<T>(arr: &[T], mut pred: impl FnMut(&T) -> Result<bool>) -> Result<i128> {
+    for (i, item) in arr.iter().enumerate() {
+        if pred(item)? {
+            return Ok(i as i128);
+        }
+    }
+    Ok(-1)
+}
+
+/// `flatten(arr)` on nested vectors.
+pub fn flatten<T: Clone>(arr: &[Vec<T>]) -> Vec<T> {
+    let total = arr.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for sub in arr {
+        out.extend_from_slice(sub);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -392,20 +388,17 @@ mod tests {
     }
 
     #[test]
-    fn slice_assembly() {
-        let p = |name, start, end, bytes| SlicePart { name, start, end, bytes };
-        let out = assemble_slices(Some(6), &[p("a", 0, Some(2), &[1, 2][..]), p("b", 4, Some(6), &[3][..])]).unwrap();
-        assert_eq!(out, vec![1, 2, 0, 0, 3, 0]);
-        // Without a length: the largest slice end.
-        assert_eq!(assemble_slices(None, &[p("a", 1, Some(3), &[1][..])]).unwrap(), vec![0, 1, 0]);
-        assert_eq!(assemble_slices(None, &[p("a", 1, None, &[1, 2][..])]).unwrap(), vec![0, 1, 2]);
-        // Agreeing overlaps are fine; disagreeing ones and overflows are DERIVE.
-        assert!(assemble_slices(None, &[p("a", 0, Some(2), &[1, 2][..]), p("b", 1, Some(2), &[2][..])]).is_ok());
-        let e = assemble_slices(None, &[p("a", 0, Some(2), &[1, 2][..]), p("b", 1, Some(2), &[9][..])]).unwrap_err();
-        assert_eq!(e.code, ErrorCode::Derive);
-        assert_eq!(assemble_slices(None, &[p("a", 0, Some(1), &[1, 2][..])]).unwrap_err().code, ErrorCode::Derive);
-        assert_eq!(assemble_slices(Some(1), &[p("a", 0, Some(2), &[1, 2][..])]).unwrap_err().code, ErrorCode::Derive);
-        assert_eq!(assemble_slices(None, &[p("a", -1, None, &[][..])]).unwrap_err().code, ErrorCode::Range);
+    fn v005_helpers() {
+        assert_eq!(slice_range(5, 1, Some(3)).unwrap(), 1..3);
+        assert_eq!(slice_range(5, 2, None).unwrap(), 2..5);
+        assert_eq!(slice_range(5, 3, Some(2)).unwrap_err().code, ErrorCode::Range);
+        assert_eq!(slice_range(5, 0, Some(6)).unwrap_err().code, ErrorCode::Range);
+        assert_eq!(zero_ranges(&[1, 2, 3, 4, 5], &[(1, 3)]), vec![1, 0, 0, 4, 5]);
+        assert!(is_sorted(&[1, 2, 2, 3], |&x| Ok(x)).unwrap());
+        assert!(!is_sorted(&[1, 3, 2], |&x| Ok(x)).unwrap());
+        assert_eq!(find_index(&[10, 20, 30], |&x| Ok(x == 20)).unwrap(), 1);
+        assert_eq!(find_index(&[10, 20], |&x| Ok(x == 99)).unwrap(), -1);
+        assert_eq!(flatten(&[vec![1, 2], vec![], vec![3]]), vec![1, 2, 3]);
     }
 
     #[test]

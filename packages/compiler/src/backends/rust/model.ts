@@ -4,6 +4,7 @@
  * derived values, measured fields, placeable-bearing types, codec caches, streams).
  */
 import type {
+  IrArrayType,
   IrBits,
   IrBitField,
   IrEnum,
@@ -12,13 +13,16 @@ import type {
   IrField,
   IrLayer,
   IrLayoutItem,
+  IrLength,
   IrLiteral,
   IrMember,
   IrParam,
+  IrPlacement,
   IrPrimKind,
   IrProgram,
   IrStruct,
   IrSwitch,
+  IrSwitchCaseValue,
   IrType,
   IrValueType
 } from "../../ir/index.ts";
@@ -325,23 +329,29 @@ export class Model {
     }
     // Ref target keys and stream ids.
     for (const s of program.structs) {
-      this.walkTypes(s, t => {
-        if (t.kind === "pointer" && t.ownership === "ref") this.refKeys.add(typeKey(t.target));
-        if (t.kind === "pointer") {
-          const inner = effectiveLayers(this, t.target).inner;
+      const noteTarget = (t: IrType, ownership?: "owned" | "ref"): void => {
+        // (the key `plain` writes candidates under: the type inside its layers)
+        if (ownership === "ref") this.refKeys.add(typeKey(effectiveLayers(this, t).inner));
+        const visitTarget = (x: IrType): void => {
+          const inner = effectiveLayers(this, x).inner;
           if (inner.kind === "struct") this.identStructs.add(inner.struct);
+          else if (inner.kind === "array") visitTarget(inner.element);
+        };
+        visitTarget(t);
+      };
+      this.walkTypes(s, t => {
+        if (t.kind === "array" && t.elementPlacement) {
+          noteTarget(t.element, t.elementPlacement.ownership);
         }
       });
-      // `at` targets: one object per address and type, too (a struct may be its own target)
+      // `at` and pointer targets: one object per address and type (a struct may be its own target).
       for (const f of allFields(s.members)) {
-        if (!f.placement) continue;
-        const inner = effectiveLayers(this, f.type).inner;
-        if (inner.kind === "struct") this.identStructs.add(inner.struct);
+        if (f.placement) noteTarget(f.type, f.placement.ownership);
       }
     }
   }
 
-  /** Structs reachable from themselves through inline values (not arrays or pointers). */
+  /** Structs reachable from themselves through inline values (not arrays or Rc-wrapped pointers). */
   private findRecursive(program: IrProgram): void {
     const edges = new Map<string, Set<string>>();
     const inlineStructs = (t: IrType, out: Set<string>): void => {
@@ -351,8 +361,16 @@ export class Model {
       else if (t.kind === "union") t.variants.forEach(v => inlineStructs(v.type, out));
     };
     for (const s of program.structs) {
+      const ptrNames = new Set(
+        allFields(s.members)
+          .filter(f => f.hidden && f.name.startsWith("_ptr_"))
+          .map(f => f.name.slice(5))
+      );
       const out = new Set<string>();
-      for (const f of allFields(s.members)) inlineStructs(f.type, out);
+      for (const f of allFields(s.members)) {
+        if (f.placement && (ptrNames.has(f.name) || f.placement.ownership === "ref")) continue;
+        inlineStructs(f.type, out);
+      }
       edges.set(s.id, out);
     }
     for (const s of program.structs) {
@@ -378,7 +396,7 @@ export class Model {
       const elem = arr ? elementStruct(arr.type) : undefined;
       if (elem) this.streamId(elem, st.field);
       this.streamArrays.add(`${s.id}.${st.array}`);
-    } else this.registerStream(s, st.stream);
+    }
   }
 
   streamId(structId: string, field: string): number {
@@ -428,29 +446,50 @@ export class Model {
 
   // ─── Shapes ────────────────────────────────────────────────────────────────
 
-  shapeOfType(t: IrType, ctxName: string, inline = true): Shape {
+  shapeOfField(
+    t: IrType,
+    ctxName: string,
+    placement: IrPlacement | undefined,
+    isPtr: boolean
+  ): Shape {
+    if (!placement) return this.shapeOfType(t, ctxName, true, isPtr);
+    const rc = isPtr || placement.ownership === "ref";
+    const inner = this.shapeOfType(t, ctxName, !rc, false);
+    const wrapped: Shape = rc ? { k: "rc", inner } : inner;
+    return placement.nullWhen !== undefined && !placement.emptyIsNull
+      ? { k: "option", inner: wrapped }
+      : wrapped;
+  }
+
+  shapeOfType(t: IrType, ctxName: string, inline = true, elemPtr = false): Shape {
     switch (t.kind) {
       case "prim":
         return primShape(t.prim);
+      case "dynInt":
+        return intShape(64, t.signed);
       case "bool":
         return { k: "bool" };
       case "string":
         return { k: "string" };
       case "bytes":
         return { k: "bytes" };
-      case "array":
-        return { k: "array", elem: this.shapeOfType(t.element, ctxName, false) };
+      case "array": {
+        const rc = elemPtr || t.elementPlacement?.ownership === "ref";
+        let elem = this.shapeOfType(t.element, ctxName, !rc, false);
+        if (t.elementPlacement) {
+          if (rc) elem = { k: "rc", inner: elem };
+          if (t.elementPlacement.nullWhen !== undefined && !t.elementPlacement.emptyIsNull) {
+            elem = { k: "option", inner: elem };
+          }
+        }
+        return { k: "array", elem };
+      }
       case "struct":
         return inline && this.recursive.has(t.struct)
           ? { k: "box", inner: { k: "struct", id: t.struct } }
           : { k: "struct", id: t.struct };
       case "enum":
         return { k: "enum", id: t.enum };
-      case "pointer": {
-        const rc: Shape = { k: "rc", inner: this.shapeOfType(t.target, ctxName, false) };
-        // `@nullable(empty)`: null reads as an empty array, so the value is never null.
-        return t.nullValue !== undefined && !t.emptyIsNull ? { k: "option", inner: rc } : rc;
-      }
       case "extern": {
         const e = this.extern(t.extern);
         if (e.kind !== "type") throw new BackendError(`${e.name} is not an extern type`);
@@ -466,7 +505,7 @@ export class Model {
           raw: this.shapeOfType(t.inner, ctxName)
         };
       case "layered":
-        return this.shapeOfType(t.inner, ctxName, inline);
+        return this.shapeOfType(t.inner, ctxName, inline, elemPtr);
     }
   }
 
@@ -646,6 +685,11 @@ export class Model {
     };
     let switchCount = 0;
     const frameOf = new Map<IrField | IrBitField, Frame[]>();
+    const ptrNames = new Set(
+      allFields(s.members)
+        .filter(f => f.hidden && f.name.startsWith("_ptr_"))
+        .map(f => f.name.slice(5))
+    );
     const group = (
       members: IrMember[],
       optional: boolean,
@@ -660,9 +704,10 @@ export class Model {
         out.push(m);
       };
       const field = (decl: IrField | IrBitField, name: string, keep: boolean) => {
+        const placement = "kind" in decl ? decl.placement : undefined;
         const info = declare(
           name,
-          this.shapeOfType(decl.type, s.name + "_" + name),
+          this.shapeOfField(decl.type, s.name + "_" + name, placement, ptrNames.has(name)),
           conditional,
           switches,
           optional && switches.length === 0,
@@ -796,9 +841,6 @@ export class Model {
         case "array":
           visit(t.element);
           break;
-        case "pointer":
-          visit(t.target);
-          break;
         case "union":
           for (const v of t.variants) visit(v.type);
           break;
@@ -829,6 +871,7 @@ export class Model {
       if (late) return;
       if (x.kind === "builtinValue" && (x.name === "offset" || x.name === "end")) late = true;
       else if (x.kind === "call" && x.callee.kind === "builtin") {
+        if (x.argType) return;
         const n = x.callee.name;
         if (
           n === "sizeof" ||
@@ -851,12 +894,56 @@ export class Model {
     return late;
   }
 
+  /** Whether an expression references any `@ref` target (`offsetof`/`offsets`/`sizeof`/`bytesof`). */
+  usesRefExpr(
+    sm: StructModel,
+    e: IrExpr,
+    scope: readonly Frame[] = [],
+    seen: Set<string> = new Set()
+  ): boolean {
+    let usesRef = false;
+    const isRefField = (name: string): boolean =>
+      fieldsAt(sm, name, scope).some(f => {
+        if (f.ir?.placement?.ownership === "ref") return true;
+        if (!f.type) return false;
+        const inner = effectiveLayers(this, f.type).inner;
+        return inner.kind === "array" && inner.elementPlacement?.ownership === "ref";
+      });
+    walkExpr(e, x => {
+      if (usesRef) return;
+      if (x.kind === "call" && x.callee.kind === "builtin" && !x.argType) {
+        const n = x.callee.name;
+        if (
+          n === "offsetof" ||
+          n === "offsets" ||
+          n === "sizeof" ||
+          n === "bytesof" ||
+          n === "encode"
+        ) {
+          const a = x.args[0];
+          if (a?.kind === "field" && isRefField(a.name)) usesRef = true;
+        }
+      } else if (x.kind === "field" && !seen.has(x.name)) {
+        seen.add(x.name);
+        if (
+          fieldsAt(sm, x.name, scope).some(
+            f =>
+              f.derive &&
+              f.input !== "required" &&
+              this.usesRefExpr(sm, f.derive, framesOf(sm, f), seen)
+          )
+        )
+          usesRef = true;
+      }
+    });
+    return usesRef;
+  }
+
   /** Does a value of this type contain placeables of the enclosing base? */
   bearing(t: IrType): boolean {
     switch (t.kind) {
-      case "pointer":
-        return t.ownership === "owned";
       case "array":
+        if (t.elementPlacement?.ownership === "ref") return false;
         return t.elementPlacement !== undefined || this.bearing(t.element);
       case "layered":
         return !t.layers.some(l => l.kind === "via") && this.bearing(t.inner);
@@ -879,10 +966,13 @@ export class Model {
     let r = false;
     if (!s.base && !s.layers.some(l => l.kind === "via")) {
       for (const f of allFields(s.members)) {
+        const inner = effectiveLayers(this, f.type).inner;
         if (
-          f.placement ||
-          (f.type.kind === "array" && f.type.elementPlacement) ||
-          this.bearing(f.type)
+          (f.placement && f.placement.ownership !== "ref") ||
+          (inner.kind === "array" &&
+            inner.elementPlacement &&
+            inner.elementPlacement.ownership !== "ref") ||
+          (!f.from && this.bearing(f.type))
         )
           r = true;
       }
@@ -914,8 +1004,6 @@ export class Model {
             return reach(t.inner);
           case "array":
             return reach(t.element);
-          case "pointer":
-            return reach(t.target);
           case "union":
             return t.variants.forEach(v => reach(v.type));
           default:
@@ -965,8 +1053,6 @@ export class Model {
         return c?.kind === "codec" && !c.streaming;
       });
     switch (t.kind) {
-      case "pointer":
-        return true;
       case "array":
         return t.elementPlacement !== undefined || this.placeholders(t.element, codecs, seen);
       case "layered":
@@ -1008,6 +1094,11 @@ export class Model {
       f.from !== undefined ||
       this.placeholders(f.type, true, new Set())
     );
+  }
+
+  /** Canonical key of a type (identity of pointer targets, `@ref` matching). */
+  typeKey(t: IrType): string {
+    return typeKeyFor(this, t);
   }
 
   /** Can a value of this shape contain shared (pointer) targets that need JSON paths? */
@@ -1118,23 +1209,17 @@ export function layerExprs(layers: IrLayer[], out: IrExpr[] = []): IrExpr[] {
   for (const l of layers) {
     if (l.kind === "size") out.push(l.size);
     else if (l.kind === "via") out.push(...l.args);
-    else if (l.kind === "align" || l.kind === "alignEnd") {
-      out.push(l.to);
-      if (l.offset) out.push(l.offset);
-    } else if (l.kind === "padBefore" || l.kind === "padAfter") out.push(l.count);
-    else if (l.kind === "padUntil") out.push(l.size);
+    else if (l.kind === "align" || l.kind === "alignEnd") out.push(l.to);
+    else if (l.kind === "padBefore" || l.kind === "padAfter") out.push(l.count);
     else if (l.kind === "endian") out.push(l.value);
-    if ("fill" in l && l.fill.kind === "fn") out.push(l.fill.expr);
+    if ("fill" in l && l.fill && l.fill.kind === "fn") out.push(l.fill.expr);
   }
   return out;
 }
 
-/** The expressions of a struct's layout items (alignments), group items included. */
+/** The expressions of a struct's layout items (alignments). */
 export function layoutExprs(items: IrLayoutItem[], out: IrExpr[] = []): IrExpr[] {
-  for (const it of items) {
-    layerExprs(it.layers, out);
-    if (it.group) layoutExprs(it.group.items, out);
-  }
+  for (const it of items) layerExprs(it.layers, out);
   return out;
 }
 
@@ -1144,25 +1229,31 @@ export function layoutExprs(items: IrLayoutItem[], out: IrExpr[] = []): IrExpr[]
  */
 export function typeExprs(t: IrType, write = true, out: IrExpr[] = []): IrExpr[] {
   const visit = (x: IrType) => typeExprs(x, write, out);
+  const lengthExprs = (len: IrLength) => {
+    if (len.kind === "count") out.push(len.expr);
+    else if (len.kind === "until") out.push(len.terminator);
+    else if (len.kind === "untilPredicate") out.push(len.predicate);
+    else if (len.kind === "while") out.push(len.condition);
+  };
   switch (t.kind) {
+    case "dynInt":
+      out.push(t.width);
+      break;
     case "string":
     case "bytes":
-      if (t.length.kind === "count") out.push(t.length.expr);
+      lengthExprs(t.length);
       break;
     case "array":
-      if (t.length.kind === "count") out.push(t.length.expr);
-      if (t.length.kind === "until" || t.length.kind === "before") out.push(t.length.terminator);
-      if (t.length.kind === "untilPredicate") out.push(t.length.predicate);
-      if (t.elementPlacement) out.push(t.elementPlacement);
+      lengthExprs(t.length);
+      if (t.elementPlacement) {
+        out.push(t.elementPlacement.offset);
+        if (t.elementPlacement.nullWhen) out.push(t.elementPlacement.nullWhen);
+      }
       visit(t.element);
       break;
     case "struct":
     case "extern":
       out.push(...t.args);
-      break;
-    case "pointer":
-      if (t.origin) out.push(t.origin);
-      visit(t.target);
       break;
     case "transform":
       out.push(t.read);
@@ -1193,7 +1284,12 @@ export function memberExprs(members: IrMember[], write: boolean): IrExpr[] {
     if (m.kind === "field") {
       typeExprs(m.type, write, out);
       out.push(...m.checks.map(c => c.expr));
-      if (m.placement) out.push(m.placement.offset);
+      if (m.placement) {
+        out.push(m.placement.offset);
+        if (m.placement.nullWhen) out.push(m.placement.nullWhen);
+        if (m.placement.min) out.push(m.placement.min);
+        if (m.placement.trailer) out.push(m.placement.trailer);
+      }
       if (m.derive && write) out.push(m.derive);
       if (m.virtual) out.push(m.virtual.read);
     } else if (m.kind === "block") {
@@ -1224,12 +1320,20 @@ export function walkExpr(e: IrExpr, f: (e: IrExpr) => boolean | void): void {
       walk(e.object);
       walk(e.index);
       break;
+    case "slice":
+      walk(e.object);
+      if (e.start) walk(e.start);
+      if (e.end) walk(e.end);
+      break;
     case "map":
       walk(e.array);
       break;
     case "unary":
     case "convert":
       walk(e.operand);
+      break;
+    case "isVariant":
+      walk(e.value);
       break;
     case "binary":
       walk(e.left);
@@ -1242,6 +1346,9 @@ export function walkExpr(e: IrExpr, f: (e: IrExpr) => boolean | void): void {
       break;
     case "call":
       e.args.forEach(walk);
+      break;
+    case "peek":
+      if (e.offset) walk(e.offset);
       break;
     case "in":
       walk(e.value);
@@ -1310,21 +1417,64 @@ export function elementStruct(t: IrType): string | undefined {
   return e.kind === "struct" ? e.struct : undefined;
 }
 
-/** A stable key of a type's encoding shape, used to match `@ref` targets with candidates. */
+/** Canonical type key for `@ref` candidate matching (ignores runtime length/offset expressions). */
+function typeKeyFor(m: Model, t: IrType): string {
+  switch (t.kind) {
+    case "prim":
+      return t.prim + (t.endian === "inherit" ? "" : t.endian);
+    case "dynInt":
+      return `dynInt:${t.signed ? "i" : "u"}`;
+    case "bool":
+      return "bool";
+    case "string":
+      return `str:${t.encoding}:${t.unit}:${t.endian}:${t.length.kind}`;
+    case "bytes":
+      return `bytes:${t.length.kind}`;
+    case "array":
+      return `[${typeKeyFor(m, t.element)}:${t.length.kind}]`;
+    case "struct":
+      return m.struct(t.struct).ir.id;
+    case "enum":
+      return `enum:${t.enum}`;
+    case "extern":
+      return `extern:${t.extern}`;
+    case "union":
+      return `union(${t.variants.map(v => v.name).join("|")})`;
+    case "transform":
+      return `as(${typeKeyFor(m, t.inner)})`;
+    case "layered":
+      return `layers(${typeKeyFor(m, t.inner)}:${t.layers.map(l => l.kind).join(",")})`;
+  }
+}
+
+/** A stable key of a type's encoding shape (ignoring expressions). */
 export function typeKey(t: IrType): string {
-  const strip = (x: unknown): unknown => {
-    if (Array.isArray(x)) return x.map(strip);
-    if (x && typeof x === "object") {
-      const o: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(x as Record<string, unknown>)) {
-        if (k === "args" || k === "source") continue;
-        o[k] = strip(v);
-      }
-      return o;
-    }
-    return x;
-  };
-  return JSON.stringify(strip(t));
+  switch (t.kind) {
+    case "prim":
+      return t.prim + (t.endian === "inherit" ? "" : t.endian);
+    case "dynInt":
+      return `dynInt:${t.signed ? "i" : "u"}`;
+    case "bool":
+      return "bool";
+    case "string":
+      return `str:${t.encoding}:${t.unit}:${t.endian}:${t.length.kind}`;
+    case "bytes":
+      return `bytes:${t.length.kind}`;
+    case "array":
+      return `[${typeKey(t.element)}:${t.length.kind}]`;
+    case "struct":
+      return `struct:${t.struct}`;
+    case "enum":
+      return `enum:${t.enum}`;
+    case "extern":
+      return `extern:${t.extern}`;
+    case "union":
+      return `union(${t.variants.map(v => v.name).join("|")})`;
+    case "transform":
+      return `as(${typeKey(t.inner)})`;
+    case "layered":
+      return `layers(${typeKey(t.inner)}:${t.layers.map(l => l.kind).join(",")})`;
+  }
 }
 
 function valueToType(v: IrValueType): IrType {
@@ -1381,9 +1531,32 @@ function literalName(l: IrLiteral, m: Model): string {
   }
 }
 
-function variantName(values: IrLiteral[], m: Model): string {
+function switchCaseName(v: IrSwitchCaseValue, m: Model): string {
+  if (v.kind === "range") return `${literalName(v.low, m)}To${literalName(v.high, m)}`;
+  return literalName(v, m);
+}
+
+function variantName(values: IrSwitchCaseValue[], m: Model): string {
   if (values.length === 0) return "Empty";
-  return values.map(v => literalName(v, m)).join("Or");
+  return values.map(v => switchCaseName(v, m)).join("Or");
+}
+
+/** Rust display/error name for a field (Rule 1: strip `_ptr_` prefix from lowered pointers). */
+export function fieldDisplayName(name: string): string {
+  return name.startsWith("_ptr_") ? name.slice(5) : name;
+}
+
+/** True when an expression references `arr[...]` (`selfArray`) or `$count`. */
+export function arraySelfRefs(t: IrArrayType, fieldName: string | undefined): boolean {
+  if (!fieldName) return false;
+  let found = false;
+  const check = (e: IrExpr): void => {
+    walkExpr(e, x => {
+      if (x.kind === "field" && x.name === fieldName) found = true;
+    });
+  };
+  for (const e of typeExprs(t, false)) check(e);
+  return found;
 }
 
 function collectFieldNames(variants: VariantModel[]): string[] {

@@ -97,6 +97,26 @@ pub fn to_sbits(v: Int, bits: u32) -> Result<i64> {
     Ok(v as i64)
 }
 
+/// Converts `v` to the low `width * 8` bits of a dynamic-width integer (`0..=8` bytes).
+#[inline]
+pub fn to_dyn_int(v: Int, width: usize, signed: bool) -> Result<u64> {
+    if width > 8 {
+        return Err(YaffleError::range(format!("dynamic integer width {width} must be in 0..8")));
+    }
+    if width == 0 {
+        if v != 0 {
+            return Err(YaffleError::range(format!("value {v} out of range for 0-byte integer")));
+        }
+        return Ok(0);
+    }
+    let bits = (width * 8) as u32;
+    if signed {
+        Ok(to_sbits(v, bits)? as u64)
+    } else {
+        to_ubits(v, bits)
+    }
+}
+
 /// Checks that a value fits a typed integer (`convert` to `int(bits, signed)`), keeping it as `Int`.
 #[inline]
 pub fn fit(v: Int, bits: u32, signed: bool) -> Result<Int> {
@@ -174,6 +194,11 @@ mod tests {
         assert!(fit(256, 8, false).is_err());
         assert_eq!(len(-1).unwrap_err().code, ErrorCode::Range);
         assert_eq!(len(10).unwrap(), 10);
+        assert_eq!(to_dyn_int(0, 0, false).unwrap(), 0);
+        assert_eq!(to_dyn_int(1, 0, false).unwrap_err().code, ErrorCode::Range);
+        assert_eq!(to_dyn_int(0, 9, false).unwrap_err().code, ErrorCode::Range);
+        assert_eq!(to_dyn_int(-1, 3, true).unwrap() as i64, -1);
+        assert_eq!(to_dyn_int(0xffff_ffff_ffff_ffffu64 as i128, 8, false).unwrap(), u64::MAX);
     }
 
     #[test]

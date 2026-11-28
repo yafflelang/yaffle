@@ -75,13 +75,25 @@ pub struct YaffleError {
     pub message: String,
     /// For `UNION` errors: each variant's error.
     pub variants: Vec<(String, YaffleError)>,
+    /// Internal sentinel: unresolved `@ref` target inside an escalating nested `@base`.
+    pub(crate) escalate: bool,
 }
 
 pub type Result<T> = std::result::Result<T, YaffleError>;
 
 impl YaffleError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        YaffleError { code, path: Vec::new(), offset: None, message: message.into(), variants: Vec::new() }
+        YaffleError {
+            code,
+            path: Vec::new(),
+            offset: None,
+            message: message.into(),
+            variants: Vec::new(),
+            escalate: false,
+        }
+    }
+    pub(crate) fn unresolved_ref() -> Self {
+        YaffleError { escalate: true, ..Self::new(ErrorCode::Ref, "unresolved escalating @ref target") }
     }
     pub fn at(code: ErrorCode, offset: usize, message: impl Into<String>) -> Self {
         YaffleError { offset: Some(offset as u64), ..Self::new(code, message) }

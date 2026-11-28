@@ -1,6 +1,8 @@
 /**
  * A small builder for hand-written IR fixtures (the frontend is developed in parallel).
  * Every struct gets the implicit `endian` parameter first; `t.s(id)` passes it on.
+ * Pointers (`t.ptr`) are lowered by `program` as the frontend does: a hidden slot `_ptr_<name>`
+ * holding the offset, and the target field `<name>` with a placement.
  */
 import type {
   IrBits,
@@ -215,7 +217,7 @@ export const t = {
     kind: "array",
     element,
     length,
-    ...(elementPlacement ? { elementPlacement } : {})
+    ...(elementPlacement ? { elementPlacement: { offset: elementPlacement } } : {})
   }),
   /** A struct use passing `endian` plus extra arguments. */
   s: (id: string, ...args: IrExpr[]): IrType => ({
@@ -237,15 +239,16 @@ export const t = {
       ref?: boolean;
       endian?: "le" | "be" | "inherit";
     } = {}
-  ): IrType => ({
-    kind: "pointer",
-    storage: opts.storage ?? "u32",
-    storageEndian: opts.endian ?? "inherit",
-    target,
-    relative: opts.relative ?? false,
-    ...(opts.nullable !== undefined ? { nullValue: opts.nullable } : {}),
-    ownership: opts.ref ? "ref" : "owned"
-  }),
+  ): IrType =>
+    ({
+      kind: "pointer",
+      storage: opts.storage ?? "u32",
+      storageEndian: opts.endian ?? "inherit",
+      target,
+      relative: opts.relative ?? false,
+      ...(opts.nullable !== undefined ? { nullValue: opts.nullable } : {}),
+      ownership: opts.ref ? "ref" : "owned"
+    }) satisfies PtrType as unknown as IrType,
   ext: (id: string, args: IrExpr[] = []): IrType => ({ kind: "extern", extern: id, args }),
   union: (variants: [string, IrType][]): IrType => ({
     kind: "union",
@@ -280,10 +283,11 @@ export const L = {
     count: e.int(n),
     fill
   }),
-  padUntil: (n: number | IrExpr, fill: IrFill = zero): IrLayer => ({
-    kind: "padUntil",
+  /** Pads after the content up to `n` bytes (`@size(n)` with a fill). */
+  sized: (n: number | IrExpr, fill: IrFill = zero): IrLayer => ({
+    kind: "size",
     size: typeof n === "number" ? e.int(n) : n,
-    fill
+    ...(fill.kind === "byte" && fill.value === 0 ? {} : { fill })
   }),
   alignEnd: (to: number, fill: IrFill = zero): IrLayer => ({
     kind: "alignEnd",
@@ -533,6 +537,133 @@ export function externType(
   };
 }
 
+/** A pointer as fixtures write it (`T *p : S`); `program` lowers it. */
+interface PtrType {
+  kind: "pointer";
+  storage: IrPrimKind;
+  storageEndian: "le" | "be" | "inherit";
+  target: IrType;
+  relative: boolean;
+  nullValue?: string;
+  ownership: "owned" | "ref";
+}
+
+function asPtr(x: IrType): PtrType | undefined {
+  return (x as { kind: string }).kind === "pointer" ? (x as unknown as PtrType) : undefined;
+}
+
+/**
+ * Lowers a pointer field (`T *p : S`, or an array of pointers) as the frontend does: the hidden
+ * slot `_ptr_p` (the offset, derived from where the target goes) and the placed target `p`.
+ */
+function lowerPointer(fld: IrField): IrField[] {
+  const p = asPtr(fld.type);
+  const arr = fld.type.kind === "array" ? fld.type : undefined;
+  const ep = arr ? asPtr(arr.element) : undefined;
+  if (!p && !ep) return [fld];
+  const slot = `_ptr_${fld.name}`;
+  const storage: IrType = {
+    kind: "prim",
+    prim: (p ?? ep)!.storage,
+    endian: (p ?? ep)!.storageEndian
+  };
+  const pi = Number((p ?? ep)!.storage.slice(1));
+  const svt = vt.int(pi as 8, (p ?? ep)!.storage.startsWith("i"));
+  // the slot holds the offsets; a placed pointer (table) places the slot
+  const { placement, ...target } = fld;
+  const hidden = (type: IrType, derive: IrExpr): IrField => ({
+    kind: "field",
+    name: slot,
+    source: SRC,
+    type,
+    ...(placement ? { placement } : {}),
+    derive,
+    deriveKind: "auto",
+    checks: [],
+    hidden: true,
+    output: false,
+    input: "absent"
+  });
+  if (p) {
+    const ofsSelf = call("offsetof", [e.f(slot, svt)]);
+    const ofsTarget = call("offsetof", [e.f(fld.name, vt.bytes)]);
+    const stored = e.conv(e.f(slot, svt), vt.big);
+    let derive = p.relative ? bin("-", ofsTarget, ofsSelf) : ofsTarget;
+    if (p.nullValue !== undefined)
+      derive = {
+        kind: "cond",
+        test: call("isNull", [e.f(fld.name, vt.bytes)], vt.bool),
+        then: e.int(p.nullValue),
+        else: derive,
+        type: vt.big
+      };
+    return [
+      hidden(storage, derive),
+      {
+        ...target,
+        type: p.target,
+        placement: {
+          offset: p.relative ? bin("+", stored, ofsSelf) : stored,
+          ...(p.nullValue !== undefined
+            ? { nullWhen: bin("==", stored, e.int(p.nullValue), vt.bool) }
+            : {}),
+          ownership: p.ownership,
+          fixed: false
+        }
+      }
+    ];
+  }
+  const slots: IrType = { kind: "array", element: storage, length: arr!.length };
+  const at: IrExpr = e.conv(
+    {
+      kind: "index",
+      object: e.f(slot, vt.array(svt)),
+      index: { kind: "builtinValue", name: "index", type: vt.big },
+      type: svt
+    },
+    vt.big
+  );
+  return [
+    hidden(slots, call("offsets", [e.f(fld.name, vt.array(vt.bytes))], vt.array(vt.big))),
+    {
+      ...target,
+      type: {
+        kind: "array",
+        element: ep!.target,
+        length: arr!.length,
+        elementPlacement: { offset: at, ownership: ep!.ownership }
+      }
+    }
+  ];
+}
+
+function lowerMembers(ms: IrMember[]): IrMember[] {
+  return ms.flatMap((m): IrMember[] => {
+    switch (m.kind) {
+      case "field":
+        return lowerPointer(m);
+      case "block":
+        return [
+          {
+            ...m,
+            members: lowerMembers(m.members),
+            ...(m.else ? { else: lowerMembers(m.else) } : {})
+          }
+        ];
+      case "switch":
+        return [
+          {
+            ...m,
+            cases: m.cases.map(c => ({ ...c, members: lowerMembers(c.members) })),
+            ...(m.default ? { default: lowerMembers(m.default) } : {})
+          }
+        ];
+      default:
+        return [m];
+    }
+  });
+}
+
 export function program(
   structs: IrStruct[],
   roots: string[],
@@ -541,7 +672,7 @@ export function program(
   return {
     version: 1,
     modules: [{ path: "test.yfl", name: "test" }],
-    structs,
+    structs: structs.map(s => ({ ...s, members: lowerMembers(s.members) })),
     enums: o.enums ?? [],
     externs: o.externs ?? [],
     consts: [],

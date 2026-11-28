@@ -16,11 +16,9 @@
  */
 import type { IrExpr, IrField, IrRoot, IrType } from "../../ir/index.ts";
 import { indent } from "./emit.ts";
-import { tmp } from "./expr.ts";
 import {
   ReadGen,
   argAsParam,
-  endianCode,
   identityPart,
   isWindowedStruct,
   typeHash,
@@ -35,12 +33,12 @@ import {
   effectiveLayers,
   endianVar,
   fieldAt,
+  fieldDisplayName,
   fieldsAt,
   framesOf,
   rootType,
   fieldAccess,
   layoutExprs,
-  primInfo,
   typeExprs,
   walkExpr,
   type FieldInfo,
@@ -74,8 +72,20 @@ function viewStructAny(m: Model, t: IrType): string | undefined {
 type Plan =
   | { k: "struct"; sid: string }
   | { k: "structs"; sid: string }
-  | { k: "target"; sid: string; t: Extract<IrType, { kind: "pointer" }> }
-  | { k: "targets"; sid: string; t: Extract<IrType, { kind: "pointer" }> }
+  | {
+      k: "target";
+      sid: string;
+      t: IrType;
+      nullable: boolean;
+      emptyIsNull: boolean;
+      isRc: boolean;
+    }
+  | {
+      k: "targets";
+      sid: string;
+      nullable: boolean;
+      isRc: boolean;
+    }
   | { k: "pieces"; arr: IrField; carrier: string; esid: string }
   | { k: "read" };
 
@@ -97,9 +107,9 @@ export class ViewGen {
       case "structs":
         return this.viewFn(f, plan.sid, "many");
       case "target":
-        return this.targetViewFn(f, plan.sid, plan.t, "one");
+        return this.targetViewFn(f, plan.sid, plan.t, false, "one");
       case "targets":
-        return this.targetViewFn(f, plan.sid, plan.t, "many");
+        return this.targetViewFn(f, plan.sid, f.type, plan.nullable, "many");
       default:
         throw new BackendError(`${this.name}.${f.name}: no view of this field`);
     }
@@ -149,6 +159,7 @@ export class ViewGen {
       "r.base = __sp.base;",
       "r.end = yr::view::end_of(__sp.limit, __len);",
       "r.index = self.loc.index;",
+      "r.array_count = self.loc.array_count;",
       `r.pos = ${start};`,
       // a target past the @size windows being read: up to the byte space's end
       ...(start === "__sp.start" ? [] : ["r.end = r.target_end(r.pos);"]),
@@ -161,6 +172,11 @@ export class ViewGen {
     ];
   }
 
+  /** Whether `f` is a lowered pointer field (`_ptr_<name>` companion exists). */
+  private isPtrField(name: string): boolean {
+    return this.sm.fields.has(`_ptr_${name}`);
+  }
+
   /** The read environment of declaration `f` (its branches decide what field names mean). */
   private env(f: IrField): Env {
     return {
@@ -168,14 +184,16 @@ export class ViewGen {
       endian: "__sp_endian",
       indices: [],
       field: f.name,
-      scope: framesOf(this.sm, declInfo(this.sm, f))
+      scope: framesOf(this.sm, declInfo(this.sm, f)),
+      elemPtr: this.isPtrField(f.name)
     };
   }
 
   /** The span of declaration `f` (`__sp`), or a `no_span` error. */
   private spanOf(f: IrField): string[] {
+    const disp = strLit(fieldDisplayName(f.name));
     return [
-      `let __sp = self.state.borrow().spans[${this.idx(f)}].ok_or_else(|| yr::view::no_span(${strLit(f.name)}))?;`
+      `let __sp = self.state.borrow().spans[${this.idx(f)}].ok_or_else(|| yr::view::no_span(${disp}))?;`
     ];
   }
 
@@ -226,9 +244,16 @@ export class ViewGen {
       const ty = this.m.rustType(f.shape);
       const decl = this.declsOf(f)[0];
       const lazy = !!decl && decl !== self && (this.m.lazyField(decl) || !f.output);
-      if (lazy && decl && !f.conditional) {
+      if (lazy && decl) {
         this.getters.add(decl);
-        out.push(`let ${f.local}: ${ty} = self.__get_${this.idx(decl)}()?;`);
+        const k = this.idx(decl);
+        if (f.conditional) {
+          out.push(
+            `let ${f.local}: Option<${ty}> = if self.state.borrow().spans[${k}].is_some() { Some(self.__get_${k}()?) } else { None };`
+          );
+        } else {
+          out.push(`let ${f.local}: ${ty} = self.__get_${k}()?;`);
+        }
         continue;
       }
       if (!f.output)
@@ -273,20 +298,41 @@ export class ViewGen {
       return { k: "read" };
     }
     const sid = viewStructAny(this.m, f.type);
-    if (sid) return { k: "struct", sid };
+    if (sid) {
+      const pl = f.placement;
+      const isRc = !!pl && (this.isPtrField(f.name) || pl.ownership === "ref");
+      if (pl && (isRc || pl.nullWhen !== undefined)) {
+        return {
+          k: "target",
+          sid,
+          t: f.type,
+          nullable: pl.nullWhen !== undefined && !pl.emptyIsNull,
+          emptyIsNull: Boolean(pl.emptyIsNull),
+          isRc
+        };
+      }
+      return { k: "struct", sid };
+    }
     const { inner } = effectiveLayers(this.m, f.type);
     if (inner.kind === "array") {
       const el = viewStructAny(this.m, inner.element);
-      if (el) return { k: "structs", sid: el };
-      const ei = effectiveLayers(this.m, inner.element);
-      if (ei.inner.kind === "pointer" && !ei.inner.origin && ei.layers.length === 0) {
-        const t = viewStructAny(this.m, ei.inner.target);
-        if (t) return { k: "targets", sid: t, t: ei.inner };
+      if (el) {
+        const ep = inner.elementPlacement;
+        const isRc = !!ep && (this.isPtrField(f.name) || ep.ownership === "ref");
+        if (ep && (isRc || ep.nullWhen !== undefined)) {
+          return {
+            k: "targets",
+            sid: el,
+            nullable: ep.nullWhen !== undefined && !ep.emptyIsNull,
+            isRc
+          };
+        }
+        // a pointer to an array of structs (`Pt[n] *pts : u32`) is read whole
+        const pl = f.placement;
+        if (pl && (this.isPtrField(f.name) || pl.ownership === "ref" || pl.nullWhen !== undefined))
+          return { k: "read" };
+        return { k: "structs", sid: el };
       }
-    }
-    if (!f.placement && inner.kind === "pointer" && !inner.origin && !hasVia(this.m, f.type)) {
-      const t = viewStructAny(this.m, inner.target);
-      if (t) return { k: "target", sid: t, t: inner };
     }
     return { k: "read" };
   }
@@ -448,6 +494,7 @@ export class ViewGen {
       "        r.base = self.loc.base;",
       "        r.end = yr::view::end_of(self.loc.end, __len);",
       "        r.index = self.loc.index;",
+      "        r.array_count = self.loc.array_count;",
       ...indent(this.paramBinds(), 2),
       `        ${this.name}::scan_body(r${this.paramList()})?`,
       "    };",
@@ -494,7 +541,7 @@ export class ViewGen {
             ? `!(self.ctx.edits_apply() && __edits.contains_key(&${this.idx(mm.info.ir!)})) && `
             : "";
           fills.push(
-            `if ${edited}${cond}self.state.borrow().spans[${k}].is_some() { let __s = self.state.borrow().spans[${k}].unwrap(); let __x = self.__get_${k}().rf(${strLit(d.name)}, __s.start)?; ${assign} }`
+            `if ${edited}${cond}self.state.borrow().spans[${k}].is_some() { let __s = self.state.borrow().spans[${k}].unwrap(); let __x = self.__get_${k}().rf(${strLit(fieldDisplayName(d.name))}, __s.start)?; ${assign} }`
           );
         }
       }
@@ -598,28 +645,35 @@ export class ViewGen {
           "}"
         ];
       case "target": {
-        const nullable = plan.t.nullValue !== undefined;
-        const follow = this.followCode(plan.sid, plan.t, "__t");
+        const disp = strLit(fieldDisplayName(f.name));
+        const follow = plan.isRc ? this.followCode(plan.sid, plan.t, "__t") : "__t.materialize()?";
+        const noneExpr = plan.nullable
+          ? "Ok(None)"
+          : plan.emptyIsNull
+            ? plan.isRc
+              ? `Ok(Rc::new(<${this.m.struct(plan.sid).name}>::default()))`
+              : "Ok(Default::default())"
+            : `Err(yr::view::no_span(${disp}))`;
         return [
           ...head,
           `    match self.__tview_${k}()? {`,
-          `        None => ${nullable ? "Ok(None)" : `Err(yr::view::no_span(${strLit(f.name)}))`},`,
-          `        Some(__t) => Ok(${nullable ? `Some(${follow})` : follow}),`,
+          `        None => ${noneExpr},`,
+          `        Some(__t) => Ok(${plan.nullable ? `Some(${follow})` : follow}),`,
           "    }",
           "}"
         ];
       }
       case "targets": {
-        const nullable = plan.t.nullValue !== undefined;
-        const follow = this.followCode(plan.sid, plan.t, "__t");
+        const disp = strLit(fieldDisplayName(f.name));
+        const follow = plan.isRc ? this.followCode(plan.sid, f.type, "__t") : "__t.materialize()?";
         return [
           ...head,
           `    let __vs = self.__tviews_${k}()?;`,
           "    let mut __out = Vec::with_capacity(__vs.len());",
           "    for (__i, __e) in __vs.into_iter().enumerate() {",
           "        let __x = (|| -> yr::Result<_> { Ok(match __e {",
-          `            None => ${nullable ? "None" : `return Err(yr::view::no_span(${strLit(f.name)}))`},`,
-          `            Some(__t) => ${nullable ? `Some(${follow})` : follow},`,
+          `            None => ${plan.nullable ? "None" : `return Err(yr::view::no_span(${disp}))`},`,
+          `            Some(__t) => ${plan.nullable ? `Some(${follow})` : follow},`,
           "        }) })().ri(__i)?;",
           "        __out.push(__x);",
           "    }",
@@ -635,24 +689,34 @@ export class ViewGen {
   }
 
   /** `ctx.follow` of a target view `v` (identity, cycles), as an expression of the target's `Rc`. */
-  private followCode(sid: string, t: Extract<IrType, { kind: "pointer" }>, v: string): string {
+  private followCode(sid: string, targetType: IrType, v: string): string {
     const tsm = this.m.struct(sid);
     const stub = this.m.identStructs.has(sid)
       ? `Some((${strLit(tsm.name)}, |__i: yr::Ident| ${tsm.name} { __id: __i, ..Default::default() }))`
       : "None";
+    let keyType = targetType;
+    const { inner } = effectiveLayers(this.m, targetType);
+    if (inner.kind === "array") keyType = inner.element;
     // The same identity as the reader's: integer-like arguments are part of the type.
     const parts = tsm.params.flatMap(p => identityPart(p, `${v}.args.${p.v}`) ?? []);
-    return `self.ctx.follow(${v}.loc().region, ${v}.loc().start, ${strLit(typeHash(t.target))}, &${v}.loc().ident_parts(&[${parts.join(", ")}]), ${stub}, || ${v}.materialize())?`;
+    return `self.ctx.follow(${v}.loc().region, ${v}.loc().start, ${strLit(typeHash(keyType))}, &${v}.loc().ident_parts(&[${parts.join(", ")}]), ${stub}, || ${v}.materialize())?`;
   }
 
   /**
-   * Where a field's value starts: its inline bytes, or its `at` target (with
-   * `@nullable(empty)`, `pre` returns `empty` when there is none).
+   * Where a field's value starts: its inline bytes, or its `at` target (with nullable/empty,
+   * `pre` returns early when `target` is `None`).
    */
-  private startOf(f: IrField, empty: string): { pre: string[]; start: string } {
+  private startOf(f: IrField, empty: string, isOpt: boolean): { pre: string[]; start: string } {
+    const disp = strLit(fieldDisplayName(f.name));
     if (!f.placement) return { pre: [], start: "__sp.start" };
-    if (!f.placement.emptyIsNull)
-      return { pre: [], start: `__sp.target.ok_or_else(|| yr::view::no_span(${strLit(f.name)}))?` };
+    if (isOpt) {
+      return {
+        pre: ["let __t = match __sp.target { Some(__t) => __t, None => return Ok(None) };"],
+        start: "__t"
+      };
+    }
+    if (!f.placement.nullWhen && !f.placement.emptyIsNull)
+      return { pre: [], start: `__sp.target.ok_or_else(|| yr::view::no_span(${disp}))?` };
     const pre = `let __t = match __sp.target { Some(__t) => __t, None => return Ok(${empty}) };`;
     return { pre: [pre], start: "__t" };
   }
@@ -663,12 +727,17 @@ export class ViewGen {
     const vn = this.m.struct(sid).name;
     const scanner = new ReadGen(this.m, this.sm, { wantScan: true });
     const binds = this.localBinds(
-      [...typeExprs(f.type, false), ...(f.placement ? [f.placement.offset] : [])],
+      [
+        ...typeExprs(f.type, false),
+        ...(f.placement
+          ? [f.placement.offset, ...(f.placement.nullWhen ? [f.placement.nullWhen] : [])]
+          : [])
+      ],
       f
     );
     const expr = scanner.readType(f.type, this.env(f));
     const scanTy = `yr::Scan<${vn}, ${vn}__Args>`;
-    const { pre, start } = this.startOf(f, "Vec::new()");
+    const { pre, start } = this.startOf(f, "Vec::new()", false);
     if (n === "one")
       return [
         `fn __view_${k}(&self) -> yr::Result<${vn}View> {`,
@@ -701,20 +770,29 @@ export class ViewGen {
     ];
   }
 
-  /** `__tview_k` / `__tviews_k`: views of pointer targets (scanned where they are). */
+  /** `__tview_k` / `__tviews_k`: views of pointer/ref targets (scanned where they are). */
   private targetViewFn(
     f: IrField,
     sid: string,
-    t: Extract<IrType, { kind: "pointer" }>,
+    targetType: IrType,
+    nullable: boolean,
     n: "one" | "many"
   ): string[] {
     const k = this.idx(f);
     const vn = this.m.struct(sid).name;
     const scanner = new ReadGen(this.m, this.sm, { wantScan: true });
-    const binds = this.localBinds(typeExprs(f.type, false), f);
+    const binds = this.localBinds(
+      [
+        ...typeExprs(f.type, false),
+        ...(f.placement
+          ? [f.placement.offset, ...(f.placement.nullWhen ? [f.placement.nullWhen] : [])]
+          : [])
+      ],
+      f
+    );
     const scanTy = `yr::Scan<${vn}, ${vn}__Args>`;
     if (n === "one") {
-      const expr = scanner.readType(t.target, this.env(f));
+      const expr = scanner.readType(targetType, this.env(f));
       return [
         `fn __tview_${k}(&self) -> yr::Result<Option<${vn}View>> {`,
         ...indent([
@@ -724,6 +802,7 @@ export class ViewGen {
           ...binds,
           ...this.readerAt("__t"),
           ...this.paramBinds(),
+          ...(f.placement && isWindowedStruct(targetType) ? ["r.window_target(true);"] : []),
           `if __t > r.end { return Err(yr::YaffleError::eof(__sp.start, format!("pointer target 0x{:x} is outside the region", __t))); }`,
           `let __s: ${scanTy} = (|| -> yr::Result<${scanTy}> { Ok(${expr}) })()?;`,
           `Ok(Some(${vn}View::open(&self.ctx, __s)))`
@@ -731,21 +810,27 @@ export class ViewGen {
         "}"
       ];
     }
-    const expr = scanner.readType(f.type, this.env(f));
-    const nullable = t.nullValue !== undefined;
-    const elTy = nullable ? `Option<Rc<${scanTy}>>` : `Rc<${scanTy}>`;
-    const { pre, start } = this.startOf(f, "Vec::new()");
+    const env = this.env(f);
+    const expr = scanner.readType(f.type, env);
+    const isRc =
+      env.elemPtr ||
+      (effectiveLayers(this.m, f.type).inner as Extract<IrType, { kind: "array" }>).elementPlacement
+        ?.ownership === "ref";
+    const elInner = isRc ? `Rc<${scanTy}>` : scanTy;
+    const elTy = nullable ? `Option<${elInner}>` : elInner;
+    const unwrapScan = isRc
+      ? (v: string) => `Rc::try_unwrap(${v}).unwrap_or_else(|__s| (*__s).clone())`
+      : (v: string) => v;
     const conv = nullable
-      ? `__o.map(|__s| ${vn}View::open(&self.ctx, Rc::try_unwrap(__s).unwrap_or_else(|__s| (*__s).clone())))`
-      : `Some(${vn}View::open(&self.ctx, Rc::try_unwrap(__o).unwrap_or_else(|__s| (*__s).clone())))`;
+      ? `__o.map(|__s| ${vn}View::open(&self.ctx, ${unwrapScan("__s")}))`
+      : `Some(${vn}View::open(&self.ctx, ${unwrapScan("__o")}))`;
     return [
       `fn __tviews_${k}(&self) -> yr::Result<Vec<Option<${vn}View>>> {`,
       ...indent([
         "self.fresh()?;",
         ...this.spanOf(f),
-        ...pre,
         ...binds,
-        ...this.readerAt(start),
+        ...this.readerAt("__sp.start"),
         ...this.paramBinds(),
         `let __all: Vec<${elTy}> = (|| -> yr::Result<Vec<${elTy}>> { Ok(${expr}) })()?;`,
         `Ok(__all.into_iter().map(|__o| ${conv}).collect())`
@@ -762,28 +847,39 @@ export class ViewGen {
     const binds = this.localBinds(
       [
         ...typeExprs(f.type, false),
-        ...(f.placement ? [f.placement.offset] : []),
+        ...(f.placement
+          ? [f.placement.offset, ...(f.placement.nullWhen ? [f.placement.nullWhen] : [])]
+          : []),
         ...f.checks.map(c => c.expr),
         ...(f.from ? streamExprs(f.from.stream) : [])
       ],
       f
     );
-    const { inner, layers } = effectiveLayers(this.m, f.type);
-    const { pre, start } = this.startOf(f, "Default::default()");
+    const isRc =
+      info.shape.k === "rc" || (info.shape.k === "option" && info.shape.inner.k === "rc");
+    const isOpt = info.shape.k === "option";
+    const { pre, start } = this.startOf(f, "Default::default()", isOpt);
     let read: string;
     if (f.from) {
       read = this.reads.fromRead(f, env);
-    } else if (f.placement) {
-      read = this.reads.readType(f.type, env);
-    } else if (inner.kind === "pointer" && inner.origin && layers.length === 0) {
-      // `@origin`: the raw offset, then the target counted from base + origin.
-      const raw = tmp("praw");
-      const bytes = primInfo(inner.storage).bytes;
-      read = `{ let ${raw}: u64 = r.uint(${bytes}, ${endianCode(inner.storageEndian, "__sp_endian")})?; ${this.reads.pointer(inner, env, raw)} }`;
+    } else if (f.placement && isRc) {
+      const innerShape =
+        isOpt && info.shape.k === "option" && info.shape.inner.k === "rc"
+          ? info.shape.inner.inner
+          : info.shape.k === "rc"
+            ? info.shape.inner
+            : info.shape;
+      const innerTy = this.m.rustType(innerShape);
+      const raw = this.reads.readType(f.type, env);
+      const val = innerShape.k === "box" ? `Box::new(${raw})` : raw;
+      const followed = `self.ctx.follow(__sp.region, ${start}, ${strLit(typeHash(f.type))}, &[], None, || Ok(${val}))?`;
+      read = isOpt ? `Some(${followed})` : followed;
+      void innerTy;
     } else {
-      read = this.reads.readType(f.type, env);
+      const raw = this.reads.readType(f.type, env);
+      const inner = info.shape.k === "box" ? `Box::new(${raw})` : raw;
+      read = f.placement && isOpt ? `Some(${inner})` : inner;
     }
-    const wrapped = info.shape.k === "box" && !f.from ? `Box::new(${read})` : read;
     const checks = this.reads.checkCode(f, "__v", "__sp.start", env);
     return [
       ...head,
@@ -794,7 +890,7 @@ export class ViewGen {
         ...binds,
         ...this.readerAt(start),
         ...this.paramBinds(),
-        `let __v: ${ty} = (|| -> yr::Result<${ty}> { Ok(${wrapped}) })()?;`,
+        `let __v: ${ty} = (|| -> yr::Result<${ty}> { Ok(${read}) })()?;`,
         ...checks,
         "Ok(__v)"
       ]),
@@ -966,23 +1062,23 @@ export class ViewGen {
       }
       case "target": {
         const vn = this.m.struct(plan.sid).name;
-        const nullable = plan.t.nullValue !== undefined;
         return [
           `/// A view of the target of \`${f.name}\`.`,
-          `pub fn ${base}_view(&self) -> yr::Result<${nullable ? `Option<${vn}View>` : `${vn}View`}> {`,
+          `pub fn ${base}_view(&self) -> yr::Result<${plan.nullable ? `Option<${vn}View>` : `${vn}View`}> {`,
           `    let __v = self.__tview_${k}().rf(${strLit(f.name)}, self.loc.start)?;`,
-          nullable ? "    Ok(__v)" : `    __v.ok_or_else(|| yr::view::no_span(${strLit(f.name)}))`,
+          plan.nullable
+            ? "    Ok(__v)"
+            : `    __v.ok_or_else(|| yr::view::no_span(${strLit(f.name)}))`,
           "}"
         ];
       }
       case "targets": {
         const vn = this.m.struct(plan.sid).name;
-        const nullable = plan.t.nullValue !== undefined;
         return [
           `/// Views of the targets of \`${f.name}\`.`,
-          `pub fn ${base}_views(&self) -> yr::Result<Vec<${nullable ? `Option<${vn}View>` : `${vn}View`}>> {`,
+          `pub fn ${base}_views(&self) -> yr::Result<Vec<${plan.nullable ? `Option<${vn}View>` : `${vn}View`}>> {`,
           `    let __v = self.__tviews_${k}().rf(${strLit(f.name)}, self.loc.start)?;`,
-          nullable
+          plan.nullable
             ? "    Ok(__v)"
             : `    __v.into_iter().map(|__o| __o.ok_or_else(|| yr::view::no_span(${strLit(f.name)}))).collect()`,
           "}"
@@ -1005,18 +1101,12 @@ export class ViewGen {
     if (!decl || mm.optional || !direct.has(decl)) return [];
     const placeables = replaceable(this.m, this.sm);
     if (!placeables || !placeables.includes(decl)) return [];
-    const inner = effectiveLayers(this.m, decl.type).inner;
-    const isPtr = !decl.placement && inner.kind === "pointer";
-    if (isPtr && inner.kind === "pointer" && inner.ownership !== "owned") return [];
-    const emptyNull =
-      (inner.kind === "pointer" && inner.emptyIsNull === true) ||
-      decl.placement?.emptyIsNull === true;
-    const targetType = decl.placement
-      ? decl.type
-      : inner.kind === "pointer"
-        ? inner.target
-        : undefined;
-    if (!targetType || this.m.hasUnread(targetType) || hasVia(this.m, targetType)) return [];
+    const pl = decl.placement;
+    if (!pl || pl.ownership === "ref" || pl.trailer) return [];
+    const isPtr = f.shape.k === "rc" || (f.shape.k === "option" && f.shape.inner.k === "rc");
+    const emptyNull = pl.emptyIsNull === true;
+    const targetType = decl.type;
+    if (this.m.hasUnread(targetType) || hasVia(this.m, targetType)) return [];
     // Formulas may only depend on other targets through offsetof.
     const others = new Set(placeables.filter(p => p !== decl).map(p => p.name));
     for (const g of allFields(this.sm.ir.members)) {
@@ -1024,13 +1114,13 @@ export class ViewGen {
       for (const n of valueRefs(g.derive)) if (others.has(n)) return [];
     }
     const wg = new WriteGen(this.m, this.sm);
-    const nullable =
-      isPtr && inner.kind === "pointer" && inner.nullValue !== undefined && !inner.emptyIsNull;
+    const nullable = f.shape.k === "option";
     const endian = endianVar(this.sm);
     let content: { aligns: string[]; code: string[] };
     let itemAlign: string | undefined;
     try {
-      content = wg.targetContent(targetType, isPtr ? "(**__t)" : `v.${f.ident}`, endian, f.name);
+      const targetExpr = isPtr ? (nullable ? "(**__t)" : "(*v." + f.ident + ")") : `v.${f.ident}`;
+      content = wg.targetContent(targetType, targetExpr, endian, f.name);
       // The struct's own layout item for the field aligns it first (it may read fields).
       itemAlign = wg.ownLayoutAlign(decl.name, endian);
     } catch {
@@ -1186,15 +1276,11 @@ export class ViewGen {
   }
 }
 
-/** Expressions of a stream (slice bounds). */
+/** Expressions of a stream. */
 function streamExprs(st: NonNullable<IrField["from"]>["stream"], out: IrExpr[] = []): IrExpr[] {
-  if (st.kind === "slice") {
-    out.push(st.start);
-    if (st.end) out.push(st.end);
-    streamExprs(st.stream, out);
-  } else if (st.kind === "field") {
+  if (st.kind === "field") {
     out.push({ kind: "field", name: st.field, type: { kind: "bytes" } });
-  } else {
+  } else if (st.kind === "each") {
     out.push({
       kind: "field",
       name: st.array,
@@ -1216,17 +1302,19 @@ function switchAccessMut(f: FieldInfo): string {
 
 /**
  * The fields whose targets `replace_` can replace with the "append" strategy, or undefined:
- * every placeable or `@ref` target must be a direct field (so a re-encoding of the struct's own
- * bytes can be given the targets' positions in order), in declaration order.
+ * every placeable must be a direct field (so a re-encoding of the struct's own bytes can be given
+ * the targets' positions in order), in declaration order.
  */
 function replaceable(m: Model, sm: StructModel): IrField[] | undefined {
   const direct = sm.ir.members.filter((x): x is IrField => x.kind === "field");
-  const placeables = direct.filter(
-    f => f.placement !== undefined || effectiveLayers(m, f.type).inner.kind === "pointer"
-  );
+  // (`@ref` targets too: they take presets in the same order)
+  const placeables = direct.filter(f => f.placement !== undefined);
   for (const f of allFields(sm.ir.members)) {
     if (f.from) return undefined;
-    if (placeables.includes(f)) continue;
+    if (placeables.includes(f)) {
+      if (f.placement!.trailer) return undefined;
+      continue;
+    }
     if (f.placement || m.hasUnread(f.type)) return undefined;
   }
   return placeables;

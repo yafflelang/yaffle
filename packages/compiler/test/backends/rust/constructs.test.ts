@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { deflateRawSync, crc32 as zcrc32 } from "node:zlib";
 import { beforeAll, describe, expect, it } from "vitest";
+import type { IrExpr } from "../../../src/ir/index.ts";
 import {
   L,
   S,
@@ -25,6 +26,14 @@ import { build, hasRust, type Built } from "./rust-utils.ts";
 const CODECS_RS = readFileSync(new URL("./codecs.rs", import.meta.url), "utf8");
 const EXT = { xor: "crate::codecs::XOR", noisy: "crate::codecs::NOISY" };
 const xorCodec = codec("xor", { params: [{ name: "key", type: vt.u8 }] });
+/** `x < 0 ? -x : x` (there is no `abs` built-in). */
+const absOf = (x: IrExpr): IrExpr => ({
+  kind: "cond",
+  test: e.lt(e.conv(x, vt.big), e.int(0)),
+  then: { kind: "unary", op: "-", operand: e.conv(x, vt.big), type: vt.big },
+  else: e.conv(x, vt.big),
+  type: vt.big
+});
 
 const P = program(
   [
@@ -101,10 +110,7 @@ const P = program(
       f("a", t.prim("i8")),
       f("b", t.prim("i8")),
       f("c", t.u8, {
-        derive: e.call("max", [
-          e.call("abs", [e.f("a", vt.int(8, true))]),
-          e.call("abs", [e.f("b", vt.int(8, true))])
-        ])
+        derive: e.call("max", [absOf(e.f("a", vt.int(8, true))), absOf(e.f("b", vt.int(8, true)))])
       }),
       f("d", t.prim("i8"), {
         derive: e.call("min", [e.f("a", vt.int(8, true)), e.f("b", vt.int(8, true))])
@@ -134,8 +140,8 @@ const P = program(
       f("data", t.ptr(t.bytes(len.count(e.f("n"))), { storage: "u32" }))
     ]),
     S("RootV", [f("a", t.u16), f("b", t.str())], { layers: [L.via("noisy")] }),
-    // encodedSize(p, 0) includes the struct-level @padUntil of Padded (IR layer indices count use-site layers).
-    S("Padded", [f("a", t.u16)], { layers: [L.padUntil(8)] }),
+    // encodedSize(p, 0) includes the struct-level @size of Padded (IR layer indices count use-site layers).
+    S("Padded", [f("a", t.u16)], { layers: [L.sized(8)] }),
     S("SizedPad", [
       f("n", t.u8, { derive: e.encodedSize("p", 0, vt.struct("Padded")) }),
       f("p", t.layered(t.s("Padded"), L.size(e.f("n", vt.u8)))),
@@ -247,7 +253,7 @@ describe.skipIf(!hasRust)("rust backend: more constructs", () => {
     ).toMatchObject({ code: "CHECK", path: ["sig"] });
   });
 
-  it("computes min, max and abs", async () => {
+  it("computes min, max and an absolute value", async () => {
     expect(
       await b.value({ op: "serialize", module: "c", root: "MinMax", json: { a: -7, b: 3 } })
     ).toBe("f9" + "03" + "07" + "f9");

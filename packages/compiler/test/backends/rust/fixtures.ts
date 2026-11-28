@@ -43,9 +43,10 @@ export const chunk = program(
             f("recordsOfs", t.u32, {
               derive: e.offsetof("records", vt.array(vt.struct("Record")))
             }),
-            f("recPtrsOfs", t.u32, { derive: e.offsetof("recPtrs", vt.array(vt.struct("Record"))) })
+            // (the pointer table: `_ptr_recPtrs`)
+            f("recPtrsOfs", t.u32, { derive: e.offsetof("_ptr_recPtrs", vt.array(vt.u32)) })
           ],
-          { layers: [L.padUntil(0x20)] }
+          { layers: [L.sized(0x20)] }
         ),
         f("pool", t.array(t.str(), len.until(e.str("")))),
         f("records", t.array(t.s("Record"), len.count(e.f("r", vt.u8))), {
@@ -199,7 +200,7 @@ const archive = S("Archive", [
       konst("tag", t.str(len.n(4), "latin1"), e.str("ARCV"), vt.str),
       f("count", t.u32, { derive: lenOf("entries", vt.array(vt.struct("Entry"))) })
     ],
-    { layers: [L.padUntil(0x80)] }
+    { layers: [L.sized(0x80)] }
   ),
   f("entries", t.array(t.s("Entry"), len.count(e.f("count"))))
 ]);

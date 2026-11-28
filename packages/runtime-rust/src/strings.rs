@@ -70,6 +70,22 @@ pub fn encode(s: &str, enc: Encoding, e: Endian) -> Result<Vec<u8>, String> {
     encode_units(s, enc, e)
 }
 
+/// Encodes text as code units, allowing internal NULs unless `term == 0`, and failing if `term`
+/// appears as an encoded code unit (`until expr` strings).
+pub fn encode_until(s: &str, enc: Encoding, e: Endian, term: u64) -> Result<Vec<u8>, String> {
+    if term == 0 {
+        return encode(s, enc, e);
+    }
+    let bytes = encode_units(s, enc, e)?;
+    let unit = enc.unit();
+    for c in bytes.chunks_exact(unit) {
+        if get_uint(c, unit, e) == term {
+            return Err(format!("string contains delimiter 0x{term:x}"));
+        }
+    }
+    Ok(bytes)
+}
+
 /// Encodes text, NUL characters included (exact counted strings).
 pub fn encode_units(s: &str, enc: Encoding, e: Endian) -> Result<Vec<u8>, String> {
     match enc {
@@ -158,5 +174,7 @@ mod tests {
         assert_eq!(find_nul(&[0x41, 0, 0, 0, 0x42, 0], 2), Some(2));
         assert_eq!(find_nul(&[0, 0x41, 0x42, 0], 2), None);
         assert_eq!(js_length("😀a"), 3);
+        assert_eq!(encode_until("a\0b", Encoding::Utf8, Endian::Le, 0x0a).unwrap(), b"a\0b");
+        assert!(encode_until("a\nb", Encoding::Utf8, Endian::Le, 0x0a).is_err());
     }
 }

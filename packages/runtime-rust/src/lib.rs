@@ -24,11 +24,11 @@ pub use error::{ErrorCode, PathSeg, Result, ResultExt, YaffleError};
 pub use helpers::*;
 pub use json::{JsonIn, JsonOut, Value};
 pub use prim::Endian;
-pub use read::{ident_parts, Fill, Reader, Shared, StrLen};
+pub use read::{ident_parts, Fill, RelSave, Reader, Shared, StrLen};
 pub use space::{FileSource, RangedFn, Source, Space};
 pub use strings::Encoding;
 pub use view::{FieldSpan, Grow, Loc, Patch, Scan, ViewCtx, ViewRoot, ViewState};
-pub use write::{ident, Align, Key, LSeg, LayoutItem, PlaceId, PlaceOpts, PtrFormat, Resolver, Span, WFill, Writer};
+pub use write::{enc_dyn_int, enc_int, ident, Align, Key, LSeg, LayoutItem, PlaceId, PlaceOpts, Resolver, Span, UnitId, WFill, Writer};
 
 /// Options for `parse_with` and `view_with`.
 #[derive(Debug, Clone, Copy, Default)]

@@ -320,15 +320,15 @@ const transforms = program(
 const layers = program(
   [
     S("Blob", [f("data", t.bytes(len.rest))]),
-    S("Hdr", [f("tag", t.str(len.n(4))), f("count", t.u32)], { layers: [L.padUntil(0x10)] }),
+    S("Hdr", [f("tag", t.str(len.n(4))), f("count", t.u32)], { layers: [L.sized(0x10)] }),
     S(
       "Lay",
       [
         f("hdr", t.s("Hdr")),
         f("a", t.layered(t.u32, L.padBefore(2), L.padAfter(1, L.fill(0xcc)))),
         f("b", t.layered(t.u8, L.align(4, L.fill(0xaa)))),
-        f("name", t.layered(t.str(), L.padUntil(8, L.fill(0xff)))),
-        block([f("c", t.u8)], { layers: [L.padUntil(4)] }),
+        f("name", t.layered(t.str(), L.sized(8, L.fill(0xff)))),
+        block([f("c", t.u8)], { layers: [L.sized(4)] }),
         f("n", t.u8),
         f("blob", t.layered(t.s("Blob"), L.size(e.f("n", vt.u8)))),
         f("m", t.u8, { derive: e.encodedSize("blob2", 0, vt.struct("Blob")) }),
@@ -1074,8 +1074,8 @@ describe.skipIf(!hasRust)("rust backend: values and layers", () => {
       Buffer.from([0xaa]), // align(4) from 0x17 → 0x18
       Buffer.from([9]), // b at 0x18
       Buffer.from("name\0"),
-      Buffer.from([0xff, 0xff, 0xff]), // padUntil(8)
-      Buffer.from([7, 0, 0, 0]), // c padUntil(4)
+      Buffer.from([0xff, 0xff, 0xff]), // @size(8, 0xff)
+      Buffer.from([7, 0, 0, 0]), // c @size(4)
       Buffer.from([3]), // n
       Buffer.from([0xab, 0, 0]), // blob @size(3): data = ab 00 00
       Buffer.from([2]), // m (derived)
@@ -1130,7 +1130,8 @@ describe.skipIf(!hasRust)("rust backend: values and layers", () => {
         tail: 0
       }
     });
-    expect(longName).toMatchObject({ code: "INPUT", path: ["name"] });
+    // content larger than its `@size` window
+    expect(longName).toMatchObject({ code: "DERIVE", path: ["name"] });
   });
 
   it("checks padding only in strict mode", async () => {

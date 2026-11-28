@@ -7,38 +7,29 @@ import type {
   IrFill,
   IrLayer,
   IrLayoutItem,
-  IrStreamExpr,
   IrMember,
   IrSwitch,
   IrStruct,
   IrType
 } from "../../ir/index.ts";
-import { blocksAround, visitStruct } from "../../ir/walk.ts";
+import { blocksAround, someExpr, visitStruct } from "../../ir/walk.ts";
 import { indent } from "./emit.ts";
 import {
   asBool,
   asInt,
   compile,
   eqExpr,
-  literal,
   load,
   tmp,
   toParamValue,
   toStored,
   encodingRust,
+  switchCaseCond,
   type CExpr,
   type ExprCtx,
   type FieldRef
 } from "./expr.ts";
-import {
-  cacheKey,
-  codecArg,
-  endianCode,
-  findParam,
-  paramRef,
-  ptrFormat,
-  typeHash
-} from "./gen-read.ts";
+import { cacheKey, codecArg, endianCode, findParam, paramRef, typeHash } from "./gen-read.ts";
 import {
   BackendError,
   allFields,
@@ -54,7 +45,10 @@ import {
   effectiveLayers,
   endianVar,
   fieldAccess,
+  fieldDisplayName,
   fieldPlace,
+  intShape,
+  literalInt,
   primInfo,
   splitLeading,
   structLayerCount,
@@ -78,6 +72,20 @@ interface Val {
   input: boolean;
 }
 
+/** A member encoded ahead of time (`preEncode`), written later from its bytes. */
+interface PreEncoded {
+  /** The variable holding `(Rc<Vec<u8>>, Vec<yr::UnitId>)` (an `Option` of it with `cond`). */
+  v: string;
+  /** The `@size` layers written around the bytes, innermost first. */
+  outer: IrLayer[];
+  /** The number of layers inside them (encoded with the content). */
+  innerLen: number;
+  /** A conditional block's condition (a `bool` variable). */
+  cond?: string;
+  /** A field's value (for its checks). */
+  val?: Val;
+}
+
 /** A write environment at the top of a struct (or root value). */
 function topEnv(endian: string, field = "", key = ""): WEnv {
   return { endian, indices: [], field, inVia: false, slots: new Map(), levels: 0, key };
@@ -88,7 +96,7 @@ function topEnv(endian: string, field = "", key = ""): WEnv {
  * window) where it was registered.
  */
 const LATE_CAPTURES =
-  "let __at = w.mark(); let __idx = w.index; let __end = w.end_at(); let _ = (__at, __idx, __end);";
+  "let __at = w.mark(); let __idx = w.index; let __cnt = w.array_count; let __end = w.end_at(); let _ = (__at, __idx, __cnt, __end);";
 
 /** A check run after layout: `body` returns its errors; `pre` binds values captured now. */
 function lateCheck(body: string, pre = "", root = false): string {
@@ -110,6 +118,10 @@ interface WEnv {
   key: string;
   /** Value of a late derived field (closure body expression) instead of `val`. */
   late?: { field: FieldInfo; it?: ExprCtx["it"] };
+  /** `$count` of the innermost array being written (a `usize` local). */
+  count?: string;
+  /** The bytes a `preEncode` field was encoded to ahead of time: written instead of its value. */
+  raw?: string;
   /** The field whose own value (not an element) is being written, with its index depth. */
   self?: { field: string; depth: number };
   /** Compiling the arguments of `self`'s struct type. */
@@ -146,8 +158,6 @@ function holdsStructs(t: IrType): boolean {
       return holdsStructs(t.inner);
     case "transform":
       return holdsStructs(t.inner);
-    case "pointer":
-      return holdsStructs(t.target);
     default:
       return false;
   }
@@ -161,7 +171,12 @@ export class WriteGen {
   /** Stream arrays whose elements were synthesized: the variable holding them (`&'a Vec<E>`). */
   private overrides = new Map<string, string>();
   private out: string[] = [];
-  private nest = 0;
+  /** `zeroSelf` fields: zeroed (rank and up) when a formula of rank `rank` reads `bytesof(this)`. */
+  private zeroFields: { name: string; rank: number }[];
+  /** Members encoded ahead of time (`preEncode`): the variable holding `(bytes, units)`. */
+  private preEncoded = new Map<IrMember, PreEncoded>();
+  /** Lowered pointers (`T *p : S` → `_ptr_p` and `p`): the names of their targets. */
+  private ptrNames: Set<string>;
 
   private m: Model;
   private sm: StructModel;
@@ -172,6 +187,21 @@ export class WriteGen {
       ...memberExprs(sm.ir.members, true),
       ...layoutExprs(sm.ir.layout ?? [])
     ]);
+    this.ptrNames = new Set(
+      allFields(sm.ir.members)
+        .filter(f => f.hidden && f.name.startsWith("_ptr_"))
+        .map(f => f.name.slice(5))
+    );
+    this.zeroFields = allFields(sm.ir.members)
+      .filter(f => f.zeroSelf !== undefined)
+      .map(f => ({ name: f.name, rank: f.zeroSelf! }));
+    // `bytesof(this)` of a self-zeroing formula zeroes the bytes of the `zeroSelf` fields
+    if (this.measured.has("$this"))
+      for (const z of this.zeroFields) {
+        const l = this.measured.get(z.name) ?? new Set<Level>();
+        l.add("all");
+        this.measured.set(z.name, l);
+      }
     for (const [f, levels] of this.measured) {
       for (const l of levels) this.slotVars.set(`${f}|${l}`, `m_${sanitize(f)}_${l}`);
     }
@@ -237,9 +267,14 @@ export class WriteGen {
     env: WEnv,
     mode: "eager" | "late",
     it?: ExprCtx["it"],
-    visiting: Set<string> = new Set()
+    visiting: Set<string> = new Set(),
+    /** The `zeroSelf` rank of the formula being computed (`bytesof(this)` zeroes from it up). */
+    zeroSelf?: number
   ): ExprCtx {
     const sm = this.sm;
+    // `$index`: the innermost array of this struct being written (a loop variable, which late
+    // closures capture), else the element index the caller set.
+    const idx = env.indices[env.indices.length - 1];
     const ctx: ExprCtx = {
       ...(env.self && env.selfArgs ? { selfField: env.self.field } : {}),
       m: this.m,
@@ -323,16 +358,35 @@ export class WriteGen {
           ? `__r.end_of(__end)`
           : `(Err::<i128, yr::YaffleError>(yr::YaffleError::derive("$end is not known while encoding")))?`,
       index: () =>
-        mode === "late"
-          ? `__idx.map(|__i| __i as i128).ok_or_else(|| yr::YaffleError::range("$index outside an array"))?`
-          : `w.index_value()?`
+        idx !== undefined
+          ? `(${idx} as i128)`
+          : mode === "late"
+            ? `__idx.map(|__i| __i as i128).ok_or_else(|| yr::YaffleError::range("$index outside an array"))?`
+            : `w.index_value()?`,
+      count: () =>
+        env.count !== undefined
+          ? `(${env.count} as i128)`
+          : mode === "late"
+            ? `__cnt.map(|__i| __i as i128).ok_or_else(|| yr::YaffleError::range("$count outside an array"))?`
+            : `w.array_count_value()?`,
+      zeroBytes:
+        zeroSelf !== undefined && this.zeroFields.length
+          ? slot => {
+              const zs = this.zeroFields
+                .filter(z => z.rank >= zeroSelf)
+                .map(z => this.slotVar(z.name, "all"));
+              return `__r.bytes_zeroed(${slot}, &[${zs.join(", ")}])?`;
+            }
+          : undefined,
+      encodeExpr: (val, argType, plain) =>
+        exprEncodeCode(this.m, this.sm, ctx, val, argType, plain, env.endian)
     };
     if (it) ctx.it = it;
     if (env.noWriter) {
       const no = (): never => {
         throw new BackendError(`${sm.name}: needs the writer`);
       };
-      Object.assign(ctx, { slot: no, offset: no, end: no, index: no });
+      Object.assign(ctx, { slot: no, offset: no, end: no, index: no, count: no });
     }
     return ctx;
   }
@@ -368,19 +422,24 @@ export class WriteGen {
     // shared with the fixups that read the element positions (`offsets(items)`)
     for (const f of offsetLists(s))
       this.emit(
-        `let ${offsetsVar(f)}: std::rc::Rc<std::cell::RefCell<Vec<yr::PlaceId>>> = Default::default();`
+        `let ${offsetsVar(f)}: std::rc::Rc<std::cell::RefCell<Vec<Option<yr::PlaceId>>>> = Default::default();`
       );
     const env = topEnv(endianVar(sm));
     if (s.layout && (s.base || this.m.structBearing(s.id))) {
       this.emit(`w.set_layout(vec![${s.layout.map(it => this.layoutItem(it, env)).join(", ")}]);`);
     }
-    const thisSlot = this.slotVars.get("$this|all");
-    if (thisSlot) this.emit("let __this_start = w.mark();");
+    // `sizeof(this)`, `bytesof(this)` and `encode(this)` (level 0: a struct has no layers of its own)
+    const thisSlots = [
+      ...new Set([this.slotVars.get("$this|all"), this.slotVars.get("$this|0")].filter(x => !!x))
+    ];
+    if (thisSlots.length) this.emit("let __this_start = w.mark();");
     this.streams(env);
     this.takeSources();
     this.members(s.members, env);
-    if (thisSlot)
-      this.emit(`{ let __sp = w.span_from(__this_start); w.set_slot(${thisSlot}, __sp); }`);
+    if (thisSlots.length)
+      this.emit(
+        `{ let __sp = w.span_from(__this_start); ${thisSlots.map(s => `w.set_slot(${s}, __sp.clone());`).join(" ")} }`
+      );
     if (s.base) {
       // `@alignEnd` of a `@base` struct pads its whole region, after its targets.
       for (const l of s.layers) {
@@ -397,11 +456,18 @@ export class WriteGen {
 
   /**
    * Whether writing a value of this type opens a layout scope: inline values that contain
-   * placeables. Pointers don't: their placeable is registered directly under the field's key.
+   * placeables (`@ref` arrays don't own theirs).
    */
   private scoped(t: IrType): boolean {
-    const inner = effectiveLayers(this.m, t).inner;
-    return inner.kind !== "pointer" && this.m.bearing(t);
+    return this.m.bearing(t);
+  }
+
+  /**
+   * Statements writing the value at `place` of type `t` with the writer `w` (generalized
+   * `sizeof`/`bytesof`/`encode` of an expression, encoded by a writer of its own).
+   */
+  standaloneTypeCode(t: IrType, place: string, endian: string): string[] {
+    return this.capture(() => this.writeType(t, { place, input: false }, topEnv(endian)));
   }
 
   /** Statements writing one field of `v` (views: re-encoding a field for an in-place patch). */
@@ -431,7 +497,13 @@ export class WriteGen {
 
   /** Declarations of every measurement slot of the struct. */
   slotDecls(): string[] {
-    return [...new Set(this.slotVars.values())].map(sv => `let ${sv} = w.slot();`);
+    return [
+      ...[...new Set(this.slotVars.values())].map(sv => `let ${sv} = w.slot();`),
+      ...[...offsetLists(this.sm.ir)].map(
+        f =>
+          `let ${offsetsVar(f)}: std::rc::Rc<std::cell::RefCell<Vec<Option<yr::PlaceId>>>> = Default::default();`
+      )
+    ];
   }
 
   /** Statements writing a root value `v` (with struct-level layers) in `serialize_with`. */
@@ -452,6 +524,14 @@ export class WriteGen {
     });
   }
 
+  /** A check run after layout (the shared `offsets(items)` lists are cloned into it). */
+  private lateCheck(body: string, pre = "", root = false): string {
+    const lists = [...offsetLists(this.sm.ir)].map(
+      f => `let ${offsetsVar(f)} = ${offsetsVar(f)}.clone(); `
+    );
+    return lateCheck(body, lists.join("") + pre, root);
+  }
+
   private emit(...l: string[]) {
     this.out.push(...l);
   }
@@ -469,7 +549,6 @@ export class WriteGen {
 
   private streams(env: WEnv): void {
     const froms = allFields(this.sm.ir.members).filter(f => f.from);
-    const done = new Set<IrField>();
     // A `from` field in a conditional branch is encoded only when its branch is taken.
     const taken = new Map(froms.map(f => [f, this.branchCondition(f, env)]));
     /** The encoding of `mem`: a `Vec<u8>`, or an `Option<Vec<u8>>` when it is conditional. */
@@ -487,7 +566,7 @@ export class WriteGen {
       );
       const block = ["{", "    w.begin_space();", ...indent(inner), "    w.end_base()?", "}"];
       const cond = taken.get(mem);
-      this.emit(`w.push_field(${strLit(mem.name)});`);
+      this.emit(`w.push_field(${strLit(fieldDisplayName(mem.name))});`);
       if (cond) {
         this.emit(
           `let ${sx}: Option<Vec<u8>> = if ${cond} {`,
@@ -499,70 +578,31 @@ export class WriteGen {
       return sx;
     };
     for (const mem of froms) {
-      if (done.has(mem)) continue;
-      const root = streamRoot(mem.from!.stream);
-      const key = rootKey(root.root);
-      const group = froms.filter(
-        g => !done.has(g) && rootKey(streamRoot(g.from!.stream).root) === key
-      );
-      for (const g of group) done.add(g);
-      const st = root.root;
-      const sliced = group.some(g => g.from!.stream.kind === "slice");
-      // slices of a field that stays an input (it is also read directly): written as given
-      if (sliced && st.kind === "field" && this.sm.fields.get(st.field)?.input === "required")
-        continue;
-      if (!sliced && st.kind === "field") {
+      const st = mem.from!.stream;
+      if (st.kind === "field") {
         // One stream per consumer (exclusive branches): pushed when its branch is taken; where
         // none is, the stream's field is the input's value.
         const id = this.m.streamId(this.sm.ir.id, st.field);
-        for (const g of group) {
-          const sx = encode(g);
-          this.emit(
-            taken.get(g)
-              ? `if let Some(__b) = ${sx} { w.push_pieces(${id}, vec![__b]); }`
-              : `w.push_pieces(${id}, vec![${sx}]);`
-          );
-        }
+        const sx = encode(mem);
+        this.emit(
+          taken.get(mem)
+            ? `if let Some(__b) = ${sx} { w.push_pieces(${id}, vec![__b]); }`
+            : `w.push_pieces(${id}, vec![${sx}]);`
+        );
         continue;
       }
-      let bytes: string;
-      if (group.length === 1 && !sliced) {
-        // `arr[*].piece` streams are rebuilt whatever branch the consumer is in.
-        taken.delete(mem);
-        bytes = encode(mem);
-      } else {
-        // Slices: the stream is assembled from every slice field's encoding (of the branches
-        // taken; where none is, the carrier is the input's value).
-        const ctx = this.ctx(env, "eager");
-        const parts = tmp("parts");
-        const pushes = group.map(g => {
-          const sx = encode(g);
-          const r = streamRoot(g.from!.stream);
-          const start = r.start ? asInt(compile(ctx, r.start)) : "0";
-          const end = r.end ? `Some(${asInt(compile(ctx, r.end))})` : "None";
-          const part = (b: string) =>
-            `${parts}.push(yr::SlicePart { name: ${strLit(g.name)}, start: ${start}, end: ${end}, bytes: ${b} });`;
-          return taken.get(g) ? `if let Some(__b) = &${sx} { ${part("__b")} }` : part(`&${sx}`);
-        });
-        bytes = tmp("sl");
-        const conditional = group.some(g => taken.get(g));
-        this.emit(`let mut ${parts}: Vec<yr::SlicePart> = Vec::new();`, ...pushes);
-        const assemble = `yr::assemble_slices(${this.carrierLength(root.root, env)}, &${parts})?`;
-        if (conditional && st.kind === "field") {
-          const id = this.m.streamId(this.sm.ir.id, st.field);
-          this.emit(`if !${parts}.is_empty() { w.push_pieces(${id}, vec![${assemble}]); }`);
-          continue;
-        }
-        this.emit(`let ${bytes}: Vec<u8> = ${assemble};`);
-      }
-      if (st.kind === "field") {
-        this.emit(`w.push_pieces(${this.m.streamId(this.sm.ir.id, st.field)}, vec![${bytes}]);`);
-      } else if (st.kind === "each") {
-        const fit = group.some(g => g.from!.split?.policy === "fit");
-        const split = group.find(g => g.from!.split)?.from!.split;
-        const every = split?.policy === "every" ? split.every : undefined;
-        this.eachStream(st.array, st.field, bytes, env, fit, every);
-      }
+      // `arr[*].piece` streams are rebuilt whatever branch the consumer is in.
+      taken.delete(mem);
+      const bytes = encode(mem);
+      const split = mem.from!.split;
+      this.eachStream(
+        st.array,
+        st.field,
+        bytes,
+        env,
+        split?.policy === "fit",
+        split?.policy === "every" ? split.every : undefined
+      );
     }
   }
 
@@ -598,37 +638,12 @@ export class WriteGen {
         if (m.kind !== "switch") throw new BackendError("internal: a frame that is not a branch");
         const d = compile(ctx, m.discriminant);
         const eq = (vals: IrSwitch["cases"][number]["values"]): string =>
-          vals.map(v => eqExpr(d, literal(ctx, v))).join(" || ");
+          vals.map(v => switchCaseCond(ctx, d.code, d.t, v)).join(" || ");
         if (fr.branch < m.cases.length) return `(${eq(m.cases[fr.branch]!.values) || "false"})`;
         const all = eq(m.cases.flatMap(c => c.values));
         return all ? `!(${all})` : "true";
       })
       .join(" && ");
-  }
-
-  /**
-   * The length of a sliced field: its own `count` length when that doesn't depend on the
-   * field itself (through derived fields), else `None` (the largest slice end).
-   */
-  private carrierLength(root: IrStreamExpr, env: WEnv): string {
-    if (root.kind !== "field") return "None";
-    const f = this.sm.fields.get(root.field);
-    if (!f?.type) return "None";
-    const t = effectiveLayers(this.m, f.type).inner;
-    if (t.kind !== "bytes" || t.length.kind !== "count") return "None";
-    const refers = (e: IrExpr, seen: Set<string>): boolean => {
-      let hit = false;
-      walkExpr(e, x => {
-        if (hit || x.kind !== "field") return;
-        if (x.name === root.field) hit = true;
-        const g = this.sm.fields.get(x.name);
-        if (g?.derive && g.input !== "required" && !seen.has(x.name))
-          hit = refers(g.derive, new Set([...seen, x.name]));
-      });
-      return hit;
-    };
-    if (refers(t.length.expr, new Set())) return "None";
-    return `Some(yr::int::len(${asInt(compile(this.ctx(env, "eager"), t.length.expr))})?)`;
   }
 
   /**
@@ -706,7 +721,7 @@ export class WriteGen {
     } else if (!fitPolicy) {
       fit = `if ${sx}.is_empty() { Vec::new() } else { return Err(yr::YaffleError::input(${strLit(`the piece sizes of ${arrName}[*].${field} are required`)})) }`;
     } else if (at.elementPlacement) {
-      const off = asInt(compile(ctx, at.elementPlacement));
+      const off = asInt(compile(ctx, at.elementPlacement.offset));
       fit = [
         `{ let __si0 = w.index; let __r = yr::split_fit(&${sx},`,
         `    |__k: usize| -> yr::Result<u64> { w.index = Some(__k); yr::int::to::<u64>(${off}) },`,
@@ -752,27 +767,15 @@ export class WriteGen {
   // ─── Members ───────────────────────────────────────────────────────────────
 
   private members(ms: IrMember[], env: WEnv): void {
+    this.preEncodeMembers(ms, env);
     for (const mem of ms) {
       if (mem.kind === "field") this.field(mem, env);
       else if (mem.kind === "bits") this.bits(mem, env);
       else if (mem.kind === "block") {
-        if (mem.condition) {
-          let c: string;
-          if (mentionsEnd(mem.condition)) {
-            // `$end` is only known once the region is written: the input's fields choose the
-            // branch, and the condition must agree once it is known.
-            const taken = tmp("taken");
-            this.emit(`let ${taken}: bool = ${this.branchPresence(mem)};`);
-            const cond = asBool(compile(this.ctx(env, "late"), mem.condition));
-            const msg = "a condition on $end disagrees with the fields given";
-            this.emit(
-              lateCheck(
-                `if ${cond} != __taken { return Err(yr::YaffleError::derive(${strLit(msg)})); }`,
-                `let __taken: bool = ${taken}; `
-              )
-            );
-            c = taken;
-          } else c = asBool(compile(this.ctx(env, "eager"), mem.condition));
+        const pe = this.preEncoded.get(mem);
+        if (pe) this.preEncodedBlock(mem, pe, env);
+        else if (mem.condition) {
+          const c = this.blockCond(mem, env);
           const thenEnv = inBranch(env, mem, 0);
           const thenL = this.capture(() =>
             this.blockLayers(mem.layers, thenEnv, e => this.members(mem.members, e))
@@ -789,6 +792,159 @@ export class WriteGen {
         } else this.blockLayers(mem.layers, env, e => this.members(mem.members, e));
       } else this.switch_(mem, env);
     }
+  }
+
+  /** The condition of a conditional block (code; statements it needs are emitted first). */
+  private blockCond(mem: Extract<IrMember, { kind: "block" }>, env: WEnv): string {
+    if (!mentionsEnd(mem.condition!))
+      return asBool(compile(this.ctx(env, "eager"), mem.condition!));
+    // `$end` is only known once the region is written: the input's fields choose the branch,
+    // and the condition must agree once it is known.
+    const taken = tmp("taken");
+    this.emit(`let ${taken}: bool = ${this.branchPresence(mem)};`);
+    const cond = asBool(compile(this.ctx(env, "late"), mem.condition!));
+    const msg = "a condition on $end disagrees with the fields given";
+    this.emit(
+      this.lateCheck(
+        `if ${cond} != __taken { return Err(yr::YaffleError::derive(${strLit(msg)})); }`,
+        `let __taken: bool = ${taken}; `
+      )
+    );
+    return taken;
+  }
+
+  // ─── Pre-encoded members (`preEncode`) ─────────────────────────────────────
+
+  /**
+   * Encodes the members an earlier variable-width field measures (`uleb128 len  u8 d[] @size(len)`)
+   * before that field is written: into a byte space of their own, so their sizes are known while
+   * encoding. They are written later from those bytes.
+   */
+  private preEncodeMembers(ms: IrMember[], env: WEnv): void {
+    for (const m of ms) {
+      if (m.kind === "field" && m.preEncode && !m.from && !m.virtual) this.preEncodeField(m, env);
+      else if (m.kind === "block" && m.preEncode) this.preEncodeBlock(m, env);
+    }
+  }
+
+  /**
+   * The outermost `@size` layers whose size depends on what is inside (written around the
+   * pre-encoded bytes), and the layers inside them (pre-encoded with the content).
+   */
+  private splitTrailingSizes(
+    layers: IrLayer[],
+    env: WEnv
+  ): { innerLayers: IrLayer[]; outer: IrLayer[] } {
+    let cut = layers.length;
+    while (cut > 0) {
+      const l = layers[cut - 1]!;
+      if (l.kind === "size" && this.m.isLateExpr(this.sm, l.size, env.scope)) cut--;
+      else break;
+    }
+    return { innerLayers: layers.slice(0, cut), outer: layers.slice(cut) };
+  }
+
+  /** Code of a sub-region holding what `body` writes: `(Rc<Vec<u8>>, Vec<yr::UnitId>)`. */
+  private subRegion(body: string[]): string[] {
+    return [
+      "{",
+      "    w.begin_space();",
+      ...indent(body),
+      "    let (__b, __u) = w.end_sub_region()?;",
+      "    (Rc::new(__b), __u)",
+      "}"
+    ];
+  }
+
+  private preEncodeField(f: IrField, env: WEnv): void {
+    const info = declInfo(this.sm, f);
+    const fenv = this.fieldEnv(f, env);
+    const fv = this.fieldValue(f, info, env, fenv);
+    if (fv.late) return;
+    const { layers } = effectiveLayers(this.m, fv.type);
+    const { rest } = splitLeading(layers);
+    const { innerLayers, outer } = this.splitTrailingSizes(rest, env);
+    const n = innerLayers.length;
+    const slots = this.fieldSlots(f.name, fv.type, rest.length);
+    const pre = new Map<Level, string[]>();
+    const data: string[] = [];
+    for (const [k, v] of slots) {
+      if (k === "all" ? outer.length === 0 : k <= n) pre.set(k, v);
+      if (k === "all" ? outer.length === 0 : k === n) data.push(...v);
+    }
+    const inner = effectiveLayers(this.m, fv.type).inner;
+    const pv = tmp("pre");
+    const body = this.capture(() =>
+      this.layered(inner, innerLayers, fv.val, { ...fenv, slots: pre, levels: n })
+    );
+    const [first, ...more] = this.subRegion(body);
+    this.emit(
+      `w.push_field(${strLit(fieldDisplayName(f.name))});`,
+      `let ${pv}: (Rc<Vec<u8>>, Vec<yr::UnitId>) = ${first!}`,
+      ...more.slice(0, -1),
+      "};",
+      // the size of what was encoded is known now (`encodedSize(d, k)` of the field measuring it)
+      ...[...new Set(data)].map(s => `w.set_slot(${s}, yr::Span::Data(${pv}.0.clone()));`),
+      "w.pop_path();"
+    );
+    this.preEncoded.set(f, { v: pv, outer, innerLen: n, val: fv.val });
+  }
+
+  private preEncodeBlock(b: Extract<IrMember, { kind: "block" }>, env: WEnv): void {
+    const { innerLayers, outer } = this.splitTrailingSizes(b.layers, env);
+    const pv = tmp("pre");
+    let cond: string | undefined;
+    if (b.condition) {
+      cond = tmp("c");
+      this.emit(`let ${cond}: bool = ${this.blockCond(b, env)};`);
+    }
+    const benv = b.condition ? inBranch(env, b, 0) : env;
+    const body = this.capture(() =>
+      this.blockLayers(innerLayers, benv, e => this.members(b.members, e))
+    );
+    const sub = this.subRegion(body);
+    if (cond)
+      this.emit(
+        `let ${pv}: Option<(Rc<Vec<u8>>, Vec<yr::UnitId>)> = if ${cond} { Some(${sub[0]!}`,
+        ...sub.slice(1, -1),
+        "}) } else { None };"
+      );
+    else
+      this.emit(
+        `let ${pv}: (Rc<Vec<u8>>, Vec<yr::UnitId>) = ${sub[0]!}`,
+        ...sub.slice(1, -1),
+        "};"
+      );
+    this.preEncoded.set(b, {
+      v: pv,
+      outer,
+      innerLen: innerLayers.length,
+      ...(cond ? { cond } : {})
+    });
+  }
+
+  /** A pre-encoded block where it goes: its bytes, in the `@size` layers around them. */
+  private preEncodedBlock(
+    b: Extract<IrMember, { kind: "block" }>,
+    pe: PreEncoded,
+    env: WEnv
+  ): void {
+    const write = (raw: string, benv: WEnv): void => {
+      const mk = tmp("mk");
+      this.emit(`let ${mk} = w.mark();`, `w.attach_units(${mk}, &${raw}.1);`);
+      this.blockLayers(pe.outer, benv, () => this.emit(`w.bytes(&${raw}.0);`));
+    };
+    if (!pe.cond) return write(pe.v, env);
+    const x = tmp("px");
+    const thenL = this.capture(() => write(x, inBranch(env, b, 0)));
+    this.emit(`if let Some(${x}) = &${pe.v} {`, ...indent(thenL));
+    if (b.else) {
+      const elseL = this.capture(() =>
+        this.blockLayers(b.layers, inBranch(env, b, 1), e => this.members(b.else!, e))
+      );
+      if (elseL.length) this.emit("} else {", ...indent(elseL));
+    }
+    this.emit("}");
   }
 
   /**
@@ -825,7 +981,7 @@ export class WriteGen {
     this.emit(`let ${dv} = ${d.code};`);
     const conds = sw.cases.map(
       (c, i) =>
-        `if ${c.values.map(v => eqExpr({ code: dv, t: d.t }, literal(ctx, v))).join(" || ") || "false"} { ${i} }`
+        `if ${c.values.map(v => switchCaseCond(ctx, dv, d.t, v)).join(" || ") || "false"} { ${i} }`
     );
     const fallback = sw.default
       ? "-1"
@@ -887,15 +1043,6 @@ export class WriteGen {
         next(env);
         this.emit(this.padStmt(l, env));
         return;
-      case "padUntil": {
-        const s = tmp("s");
-        this.emit(`let ${s} = w.mark();`);
-        next(env);
-        this.emit(
-          `w.pad_until(${s}, yr::int::to::<u64>(${asInt(compile(ctx, l.size))})?, ${this.fill(l.fill, env)})?;`
-        );
-        return;
-      }
       case "alignEnd":
         next(env);
         this.emit(this.alignStmt(l, env));
@@ -920,7 +1067,7 @@ export class WriteGen {
           `let ${n} = yr::int::to::<u64>(${asInt(compile(ctx, l.size))})?;`,
           `w.close_window(${win}, ${n});`,
           // content that reads to the window's end can't be padded (it would read back longer)
-          `w.size_end${l.fills ? "_filled" : ""}(${s}, ${n})?;`
+          `w.size_end(${s}, ${n}, ${l.fill ? this.fill(l.fill, env) : "yr::WFill::Byte(0)"}, ${Boolean(l.fills)})?;`
         );
         return;
       }
@@ -962,16 +1109,14 @@ export class WriteGen {
     const ctx = this.ctx(env, "eager");
     const to = asInt(compile(ctx, l.to));
     const fill = l.fill.kind === "byte" ? l.fill.value & 0xff : 0;
-    const off = l.offset ? asInt(compile(ctx, l.offset)) : "0";
-    return `yr::Align::checked(${to}, ${fill}u8, ${l.from === "file"}, ${off})?`;
+    return `yr::Align::checked(${to}, ${fill}u8, ${l.from === "file"})?`;
   }
 
   /** The padding statement of an `align`/`alignEnd` layer. */
   private alignStmt(l: Extract<IrLayer, { kind: "align" | "alignEnd" }>, env: WEnv): string {
     const ctx = this.ctx(env, "eager");
     const to = `yr::int::to::<u64>(${asInt(compile(ctx, l.to))})?`;
-    const off = l.offset ? asInt(compile(ctx, l.offset)) : "0";
-    return `w.align(${to}, ${l.from === "file"}, ${off}, ${this.fill(l.fill, env)})?;`;
+    return `w.align(${to}, ${l.from === "file"}, ${this.fill(l.fill, env)})?;`;
   }
 
   /**
@@ -981,7 +1126,6 @@ export class WriteGen {
   ownLayoutAlign(field: string, endian: string): string | undefined {
     const it = (this.sm.ir.layout ?? []).find(
       i =>
-        !i.group &&
         i.path !== "this" &&
         i.path.length === 1 &&
         i.path[0]!.kind === "field" &&
@@ -992,7 +1136,7 @@ export class WriteGen {
     return this.alignExpr(al, { ...topEnv(endian, field), noWriter: true });
   }
 
-  /** A `yr::LayoutItem` (groups nest). */
+  /** A `yr::LayoutItem`. */
   private layoutItem(it: IrLayoutItem, env: WEnv): string {
     const path =
       it.path === "this"
@@ -1000,10 +1144,7 @@ export class WriteGen {
         : `Some(vec![${it.path.map(seg => (seg.kind === "each" ? "yr::LSeg::Each" : `yr::LSeg::Field(${strLit(seg.name)})`)).join(", ")}])`;
     const al = it.layers.find(l => l.kind === "align");
     const align = al && al.kind === "align" ? `Some(${this.alignExpr(al, env)})` : "None";
-    const group = it.group
-      ? `Some(vec![${it.group.items.map(g => this.layoutItem(g, env)).join(", ")}])`
-      : "None";
-    return `yr::LayoutItem { path: ${path}, align: ${align}, group: ${group} }`;
+    return `yr::LayoutItem { path: ${path}, align: ${align} }`;
   }
 
   private fill(f: IrFill, env: WEnv): string {
@@ -1054,7 +1195,7 @@ export class WriteGen {
     const ctx = this.ctx({ ...env, field: f.name }, mode);
     const cond = eqExpr(compile(ctx, f.virtual!.read), compile(ctx, self));
     const fail = `return Err(yr::YaffleError::derive(${strLit(`the parts of ${f.name} don't give back its value`)}));`;
-    if (late) this.emit(lateCheck(`if !${cond} { ${fail} }`));
+    if (late) this.emit(this.lateCheck(`if !${cond} { ${fail} }`));
     else this.emit(`if !${cond} { ${fail} }`);
     // Checks on the virtual value (`where …`) apply to the input value on write too.
     const info = this.sm.byDecl.get(f);
@@ -1065,11 +1206,9 @@ export class WriteGen {
     this.emit("w.pop_path();");
   }
 
-  private field(f: IrField, env: WEnv): void {
-    if (f.from) return;
-    if (f.virtual) return this.virtualField(f, env);
-    const info = declInfo(this.sm, f);
-    const fenv: WEnv = {
+  /** The write environment of field `f`'s own value. */
+  private fieldEnv(f: IrField, env: WEnv): WEnv {
+    return {
       ...env,
       field: f.name,
       slots: new Map(),
@@ -1077,7 +1216,18 @@ export class WriteGen {
       key: `yr::Key::Field(${strLit(f.name)})`,
       self: { field: f.name, depth: env.indices.length }
     };
-    this.emit(`w.push_field(${strLit(f.name)});`);
+  }
+
+  /**
+   * What field `f` writes: its input value, a value derived now, or (`late`) a derived value
+   * computed after layout into reserved bytes. Emits the statements computing a value derived now.
+   */
+  private fieldValue(
+    f: IrField,
+    info: FieldInfo,
+    env: WEnv,
+    fenv: WEnv
+  ): { late: boolean; type: IrType; val: Val } {
     // A normalizing formula (`= … it …`) that measures sizes, positions or content: computed
     // after layout from the input.
     const normalizing =
@@ -1095,9 +1245,12 @@ export class WriteGen {
       effectiveLayers(this.m, f.type).layers.some(l => l.kind === "via") &&
       !!f.derive &&
       f.input !== "required";
-    const late = !behindCodec && (normalizing || this.m.isLateDecl(this.sm, info));
-    let type: IrType = f.type;
-    let val: Val;
+    // A value of variable size can't wait for layout: it is computed where it is written (the
+    // fields it measures are encoded ahead, `preEncode`).
+    const late =
+      !behindCodec &&
+      (normalizing || this.m.isLateDecl(this.sm, info)) &&
+      this.deferrable(f.type, f.derive);
     if (late) {
       fenv.late = normalizing
         ? {
@@ -1105,10 +1258,10 @@ export class WriteGen {
             it: { place: deref(info.shape, fieldPlace(info, "v")), shape: info.shape }
           }
         : { field: info };
-      type = stripTransform(f.type);
-      val = { place: "", input: false };
-    } else if (f.derive && f.input !== "required") {
-      type = stripTransform(f.type);
+      return { late, type: stripTransform(f.type), val: { place: "", input: false } };
+    }
+    if (f.derive && f.input !== "required") {
+      const type = stripTransform(f.type);
       const d = tmp("d");
       const dctx = this.ctx(env, "eager", this.requiredIt(info));
       const raw = this.derivedRaw(info, compile(dctx, f.derive), dctx);
@@ -1129,25 +1282,99 @@ export class WriteGen {
       this.emit(
         pinned ? `let ${d}: &'a ${rt} = w.arena()?.alloc(${value});` : `let ${d}: ${rt} = ${value};`
       );
-      val = { place: pinned ? `(*${d})` : d, input: false };
-    } else {
-      const src = this.sources.get(f.name) ?? this.overrides.get(f.name);
-      if (src) val = { place: `(*${src})`, input: true };
-      else {
-        if (!f.output)
-          throw new BackendError(`${this.sm.name}.${f.name}: hidden field without a formula`);
-        val = { place: deref(info.shape, fieldPlace(info, "v")), input: true };
-      }
-      if (f.derive && effectiveLayers(this.m, f.type).inner.kind !== "transform") {
-        // `= expr` using `it` on an input field: normalize the input value on write.
-        const d = tmp("d");
-        const ictx = this.ctx(env, "eager", { place: val.place, shape: info.shape });
-        this.emit(
-          `let ${d}: ${this.m.rustType(info.shape)} = ${toStored(ictx, compile(ictx, f.derive), info.shape)};`
-        );
-        val = { place: d, input: false };
-      }
+      return { late, type, val: { place: pinned ? `(*${d})` : d, input: false } };
     }
+    let val: Val;
+    const src = this.sources.get(f.name) ?? this.overrides.get(f.name);
+    if (src) val = { place: `(*${src})`, input: true };
+    else {
+      if (!f.output)
+        throw new BackendError(`${this.sm.name}.${f.name}: hidden field without a formula`);
+      val = { place: deref(info.shape, fieldPlace(info, "v")), input: true };
+    }
+    if (f.derive && effectiveLayers(this.m, f.type).inner.kind !== "transform") {
+      // `= expr` using `it` on an input field: normalize the input value on write.
+      const d = tmp("d");
+      const ictx = this.ctx(env, "eager", { place: val.place, shape: info.shape });
+      this.emit(
+        `let ${d}: ${this.m.rustType(info.shape)} = ${toStored(ictx, compile(ictx, f.derive), info.shape)};`
+      );
+      val = { place: d, input: false };
+    }
+    return { late, type: f.type, val };
+  }
+
+  /** Whether a value of type `t` can be written as a fixup (its size known without its value). */
+  private deferrable(t: IrType, derive?: IrExpr): boolean {
+    const x = effectiveLayers(this.m, t).inner;
+    if (x.kind === "transform") return this.deferrable(x.inner, derive);
+    if (x.kind === "prim" || x.kind === "bool" || x.kind === "enum") return true;
+    if (x.kind === "dynInt") return literalInt(x.width) !== undefined;
+    if (x.kind === "extern") {
+      const ex = this.m.extern(x.extern);
+      return ex.kind === "type" && ex.fixedSize !== undefined;
+    }
+    const isOffsets =
+      derive?.kind === "call" &&
+      derive.callee.kind === "builtin" &&
+      derive.callee.name === "offsets" &&
+      derive.args[0]?.kind === "field";
+    if (x.kind === "array" || x.kind === "bytes") {
+      if (x.kind === "array" && !this.deferrable(x.element)) return false;
+      if (x.length.kind === "count") return true;
+      return (x.length.kind === "rest" || x.length.kind === "until") && isOffsets;
+    }
+    return false;
+  }
+
+  /**
+   * The fixup phase of a derived value: `2 + zeroSelf` for self-zeroing checksums, `2` when it
+   * reads final bytes, `1` when it reads `@ref` offsets (resolved after layout), else `0`.
+   */
+  private phaseOf(
+    e: IrExpr | undefined,
+    scope: readonly Frame[],
+    zeroSelf: number | undefined
+  ): number {
+    if (zeroSelf !== undefined) return 2 + zeroSelf;
+    if (!e) return 0;
+    if (this.readsContent(e, scope)) return 2;
+    return this.m.usesRefExpr(this.sm, e, scope) ? 1 : 0;
+  }
+
+  /** Whether an expression reads final bytes (`bytesof`, `encode`, `written`, checksums), transitively. */
+  private readsContent(e: IrExpr, scope: readonly Frame[], seen = new Set<string>()): boolean {
+    let hit = false;
+    walkExpr(e, x => {
+      if (hit) return;
+      if (x.kind === "call" && x.callee.kind === "builtin" && !x.argType) {
+        const n = x.callee.name;
+        const a = x.args[0];
+        if (n === "bytesof" || n === "encode" || n === "written") hit = true;
+        else if ((n === "crc32" || n === "adler32") && a && a.type.kind !== "bytes") hit = true;
+      } else if (x.kind === "field" && !seen.has(x.name)) {
+        seen.add(x.name);
+        for (const f of fieldsAt(this.sm, x.name, scope))
+          if (
+            f.derive &&
+            f.input !== "required" &&
+            this.readsContent(f.derive, framesOf(this.sm, f), seen)
+          )
+            hit = true;
+      }
+    });
+    return hit;
+  }
+
+  private field(f: IrField, env: WEnv): void {
+    if (f.from) return;
+    if (f.virtual) return this.virtualField(f, env);
+    const info = declInfo(this.sm, f);
+    const pe = this.preEncoded.get(f);
+    if (pe) return this.preEncodedField(f, info, pe, env);
+    const fenv = this.fieldEnv(f, env);
+    this.emit(`w.push_field(${strLit(fieldDisplayName(f.name))});`);
+    const { late, type, val } = this.fieldValue(f, info, env, fenv);
     if (f.placement) this.placed(f, type, val, fenv);
     else {
       // Leading alignment and padding are written before the field's measured span.
@@ -1161,6 +1388,31 @@ export class WriteGen {
       if (bearing) this.emit("w.leave();");
     }
     this.fieldChecks(f.checks, info, late, val, env, !!f.derive && f.input !== "required");
+    this.emit("w.pop_path();");
+  }
+
+  /** A field encoded ahead of time where it goes: its bytes, in the `@size` layers around them. */
+  private preEncodedField(f: IrField, info: FieldInfo, pe: PreEncoded, env: WEnv): void {
+    const fenv = this.fieldEnv(f, env);
+    this.emit(`w.push_field(${strLit(fieldDisplayName(f.name))});`);
+    const { layers } = effectiveLayers(this.m, f.type);
+    const { leading, rest } = splitLeading(layers);
+    this.leadingPads(leading, fenv);
+    // the levels from the pre-encoded bytes outwards
+    const slots = new Map<Level, string[]>();
+    for (const [k, v] of this.fieldSlots(f.name, f.type, rest.length)) {
+      if (k === "all") slots.set(k, v);
+      else if (k >= pe.innerLen) slots.set(k - pe.innerLen, v);
+    }
+    const mk = tmp("mk");
+    this.emit(`let ${mk} = w.mark();`, `w.attach_units(${mk}, &${pe.v}.1);`);
+    this.layered(effectiveLayers(this.m, f.type).inner, pe.outer, pe.val!, {
+      ...fenv,
+      slots,
+      levels: pe.outer.length,
+      raw: pe.v
+    });
+    this.fieldChecks(f.checks, info, false, pe.val!, env, !!f.derive && f.input !== "required");
     this.emit("w.pop_path();");
   }
 
@@ -1203,7 +1455,8 @@ export class WriteGen {
     derived: boolean
   ): void {
     for (const c of checks) {
-      if (c.strictOnly) continue;
+      // `@verify` holds: the writer stores the formula.
+      if (c.strictOnly || c.deferred) continue;
       if (late || this.m.isLateExpr(this.sm, c.expr, env.scope)) {
         const lctx = this.ctx(
           env,
@@ -1213,7 +1466,7 @@ export class WriteGen {
         if (!late && !val.input) continue;
         const cond = asBool(compile(lctx, c.expr));
         this.emit(
-          lateCheck(
+          this.lateCheck(
             `if !${cond} { return Err(yr::YaffleError::new(yr::ErrorCode::Check, ${strLit("check failed: " + c.message)})); }`
           )
         );
@@ -1231,7 +1484,13 @@ export class WriteGen {
   /** The late value of a derived field, as an expression evaluated in a fixup closure. */
   private lateValue(info: FieldInfo, env: WEnv): CExpr {
     if (!info.derive) throw new BackendError("lateValue of a field without a formula");
-    const ctx = this.ctx(env, "late", env.late?.it ?? this.requiredIt(info));
+    const ctx = this.ctx(
+      env,
+      "late",
+      env.late?.it ?? this.requiredIt(info),
+      new Set(),
+      info.ir?.zeroSelf
+    );
     const v = compile(ctx, info.derive);
     // a normalizer's `it` is the raw input; a derive is the field's value
     return env.late?.it ? v : this.derivedRaw(info, v, ctx);
@@ -1261,85 +1520,147 @@ export class WriteGen {
     return [...new Set(out)];
   }
 
+  /**
+   * The layout key of a placed field: a pointer table `_ptr_<name>` of a `@ref` `<name>` is laid
+   * out as `<name>` (`layout { <name> }` orders the table).
+   */
+  private layoutKey(name: string, env: WEnv): string {
+    if (!name.startsWith("_ptr_")) return name;
+    const base = name.slice(5);
+    const bf = fieldAt(this.sm, base, env.scope ?? [])?.ir;
+    if (!bf) return name;
+    const bt = effectiveLayers(this.m, bf.type).inner;
+    return bf.placement?.ownership === "ref" ||
+      (bt.kind === "array" && bt.elementPlacement?.ownership === "ref")
+      ? base
+      : name;
+  }
+
   private placed(f: IrField, type: IrType, val: Val, env: WEnv): void {
     const pl = f.placement!;
     const ctx = this.ctx(env, "eager");
     const { inner, layers } = effectiveLayers(this.m, type);
     const { aligns, rest } = leadingAligns(layers);
-    const alignCode = aligns.map(a => this.alignExpr(a, env));
-    const opts = [`align: vec![${alignCode.join(", ")}]`];
-    if (pl.constraint)
-      opts.push(`constraint: Some((${pl.constraint.modulus}u64, ${pl.constraint.remainder}u64))`);
-    if (pl.fixed) opts.push(`fixed: Some(yr::int::to::<u64>(${asInt(compile(ctx, pl.offset))})?)`);
-    else if (pl.givenBy) {
-      // optional offset fields: exactly at the offset when the input gives them
-      const given = pl.givenBy
-        .map(n => `${fieldAccess(fieldAt(this.sm, n, env.scope ?? [])!, "v").code}.is_some()`)
-        .join(" && ");
-      opts.push(
-        `fixed: if ${given} { Some(yr::int::to::<u64>(${asInt(compile(ctx, pl.offset))})?) } else { None }`
-      );
-    }
-    if (pl.min) opts.push(`min: Some(yr::int::to::<u64>(${asInt(compile(ctx, pl.min))})?)`);
-    const pid = tmp("pid");
     const slots = this.fieldSlots(f.name, type, rest.length);
-    const body = this.capture(() =>
-      this.layered(inner, rest, val, { ...env, slots: withoutAll(slots), levels: rest.length })
-    );
-    // The same object placed twice (shared identity on read, `$ref` in JSON) is one target,
-    // shared with pointers to it too.
-    const ident =
-      inner.kind === "struct" && this.m.identStructs.has(inner.struct) && val.input && !env.late
-        ? `Some((${val.place}.__id.key(&${val.place} as *const _ as *const () as usize), ${strLit(typeHash(inner))}))`
-        : "None";
     const allSlots = slots.get("all") ?? [];
-    if (pl.emptyIsNull && !env.late) {
-      // `@nullable(empty)`: an empty array isn't placed, and its offset is 0.
-      this.emit(
-        `if ${val.place}.is_empty() {`,
-        ...allSlots.map(s => `    w.set_slot(${s}, yr::Span::Null);`),
-        "} else {",
-        ...indent([
-          `let ${pid} = w.place(${ident}, yr::Key::Field(${strLit(f.name)}), yr::PlaceOpts { ${opts.join(", ")}, ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
-          ...indent(body),
-          "    Ok(())",
-          "})?;",
+    const isRef = pl.ownership === "ref";
+    const hash = strLit(typeHash(inner));
+    const identStruct = inner.kind === "struct" && this.m.identStructs.has(inner.struct);
+    // The value as stored: `Option<…>` when nullable, `Rc<…>` for pointers and `@ref` targets.
+    const info = declInfo(this.sm, f);
+    const shape: Shape = val.input && !env.late ? unbox(info.shape) : this.m.shapeOfType(type, "");
+    const nullable = !!pl.nullWhen && !pl.emptyIsNull && shape.k === "option";
+    const held = shape.k === "option" ? shape.inner : shape;
+    /** The statements placing the target held at `place` (of shape `held`). */
+    const placeTarget = (place: string): string[] => {
+      const tp = held.k === "rc" ? `(*${place})` : place;
+      const pid = tmp("pid");
+      const out: string[] = [];
+      if (isRef) {
+        if (!val.input)
+          throw new BackendError(`${this.sm.name}.${f.name}: @ref targets need an input value`);
+        out.push(
+          `let ${pid} = w.ref_target(&${tp}, ${identStruct ? `${tp}.__id.id` : "0"}, ${hash}, None)?;`,
           ...allSlots.map(s => `w.set_slot(${s}, yr::Span::Place(${pid}));`)
-        ]),
-        "}"
+        );
+        return out;
+      }
+      const opts = [`align: vec![${aligns.map(a => this.alignExpr(a, env)).join(", ")}]`];
+      if (pl.constraint)
+        opts.push(`constraint: Some((${pl.constraint.modulus}u64, ${pl.constraint.remainder}u64))`);
+      if (pl.trailer)
+        opts.push(`trailer: Some(yr::int::to::<u64>(${asInt(compile(ctx, pl.trailer))})?)`);
+      else if (pl.fixed)
+        opts.push(`fixed: Some(yr::int::to::<u64>(${asInt(compile(ctx, pl.offset))})?)`);
+      else if (pl.givenBy) {
+        // optional offset fields: exactly at the offset when the input gives them
+        const given = pl.givenBy
+          .map(n => `${fieldAccess(fieldAt(this.sm, n, env.scope ?? [])!, "v").code}.is_some()`)
+          .join(" && ");
+        opts.push(
+          `fixed: if ${given} { Some(yr::int::to::<u64>(${asInt(compile(ctx, pl.offset))})?) } else { None }`
+        );
+      }
+      if (pl.min) opts.push(`min: Some(yr::int::to::<u64>(${asInt(compile(ctx, pl.min))})?)`);
+      const body = this.capture(() =>
+        this.layered(
+          inner,
+          rest,
+          { place: tp, input: val.input },
+          { ...env, slots: withoutAll(slots), levels: rest.length }
+        )
       );
-    } else {
-      this.emit(
-        `let ${pid} = w.place(${ident}, yr::Key::Field(${strLit(f.name)}), yr::PlaceOpts { ${opts.join(", ")}, ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
+      // The same object placed twice (shared identity on read, `$ref` in JSON) is one target,
+      // shared with pointers to it too.
+      let ident = "None";
+      if (held.k === "rc" && val.input && !env.late) {
+        const addr = `Rc::as_ptr(&${place}) as *const () as usize`;
+        ident = `Some((${identStruct ? `${tp}.__id.key(${addr})` : addr}, ${hash}))`;
+      } else if (identStruct && val.input && !env.late)
+        ident = `Some((${tp}.__id.key(&${tp} as *const _ as *const () as usize), ${hash}))`;
+      const key = strLit(this.layoutKey(f.name, env));
+      out.push(
+        `let ${pid} = w.place(${ident}, yr::Key::Field(${key}), yr::PlaceOpts { ${opts.join(", ")}, ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
         ...indent(body),
         "    Ok(())",
-        "})?;"
+        "})?;",
+        ...allSlots.map(s => `w.set_slot(${s}, yr::Span::Place(${pid}));`)
       );
-      for (const s of allSlots) this.emit(`w.set_slot(${s}, yr::Span::Place(${pid}));`);
       // the same object placed again isn't written again: what it measured is the first's
-      const inner = [...withoutAll(slots).values()].flat();
-      if (ident !== "None" && inner.length)
-        this.emit(`w.share_slots(${pid}, &[${inner.join(", ")}]);`);
-    }
-    const all = allSlots[0];
-    // The offset expression must agree with where the layout put the target.
-    if (!pl.fixed && this.m.isLateExpr(this.sm, pl.offset, env.scope)) {
-      const sv = all ?? this.slotVars.get(`${f.name}|all`);
-      if (sv) {
-        const lctx = this.ctx(env, "late");
-        const want = asInt(compile(lctx, pl.offset));
+      const innerSlots = [...withoutAll(slots).values()].flat();
+      if (ident !== "None" && innerSlots.length)
+        out.push(`w.share_slots(${pid}, &[${innerSlots.join(", ")}]);`);
+      // The offset expression must agree with where the layout put the target.
+      const sv = allSlots[0] ?? this.slotVars.get(`${f.name}|all`);
+      if (!pl.fixed && !pl.trailer && sv && this.m.isLateExpr(this.sm, pl.offset, env.scope)) {
+        const want = asInt(compile(this.ctx(env, "late"), pl.offset));
         // An empty target accepts any offset.
         const sized =
           !env.late &&
           (inner.kind === "array" || inner.kind === "bytes" || inner.kind === "string");
-        const ne = sized ? `!${val.place}.is_empty()` : "true";
-        this.emit(
-          lateCheck(
+        const ne = sized ? `!${tp}.is_empty()` : "true";
+        out.push(
+          this.lateCheck(
             `if __ne && ${want} != __r.offset(${sv})? { return Err(yr::YaffleError::derive("the placement offset does not match where the target was placed")); }`,
             `let __ne: bool = ${ne}; `
           )
         );
       }
+      return out;
+    };
+    const nullSlots = allSlots.map(s => `w.set_slot(${s}, yr::Span::Null);`);
+    let isNull: string | undefined;
+    if (nullable) {
+      const t = tmp("t");
+      isNull = `${val.place}.is_none()`;
+      this.emit(
+        `match &${val.place} {`,
+        `    None => { ${nullSlots.join(" ")} }`,
+        `    Some(${t}) => {`,
+        ...indent(placeTarget(`(*${t})`), 2),
+        "    }",
+        "}"
+      );
+    } else if (pl.emptyIsNull && !env.late) {
+      // `@nullable(empty)`: an empty array isn't placed, and its offset is the null value.
+      isNull = `${val.place}.is_empty()`;
+      this.emit(
+        `if ${isNull} {`,
+        ...indent(nullSlots),
+        "} else {",
+        ...indent(placeTarget(val.place)),
+        "}"
+      );
+    } else this.emit(...placeTarget(val.place));
+    // The null test of the offset must agree with whether the value is null.
+    if (pl.nullWhen && isNull) {
+      const cond = asBool(compile(this.ctx(env, "late"), pl.nullWhen));
+      this.emit(
+        this.lateCheck(
+          `if ${cond} != __isn { return Err(yr::YaffleError::derive("nullable offset disagrees with target value")); }`,
+          `let __isn: bool = ${isNull}; `
+        )
+      );
     }
   }
 
@@ -1361,9 +1682,12 @@ export class WriteGen {
     const u = tmp("u");
     const body: string[] = [`let mut ${u}: u64 = 0;`];
     const reads: string[] = [];
+    let phase = 0;
     for (const bf of b.fields) {
       if (bf.name === null) continue;
       const info = declInfo(this.sm, bf);
+      if (late && bf.derive)
+        phase = Math.max(phase, this.phaseOf(bf.derive, framesOf(this.sm, info), undefined));
       if (!late) body.push(`w.push_field(${strLit(bf.name)});`);
       let value: CExpr;
       const t = bf.type.kind === "layered" ? bf.type.inner : bf.type;
@@ -1426,7 +1750,7 @@ export class WriteGen {
       return;
     }
     this.emit(
-      `{ ${LATE_CAPTURES} w.fixup(${pi.bytes}, vec![${[...new Set(reads)].join(", ")}], Box::new(move |__r: &yr::Resolver| -> yr::Result<Vec<u8>> { ${body.join(" ")} Ok(yr::prim::enc_uint(${u}, ${pi.bytes}, ${en})) }))?; }`
+      `{ ${LATE_CAPTURES} w.fixup(${pi.bytes}, ${phase}, vec![${[...new Set(reads)].join(", ")}], Box::new(move |__r: &yr::Resolver| -> yr::Result<Vec<u8>> { ${body.join(" ")} Ok(yr::prim::enc_uint(${u}, ${pi.bytes}, ${en})) }))?; }`
     );
   }
 
@@ -1472,14 +1796,20 @@ export class WriteGen {
   }
 
   private plain(t: IrType, val: Val, env: WEnv): void {
+    // a pre-encoded field: its bytes
+    if (env.raw) return this.emit(`w.bytes(&${env.raw}.0);`);
     if (env.late) return this.latePlain(t, env);
+    // a value `@ref` placements may point at
     const refKey = this.m.refKeys.has(typeKey(t)) && val.input ? typeHash(t) : undefined;
     const cm = refKey ? tmp("cm") : undefined;
     if (cm) this.emit(`let ${cm} = w.mark();`);
     this.plainInner(t, val, env);
     const cid =
       t.kind === "struct" && this.m.identStructs.has(t.struct) ? `${val.place}.__id.id` : "0";
-    if (cm) this.emit(`w.candidate(&${val.place}, ${cid}, ${strLit(refKey!)}, ${cm})?;`);
+    if (cm)
+      this.emit(
+        `{ let __ce = w.mark(); w.candidate(&${val.place}, ${cid}, ${strLit(refKey!)}, ${cm}, __ce)?; }`
+      );
   }
 
   private plainInner(t: IrType, val: Val, env: WEnv): void {
@@ -1487,6 +1817,12 @@ export class WriteGen {
     switch (t.kind) {
       case "prim":
         return this.emit(writePrim(t.prim, p, endianCode(t.endian, env.endian)));
+      case "dynInt": {
+        const width = asInt(compile(this.ctx(env, "eager"), t.width));
+        return this.emit(
+          `w.dyn_int(${p} as i128, yr::int::len(${width})?, ${t.signed}, ${endianCode(t.endian, env.endian)})?;`
+        );
+      }
       case "bool":
         return this.emit(`w.bool(${p});`);
       case "string": {
@@ -1494,10 +1830,10 @@ export class WriteGen {
           t.length.kind === "count"
             ? `yr::StrLen::${t.exact ? "Exact" : "Count"}(yr::int::len(${asInt(compile(this.ctx(env, "eager"), t.length.expr))})?)`
             : t.length.kind === "until"
-              ? "yr::StrLen::Until"
+              ? `yr::StrLen::Until(yr::int::to::<u64>(${asInt(compile(this.ctx(env, "eager"), t.length.terminator))})?)`
               : t.exact
-                ? "yr::StrLen::RestExact"
-                : "yr::StrLen::Rest";
+                ? "yr::StrLen::RestExact(0)"
+                : "yr::StrLen::Rest(0)";
         return this.emit(
           `w.string(&${p}, ${encodingRust(t.encoding)}, ${endianCode(t.endian, env.endian)}, ${len})?;`
         );
@@ -1505,16 +1841,28 @@ export class WriteGen {
       case "bytes": {
         if (t.length.kind === "count") this.lengthCheck(t.length.expr, `${p}.len()`, env);
         if (t.length.kind === "until") {
-          const term = t.length.terminator;
-          if (term.kind !== "literal" || term.value.kind !== "int")
-            throw new BackendError("bytes terminator must be an integer literal");
-          const tb = Number(term.value.value) & 0xff;
+          const tb = tmp("tb");
+          const term = asInt(compile(this.ctx(env, "eager"), t.length.terminator));
           this.emit(
-            `if ${p}.contains(&${tb}u8) { return Err(yr::YaffleError::input("bytes contain their terminator")); }`,
+            `let ${tb}: u8 = yr::int::to::<u8>(${term})?;`,
+            `if ${p}.contains(&${tb}) { return Err(yr::YaffleError::input("bytes contain their terminator")); }`,
             `w.bytes(&${p});`,
-            `w.u8(${tb}u8);`
+            `w.u8(${tb});`
           );
           return;
+        }
+        if (t.length.kind === "untilPredicate") {
+          // The last byte must end the bytes, and no earlier one may.
+          const k = tmp("k");
+          const x = tmp("x");
+          const U8: Shape = { k: "int", rust: "u8", bits: 8, signed: false };
+          const pred = asBool(
+            compile(this.ctx(env, "eager", { place: `(*${x})`, shape: U8 }), t.length.predicate)
+          );
+          this.emit(
+            `if ${p}.is_empty() { return Err(yr::YaffleError::new(yr::ErrorCode::Check, "until: the byte array needs an element that ends it")); }`,
+            `for (${k}, ${x}) in ${p}.iter().enumerate() { if ${pred} != (${k} + 1 == ${p}.len()) { return Err(yr::YaffleError::new(yr::ErrorCode::Check, "until: only the last byte may (and must) end the array")); } }`
+          );
         }
         return this.emit(`w.bytes(&${p});`);
       }
@@ -1532,8 +1880,6 @@ export class WriteGen {
             : `w.uint(${p}.to_raw() as u64, ${pi.bytes}, ${e});`
         );
       }
-      case "pointer":
-        return this.pointer(t, val, env);
       case "extern":
         return this.externValue(t, val, env);
       case "union":
@@ -1617,62 +1963,122 @@ export class WriteGen {
     return this.writeType(t.inner, { place: raw, input: false }, env);
   }
 
+  /**
+   * The encoding of a scalar value `x` of type `t` written by a fixup: its width and the code of
+   * a `yr::Result<Vec<u8>>`. Undefined if `t` is not a scalar of fixed width.
+   */
+  private lateScalar(t: IrType, x: CExpr, env: WEnv): { width: number; enc: string } | undefined {
+    if (t.kind === "layered") return this.lateScalar(t.inner, x, env);
+    if (t.kind === "transform") return this.lateScalar(t.inner, x, env);
+    if (t.kind === "prim") {
+      const pi = primInfo(t.prim);
+      const en = endianCode(t.endian, env.endian);
+      if (!pi.float)
+        return {
+          width: pi.bytes,
+          enc: `yr::write::enc_int(${asInt(x)}, ${pi.bytes}, ${en}, ${pi.signed})`
+        };
+      const f = x.t.k === "int" ? `(${x.code} as f64)` : x.code;
+      const enc =
+        pi.bits === 16
+          ? `Ok(yr::prim::enc_uint(yr::prim::f64_to_f16(${f}) as u64, 2, ${en}))`
+          : pi.bits === 32
+            ? `Ok(yr::prim::enc_uint((${f} as f32).to_bits() as u64, 4, ${en}))`
+            : `Ok(yr::prim::enc_uint((${f}).to_bits(), 8, ${en}))`;
+      return { width: pi.bytes, enc };
+    }
+    if (t.kind === "enum") {
+      const pi = primInfo(this.m.enum(t.enum).ir.storage);
+      return {
+        width: pi.bytes,
+        enc: `yr::write::enc_int(${asInt(x)}, ${pi.bytes}, ${endianCode(t.endian, env.endian)}, ${pi.signed})`
+      };
+    }
+    if (t.kind === "bool") return { width: 1, enc: `Ok(vec![${asBool(x)} as u8])` };
+    if (t.kind === "dynInt") {
+      const w = literalInt(t.width);
+      if (w === undefined) return undefined;
+      return {
+        width: Number(w),
+        enc: `yr::write::enc_dyn_int(${asInt(x)}, ${Number(w)}, ${t.signed}, ${endianCode(t.endian, env.endian)})`
+      };
+    }
+    if (t.kind === "extern") {
+      const ex = this.m.extern(t.extern);
+      if (ex.kind !== "type" || ex.fixedSize === undefined) return undefined;
+      const lctx = this.ctx(env, "late");
+      const vshape = this.m.shapeOfValue(ex.valueType, "");
+      const args = t.args.map((a, i) => codecArg(compile(lctx, a), ex.params[i]?.type.kind));
+      return {
+        width: ex.fixedSize,
+        enc: `{ let __ev: ${this.m.rustType(vshape)} = ${toStored(lctx, x, vshape)}; let __b = yr::ExternType::write(&${this.m.externPath(t.extern)}, &__ev, &[${args.join(", ")}]).map_err(yr::YaffleError::codec)?; if __b.len() != ${ex.fixedSize} { Err(yr::YaffleError::input("extern type wrote the wrong number of bytes")) } else { Ok(__b) } }`
+      };
+    }
+    return undefined;
+  }
+
   /** A late derived value: reserved bytes filled after layout. */
   private latePlain(t: IrType, env: WEnv): void {
     const info = env.late!.field;
     const e = this.lateValue(info, env);
-    const reads = info.derive ? this.lateReads(info.derive, framesOf(this.sm, info)) : [];
+    const scope = framesOf(this.sm, info);
+    const reads = info.derive ? this.lateReads(info.derive, scope) : [];
+    const phase = this.phaseOf(info.derive, scope, info.ir?.zeroSelf);
+    const ectx = this.ctx(env, "eager");
+    const pre: string[] = [];
+    const after: string[] = [];
     let width: number | string;
     let enc: string;
-    const count =
-      (t.kind === "bytes" || t.kind === "array") && t.length.kind === "count"
-        ? `(${asInt(compile(this.ctx(env, "eager"), t.length.expr))} as usize)`
-        : undefined;
-    const el = t.kind === "array" ? effectiveLayers(this.m, t.element).inner : undefined;
-    if (
-      count &&
-      t.kind === "bytes" &&
-      !(t.length.kind === "count" && t.length.expr.kind === "literal")
-    ) {
-      // `u8 offsets[n] = offsets(items)`: n known now, the bytes after layout
-      width = count;
-      enc = `{ let __n: usize = ${count}; let __b: Vec<u8> = (${e.code}).iter().map(|__x| u8::try_from(*__x as i128).map_err(|_| yr::YaffleError::range(format!("{} does not fit in u8", __x)))).collect::<yr::Result<Vec<u8>>>()?; if __b.len() != __n { Err(yr::YaffleError::derive(format!("{} bytes derived, the length expression says {}", __b.len(), __n))) } else { Ok(__b) } }`;
-    } else if (count && el && el.kind === "prim" && !primInfo(el.prim).float) {
+    const scalar = this.lateScalar(t, e, env);
+    if (scalar) {
+      width = scalar.width;
+      enc = scalar.enc;
+    } else if (t.kind === "array" || t.kind === "bytes") {
       // `u32 offsets[n] = offsets(items)`: n known now, the elements after layout
-      const pi = primInfo(el.prim);
-      width = `(${count} * ${pi.bytes})`;
-      const en = endianCode(el.endian, env.endian);
-      enc = `{ let __n: usize = ${count}; let __v = ${e.code}; if __v.len() != __n { return Err(yr::YaffleError::derive(format!("{} elements derived, the length expression says {}", __v.len(), __n))); } let mut __o: Vec<u8> = Vec::with_capacity(__n * ${pi.bytes}); for __x in __v.iter() { __o.extend(yr::write::enc_int(*__x as i128, ${pi.bytes}, ${en}, ${pi.signed})?); } Ok(__o) }`;
-    } else if (t.kind === "prim") {
-      const pi = primInfo(t.prim);
-      width = pi.bytes;
-      const en = endianCode(t.endian, env.endian);
-      if (pi.float) {
-        const f = e.t.k === "int" ? `(${e.code} as f64)` : e.code;
-        enc =
-          pi.bits === 16
-            ? `Ok(yr::prim::enc_uint(yr::prim::f64_to_f16(${f}) as u64, 2, ${en}))`
-            : pi.bits === 32
-              ? `Ok(yr::prim::enc_uint((${f} as f32).to_bits() as u64, 4, ${en}))`
-              : `Ok(yr::prim::enc_uint((${f}).to_bits(), 8, ${en}))`;
-      } else enc = `yr::write::enc_int(${asInt(e)}, ${pi.bytes}, ${en}, ${pi.signed})`;
-    } else if (t.kind === "enum") {
-      const en = this.m.enum(t.enum);
-      const pi = primInfo(en.ir.storage);
-      width = pi.bytes;
-      enc = `yr::write::enc_int(${asInt(e)}, ${pi.bytes}, ${endianCode(t.endian, env.endian)}, ${pi.signed})`;
-    } else if (t.kind === "bool") {
-      width = 1;
-      enc = `Ok(vec![${asBool(e)} as u8])`;
-    } else if (
-      t.kind === "bytes" &&
-      t.length.kind === "count" &&
-      t.length.expr.kind === "literal" &&
-      t.length.expr.value.kind === "int"
-    ) {
-      // a fixed-size byte array (`u8 h[16] = md5(bytesof(t))`)
-      width = Number(t.length.expr.value.value);
-      enc = `{ let __b: Vec<u8> = (${e.code}).to_vec(); if __b.len() != ${width} { Err(yr::YaffleError::derive(format!("{} bytes given, the length expression says ${width}", __b.len()))) } else { Ok(__b) } }`;
+      const n = tmp("n");
+      let count: string;
+      if (t.length.kind === "count")
+        count = `yr::int::len(${asInt(compile(ectx, t.length.expr))})?`;
+      else {
+        // `offsets(items)` with a `rest` or `until` length: one per element of `items`
+        const d = info.derive;
+        const a = d?.kind === "call" ? d.args[0] : undefined;
+        const src = a?.kind === "field" ? fieldAt(this.sm, a.name, scope) : undefined;
+        if (!src || (t.length.kind !== "rest" && t.length.kind !== "until"))
+          throw new BackendError(
+            `${this.sm.name}.${info.name}: a layout-dependent array of this length is not supported`
+          );
+        count = `${fieldPlace(src, "v")}.len()`;
+        if (t.length.kind === "until") {
+          const term = compile(ectx, t.length.terminator);
+          if (t.kind === "bytes") after.push(`w.u8(yr::int::to::<u8>(${asInt(term)})?);`);
+          else {
+            const elemShape = this.m.shapeOfType(t.element, "", false);
+            const tv = tmp("term");
+            after.push(
+              `let ${tv}: ${this.m.rustType(elemShape)} = ${toStored(ectx, term, elemShape)};`,
+              ...this.capture(() =>
+                this.writeType(t.element, { place: tv, input: false }, withoutLate(env))
+              )
+            );
+          }
+        }
+      }
+      pre.push(`let ${n}: usize = ${count};`);
+      if (t.kind === "bytes") {
+        width = n;
+        enc = `{ let __b: Vec<u8> = (${e.code}).iter().map(|__x| u8::try_from(*__x as i128).map_err(|_| yr::YaffleError::range(format!("{} does not fit in u8", __x)))).collect::<yr::Result<Vec<u8>>>()?; if __b.len() != ${n} { Err(yr::YaffleError::derive(format!("{} bytes derived, the length expression says {}", __b.len(), ${n}))) } else { Ok(__b) } }`;
+      } else {
+        const elemShape =
+          e.t.k === "ref" && e.t.shape.k === "array" ? e.t.shape.elem : intShape(64, true);
+        const el = this.lateScalar(t.element, load("(*__x)", elemShape), env);
+        if (!el)
+          throw new BackendError(
+            `${this.sm.name}.${info.name}: a layout-dependent array of ${t.element.kind} is not supported`
+          );
+        width = `(${n} * ${el.width})`;
+        enc = `{ let __v = ${e.code}; if __v.len() != ${n} { return Err(yr::YaffleError::derive(format!("{} elements derived, the length expression says {}", __v.len(), ${n}))); } let mut __o: Vec<u8> = Vec::with_capacity(${n} * ${el.width}); for __x in __v.iter() { __o.extend(${el.enc}?); } Ok(__o) }`;
+      }
     } else
       throw new BackendError(
         `${this.sm.name}.${info.name}: a layout-dependent value of type ${t.kind} is not supported`
@@ -1681,7 +2087,8 @@ export class WriteGen {
       f => `let ${offsetsVar(f)} = ${offsetsVar(f)}.clone();`
     );
     this.emit(
-      `{ ${LATE_CAPTURES} ${lists.join(" ")} w.fixup(${width}, vec![${reads.join(", ")}], Box::new(move |__r: &yr::Resolver| -> yr::Result<Vec<u8>> { ${enc} }))?; }`
+      `{ ${pre.join(" ")} ${LATE_CAPTURES} ${lists.join(" ")} w.fixup(${width}, ${phase}, vec![${reads.join(", ")}], Box::new(move |__r: &yr::Resolver| -> yr::Result<Vec<u8>> { ${enc} }))?; }`,
+      ...after
     );
   }
 
@@ -1691,7 +2098,7 @@ export class WriteGen {
       const n = tmp("ln");
       const lctx = this.ctx(env, "late");
       this.emit(
-        lateCheck(
+        this.lateCheck(
           `let __want = ${asInt(compile(lctx, expr))}; if __want != ${n} { return Err(yr::YaffleError::derive(format!("{} elements written, but the length expression gives {}", ${n}, __want))); }`,
           `let ${n} = ${actual} as i128; `,
           // inside a codec region, the check may read sizes of the layers around it: run it last
@@ -1711,50 +2118,33 @@ export class WriteGen {
     const i = tmp("i");
     const e = tmp("e");
     const si = tmp("si");
+    const sc = tmp("sc");
+    const cnt = tmp("cnt");
     const eenv: WEnv = {
       ...env,
       indices: [...env.indices, i],
+      count: cnt,
       slots: new Map(),
       levels: 0,
       key: `yr::Key::Index(${i})`
     };
-    const elemBearing = this.scoped(t.element);
-    if (t.length.kind === "count" && !t.elementPlacement)
-      this.lengthCheck(t.length.expr, `${p}.len()`, env);
-    const ctx = this.ctx(env, "eager");
+    if (t.length.kind === "count") this.lengthCheck(t.length.expr, `${p}.len()`, env);
+    // `$index` and `$count` of the structs written as elements
+    const pre = [
+      `let ${si} = w.index;`,
+      `let ${sc} = w.array_count;`,
+      `let ${cnt}: usize = ${p}.len();`,
+      `w.array_count = Some(${cnt});`
+    ];
+    const post = [`w.index = ${si};`, `w.array_count = ${sc};`];
     if (t.elementPlacement) {
-      const off = asInt(compile(ctx, t.elementPlacement));
-      if (t.length.kind === "count") this.lengthCheck(t.length.expr, `${p}.len()`, env);
-      const given = (t.elementGivenBy ?? []).map(n => {
-        const gf = fieldAt(this.sm, n, env.scope ?? []);
-        if (!gf) throw new BackendError(`${this.sm.name} has no field ${n}`);
-        return `${fieldAccess(gf, "v").code}.is_some()`;
-      });
-      const list =
-        env.field && offsetLists(this.sm.ir).has(env.field) ? offsetsVar(env.field) : undefined;
-      const body = this.capture(() =>
-        this.writeType(t.element, { place: `(*${e})`, input: val.input }, eenv)
-      );
-      this.emit(
-        `let ${si} = w.index;`,
-        `for (${i}, ${e}) in ${p}.iter().enumerate() {`,
-        `    w.index = Some(${i});`,
-        // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
-        given.length
-          ? `    let __off = if ${given.join(" && ")} { Some(yr::int::to::<u64>(${off})?) } else { None };`
-          : `    let __off = Some(yr::int::to::<u64>(${off})?);`,
-        `    w.push_index(${i});`,
-        `    let __pid = w.place(None, yr::Key::Index(${i}), yr::PlaceOpts { fixed: __off, ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
-        ...indent(body, 2),
-        "        Ok(())",
-        "    })?;",
-        list ? `    ${list}.borrow_mut().push(__pid);` : "    let _ = __pid;",
-        "    w.pop_path();",
-        "}",
-        `w.index = ${si};`
-      );
+      this.emit(...pre, `for (${i}, ${e}) in ${p}.iter().enumerate() {`);
+      this.emit(...indent(this.capture(() => this.placedElement(t, `(*${e})`, val, env, eenv))));
+      this.emit("}", ...post);
       return;
     }
+    const ctx = this.ctx(env, "eager");
+    const elemBearing = this.scoped(t.element);
     const body = this.capture(() => {
       if (elemBearing) this.emit(`w.enter(yr::Key::Index(${i}));`);
       this.writeType(t.element, { place: `(*${e})`, input: val.input }, eenv);
@@ -1769,27 +2159,22 @@ export class WriteGen {
       );
       const tv = tmp("term");
       termLines = this.capture(() => {
-        this.emit(`let ${tv}: ${this.m.rustType(elemShape)} = ${toStored(ctx, term, elemShape)};`);
+        this.emit(
+          `w.index = Some(${cnt});`,
+          `let ${tv}: ${this.m.rustType(elemShape)} = ${toStored(ctx, term, elemShape)};`
+        );
         this.writeType(
           t.element,
           { place: tv, input: false },
-          { ...eenv, key: "yr::Key::Index(usize::MAX)" }
+          { ...eenv, indices: [...env.indices, cnt], key: "yr::Key::Index(usize::MAX)" }
         );
       });
-    }
-    if (t.length.kind === "before") {
-      // Not written; an element equal to it would end the array early on read.
-      const term = compile(ctx, t.length.terminator);
-      const elemShape = this.m.shapeOfType(t.element, "", false);
-      body.unshift(
-        `if ${eqExpr(load(`(*${e})`, elemShape), term)} { return Err(yr::YaffleError::input("an element equals the array's terminator")); }`
-      );
     }
     if (t.length.kind === "untilPredicate") {
       // The last element must satisfy the predicate and no earlier one may. Checked after the
       // element, which the predicate sees with `$offset` after it, as on read.
       const elemShape = this.m.shapeOfType(t.element, "", false);
-      const pctx = this.ctx(env, "eager", { place: `(*${e})`, shape: elemShape });
+      const pctx = this.ctx(eenv, "eager", { place: `(*${e})`, shape: elemShape });
       const pred = asBool(compile(pctx, t.length.predicate));
       body.push(
         `if ${pred} != (${i} + 1 == ${p}.len()) { return Err(yr::YaffleError::new(yr::ErrorCode::Check, "only the last element may satisfy the array's end condition")); }`
@@ -1798,8 +2183,21 @@ export class WriteGen {
         `if ${p}.is_empty() { return Err(yr::YaffleError::new(yr::ErrorCode::Check, "an array ended by a condition can't be empty")); }`
       );
     }
+    if (
+      t.length.kind === "while" &&
+      !someExpr(
+        t.length.condition,
+        x => x.kind === "peek" || (x.kind === "builtinValue" && x.name === "end")
+      )
+    ) {
+      // Each element must satisfy the condition that lets it be read.
+      const cond = asBool(compile(this.ctx(eenv, "eager"), t.length.condition));
+      body.unshift(
+        `if !${cond} { return Err(yr::YaffleError::new(yr::ErrorCode::Check, "while condition failed on write")); }`
+      );
+    }
     this.emit(
-      `let ${si} = w.index;`,
+      ...pre,
       `for (${i}, ${e}) in ${p}.iter().enumerate() {`,
       `    w.index = Some(${i});`,
       `    w.push_index(${i});`,
@@ -1807,81 +2205,134 @@ export class WriteGen {
       "    w.pop_path();",
       "}",
       ...termLines,
-      `w.index = ${si};`
+      ...post
     );
   }
 
-  private pointer(t: Extract<IrType, { kind: "pointer" }>, val: Val, env: WEnv): void {
-    const pi = primInfo(t.storage);
-    const e = endianCode(t.storageEndian, env.endian);
-    const tt = tmp("t");
-    const lines: string[] = [];
-    const tinner = effectiveLayers(this.m, t.target).inner;
-    const identTarget = tinner.kind === "struct" && this.m.identStructs.has(tinner.struct);
-    // `@origin(expr)`: evaluated after layout, like a computed field.
-    let origin = "None";
-    if (t.origin) {
-      const want = asInt(compile(this.ctx(env, "late"), t.origin));
-      lines.push(LATE_CAPTURES);
-      origin = `Some(Box::new(move |__r: &yr::Resolver| -> yr::Result<i128> { Ok(${want}) }))`;
-    }
-    const fmt = ptrFormat(t, env.endian);
-    if (t.ownership === "ref") {
-      if (!val.input)
-        throw new BackendError(`${this.sm.name}.${env.field}: @ref pointers need an input value`);
-      lines.push(
-        `w.ref_pointer(&**${tt}, ${identTarget ? `(**${tt}).__id.id` : "0"}, ${strLit(typeHash(t.target))}, ${fmt}, ${origin})?;`
-      );
-    } else {
-      const { inner, layers } = effectiveLayers(this.m, t.target);
-      const { aligns, rest } = leadingAligns(layers);
-      const alignCode = aligns.map(a => this.alignExpr(a, env));
-      const body = this.capture(() =>
-        this.layered(
-          inner,
-          rest,
-          { place: `(**${tt})`, input: val.input },
-          { ...env, slots: new Map(), levels: rest.length }
-        )
-      );
+  /**
+   * Element `elem` of an array placed element-wise (`T items[n] at offsets[$index]`, a pointer
+   * array): a placeable (laid out, or exactly at its offset), a `@ref` target, or null.
+   */
+  private placedElement(
+    t: Extract<IrType, { kind: "array" }>,
+    elem: string,
+    val: Val,
+    env: WEnv,
+    eenv: WEnv
+  ): void {
+    const ep = t.elementPlacement!;
+    const i = eenv.indices[eenv.indices.length - 1]!;
+    const isRef = ep.ownership === "ref";
+    // pointer arrays (`T *items[n] : u32`) and `@ref` elements are `Rc`s
+    const own = env.self && env.self.depth === env.indices.length ? env.self.field : undefined;
+    const isRc = isRef || (own !== undefined && this.ptrNames.has(own));
+    const nullable = !!ep.nullWhen && !ep.emptyIsNull;
+    const inner = effectiveLayers(this.m, t.element).inner;
+    const identStruct = inner.kind === "struct" && this.m.identStructs.has(inner.struct);
+    const hash = strLit(typeHash(inner));
+    const list =
+      own !== undefined && offsetLists(this.sm.ir).has(own) ? offsetsVar(own) : undefined;
+    const push = (x: string): string => (list ? `${list}.borrow_mut().push(${x});` : "");
+    this.emit(`w.index = Some(${i});`, `w.push_index(${i});`);
+    /** Statements placing the element held at `place` (an `Rc` when `isRc`). */
+    const placeOne = (place: string): string[] => {
+      const tp = isRc ? `(*${place})` : place;
       const pid = tmp("pid");
-      lines.push(
-        `let ${pid} = w.place(Some((${identTarget ? `(**${tt}).__id.key(Rc::as_ptr(${tt}) as *const () as usize)` : `Rc::as_ptr(${tt}) as *const () as usize`}, ${strLit(typeHash(t.target))})), ${env.key || 'yr::Key::Field("")'}, yr::PlaceOpts { align: vec![${alignCode.join(", ")}], ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
+      if (isRef) {
+        if (!val.input)
+          throw new BackendError(`${this.sm.name}.${env.field}: @ref targets need an input value`);
+        return [
+          `let ${pid} = w.ref_target(&${tp}, ${identStruct ? `${tp}.__id.id` : "0"}, ${hash}, None)?;`,
+          push(`Some(${pid})`)
+        ];
+      }
+      const ectx = this.ctx(eenv, "eager");
+      let fixed = "None";
+      let ident = "None";
+      if (ep.givenBy?.length) {
+        // optional offsets (`at offsets[$index]`): exactly there when given, else laid out
+        const given = ep.givenBy.map(n => {
+          const gf = fieldAt(this.sm, n, env.scope ?? []);
+          if (!gf) throw new BackendError(`${this.sm.name} has no field ${n}`);
+          return `${fieldAccess(gf, "v").code}.is_some()`;
+        });
+        fixed = `if ${given.join(" && ")} { Some(yr::int::to::<u64>(${asInt(compile(ectx, ep.offset))})?) } else { None }`;
+      } else if (!this.m.isLateExpr(this.sm, ep.offset, env.scope)) {
+        fixed = `Some(yr::int::to::<u64>(${asInt(compile(ectx, ep.offset))})?)`;
+      } else if (val.input) {
+        // laid out: the same object placed again is one target
+        if (isRc) {
+          const addr = `Rc::as_ptr(&${place}) as *const () as usize`;
+          ident = `Some((${identStruct ? `${tp}.__id.key(${addr})` : addr}, ${hash}))`;
+        } else if (identStruct)
+          ident = `Some((${tp}.__id.key(&${tp} as *const _ as *const () as usize), ${hash}))`;
+      }
+      const body = this.capture(() =>
+        this.writeType(t.element, { place: tp, input: val.input }, eenv)
+      );
+      return [
+        `let ${pid} = w.place(${ident}, yr::Key::Index(${i}), yr::PlaceOpts { fixed: ${fixed}, ..Default::default() }, |w: &mut yr::Writer<'a>| -> yr::Result<()> {`,
         ...indent(body),
         "    Ok(())",
         "})?;",
-        `w.pointer(${pid}, ${fmt}, ${origin})?;`
-      );
-    }
-    if (t.nullValue !== undefined) {
-      const nv = BigInt(t.nullValue);
-      const nullWrite = pi.signed
-        ? `w.sint(${nv}i64, ${pi.bytes}, ${e});`
-        : `w.uint(${nv}u64, ${pi.bytes}, ${e});`;
-      if (t.emptyIsNull) {
-        // `@nullable(empty)`: an empty array is written as null.
-        this.emit(
-          "{",
-          `    let ${tt} = &${val.place};`,
-          `    if ${tt}.is_empty() { ${nullWrite} } else {`,
-          ...indent(lines, 2),
-          "    }",
-          "}"
-        );
-        return;
-      }
+        push(`Some(${pid})`)
+      ];
+    };
+    let isNull: string | undefined;
+    if (nullable) {
+      const x = tmp("x");
+      isNull = `${elem}.is_none()`;
       this.emit(
-        `match &${val.place} {`,
-        `    None => { ${nullWrite} }`,
-        `    Some(${tt}) => {`,
-        ...indent(lines, 2),
+        `match &${elem} {`,
+        `    None => { ${push("None")} }`,
+        `    Some(${x}) => {`,
+        ...indent(placeOne(`(*${x})`), 2),
         "    }",
         "}"
       );
-    } else {
-      this.emit("{", `    let ${tt} = &${val.place};`, ...indent(lines), "}");
+    } else if (ep.emptyIsNull) {
+      isNull = `${elem}.is_empty()`;
+      this.emit(`if ${isNull} { ${push("None")} } else {`, ...indent(placeOne(elem)), "}");
+    } else this.emit(...placeOne(elem));
+    if (ep.nullWhen && isNull) {
+      // The null test of the element's offset must agree with whether it is null.
+      const cond = asBool(compile(this.ctx(eenv, "late"), ep.nullWhen));
+      this.emit(
+        this.lateCheck(
+          `if ${cond} != __isn { return Err(yr::YaffleError::derive("nullable element offset disagrees with value")); }`,
+          `let __isn: bool = ${isNull}; `
+        )
+      );
     }
+    this.emit("w.pop_path();");
   }
+}
+
+function withoutLate(env: WEnv): WEnv {
+  const { late: _late, ...rest } = env;
+  return rest;
+}
+
+/**
+ * Code of the bytes (`&[u8]`) of an expression's value `val` encoded as `argType` (generalized
+ * `sizeof`/`bytesof`/`encode`; `plain`: without the type's layers), by a writer of its own.
+ */
+export function exprEncodeCode(
+  m: Model,
+  sm: StructModel,
+  ctx: ExprCtx,
+  val: CExpr,
+  argType: IrType,
+  plain: boolean,
+  endian: string
+): string {
+  let t = argType;
+  while (plain && t.kind === "layered") t = t.inner;
+  const shape = m.shapeOfType(t, "", false);
+  const v = tmp("ev");
+  const tw = tmp("tw");
+  const code = new WriteGen(m, sm).standaloneTypeCode(t, v, endian);
+  return `(&{ let ${v}: ${m.rustType(shape)} = ${toStored(ctx, val, shape)}; let __ar = yr::Arena::new(); let mut ${tw} = yr::Writer::with_arena(&__ar); ${tw}.begin_space(); { let w = &mut ${tw}; ${code.join(" ")} } ${tw}.end_base()? }[..])`;
 }
 
 function unbox(s: Shape): Shape {
@@ -1934,31 +2385,6 @@ function writePrim(p: string, place: string, e: string): string {
   }
   if (std) return `w.uint(${place} as u64, ${pi.bytes}, ${e});`;
   return `w.uint(yr::int::to_ubits(${place} as i128, ${pi.bits})?, ${pi.bytes}, ${e});`;
-}
-
-/** The field or `each` stream under any slices, and the composed slice bounds. */
-function streamRoot(st: IrStreamExpr): {
-  root: IrStreamExpr;
-  start: IrExpr | undefined;
-  end: IrExpr | undefined;
-} {
-  if (st.kind !== "slice") return { root: st, start: undefined, end: undefined };
-  const inner = streamRoot(st.stream);
-  const plus = (a: IrExpr | undefined, b: IrExpr): IrExpr =>
-    a ? { kind: "binary", op: "+", left: a, right: b, type: { kind: "bigint" } } : b;
-  return {
-    root: inner.root,
-    start: plus(inner.start, st.start),
-    end: st.end ? plus(inner.start, st.end) : inner.end
-  };
-}
-
-function rootKey(st: IrStreamExpr): string {
-  return st.kind === "field"
-    ? `f:${st.field}`
-    : st.kind === "each"
-      ? `e:${st.array}.${st.field}`
-      : "";
 }
 
 /** `offsets(items)`: the shared list of `items`' element placeables. */
