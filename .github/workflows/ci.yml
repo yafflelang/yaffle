@@ -108,6 +108,13 @@ jobs:
         with:
           python-version: "3.14"
 
+      # The backend tests type-check generated code with mypy --strict; they fail without it here.
+      - name: mypy
+        if: matrix.target == 'python'
+        run: |
+          python -m pip install mypy==2.3.1
+          echo "YAFFLE_REQUIRE_MYPY=1" >> "$GITHUB_ENV"
+
       - name: Go
         if: matrix.target == 'go'
         uses: actions/setup-go@v5

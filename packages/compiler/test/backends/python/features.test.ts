@@ -181,6 +181,11 @@ function findMypy(): string[] | undefined {
 
 const MYPY = HAVE_PYTHON ? findMypy() : undefined;
 
+// CI installs mypy (YAFFLE_REQUIRE_MYPY=1): there the mypy tests must run, not skip.
+it.runIf(process.env.YAFFLE_REQUIRE_MYPY === "1")("mypy is available", () => {
+  expect(MYPY).toBeDefined();
+});
+
 describe.skipIf(!MYPY)("Python backend: mypy --strict", () => {
   it("generated code and the runtime type-check", () => {
     const gen = generate(

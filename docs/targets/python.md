@@ -145,7 +145,8 @@ Any exception from host code is a `CODEC` error. An extern without an implementa
 # `nix shell nixpkgs#python3`
 node --max-old-space-size=12000 --conditions=development \
   conformance/src/cli.ts --targets python
-# backend tests (vitest), including the Python unit tests; YAFFLE_PYTHON_MYPY=1 adds mypy --strict
+# backend tests (vitest), including the Python unit tests and mypy --strict when mypy is on PATH
+# (YAFFLE_PYTHON_MYPY=1: else through nix; YAFFLE_REQUIRE_MYPY=1, as in CI: fail without mypy)
 YAFFLE_PYTHON_MYPY=1 npx vitest run --project yaffle packages/compiler/test/backends/python
 # Python unit tests directly
 PYTHONPATH=packages/runtime-python python3 -m unittest discover -s packages/runtime-python/tests
