@@ -912,6 +912,48 @@
       "root": "SharedBytePtrs",
       "bytes": "02 03 05 aabb aabb",
       "json": { "n": 2, "a": "aabb", "b": "aabb" }
+    },
+    {
+      "name": "dynamic-width pointer",
+      "root": "DynWidthPtr",
+      "bytes": "03 040000 aa",
+      "json": { "w": 3, "p": { "v": 170 } }
+    },
+    {
+      "name": "dynamic-width pointer on write",
+      "root": "DynWidthPtr",
+      "input": { "w": 2, "p": { "v": 7 } },
+      "bytes": "02 0300 07"
+    },
+    {
+      "name": "dynamic-width pointer array",
+      "root": "DynWidthPtrs",
+      "bytes": "02 02 0600 0700 aa bb",
+      "json": { "w": 2, "n": 2, "objs": [{ "v": 170 }, { "v": 187 }] }
+    },
+    {
+      "name": "dynamic-width pointer array at an offset",
+      "root": "DynWidthPtrsAt",
+      "bytes": "01 02 03 05 06 aa bb",
+      "json": { "w": 1, "n": 2, "ofs": 3, "objs": [{ "v": 170 }, { "v": 187 }] }
+    },
+    {
+      "name": "dynamic-width pointer array on write",
+      "root": "DynWidthPtrsAt",
+      "input": { "w": 2, "objs": [{ "v": 1 }, { "v": 2 }, { "v": 3 }] },
+      "bytes": "02 03 03 0900 0a00 0b00 01 02 03"
+    },
+    {
+      "name": "dynamic-width length",
+      "root": "DynWidthLen",
+      "bytes": "02 0300 aabbcc",
+      "json": { "w": 2, "n": "3", "d": "aabbcc" }
+    },
+    {
+      "name": "dynamic-width length on write",
+      "root": "DynWidthLen",
+      "input": { "w": 3, "d": "aabb" },
+      "bytes": "03 020000 aabb"
     }
   ]
 }

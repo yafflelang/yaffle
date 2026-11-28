@@ -926,10 +926,10 @@ export class WriteEmitter extends Emitter<WCtx> {
           : this.inputMember(ctx.s, slot);
       // A normalizing formula that measures sizes, positions or content is computed after layout.
       // (A value of variable size can't wait for layout: it is computed where it is written.)
-      if (f.derive && usesIt(f.derive) && this.deferrable(f.type, f.derive))
+      if (f.derive && usesIt(f.derive) && this.deferrable(f.type, f.derive, ctx))
         cls = this.fieldClass(ctx.s, ref);
     } else if (f.derive) {
-      cls = this.deferrable(f.type, f.derive) ? this.fieldClass(ctx.s, ref) : "value";
+      cls = this.deferrable(f.type, f.derive, ctx) ? this.fieldClass(ctx.s, ref) : "value";
       if (f.input === "optional" && cls !== "value") {
         // Use the input when given, else compute after layout.
         const m = `self->${this.model.member(slot)}`;
@@ -1157,19 +1157,26 @@ export class WriteEmitter extends Emitter<WCtx> {
     }
   }
 
-  /** Whether a value of type `t` can be written as a fixup (its size known without its value). */
-  private deferrable(t: IrType, derive?: IrExpr): boolean {
+  /**
+   * Whether a value of type `t` can be written as a fixup (its size known without its value): a
+   * `uint(w)` whose width is known where it is written (not after layout).
+   */
+  private deferrable(t: IrType, derive: IrExpr | undefined, ctx: WCtx): boolean {
     const x = stripLayers(t);
-    if (x.kind === "transform") return this.deferrable(x.inner, derive);
+    if (x.kind === "transform") return this.deferrable(x.inner, derive, ctx);
     if (x.kind === "prim" || x.kind === "bool" || x.kind === "enum") return true;
-    if (x.kind === "dynInt") return literalInt(x.width) !== undefined;
+    if (x.kind === "dynInt")
+      return (
+        literalInt(x.width) !== undefined ||
+        this.deriveClass(ctx.s, x.width, [], ctx.scope ?? []) === "value"
+      );
     if (x.kind === "extern") {
       const ex = this.model.extern(x.extern);
       return ex.kind === "type" && ex.fixedSize !== undefined;
     }
     const isOffsets = offsetsArg(derive) !== undefined;
     if (x.kind === "array") {
-      if (!this.deferrable(x.element)) return false;
+      if (!this.deferrable(x.element, undefined, ctx)) return false;
       if (x.length.kind === "count") return true;
       return (x.length.kind === "rest" || x.length.kind === "until") && isOffsets;
     }

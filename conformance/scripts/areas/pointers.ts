@@ -684,6 +684,31 @@ add(
   })
 );
 
+// Pointer storage of a width known where it is written (`: uint(w)`)
+add(
+  parse("dynamic-width pointer", "DynWidthPtr", "03 040000 aa", { w: 3, p: { v: 0xaa } }),
+  ser("dynamic-width pointer on write", "DynWidthPtr", { w: 2, p: { v: 7 } }, "02 0300 07"),
+  parse("dynamic-width pointer array", "DynWidthPtrs", "02 02 0600 0700 aa bb", {
+    w: 2,
+    n: 2,
+    objs: [{ v: 0xaa }, { v: 0xbb }]
+  }),
+  parse("dynamic-width pointer array at an offset", "DynWidthPtrsAt", "01 02 03 05 06 aa bb", {
+    w: 1,
+    n: 2,
+    ofs: 3,
+    objs: [{ v: 0xaa }, { v: 0xbb }]
+  }),
+  ser(
+    "dynamic-width pointer array on write",
+    "DynWidthPtrsAt",
+    { w: 2, objs: [{ v: 1 }, { v: 2 }, { v: 3 }] },
+    "02 03 03 0900 0a00 0b00 01 02 03"
+  ),
+  parse("dynamic-width length", "DynWidthLen", "02 0300 aabbcc", { w: 2, n: "3", d: "aabbcc" }),
+  ser("dynamic-width length on write", "DynWidthLen", { w: 3, d: "aabb" }, "03 020000 aabb")
+);
+
 export default area(
   "pointers",
   "Owned/@origin/@nullable pointers, pointer arrays, $ref sharing, cycles, `at`, linear and fixed placements, overlaps, @base.",

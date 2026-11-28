@@ -1277,7 +1277,7 @@ export class WriteGen {
     const late =
       !behindCodec &&
       (normalizing || this.m.isLateDecl(this.sm, info)) &&
-      this.deferrable(f.type, f.derive);
+      this.deferrable(f.type, f.derive, e => !this.m.isLateExpr(this.sm, e, env.scope));
     if (late) {
       fenv.late = normalizing
         ? {
@@ -1331,12 +1331,19 @@ export class WriteGen {
     return { late, type: f.type, val };
   }
 
-  /** Whether a value of type `t` can be written as a fixup (its size known without its value). */
-  private deferrable(t: IrType, derive?: IrExpr): boolean {
+  /**
+   * Whether a value of type `t` can be written as a fixup (its size known without its value): a
+   * `uint(w)` whose width is `known` where it is written (not after layout).
+   */
+  private deferrable(
+    t: IrType,
+    derive: IrExpr | undefined,
+    known: (e: IrExpr) => boolean
+  ): boolean {
     const x = effectiveLayers(this.m, t).inner;
-    if (x.kind === "transform") return this.deferrable(x.inner, derive);
+    if (x.kind === "transform") return this.deferrable(x.inner, derive, known);
     if (x.kind === "prim" || x.kind === "bool" || x.kind === "enum") return true;
-    if (x.kind === "dynInt") return literalInt(x.width) !== undefined;
+    if (x.kind === "dynInt") return literalInt(x.width) !== undefined || known(x.width);
     if (x.kind === "extern") {
       const ex = this.m.extern(x.extern);
       return ex.kind === "type" && ex.fixedSize !== undefined;
@@ -1347,7 +1354,7 @@ export class WriteGen {
       derive.callee.name === "offsets" &&
       derive.args[0]?.kind === "field";
     if (x.kind === "array" || x.kind === "bytes") {
-      if (x.kind === "array" && !this.deferrable(x.element)) return false;
+      if (x.kind === "array" && !this.deferrable(x.element, undefined, known)) return false;
       if (x.length.kind === "count") return true;
       return (x.length.kind === "rest" || x.length.kind === "until") && isOffsets;
     }
@@ -1992,9 +1999,14 @@ export class WriteGen {
 
   /**
    * The encoding of a scalar value `x` of type `t` written by a fixup: its width and the code of
-   * a `yr::Result<Vec<u8>>`. Undefined if `t` is not a scalar of fixed width.
+   * a `yr::Result<Vec<u8>>`. Undefined if `t` is not a scalar of fixed width. A `uint(w)`'s width
+   * is computed now, by `pre`, into the variable `width`.
    */
-  private lateScalar(t: IrType, x: CExpr, env: WEnv): { width: number; enc: string } | undefined {
+  private lateScalar(
+    t: IrType,
+    x: CExpr,
+    env: WEnv
+  ): { width: number | string; enc: string; pre?: string } | undefined {
     if (t.kind === "layered") return this.lateScalar(t.inner, x, env);
     if (t.kind === "transform") return this.lateScalar(t.inner, x, env);
     if (t.kind === "prim") {
@@ -2024,10 +2036,18 @@ export class WriteGen {
     if (t.kind === "bool") return { width: 1, enc: `Ok(vec![${asBool(x)} as u8])` };
     if (t.kind === "dynInt") {
       const w = literalInt(t.width);
-      if (w === undefined) return undefined;
+      const en = endianCode(t.endian, env.endian);
+      if (w !== undefined)
+        return {
+          width: Number(w),
+          enc: `yr::write::enc_dyn_int(${asInt(x)}, ${Number(w)}, ${t.signed}, ${en})`
+        };
+      const v = tmp("dw");
+      const now = asInt(compile(this.ctx(env, "eager"), t.width));
       return {
-        width: Number(w),
-        enc: `yr::write::enc_dyn_int(${asInt(x)}, ${Number(w)}, ${t.signed}, ${endianCode(t.endian, env.endian)})`
+        width: v,
+        enc: `yr::write::enc_dyn_int(${asInt(x)}, ${v}, ${t.signed}, ${en})`,
+        pre: `let ${v}: usize = yr::int::len(${now})?;`
       };
     }
     if (t.kind === "extern") {
@@ -2060,6 +2080,7 @@ export class WriteGen {
     if (scalar) {
       width = scalar.width;
       enc = scalar.enc;
+      if (scalar.pre) pre.push(scalar.pre);
     } else if (t.kind === "array" || t.kind === "bytes") {
       // `u32 offsets[n] = offsets(items)`: n known now, the elements after layout
       const n = tmp("n");
@@ -2103,6 +2124,7 @@ export class WriteGen {
           throw new BackendError(
             `${this.sm.name}.${info.name}: a layout-dependent array of ${t.element.kind} is not supported`
           );
+        if (el.pre) pre.push(el.pre);
         width = `(${n} * ${el.width})`;
         enc = `{ let __v = ${e.code}; if __v.len() != ${n} { return Err(yr::YaffleError::derive(format!("{} elements derived, the length expression says {}", __v.len(), ${n}))); } let mut __o: Vec<u8> = Vec::with_capacity(${n} * ${el.width}); for __x in __v.iter() { __o.extend(${el.enc}?); } Ok(__o) }`;
       }

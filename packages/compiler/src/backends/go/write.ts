@@ -844,11 +844,11 @@ export class WriteEmitter extends Emitter<WCtx> {
             : this.inputValue(g);
       // A normalizing formula that measures sizes, positions or content is computed after layout.
       // (A value of variable size can't wait for layout: it is computed where it is written.)
-      if (!g.raw && f.derive && containsIt(f.derive) && this.deferrable(f.type, f.derive))
+      if (!g.raw && f.derive && containsIt(f.derive) && this.deferrable(f.type, f.derive, ctx))
         cls = this.fieldClass(ctx.s, this.model.refOf(ctx.s, f));
     } else if (f.derive) {
       const fc = this.fieldClass(ctx.s, this.model.refOf(ctx.s, f));
-      cls = this.deferrable(f.type, f.derive) ? fc : "value";
+      cls = this.deferrable(f.type, f.derive, ctx) ? fc : "value";
       if (f.input === "optional" && cls !== "value" && g.nilAbsent) {
         // A given value is written as is; otherwise the derive runs after layout.
         c.chain([
@@ -1119,25 +1119,31 @@ export class WriteEmitter extends Emitter<WCtx> {
     );
   }
 
-  /** Whether a value of type t can be written as a fixup (its size known without its value). */
-  private deferrable(t: IrType, derive?: IrExpr): boolean {
+  /**
+   * Whether a value of type `t` can be written as a fixup (its size known without its value): a
+   * `uint(w)` whose width is known where it is written (not after layout).
+   */
+  private deferrable(t: IrType, derive: IrExpr | undefined, ctx: WCtx): boolean {
     const x = stripLayers(t);
     switch (x.kind) {
       case "transform":
-        return this.deferrable(x.inner, derive);
+        return this.deferrable(x.inner, derive, ctx);
       case "prim":
       case "bool":
       case "enum":
         return true;
       case "dynInt":
-        return literalInt(x.width) !== undefined;
+        return (
+          literalInt(x.width) !== undefined ||
+          this.deriveClass(ctx.s, x.width, [], ctx.scope ?? []) === "value"
+        );
       case "extern": {
         const ex = this.model.extern(x.extern);
         return ex.kind === "type" && ex.fixedSize !== undefined;
       }
       case "array":
       case "bytes":
-        if (x.kind === "array" && !this.deferrable(x.element)) return false;
+        if (x.kind === "array" && !this.deferrable(x.element, undefined, ctx)) return false;
         if (x.length.kind === "count") return true;
         // `u32 ptrs[] = offsets(items)`: as many as items has
         return (

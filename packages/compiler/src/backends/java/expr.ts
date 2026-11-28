@@ -461,10 +461,18 @@ export class ExprCompiler {
   }
 
   /**
-   * A Java field's value used as a value of type `t`: boxed fields are unboxed, and a field with
-   * different types in different branches (Java type `Object`) is cast to this one.
+   * A Java field's value used as a value of type `t`: boxed fields are unboxed, a field with
+   * different types in different branches (Java type `Object`) is cast to this one, and a
+   * `uint(w)` field keeps its BigInteger.
    */
   fieldValue(code: string, boxed: boolean, javaType: string, t: IrValueType): CExpr {
+    // a `uint(w)` field holds a BigInteger (its IR value type is a 64-bit integer)
+    if (javaType === this.model.jdk("BigInteger") && t.kind === "int") {
+      const c: CExpr = { code, repr: "big" };
+      const r = this.rangeOf(t);
+      if (r) c.range = r;
+      return c;
+    }
     if (boxed) return this.unbox(code, t);
     if (javaType === this.model.lang("Object")) return this.unbox(code, t, true);
     return this.typed(code, t);

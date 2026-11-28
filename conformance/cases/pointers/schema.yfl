@@ -171,3 +171,12 @@ export struct PtrArgNullable { u8 n  PtrBlob(n) *b : u8 @nullable }
 
 // Two pointers to one byte array share it; canonical JSON writes the second as a `$ref` (D3).
 export struct SharedBytePtrs { u8 n  u8[n] *a : u8  u8[n] *b : u8 }
+
+// Pointer storage of a width known where it is written (`uint(w)`): the offsets are written after
+// layout.
+struct DynO { u8 v }
+export struct DynWidthPtr { u8 w  DynO *p : uint(w) }
+export struct DynWidthPtrs { u8 w  u8 n  DynO *objs[n] : uint(w) }
+export struct DynWidthPtrsAt { u8 w  u8 n  u8 ofs  DynO *objs[n] : uint(w) at ofs }
+// a `uint(w)` value read by an expression (a derived length)
+export struct DynWidthLen { u8 w  uint(w) n  u8 d[n] }

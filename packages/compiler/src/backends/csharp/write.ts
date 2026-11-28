@@ -951,13 +951,13 @@ export class WriteEmitter extends Emitter<WCtx> {
       // A normalizing formula that measures sizes, positions or content is computed after layout.
       // (A value of variable size can't wait for layout: it is computed where it is written.)
       const cls =
-        normalized && this.deferrable(f.type, f.derive)
+        normalized && this.deferrable(f.type, f.derive, ctx)
           ? this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!)
           : "value";
       this.emitFieldValue(f, value, fctx, L, ext, cls);
     } else if (f.derive) {
       const fc = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
-      const cls = this.deferrable(f.type, f.derive) ? fc : "value";
+      const cls = this.deferrable(f.type, f.derive, ctx) ? fc : "value";
       if (f.input === "optional" && cls !== "value") {
         // Use the input when given, else compute after layout.
         c.block(`if (${this.given(ctx.s, f.name)})`, () =>
@@ -1217,12 +1217,19 @@ export class WriteEmitter extends Emitter<WCtx> {
     return `if (!${paren(cond)}) throw new Rt.YaffleException(Rt.ErrorCode.${code}, ${str(`check failed: ${ch.message}`)});`;
   }
 
-  /** Whether a value of type `t` can be written as a fixup (its size known without its value). */
-  private deferrable(t: IrType, derive?: IrExpr): boolean {
+  /**
+   * Whether a value of type `t` can be written as a fixup (its size known without its value): a
+   * `uint(w)` whose width is known where it is written (not after layout).
+   */
+  private deferrable(t: IrType, derive: IrExpr | undefined, ctx: WCtx): boolean {
     const x = stripLayers(t);
-    if (x.kind === "transform") return this.deferrable(x.inner, derive);
+    if (x.kind === "transform") return this.deferrable(x.inner, derive, ctx);
     if (x.kind === "prim" || x.kind === "bool" || x.kind === "enum") return true;
-    if (x.kind === "dynInt") return literalInt(x.width) !== undefined;
+    if (x.kind === "dynInt")
+      return (
+        literalInt(x.width) !== undefined ||
+        this.deriveClass(ctx.s, x.width, [], ctx.scope ?? []) === "value"
+      );
     if (x.kind === "extern") {
       const ex = this.model.extern(x.extern);
       return ex.kind === "type" && ex.fixedSize !== undefined;
@@ -1230,7 +1237,7 @@ export class WriteEmitter extends Emitter<WCtx> {
     // `x[] = offsets(items)`: as many elements as `items` has
     const isOffsets = offsetsArg(derive) !== undefined;
     if (x.kind === "array") {
-      if (!this.deferrable(x.element)) return false;
+      if (!this.deferrable(x.element, undefined, ctx)) return false;
       if (x.length.kind === "count") return true;
       return (x.length.kind === "rest" || x.length.kind === "until") && isOffsets;
     }
