@@ -960,22 +960,32 @@ export class WriteEmitter extends Emitter<WCtx> {
   private emitVirtual(f: IrField, read: IrExpr, ctx: WCtx): void {
     // derived from a size or position (`virtual u8 next = nextHigh * 4` used `at next`): the
     // value and its checks come after layout
+    // (an optional input: when the input leaves it out)
     const cls =
-      f.derive && f.input === "absent"
+      f.derive && f.input !== "required"
         ? this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!)
         : "value";
     if (cls !== "value") {
-      const saved = this.code;
-      const inner = saved.child();
-      this.code = inner;
-      try {
-        this.emitVirtualChecks(f, read, { ...ctx, deferred: true }, true);
-      } finally {
-        this.code = saved;
-      }
-      saved.line("$w.deferCheck(() -> {");
-      saved.indent(() => saved.append(inner));
-      saved.line(`}, ${phaseOf(cls)});`);
+      const later = (): void => {
+        const saved = this.code;
+        const inner = saved.child();
+        this.code = inner;
+        try {
+          this.emitVirtualChecks(f, read, { ...ctx, deferred: true }, true);
+        } finally {
+          this.code = saved;
+        }
+        saved.line("$w.deferCheck(() -> {");
+        saved.indent(() => saved.append(inner));
+        saved.line(`}, ${phaseOf(cls)});`);
+      };
+      if (f.input === "optional") {
+        const fi = this.model.fieldInfo(ctx.s, f.name);
+        this.code.block(`if ($v.${fi.java} != null)`, () =>
+          this.emitVirtualChecks(f, read, ctx, false)
+        );
+        this.code.block("else", later);
+      } else later();
       return;
     }
     this.emitVirtualChecks(f, read, ctx, false);

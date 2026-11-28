@@ -95,3 +95,12 @@ export struct VirtualOffset {
   u8 v
   u8 tail[2] at next
 }
+// An offset from a base parameter is an optional input, also through a virtual field: left out,
+// it is the target's offset, known after layout.
+struct BasedT { u8 v }
+struct BasedVirtual(u8 pos) {
+  bits u8 { u8 kind : 2 = 0  u8 off : 6 }
+  virtual u8 rel = off * 4
+  BasedT t at pos + 1 + rel
+}
+export struct VirtualBasedOffset @base { BasedVirtual(0) p }

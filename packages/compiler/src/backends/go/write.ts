@@ -888,14 +888,24 @@ export class WriteEmitter extends Emitter<WCtx> {
    */
   private emitVirtual(f: IrField, ctx: WCtx): void {
     // derived from a size or position (`virtual u8 next = nextHigh * 4` used `at next`): the
-    // value and its checks come after layout
-    if (f.derive && f.input === "absent") {
-      const cls = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
+    // value and its checks come after layout (an optional input: when the input leaves it out)
+    const decl = this.model.field(ctx.s, f.name, ctx.scope ?? [])!;
+    const g = this.model.goFieldOf(ctx.s, decl);
+    if (f.derive && (f.input === "absent" || (f.input === "optional" && g.nilAbsent))) {
+      const cls = this.fieldClass(ctx.s, decl);
       if (cls !== "value") {
-        const { inner } = this.capture(() => this.emitVirtualChecks(f, ctx, true));
-        this.code.line(`w.DeferCheck(${phaseOf(cls)}, func() {`);
-        this.code.indent(() => this.code.append(inner));
-        this.code.line("})");
+        const later = (): void => {
+          const { inner } = this.capture(() => this.emitVirtualChecks(f, ctx, true));
+          this.code.line(`w.DeferCheck(${phaseOf(cls)}, func() {`);
+          this.code.indent(() => this.code.append(inner));
+          this.code.line("})");
+        };
+        if (f.input === "optional")
+          this.code.chain([
+            [`if v.${g.go} != nil`, () => this.emitVirtualChecks(f, ctx, false)],
+            ["else", later]
+          ]);
+        else later();
         return;
       }
     }

@@ -256,6 +256,24 @@
       "root": "VirtualOffset",
       "input": { "v": 7, "tail": "ccdd" },
       "bytes": "01 07 0000 ccdd"
+    },
+    {
+      "name": "virtual offset from a base",
+      "root": "VirtualBasedOffset",
+      "bytes": "04 00000000 aa",
+      "json": { "p": { "kind": 0, "off": 1, "rel": 4, "t": { "v": 170 } } }
+    },
+    {
+      "name": "virtual offset from a base given on write",
+      "root": "VirtualBasedOffset",
+      "input": { "p": { "rel": 8, "t": { "v": 1 } } },
+      "bytes": "08 0000000000000000 01"
+    },
+    {
+      "name": "virtual offset from a base left out",
+      "root": "VirtualBasedOffset",
+      "input": { "p": { "t": { "v": 170 } } },
+      "bytes": "00 aa"
     }
   ]
 }

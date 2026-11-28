@@ -994,15 +994,23 @@ export class WriteEmitter {
     const c = this.code;
     const vt = valueTypeOf(this.model, f.type);
     // derived from a size or position (`virtual u8 next = nextHigh * 4` used `at next`): the
-    // value and its checks come after layout
-    if (f.derive && f.input === "absent") {
+    // value and its checks come after layout (an optional input: when the input leaves it out)
+    if (f.derive && f.input !== "required") {
       const cls = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name, ctx.scope ?? [])!);
       if (cls !== "value") {
-        const body = this.closureOf(() => {
-          this.emitVirtualChecks(f, vt, { ...this.deferredCtx(ctx), deferred: true }, true);
-          return "undefined";
-        });
-        c.line(`$w.deferCheck(() => ${body}, ${cls === "content" ? 2 : cls === "ref" ? 1 : 0});`);
+        const later = (): void => {
+          const body = this.closureOf(() => {
+            this.emitVirtualChecks(f, vt, { ...this.deferredCtx(ctx), deferred: true }, true);
+            return "undefined";
+          });
+          c.line(`$w.deferCheck(() => ${body}, ${cls === "content" ? 2 : cls === "ref" ? 1 : 0});`);
+        };
+        if (f.input === "optional") {
+          c.block(`if (${prop("$v", f.name)} !== undefined)`, () =>
+            this.emitVirtualChecks(f, vt, ctx, false)
+          );
+          c.block("else", later);
+        } else later();
         return;
       }
     }

@@ -122,7 +122,27 @@ add(
     v: 7,
     tail: "aabb"
   }),
-  ser("virtual offset derived on write", "VirtualOffset", { v: 7, tail: "ccdd" }, "01 07 0000 ccdd")
+  ser(
+    "virtual offset derived on write",
+    "VirtualOffset",
+    { v: 7, tail: "ccdd" },
+    "01 07 0000 ccdd"
+  ),
+  parse("virtual offset from a base", "VirtualBasedOffset", "04 00000000 aa", {
+    p: { kind: 0, off: 1, rel: 4, t: { v: 0xaa } }
+  }),
+  ser(
+    "virtual offset from a base given on write",
+    "VirtualBasedOffset",
+    { p: { rel: 8, t: { v: 1 } } },
+    "08 0000000000000000 01"
+  ),
+  ser(
+    "virtual offset from a base left out",
+    "VirtualBasedOffset",
+    { p: { t: { v: 0xaa } } },
+    "00 aa"
+  )
 );
 
 export default area(

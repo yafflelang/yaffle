@@ -836,20 +836,30 @@ export class WriteEmitter extends Emitter<WCtx> {
     this.code.line(`fr.field = ${str(f.name)};`);
     // derived from a size or position (`virtual u8 next = nextHigh * 4` used `at next`): the
     // value and its checks come after layout
+    // (an optional input: when the input leaves it out)
     const cls =
-      f.derive && f.input === "absent"
+      f.derive && f.input !== "required"
         ? this.fieldClass(ctx.s, this.model.refOf(ctx.s, f))
         : "value";
     if (cls !== "value") {
-      const saved = this.code;
-      const body = saved.child();
-      this.code = body;
-      try {
-        body.block("[=, &w]()", () => this.emitVirtualChecks(f, { ...ctx, deferred: true }));
-      } finally {
-        this.code = saved;
-      }
-      saved.line(`w.defer_check(${body.toString().trim()}, ${classPhase(cls)});`);
+      const later = (): void => {
+        const saved = this.code;
+        const body = saved.child();
+        this.code = body;
+        try {
+          body.block("[=, &w]()", () => this.emitVirtualChecks(f, { ...ctx, deferred: true }));
+        } finally {
+          this.code = saved;
+        }
+        saved.line(`w.defer_check(${body.toString().trim()}, ${classPhase(cls)});`);
+      };
+      if (f.input === "optional") {
+        const m = `self->${this.model.member(this.model.slotOf(ctx.s, this.model.refOf(ctx.s, f)))}`;
+        this.code.chain([
+          [`if (${m})`, () => this.emitVirtualChecks(f, ctx)],
+          ["else", later]
+        ]);
+      } else later();
       return;
     }
     this.emitVirtualChecks(f, ctx);

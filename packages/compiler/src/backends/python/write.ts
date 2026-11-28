@@ -855,10 +855,11 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
    * else DERIVE.
    */
   /** A virtual field derived from a size or position: its value is known after layout. */
+  /** A virtual field derived from sizes or positions (an optional input: when left out). */
   private lateVirtual(s: IrStruct, f: IrField): boolean {
     return (
       !!f.derive &&
-      f.input === "absent" &&
+      f.input !== "required" &&
       this.fieldClass(s, this.model.field(s, f.name)!) !== "value"
     );
   }
@@ -868,23 +869,38 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     if (this.lateVirtual(ctx.s, f)) {
       // `virtual u8 next = nextHigh * 4` used `at next`: value and checks after layout
       const cls = this.fieldClass(ctx.s, this.model.field(ctx.s, f.name)!);
-      this.deferCheck(() => {
-        const val = this.virtualInput(f, fctx);
-        const back = stripParens(this.expr(f.virtual!.read, fctx).code);
-        const msg = `virtual field ${f.name}: its parts don't read back as the value`;
-        this.code.line(`if not _rt.equals(${back}, ${val}): _rt.fail("DERIVE", ${pyStr(msg)})`);
-      }, phaseOf(cls));
+      const later = (): void =>
+        this.deferCheck(() => {
+          const val = this.virtualInput(f, fctx);
+          const back = stripParens(this.expr(f.virtual!.read, fctx).code);
+          const msg = `virtual field ${f.name}: its parts don't read back as the value`;
+          this.code.line(`if not _rt.equals(${back}, ${val}): _rt.fail("DERIVE", ${pyStr(msg)})`);
+        }, phaseOf(cls));
+      if (f.input !== "optional") {
+        later();
+        return;
+      }
+      // an optional input: checked now when given
+      const attr = this.attr(ctx.s, f.name);
+      this.code.block(`if getattr(_v, ${pyStr(attr)}, None) is not None`, () =>
+        this.emitVirtualNow(f, fctx, this.virtualInput(f, fctx))
+      );
+      this.code.block("else", later);
       return;
     }
     // Unconditional virtual inputs were validated up front (emitVirtualInputs).
-    const val = this.st.virtuals.get(f.name) ?? this.virtualInput(f, fctx);
+    this.emitVirtualNow(f, fctx, this.st.virtuals.get(f.name) ?? this.virtualInput(f, fctx));
+  }
+
+  /** Checks that a virtual field's parts read back as its value `val` (after layout if they must). */
+  private emitVirtualNow(f: IrField, fctx: WCtx, val: string): void {
     const read = f.virtual!.read;
     const msg = `virtual field ${f.name}: its parts don't read back as the value`;
     const emitCheck = (): void => {
       const back = stripParens(this.expr(read, fctx).code);
       this.code.line(`if not _rt.equals(${back}, ${val}): _rt.fail("DERIVE", ${pyStr(msg)})`);
     };
-    if (this.deriveClass(ctx.s, read, [], ctx.scope) === "value") {
+    if (this.deriveClass(fctx.s, read, [], fctx.scope) === "value") {
       emitCheck();
       return;
     }
