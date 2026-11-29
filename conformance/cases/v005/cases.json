@@ -523,6 +523,61 @@
       }
     },
     {
+      "name": "element sizes read so far",
+      "root": "BackPtrs",
+      "bytes": "03 0001aa 0102bbcc 0400",
+      "json": {
+        "k": 3,
+        "cs": [
+          { "p": 0, "n": 1, "d": "aa" },
+          { "p": 1, "n": 2, "d": "bbcc" },
+          { "p": 4, "n": 0, "d": "" }
+        ]
+      }
+    },
+    {
+      "name": "element sizes written so far",
+      "root": "BackPtrs",
+      "input": {
+        "cs": [
+          { "n": 1, "d": "aa" },
+          { "n": 2, "d": "bbcc" },
+          { "n": 0, "d": "" }
+        ]
+      },
+      "bytes": "03 0001aa 0102bbcc 0400"
+    },
+    {
+      "name": "element sizes read so far disagree",
+      "root": "BackPtrs",
+      "bytes": "02 0001aa 0202bbcc",
+      "error": { "phase": "parse", "code": "CHECK", "path": ["cs", 1, "p"] }
+    },
+    {
+      "name": "element size as read, not re-encoded",
+      "root": "PrevSizes",
+      "roundtrip": false,
+      "bytes": "02 0002aa00 0401bb",
+      "json": {
+        "k": 2,
+        "ps": [
+          { "p": 0, "n": 2, "d": "aa" },
+          { "p": 4, "n": 1, "d": "bb" }
+        ]
+      }
+    },
+    {
+      "name": "element size as written",
+      "root": "PrevSizes",
+      "input": {
+        "ps": [
+          { "n": 2, "d": "aa" },
+          { "n": 1, "d": "bb" }
+        ]
+      },
+      "bytes": "02 0001aa 0301bb"
+    },
+    {
       "name": "base ref escalation",
       "root": "BaseEscalate",
       "bytes": "09 aa 02 77",

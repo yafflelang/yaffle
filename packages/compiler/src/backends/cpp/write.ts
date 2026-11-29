@@ -26,6 +26,7 @@ import {
   boundStructLayers,
   flatFields,
   someExpr,
+  usesElementSizes,
   visitStruct
 } from "../../ir/walk.ts";
 import {
@@ -74,7 +75,7 @@ interface WCtx extends EmitCtx {
   /** Code of `$end` (deferred checks: the end of the finished region). */
   endCode?: string | undefined;
   /** Array local being written (for self-prefix `arr[0..$index]`). */
-  selfArray?: { name: string; local: string } | undefined;
+  selfArray?: { name: string; local: string; sizes?: string | undefined } | undefined;
 }
 
 export type DeriveClass = "value" | "size" | "position" | "ref" | "content";
@@ -422,6 +423,11 @@ export class WriteEmitter extends Emitter<WCtx> {
   exprCtx(ctx: WCtx): ExprCtx {
     return {
       ...this.baseExprCtx(ctx),
+      elementSizes: name => {
+        if (ctx.selfArray?.name !== name || !ctx.selfArray.sizes)
+          throw new Error(`elementSizes(${name}) outside its array`);
+        return ctx.selfArray.sizes;
+      },
       field: (name, type) =>
         ctx.selfArray?.name === name
           ? this.x.typed(ctx.selfArray.local, type)
@@ -1754,6 +1760,10 @@ export class WriteEmitter extends Emitter<WCtx> {
     if (la) c.line(`auto ${la} = std::make_shared<yaffle::LArray>();`);
     const setIndex = elementUsesIndex(this.model, t.element);
     if (setIndex) c.line(`yaffle::Restore<std::int64_t> ${c.fresh("rix")}(w.index);`);
+    // `elementSizes(arr)` in the elements: the bytes of each element written so far
+    const sizes = ctx.fieldName && usesElementSizes(t, ctx.fieldName) ? c.fresh("z") : undefined;
+    if (sizes && t.elementPlacement) throw new Error("elementSizes() needs inline elements");
+    if (sizes) c.line(`std::vector<std::int64_t> ${sizes};`);
     const ectx: WCtx = {
       ...ctx,
       raw: false,
@@ -1761,7 +1771,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       count: countExpr,
       depth: depth + 1,
       extent: undefined,
-      selfArray: ctx.fieldName ? { name: ctx.fieldName, local: a } : ctx.selfArray
+      selfArray: ctx.fieldName ? { name: ctx.fieldName, local: a, sizes } : ctx.selfArray
     };
     const vt = valueTypeOf(this.model, t.element);
     let term: CExpr | undefined;
@@ -1797,8 +1807,11 @@ export class WriteEmitter extends Emitter<WCtx> {
       }
       if (ep) this.placeElement(t, el, i, ctx, ectx, la, hasPtr);
       else {
+        const p = sizes ? c.fresh("p") : "";
+        if (sizes) c.line(`const std::int64_t ${p} = w.offset();`);
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}->push(${e ? `yaffle::lentry(${e})` : "yaffle::LEntry()"});`);
+        if (sizes) c.line(`${sizes}.push_back(w.offset() - ${p});`);
       }
       if (pred) {
         // `until <predicate>`: only the last element may satisfy it (and it must). Checked after

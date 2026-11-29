@@ -37,7 +37,7 @@ import {
   valueTypeOf,
   walkExpr
 } from "./analysis.ts";
-import { boundStructLayers, flatFields, visitStruct } from "../../ir/walk.ts";
+import { boundStructLayers, flatFields, usesElementSizes, visitStruct } from "../../ir/walk.ts";
 import { Code, ident, str } from "./code.ts";
 import { codecKey, Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
@@ -47,7 +47,7 @@ interface WCtx extends EmitCtx {
   /** Code of `$count` (the length of the innermost array being written). */
   count: string;
   /** The array being written (its own elements read it: `arr[0..$index]`). */
-  selfArray?: { name: string; local: string } | undefined;
+  selfArray?: { name: string; local: string; sizes?: string | undefined } | undefined;
   /** Inside a fixup closure: positions and sizes are final. */
   deferred: boolean;
   /** Inside a codec's decoded region (finished before the layers around the codec). */
@@ -537,6 +537,11 @@ export class WriteEmitter extends Emitter<WCtx> {
   exprCtx(ctx: WCtx): ExprCtx {
     return {
       ...this.commonExprCtx(ctx),
+      elementSizes: name => {
+        if (ctx.selfArray?.name !== name || !ctx.selfArray.sizes)
+          throw new Error(`elementSizes(${name}) outside its array`);
+        return ctx.selfArray.sizes;
+      },
       field: (name, type) => {
         if (ctx.selfArray?.name === name) return this.x.typed(ctx.selfArray.local, type);
         return this.fieldRef(name, type, ctx);
@@ -1713,6 +1718,11 @@ export class WriteEmitter extends Emitter<WCtx> {
       c.line(`long ${savedCount} = __w.Count;`);
       c.line(`__w.Count = ${a}.Count;`);
     }
+    // `elementSizes(arr)` in the elements: the bytes of each element written so far
+    const sizes =
+      !ctx.selfArray && usesElementSizes(t, ctx.fieldName || undefined) ? c.fresh("z") : undefined;
+    if (sizes && t.elementPlacement) throw new Error("elementSizes() needs inline elements");
+    if (sizes) c.line(`var ${sizes} = new List<System.Int128>();`);
     const ectx: WCtx = {
       ...ctx,
       index: i,
@@ -1720,7 +1730,9 @@ export class WriteEmitter extends Emitter<WCtx> {
       depth: depth + 1,
       extent: undefined,
       // the elements see the array itself as written so far (`arr[0..$index]`)
-      ...(ctx.fieldName && !ctx.selfArray ? { selfArray: { name: ctx.fieldName, local: a } } : {})
+      ...(ctx.fieldName && !ctx.selfArray
+        ? { selfArray: { name: ctx.fieldName, local: a, sizes } }
+        : {})
     };
     const term = t.length.kind === "until" ? this.expr(t.length.terminator, ctx) : undefined;
     const pred = t.length.kind === "untilPredicate" ? t.length.predicate : undefined;
@@ -1755,8 +1767,11 @@ export class WriteEmitter extends Emitter<WCtx> {
       }
       if (ep) this.placeElement(t, ep, el, i, ctx, ectx, la);
       else {
+        const p = sizes ? c.fresh("p") : "";
+        if (sizes) c.line(`int ${p} = __w.Offset;`);
         const e = this.write(t.element, elementValue(t.element, el), ectx);
         if (la) c.line(`${la}.Push(${e ?? "null"});`);
+        if (sizes) c.line(`${sizes}.Add((System.Int128)(__w.Offset - ${p}));`);
       }
       if (pred) {
         // `until <predicate>`: only the last element may satisfy it (and it must). Checked after

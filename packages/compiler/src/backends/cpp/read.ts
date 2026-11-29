@@ -15,7 +15,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { boundStructLayers, visitType, windowSizes } from "../../ir/walk.ts";
+import { boundStructLayers, usesElementSizes, visitType, windowSizes } from "../../ir/walk.ts";
 import {
   arraySelfRefs,
   displayName,
@@ -51,7 +51,7 @@ export interface RCtx extends EmitCtx {
   /** Strict expression override. */
   strict?: string | undefined;
   /** Array local built so far (`arr[0..$index]`). */
-  selfArray?: { name: string; local: string } | undefined;
+  selfArray?: { name: string; local: string; sizes?: string | undefined } | undefined;
   /** Self-zeroing byte ranges for `bytesof(this)` / `encode(this)`. */
   zeroRanges?: string | undefined;
   /** Emitting a view scan (`scan_X`). */
@@ -285,6 +285,11 @@ export class ReadEmitter extends Emitter<RCtx> {
       : undefined;
     const out: ExprCtx = {
       ...this.baseExprCtx(ctx),
+      elementSizes: name => {
+        if (ctx.selfArray?.name !== name || !ctx.selfArray.sizes)
+          throw new Error(`elementSizes(${name}) outside its array`);
+        return ctx.selfArray.sizes;
+      },
       field: (name, type) =>
         // `arr[0..$index]` inside the array being read: the elements read so far
         ctx.selfArray?.name === name
@@ -915,15 +920,19 @@ export class ReadEmitter extends Emitter<RCtx> {
       const es = ep ? 0 : this.model.staticSize(t.element);
       c.line(`const std::int64_t ${n} = ${this.count(t.length.expr, ctx, es ?? 1)};`);
     }
+    // `elementSizes(arr)` in the elements: the bytes of each element read so far
+    const sizes = selfRef && usesElementSizes(t, ctx.field) ? c.fresh("z") : undefined;
+    if (sizes && ep) throw new Error("elementSizes() needs inline elements");
     const ectx: RCtx = {
       ...ctx,
       index: i,
       count: n ?? ctx.count,
       depth: depth + 1,
       rawDst: undefined,
-      selfArray: selfRef && ctx.field ? { name: ctx.field, local: a } : ctx.selfArray
+      selfArray: selfRef && ctx.field ? { name: ctx.field, local: a, sizes } : ctx.selfArray
     };
     c.line(`std::vector<${elemT}> ${a};`);
+    if (sizes) c.line(`std::vector<std::int64_t> ${sizes};`);
     if (setIndex) c.line(`yaffle::Restore<std::int64_t> ${c.fresh("rix")}(${r}.index);`);
     if (setCount && n)
       c.line(`yaffle::Restore<std::int64_t> ${c.fresh("rct")}(${r}.array_count, ${n});`);
@@ -936,7 +945,10 @@ export class ReadEmitter extends Emitter<RCtx> {
         // read whole before it joins the array (its own reads see the earlier elements only)
         const el = c.fresh("el");
         c.line(`${elemT} ${el}{};`);
+        const p = sizes ? c.fresh("p") : "";
+        if (sizes) c.line(`const std::int64_t ${p} = ${r}.pos;`);
         this.read(t.element, el, ectx);
+        if (sizes) c.line(`${sizes}.push_back(${r}.pos - ${p});`);
         c.line(`${a}.push_back(std::move(${el}));`);
         return;
       }

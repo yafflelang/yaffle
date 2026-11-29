@@ -50,6 +50,7 @@ export type SideCtx = Pick<
   | "encodedSize"
   | "bytesof"
   | "encode"
+  | "elementSizes"
 >;
 
 export abstract class Emitter<C extends EmitCtx, S extends EmitState> {

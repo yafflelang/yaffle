@@ -1,5 +1,5 @@
 /** Cases for conformance/cases/v005: all new Yaffle 0.0.5 language and IR features. */
-import { area, crc32, leb128, parse, perr, ser, serr, w, type Case } from "../lib.ts";
+import { area, crc32, leb128, parse, parseOnly, perr, ser, serr, w, type Case } from "../lib.ts";
 
 const cases: Case[] = [];
 const add = (...c: Case[]) => cases.push(...c);
@@ -479,6 +479,50 @@ add(
       { w: 2, d: "ccdd" }
     ]
   }),
+  parse("element sizes read so far", "BackPtrs", "03 0001aa 0102bbcc 0400", {
+    k: 3,
+    cs: [
+      { p: 0, n: 1, d: "aa" },
+      { p: 1, n: 2, d: "bbcc" },
+      { p: 4, n: 0, d: "" }
+    ]
+  }),
+  ser(
+    "element sizes written so far",
+    "BackPtrs",
+    {
+      cs: [
+        { n: 1, d: "aa" },
+        { n: 2, d: "bbcc" },
+        { n: 0, d: "" }
+      ]
+    },
+    "03 0001aa 0102bbcc 0400"
+  ),
+  perr("element sizes read so far disagree", "BackPtrs", "02 0001aa 0202bbcc", "CHECK", [
+    "cs",
+    1,
+    "p"
+  ]),
+  // the first element's span has a byte of padding a re-encoding would drop
+  parseOnly("element size as read, not re-encoded", "PrevSizes", "02 0002aa00 0401bb", {
+    k: 2,
+    ps: [
+      { p: 0, n: 2, d: "aa" },
+      { p: 4, n: 1, d: "bb" }
+    ]
+  }),
+  ser(
+    "element size as written",
+    "PrevSizes",
+    {
+      ps: [
+        { n: 2, d: "aa" },
+        { n: 1, d: "bb" }
+      ]
+    },
+    "02 0001aa 0301bb"
+  ),
   parse("base ref escalation", "BaseEscalate", "09 aa 02 77", {
     hdr: 9,
     sub: { tag: 0xaa, ptr: { v: 0x77 } },

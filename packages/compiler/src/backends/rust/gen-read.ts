@@ -54,7 +54,7 @@ import {
   type SwitchModel
 } from "./model.ts";
 import { sanitize, strLit } from "./names.ts";
-import { fieldRefs, walkExpr, windowSizes } from "../../ir/walk.ts";
+import { fieldRefs, usesElementSizes, walkExpr, windowSizes } from "../../ir/walk.ts";
 
 /** Short stable hash of a type key, for pointer identity keys. */
 export function typeHash(t: IrType): string {
@@ -105,7 +105,7 @@ export interface Env {
   /** The conditional branches being read (which declaration a field name means). */
   scope?: readonly Frame[] | undefined;
   /** Enclosing field array self-reference (`arr[0..$index]`). */
-  selfArray?: { name: string; local: string; elemShape: Shape } | undefined;
+  selfArray?: { name: string; local: string; elemShape: Shape; sizes?: string } | undefined;
   /** Whether the enclosing field has a companion `_ptr_<name>` (element placements wrap in `Rc`). */
   elemPtr?: boolean;
 }
@@ -219,6 +219,11 @@ export class ReadGen {
       m: this.m,
       sm,
       mode: "read",
+      elementSizes: name => {
+        if (env.selfArray?.name !== name || env.selfArray.sizes === undefined)
+          throw new BackendError(`elementSizes(${name}) outside its array`);
+        return env.selfArray.sizes;
+      },
       field: name => {
         if (env.selfArray && env.selfArray.name === name) {
           return {
@@ -1206,6 +1211,10 @@ export class ReadGen {
       : rawElemShape;
     const elemTy = this.ty(wrappedShape);
     const selfRef = arraySelfRefs(t, env.field);
+    // `elementSizes(arr)` in the elements: the bytes of each element read so far
+    const sizes =
+      selfRef && !env.selfArray && usesElementSizes(t, env.field) ? tmp("z") : undefined;
+    if (sizes && ep) throw new BackendError("elementSizes() needs inline elements");
     const eenv: Env = {
       ...env,
       indices: [...env.indices, i],
@@ -1219,12 +1228,13 @@ export class ReadGen {
                 this.wantScan && wrappedShape.k === "struct"
                   ? `(${a}.iter().map(|__s| __s.value.clone()).collect::<Vec<${this.m.rustType(wrappedShape)}>>())`
                   : a,
-              elemShape: wrappedShape
+              elemShape: wrappedShape,
+              ...(sizes ? { sizes } : {})
             }
           : env.selfArray
     };
     const ectx = this.ctx(eenv);
-    const pre = `let mut ${a}: Vec<${elemTy}> = Vec::new(); let ${si} = ${rv}.index; let ${sc} = ${rv}.array_count;`;
+    const pre = `let mut ${a}: Vec<${elemTy}> = Vec::new(); let ${si} = ${rv}.index; let ${sc} = ${rv}.array_count;${sizes ? ` let mut ${sizes}: Vec<i128> = Vec::new();` : ""}`;
     const post = `${rv}.index = ${si}; ${rv}.array_count = ${sc}; ${a}`;
     if (ep) {
       const isRef = ep.ownership === "ref";
@@ -1284,7 +1294,10 @@ export class ReadGen {
       return `{ ${pre} ${rv}.array_count = None; for ${i} in 0usize.. { ${rv}.index = Some(${i}); let ${x}: ${elemTy} = ${readVal(eenv, i)}; let __stop = ${stop}; ${a}.push(${x}); if __stop { break; } } ${post} }`;
     }
     const rawElemTy = this.ty(rawElemShape);
-    const elem = `(|| -> yr::Result<${rawElemTy}> { Ok(${this.readType(t.element, eenv)}) })().ri(${i})?`;
+    const read1 = `(|| -> yr::Result<${rawElemTy}> { Ok(${this.readType(t.element, eenv)}) })().ri(${i})?`;
+    const elem = sizes
+      ? `{ let __p = ${rv}.pos; let __e = ${read1}; ${sizes}.push((${rv}.pos - __p) as i128); __e }`
+      : read1;
     switch (t.length.kind) {
       case "count": {
         const n = tmp("n");

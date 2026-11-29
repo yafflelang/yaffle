@@ -60,6 +60,8 @@ function absB(x: bigint): bigint {
 /** What an expression's names mean where it is compiled (reader, writer, root API, …). */
 export interface ExprCtx {
   field(name: string, type: IrValueType): CExpr;
+  /** `elementSizes(field)` inside the array's own elements: the sizes so far (list[int]). */
+  elementSizes?(field: string): string;
   param(name: string, type: IrValueType): CExpr;
   it(type: IrValueType): CExpr;
   /** Write side: code testing whether the input gives a field (`given(field)`). */
@@ -620,6 +622,11 @@ export class ExprCompiler {
         return aggregate("sum_of");
       case "lengths":
         return aggregate("lengths");
+      case "elementSizes": {
+        // the sizes of the elements read or written so far (inside the array's own elements)
+        if (!ctx.elementSizes) throw new Error("elementSizes() outside its array");
+        return { code: ctx.elementSizes(fieldArg()), kind: "other" };
+      }
       case "offsets": {
         if (!ctx.offsets) throw new Error("offsets() is only known on write");
         const list = ctx.offsets(fieldArg());

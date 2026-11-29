@@ -818,6 +818,17 @@ impl<'a> Writer<'a> {
         Some(start + m.off as u64 + prefix.get(m.pads).copied()?)
     }
     /// `sizeof` during encoding: known when no variable padding is involved.
+    /// The bytes written since `start` in the current unit, when known (`elementSizes`).
+    pub fn size_since(&self, start: Mark) -> Result<i128> {
+        let end = self.mark();
+        if start.unit == end.unit && start.pads == end.pads {
+            return Ok((end.off - start.off) as i128);
+        }
+        match (start.unit == end.unit, self.mark_now(start), self.mark_now(end)) {
+            (true, Some(a), Some(b)) => Ok(b as i128 - a as i128),
+            _ => Err(YaffleError::derive("size depends on the layout and is not known yet")),
+        }
+    }
     pub fn size_now(&self, slot: SlotId) -> Result<i128> {
         let unknown = || YaffleError::derive("size depends on the layout and is not known yet");
         match self.get_slot(slot)? {

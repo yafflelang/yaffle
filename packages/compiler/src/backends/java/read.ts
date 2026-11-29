@@ -33,7 +33,7 @@ import {
   usesCount,
   usesIndex
 } from "./analysis.ts";
-import { boundStructLayers, windowSizes } from "../../ir/walk.ts";
+import { boundStructLayers, usesElementSizes, windowSizes } from "../../ir/walk.ts";
 import { Code, ident, longLit, str, stripParens, wrap } from "./code.ts";
 import { codecKey, Emitter, slotKey, type EmitCtx } from "./emitter.ts";
 import type { ExprCtx } from "./expr.ts";
@@ -252,6 +252,11 @@ export class ReadEmitter extends Emitter<RCtx> {
     };
     return {
       ...this.commonExprCtx(ctx),
+      elementSizes: name => {
+        if (ctx.selfArray?.name !== name || !ctx.selfArray.sizes)
+          throw new Error(`elementSizes(${name}) outside its array`);
+        return ctx.selfArray.sizes;
+      },
       field: (name, type) => {
         if (ctx.selfArray?.name === name) return this.x.typed(ctx.selfArray.local, type);
         const fi = this.model.fieldInfo(ctx.s, name);
@@ -1081,14 +1086,21 @@ export class ReadEmitter extends Emitter<RCtx> {
       c.line(`final int ${countVar} = ${this.count(t.length.expr, ctx, es)};`);
       countExpr = `(long) ${countVar}`;
     }
+    // `elementSizes(arr)` in the elements: the bytes of each element read so far
+    const sizes = !ctx.selfArray && usesElementSizes(t, ctx.field) ? c.fresh("$z") : undefined;
+    if (sizes && t.elementPlacement) throw new Error("elementSizes() needs inline elements");
     const ectx: RCtx = {
       ...ctx,
       index: `(long) ${i}`,
       count: countExpr,
       depth: depth + 1,
-      ...(ctx.field && !ctx.selfArray ? { selfArray: { name: ctx.field, local: a } } : {})
+      ...(ctx.field && !ctx.selfArray ? { selfArray: { name: ctx.field, local: a, sizes } } : {})
     };
     c.line(`final ${this.use("List")}<${elem}> ${a} = new ${this.use("ArrayList")}<>();`);
+    if (sizes)
+      c.line(
+        `final ${this.use("List")}<${this.use("BigInteger")}> ${sizes} = new ${this.use("ArrayList")}<>();`
+      );
     const saved = setIndex ? c.fresh("$ix") : "";
     if (setIndex) c.line(`final int ${saved} = ${r}.index;`);
     const savedCount = setCount && countVar ? c.fresh("$cx") : "";
@@ -1101,7 +1113,10 @@ export class ReadEmitter extends Emitter<RCtx> {
       o.pre?.();
       c.line(`$fr.i[${depth}] = ${i};`);
       if (setIndex) c.line(`${r}.index = ${i};`);
+      const p = sizes ? c.fresh("$p") : "";
+      if (sizes) c.line(`final int ${p} = ${r}.pos;`);
       o.body(ectx, a);
+      if (sizes) c.line(`${sizes}.add(${this.use("BigInteger")}.valueOf(${r}.pos - ${p}));`);
     });
     if (savedCount) c.line(`${r}.arrayCount = ${savedCount};`);
     if (setIndex) c.line(`${r}.index = ${saved};`);

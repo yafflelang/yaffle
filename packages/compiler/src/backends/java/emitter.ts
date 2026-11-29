@@ -29,7 +29,7 @@ export interface EmitCtx {
   /** Array nesting depth (frame index slots). */
   depth: number;
   /** Array local being read or written (for self-prefix references). */
-  selfArray?: { name: string; local: string } | undefined;
+  selfArray?: { name: string; local: string; sizes?: string | undefined } | undefined;
   /** Code and type of `it` (checks, transforms, terminator predicates). */
   it?: { code: string; type: IrValueType } | undefined;
   /** Fill lambda parameters → code. */

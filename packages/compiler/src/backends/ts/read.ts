@@ -15,7 +15,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { boundStructLayers, windowSizes } from "../../ir/walk.ts";
+import { boundStructLayers, usesElementSizes, windowSizes } from "../../ir/walk.ts";
 import { Code, group, ident, prop, slotKey, str, ungroup } from "./code.ts";
 import { ExprCompiler, constCtx, type CExpr, type ExprCtx } from "./expr.ts";
 import {
@@ -72,7 +72,7 @@ export interface RCtx {
   /** The field being read (scan mode). */
   field?: string | undefined;
   /** Array local being built incrementally (for self-prefix `arr[0..$index]` references). */
-  selfArray?: { name: string; local: string } | undefined;
+  selfArray?: { name: string; local: string; sizes?: string | undefined } | undefined;
   /** Runtime `[start, end][]` expression of fields to zero in `bytesof(this)` / `encode(this)`. */
   zeroRanges?: string | undefined;
   /** The conditional branches being read (which declaration a field name means). */
@@ -320,6 +320,11 @@ export class ReadEmitter {
         return this.x.typed(ctx.it.code, ctx.it.type ?? type);
       },
       lambda: name => ctx.lambdas?.get(name) ?? ident(name),
+      elementSizes: name => {
+        if (ctx.selfArray?.name !== name || !ctx.selfArray.sizes)
+          throw new Error(`elementSizes(${name}) outside its array`);
+        return ctx.selfArray.sizes;
+      },
       builtin: name => {
         if (name === "offset") return `(${ctx.r}.pos - ${ctx.r}.base)`;
         if (name === "end") return `(${ctx.r}.end - ${ctx.r}.base)`;
@@ -1007,15 +1012,19 @@ export class ReadEmitter {
       c.line(`const ${countVar} = ${this.count(t.length.expr, ctx, es ?? 1)};`);
       countExpr = countVar;
     }
+    // `elementSizes(arr)` in the elements: the bytes of each element read so far
+    const sizes = !ctx.selfArray && usesElementSizes(t, ctx.field) ? c.fresh("$z") : undefined;
+    if (sizes && t.elementPlacement) throw new Error("elementSizes() needs inline elements");
     const ectx: RCtx = {
       ...ctx,
       index: i,
       count: countExpr,
       depth: depth + 1,
       seg: ctx.scan ? `[...${ctx.seg}, ${i}]` : ctx.seg,
-      ...(ctx.field && !ctx.selfArray ? { selfArray: { name: ctx.field, local: a } } : {})
+      ...(ctx.field && !ctx.selfArray ? { selfArray: { name: ctx.field, local: a, sizes } } : {})
     };
     c.line(`const ${a}: ${/[|& ]/.test(elemType) ? `(${elemType})` : elemType}[] = [];`);
+    if (sizes) c.line(`const ${sizes}: bigint[] = [];`);
     const savedIndex = setIndex ? c.fresh("$ix") : "";
     if (setIndex) c.line(`const ${savedIndex} = ${r}.index;`);
     const savedCount = setCount ? c.fresh("$cx") : "";
@@ -1027,7 +1036,15 @@ export class ReadEmitter {
       pre();
       c.line(`$i${depth} = ${i};`);
       if (setIndex) c.line(`${r}.index = ${i};`);
-      const v = read();
+      const p = sizes ? c.fresh("$p") : "";
+      if (sizes) c.line(`const ${p} = ${r}.pos;`);
+      let v = read();
+      if (sizes) {
+        const e = c.fresh("$el");
+        c.line(`const ${e} = ${v};`);
+        c.line(`${sizes}.push(BigInt(${r}.pos - ${p}));`);
+        v = e;
+      }
       if (post) post(v);
       else c.line(`${a}.push(${v});`);
     };

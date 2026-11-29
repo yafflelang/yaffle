@@ -103,6 +103,11 @@ export interface Ctx {
   lambdas: Map<string, IrValueType>;
   /** Element IR types of lambda parameters in scope, for generalized sizeof/bytesof/encode. */
   lambdaIrTypes?: Map<string, IrType>;
+  /**
+   * Lambda parameters over elements of the array being declared (`map(cs[0..$index], c => …)`
+   * inside `cs`): the `elementSizes` path their `sizeof` stands for.
+   */
+  lambdaSelfSizes?: Map<string, IrExpr>;
   /** Local `let name = expr` bindings currently in scope. */
   lets?: Map<string, LetBinding>;
   /** Declarations of lambda parameters in scope (for references and hovers). */

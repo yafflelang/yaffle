@@ -12,7 +12,7 @@ import type {
   IrStruct,
   IrType
 } from "../../ir/index.ts";
-import { blocksAround, someExpr, visitStruct, visitType } from "../../ir/walk.ts";
+import { blocksAround, someExpr, usesElementSizes, visitStruct, visitType } from "../../ir/walk.ts";
 import { indent } from "./emit.ts";
 import {
   asBool,
@@ -124,6 +124,8 @@ interface WEnv {
   raw?: string;
   /** The field whose own value (not an element) is being written, with its index depth. */
   self?: { field: string; depth: number };
+  /** Inside the elements of array `name`: the sizes of the elements written so far. */
+  selfSizes?: { name: string; local: string };
   /** Compiling the arguments of `self`'s struct type. */
   selfArgs?: boolean;
   /** Compiled outside a writer (views): positions, `$index` and measurements are errors. */
@@ -295,6 +297,11 @@ export class WriteGen {
       m: this.m,
       sm,
       mode,
+      elementSizes: name => {
+        if (env.selfSizes?.name !== name)
+          throw new BackendError(`elementSizes(${name}) outside its array`);
+        return env.selfSizes.local;
+      },
       given: name => {
         const f = fieldAt(sm, name, env.scope ?? []);
         if (!f) throw new BackendError(`${sm.name} has no field ${name}`);
@@ -2171,13 +2178,18 @@ export class WriteGen {
     const si = tmp("si");
     const sc = tmp("sc");
     const cnt = tmp("cnt");
+    // `elementSizes(arr)` in the elements: the bytes of each element written so far
+    const own = env.self && env.self.depth === env.indices.length ? env.self.field : undefined;
+    const sizes = own !== undefined && usesElementSizes(t, own) ? tmp("z") : undefined;
+    if (sizes && t.elementPlacement) throw new BackendError("elementSizes() needs inline elements");
     const eenv: WEnv = {
       ...env,
       indices: [...env.indices, i],
       count: cnt,
       slots: new Map(),
       levels: 0,
-      key: `yr::Key::Index(${i})`
+      key: `yr::Key::Index(${i})`,
+      ...(sizes && own !== undefined ? { selfSizes: { name: own, local: sizes } } : {})
     };
     if (t.length.kind === "count") this.lengthCheck(t.length.expr, `${p}.len()`, env);
     // `$index` and `$count` of the structs written as elements
@@ -2185,7 +2197,8 @@ export class WriteGen {
       `let ${si} = w.index;`,
       `let ${sc} = w.array_count;`,
       `let ${cnt}: usize = ${p}.len();`,
-      `w.array_count = Some(${cnt});`
+      `w.array_count = Some(${cnt});`,
+      ...(sizes ? [`let mut ${sizes}: Vec<i128> = Vec::new();`] : [])
     ];
     const post = [`w.index = ${si};`, `w.array_count = ${sc};`];
     if (t.elementPlacement) {
@@ -2197,9 +2210,11 @@ export class WriteGen {
     const ctx = this.ctx(env, "eager");
     const elemBearing = this.scoped(t.element);
     const body = this.capture(() => {
+      if (sizes) this.emit("let __p = w.mark();");
       if (elemBearing) this.emit(`w.enter(yr::Key::Index(${i}));`);
       this.writeType(t.element, { place: `(*${e})`, input: val.input }, eenv);
       if (elemBearing) this.emit("w.leave();");
+      if (sizes) this.emit(`${sizes}.push(w.size_since(__p)?);`);
     });
     let termLines: string[] = [];
     if (t.length.kind === "until") {

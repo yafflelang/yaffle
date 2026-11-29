@@ -292,6 +292,16 @@ export struct ArrayPrefixAndCount {
 struct PrefixCol(u32 start) { u8 w where start + it <= 255  u8 d[2] }
 export struct ArrayPrefixSum { u8 n  PrefixCol(sum(map(cols[0..$index], c => c.w))) cols[n] }
 
+// … and the sizes of the elements read or written so far: the bytes each occupies there, not a
+// re-encoding (DVI-style back pointers: each element holds the offset of the previous one)
+struct BackPtr(u8 prev) { u8 p = prev @verify  u8 n  u8 d[n] }
+export struct BackPtrs {
+  u8      k
+  BackPtr($index == 0 ? 0 : 1 + sum(map(cs[0..$index - 1], c => sizeof(c)))) cs[k]
+}
+struct PaddedPrev(u8 prev) { u8 p = prev @verify  u8 n  u8 d[1] @size(n) }
+export struct PrevSizes { u8 k  PaddedPrev($index == 0 ? 0 : sizeof(ps[$index - 1])) ps[k] }
+
 // @base @ref escalation into an outer base.
 struct PoolItem { u8 v }
 

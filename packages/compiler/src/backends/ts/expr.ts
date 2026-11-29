@@ -63,6 +63,8 @@ export interface ExprCtx {
   lambda(name: string): string;
   /** `$offset`, `$end`, `$index`, `$count` (numbers). */
   builtin(name: "offset" | "end" | "index" | "count"): string;
+  /** `elementSizes(field)` inside the array's own elements: the sizes so far (bigint[]). */
+  elementSizes?(field: string): string;
   /** `peek<T>(delta)`: reads a value at `$offset + delta` without advancing. */
   peek?(targetType: IrType, offset: IrExpr): string;
   /** Generalized `sizeof`/`bytesof`/`encode` over a non-field expression. */
@@ -709,6 +711,11 @@ export class ExprCompiler {
         return aggregate(this.reprOf(e.type) === "big" ? "sumBig" : "sum");
       case "lengths":
         return aggregate("lengths");
+      case "elementSizes": {
+        // the sizes of the elements read or written so far (inside the array's own elements)
+        if (!ctx.elementSizes) throw new Error("elementSizes() outside its array");
+        return { code: ctx.elementSizes(fieldArg()), repr: "other" };
+      }
       case "offsets": {
         if (!ctx.offsets) throw new Error("offsets() is only known on write");
         const list = ctx.offsets(fieldArg());

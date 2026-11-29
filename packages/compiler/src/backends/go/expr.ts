@@ -87,6 +87,8 @@ function isGoInt(gt: string): boolean {
 /** Context in which an expression is compiled (read side or write side). */
 export interface ExprCtx {
   mode: "read" | "write";
+  /** `elementSizes(field)` inside the array's own elements: the sizes so far ([]int64). */
+  elementSizes?(field: string): string;
   field(name: string, type: IrValueType): CExpr;
   param(name: string, type: IrValueType): CExpr;
   it(type: IrValueType): CExpr;
@@ -1009,6 +1011,11 @@ export class ExprCompiler {
       case "lengths": {
         const a = this.compile(e.args[0]!, ctx);
         return { code: `yaffle.Lengths(${a.code})`, gt: "[]int64", kind: "other" };
+      }
+      case "elementSizes": {
+        // the sizes of the elements read or written so far (inside the array's own elements)
+        if (!ctx.elementSizes) throw new BackendError("elementSizes() outside its array");
+        return { code: ctx.elementSizes(fieldArg()), gt: "[]int64", kind: "other" };
       }
       case "offsets": {
         if (!ctx.offsets) throw new BackendError("offsets() is only known on write");

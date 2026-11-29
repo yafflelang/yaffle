@@ -746,6 +746,14 @@ export type IrBuiltinFn =
    * elements) of an array placed element-wise, as an array. Write context only: known after layout.
    */
   | "offsets"
+  /**
+   * elementSizes(field): the bytes each element of the array `field` occupies where it was read
+   * (its span) or written (its written size), as an array of integers: no re-encoding. Only inside
+   * the array's own element type, where `field` is the elements read or written so far (the
+   * elements before `$index`). Inline elements only. The frontend lowers `sizeof(cs[i])` and
+   * `map(cs[a..b], c => sizeof(c))` there to it (`elementSizes(cs)[i]`, `elementSizes(cs)[a..b]`).
+   */
+  | "elementSizes"
   // Derived arrays: the second argument is a `lambda` expression.
   /** map(array, x => expr): the array of expr for each element. */
   | "map"

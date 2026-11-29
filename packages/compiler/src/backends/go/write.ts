@@ -44,6 +44,7 @@ import {
   containsIt,
   flatFields,
   someExpr,
+  usesElementSizes,
   visitStruct,
   walkExpr
 } from "../../ir/walk.ts";
@@ -466,6 +467,11 @@ export class WriteEmitter extends Emitter<WCtx> {
     return {
       ...this.commonExprCtx(ctx),
       mode: "write",
+      elementSizes: name => {
+        if (ctx.selfArray?.name !== name || !ctx.selfArray.sizes)
+          throw new BackendError(`elementSizes(${name}) outside its array`);
+        return ctx.selfArray.sizes;
+      },
       field: (name, type) => {
         // the array being written, inside its own elements (`arr[0..$index]`)
         if (ctx.selfArray?.name === name)
@@ -1688,6 +1694,10 @@ export class WriteEmitter extends Emitter<WCtx> {
     const elemVt = avt.kind === "array" ? avt.element : valueTypeOf(this.model, t.element);
     // the array itself, inside its elements (`arr[0..$index]`)
     const selfRef = !ctx.selfArray && arraySelfRefs(t, ctx.fieldName || undefined);
+    // `elementSizes(arr)` in the elements: the bytes of each element written so far
+    const sizes = selfRef && usesElementSizes(t, ctx.fieldName) ? c.fresh("z") : undefined;
+    if (sizes && ep) throw new BackendError("elementSizes() needs inline elements");
+    if (sizes) c.line(`${sizes} := []int64{}`);
     const ectx: WCtx = {
       ...ctx,
       index: i,
@@ -1696,7 +1706,13 @@ export class WriteEmitter extends Emitter<WCtx> {
       idx: [...ctx.idx, i],
       ...(selfRef
         ? {
-            selfArray: { name: ctx.fieldName, code: a, gt: this.model.goType(t), elem: elemVt }
+            selfArray: {
+              name: ctx.fieldName,
+              code: a,
+              gt: this.model.goType(t),
+              elem: elemVt,
+              sizes
+            }
           }
         : {})
     };
@@ -1733,8 +1749,11 @@ export class WriteEmitter extends Emitter<WCtx> {
       }
       if (ep) this.placeElement(t, ep, el, ctx, ectx, la, offsetList);
       else {
+        const p = sizes ? c.fresh("p") : "";
+        if (sizes) c.line(`${p} := w.Offset()`);
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}.Push(${e ?? "nil"})`);
+        if (sizes) c.line(`${sizes} = append(${sizes}, int64(w.Offset()-${p}))`);
       }
       if (pred) {
         // `until <predicate>`: only the last element may satisfy it (and it must). Checked after

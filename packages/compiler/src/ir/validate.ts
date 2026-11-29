@@ -63,6 +63,7 @@ const BUILTIN_ARITY: Record<string, [number, number]> = {
   sum: [1, 1],
   lengths: [1, 1],
   offsets: [1, 3],
+  elementSizes: [1, 1],
   map: [2, 2],
   filter: [2, 2],
   indicesWhere: [2, 2],
@@ -78,7 +79,7 @@ const BUILTIN_ARITY: Record<string, [number, number]> = {
 const LAMBDA_BUILTINS = new Set(["map", "filter", "indicesWhere", "isSorted", "findIndex"]);
 
 /** Builtins whose first argument strictly names a field (or `this`). */
-const FIELD_BUILTINS = ["offsetof", "encodedSize", "offsets"];
+const FIELD_BUILTINS = ["offsetof", "encodedSize", "offsets", "elementSizes"];
 const EXPR_OR_FIELD_BUILTINS = ["sizeof", "bytesof", "encode"];
 
 const ARITH_OPS = ["+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^"];

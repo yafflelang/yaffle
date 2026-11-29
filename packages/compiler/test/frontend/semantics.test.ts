@@ -353,6 +353,28 @@ export struct S @base {
     expect(printIrExpr(field(struct(f, "R"), "t").derive!)).toBe("l.d.length");
   });
 
+  it("sizeof of an element of the array being declared is its size there (dsk-doc 7)", () => {
+    const p = ok(
+      "struct C(u8 prev) { u8 p = prev  u8 n  u8 d[n] }\n" +
+        "export struct R { u8 k  C($index == 0 ? 0 : 1 + sum(map(cs[0..$index - 1], c => sizeof(c)))) cs[k] }\n" +
+        "export struct Q { u8 k  C($index == 0 ? 0 : sizeof(ds[$index - 1])) ds[k] }"
+    );
+    const arg = (s: string, f: string): string => {
+      const t = field(struct(p, s), f).type;
+      if (t.kind !== "array" || t.element.kind !== "struct") throw new Error("not an array");
+      return printIrExpr(t.element.args[t.element.args.length - 1]!);
+    };
+    expect(arg("R", "cs")).toBe("$index == 0 ? 0 : 1 + sum(elementSizes(cs)[0..$index - 1])");
+    expect(arg("Q", "ds")).toBe("$index == 0 ? 0 : elementSizes(ds)[$index - 1]");
+    // only as the whole lambda of a map
+    expectDiag(
+      "struct C(u8 prev) { u8 p = prev  u8 n  u8 d[n] }\n" +
+        "export struct R { u8 k  C(sum(map(cs[0..$index], c => sizeof(c) + 1))) cs[k] }",
+      "invalid-lambda",
+      "the whole lambda of a map"
+    );
+  });
+
   it("a uleb128 size of content in a later block pre-encodes that block", () => {
     const p = ok(
       "export struct S { u8 n  if (n == 1) { uleb128 len }  u8 m  if (n == 1) { u8 d[] @size(len) } }"

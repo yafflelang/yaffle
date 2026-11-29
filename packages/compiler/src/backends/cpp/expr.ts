@@ -65,6 +65,8 @@ function clampI128(r: Range): Range {
 /** Context in which an expression is compiled (read side or write side). */
 export interface ExprCtx {
   field(name: string, type: IrValueType): CExpr;
+  /** `elementSizes(field)` inside the array's own elements: the sizes so far (int64 vector). */
+  elementSizes?(field: string): string;
   param(name: string, type: IrValueType): CExpr;
   it(type: IrValueType): CExpr;
   /** Write side: code testing whether the input gives a field (`given(field)`). */
@@ -671,6 +673,11 @@ export class ExprCompiler {
       case "lengths": {
         const a = this.compile(e.args[0]!, ctx);
         return { code: `yaffle::lengths(${a.code})`, repr: "other", vt: e.type };
+      }
+      case "elementSizes": {
+        // the sizes of the elements read or written so far (inside the array's own elements)
+        if (!ctx.elementSizes) throw new Error("elementSizes() outside its array");
+        return { code: ctx.elementSizes(fieldArg()), repr: "other", vt: e.type };
       }
       case "offsets": {
         if (!ctx.offsets) throw new Error("offsets() is only known on write");

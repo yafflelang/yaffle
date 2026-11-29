@@ -22,7 +22,7 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { boundStructLayers, flatFields, visitStruct } from "../../ir/walk.ts";
+import { boundStructLayers, flatFields, usesElementSizes, visitStruct } from "../../ir/walk.ts";
 import { Code, group, ident, prop, slotKey, str, ungroup } from "./code.ts";
 import { ExprCompiler, formatInt, type CExpr, type ExprCtx } from "./expr.ts";
 import {
@@ -77,7 +77,7 @@ interface WCtx {
   /** Code of `$end` (deferred checks: the end of the finished region). */
   endCode?: string | undefined;
   /** Array local being written (for self-prefix references). */
-  selfArray?: { name: string; local: string } | undefined;
+  selfArray?: { name: string; local: string; sizes?: string | undefined } | undefined;
   /** The conditional branches being written (which declaration a field name means). */
   scope?: readonly Frame[] | undefined;
   /** Inside a codec's decoded region (finished before the layers around the codec). */
@@ -525,6 +525,11 @@ export class WriteEmitter {
         return this.fieldRef(name, type, ctx);
       },
       given: name => `(${prop("$v", name)} !== undefined)`,
+      elementSizes: name => {
+        if (ctx.selfArray?.name !== name || !ctx.selfArray.sizes)
+          throw new Error(`elementSizes(${name}) outside its array`);
+        return ctx.selfArray.sizes;
+      },
       param: (name, type) => {
         const p = s.params.find(q => q.name === name);
         if (p?.origin === "endian" || name === "endian") return { code: ctx.endian, repr: "other" };
@@ -1705,6 +1710,10 @@ export class WriteEmitter {
     const elemT = nonNullElemT + (nullable ? " | null" : "");
     // `arr[0..$index]` in the elements' arguments: the elements written so far, typed
     const self = `(${a} as ArrayLike<${elemT}>)`;
+    // `elementSizes(arr)` in the elements: the bytes of each element written so far
+    const sizes = !ctx.selfArray && usesElementSizes(t, ctx.fieldName) ? c.fresh("$z") : undefined;
+    if (sizes && ep) throw new Error("elementSizes() needs inline elements");
+    if (sizes) c.line(`const ${sizes}: bigint[] = [];`);
     const ectx: WCtx = {
       ...ctx,
       index: i,
@@ -1712,7 +1721,7 @@ export class WriteEmitter {
       depth: depth + 1,
       extent: undefined,
       ...(ctx.fieldName && !ctx.selfArray
-        ? { selfArray: { name: ctx.fieldName, local: self } }
+        ? { selfArray: { name: ctx.fieldName, local: self, sizes } }
         : {})
     };
     let term: CExpr | undefined;
@@ -1802,8 +1811,11 @@ export class WriteEmitter {
             c.line(`${offsetsVar(ctx.fieldName)}.push(${P});`);
         }
       } else {
+        const p = sizes ? c.fresh("$p") : "";
+        if (sizes) c.line(`const ${p} = $w.offset;`);
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}.push(${e ?? "undefined"});`);
+        if (sizes) c.line(`${sizes}.push(BigInt($w.offset - ${p}));`);
       }
       if (pred) {
         // `until <predicate>`: only the last element may satisfy it (and it must). Checked after

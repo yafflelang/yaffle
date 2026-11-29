@@ -19,6 +19,7 @@ import type {
   IrType,
   IrValueType
 } from "../ir/index.ts";
+import { someExpr } from "../ir/walk.ts";
 import { printExpr } from "./printer.ts";
 import type { Span } from "./source.ts";
 import { exclusive, type FieldSym, type FnSym, type LambdaParamSym } from "./symbols.ts";
@@ -1502,6 +1503,9 @@ function lowerExtentExprCall(
   const expr = lowerExpr(el, ctx, node);
   if (isError(expr)) return errorExpr();
   if (expr.kind === "field" || expr.kind === "this") return builtinCall(name, [expr], rt);
+  // an element of the array being declared: the bytes it occupies there, not a re-encoding
+  const sized = name === "sizeof" ? elementSizeOf(ctx, expr) : undefined;
+  if (sized) return sized;
   const argType = inferExprIrType(el, ctx, node, expr);
   if (!argType) {
     el.report(
@@ -1513,6 +1517,56 @@ function lowerExtentExprCall(
     return errorExpr();
   }
   return { kind: "call", callee: { kind: "builtin", name }, args: [expr], argType, type: rt };
+}
+
+const SIZES: IrValueType = { kind: "array", element: BIGINT };
+
+/**
+ * The `elementSizes` path of `e` when it is the array being declared (inside its own element
+ * type: the elements read or written so far) or a slice of it: `cs[0..$index]` becomes
+ * `elementSizes(cs)[0..$index]`.
+ */
+function selfSizesPath(ctx: Ctx, e: IrExpr): IrExpr | undefined {
+  if (e.kind === "slice") {
+    const o = selfSizesPath(ctx, e.object);
+    return o && { ...e, object: o, type: SIZES };
+  }
+  const self = ctx.self;
+  if (e.kind !== "field" || !self || ctx.selfPrefix?.sym !== self || e.name !== self.name)
+    return undefined;
+  return {
+    kind: "call",
+    callee: { kind: "builtin", name: "elementSizes" },
+    args: [e],
+    type: SIZES
+  };
+}
+
+/**
+ * `sizeof` of an element of the array being declared (`sizeof(cs[$index - 1])`): the bytes it
+ * occupies where it was read or written. A lambda parameter over that array gives a marker the
+ * enclosing `map` replaces (`map(cs[a..b], c => sizeof(c))` is `elementSizes(cs)[a..b]`).
+ */
+function elementSizeOf(ctx: Ctx, e: IrExpr): IrExpr | undefined {
+  if (e.kind === "index") {
+    const p = selfSizesPath(ctx, e.object);
+    return p && { kind: "index", object: p, index: e.index, type: BIGINT };
+  }
+  if (e.kind === "lambdaParam" && ctx.lambdaSelfSizes?.has(e.name))
+    return { kind: "call", callee: { kind: "builtin", name: "sizeof" }, args: [e], type: BIGINT };
+  return undefined;
+}
+
+/** The marker `elementSizeOf` gives for lambda parameter `name`. */
+function isElementSizeMarker(x: IrExpr, name: string): boolean {
+  return (
+    x.kind === "call" &&
+    x.callee.kind === "builtin" &&
+    x.callee.name === "sizeof" &&
+    !x.argType &&
+    x.args[0]?.kind === "lambdaParam" &&
+    x.args[0].name === name
+  );
 }
 
 /** Infers the wire `IrType` of a lowered expression (e.g. for generalized `sizeof`/`bytesof`/`encode`). */
@@ -2059,8 +2113,12 @@ function lowerDerivedArray(el: Elaborator, ctx: Ctx, name: string, e: A.CallExpr
       : arrCore?.kind === "bytes"
         ? ({ kind: "prim", prim: "u8", endian: "inherit" } as IrType)
         : undefined;
+  const selfSizes = arr ? selfSizesPath(ctx, arr.expr) : undefined;
   const lctx: Ctx = {
     ...ctx,
+    ...(selfSizes
+      ? { lambdaSelfSizes: new Map([...(ctx.lambdaSelfSizes ?? []), [pname, selfSizes]]) }
+      : {}),
     lambdas: new Map([...ctx.lambdas, [pname, elem]]),
     lambdaIrTypes: new Map([
       ...(ctx.lambdaIrTypes ?? []),
@@ -2072,6 +2130,17 @@ function lowerDerivedArray(el: Elaborator, ctx: Ctx, name: string, e: A.CallExpr
   const body = lowerExpr(el, lctx, fnNode.body, wantBool ? BOOL : undefined);
   if (ctx.record) el.model.exprTypes.set(fnNode, elem);
   if (!arr || isError(body)) return errorExpr();
+  if (selfSizes && someExpr(body, x => isElementSizeMarker(x, pname))) {
+    // the sizes of the elements read or written so far
+    if (name === "map" && isElementSizeMarker(body, pname)) return selfSizes;
+    el.report(
+      ctx,
+      fnNode.body.span,
+      "invalid-lambda",
+      `sizeof(${pname}) of an element of the array being declared is the bytes it occupies; it is the whole lambda of a map: \`map(${printExpr(e.args[0]!.value)}, ${pname} => sizeof(${pname}))\`.`
+    );
+    return errorExpr();
+  }
   if (wantBool && body.type.kind !== "bool") {
     el.report(
       ctx,

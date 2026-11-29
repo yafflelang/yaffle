@@ -89,7 +89,11 @@ struct Table {
 - **`while`** checks a boolean condition before reading each element. Combined with
   `peek<T>(byteOffset?)`, it performs non-consuming lookahead without advancing past a sentinel.
 - **Array self-prefix & `$count`:** inside an array element's type arguments, `$count` is the
-  array's element count and `arr[0..$index]` slices the elements already decoded.
+  array's element count and `arr[0..$index]` slices the elements already decoded. There,
+  `sizeof` of one of those elements is the bytes it occupies where it was read or written, not a
+  re-encoding of its value: `sizeof(arr[$index - 1])`, or `sizeof(e)` as the whole lambda of
+  `map(arr[0..$index], e => sizeof(e))`. So each element can hold the offset of the one before it
+  (`C(1 + sum(map(cs[0..$index - 1], c => sizeof(c)))) cs[n]`). Inline elements only.
 
 ### 2.3 Strings
 

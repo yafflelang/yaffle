@@ -26,7 +26,9 @@ export interface EmitCtx {
   /** Go code of `$count`. */
   count?: string | undefined;
   /** Array currently being read, when self-referenced (`arr[0..$index]`). */
-  selfArray?: { name: string; code: string; gt: string; elem: IrValueType } | undefined;
+  selfArray?:
+    | { name: string; code: string; gt: string; elem: IrValueType; sizes?: string | undefined }
+    | undefined;
   /** Codec reuse slot of the value. */
   slot: string;
   /** Array index variables inside this struct (codec reuse keys of non-struct values). */

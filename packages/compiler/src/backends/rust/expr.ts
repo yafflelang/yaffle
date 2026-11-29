@@ -42,6 +42,8 @@ export type FieldRef = { kind: "place"; place: string; shape: Shape } | { kind: 
 export interface ExprCtx {
   m: Model;
   sm: StructModel;
+  /** `elementSizes(field)` inside the array's own elements: the sizes so far (a `Vec<i128>`). */
+  elementSizes?: (field: string) => string;
   mode: "read" | "eager" | "late" | "json";
   field(name: string): FieldRef;
   param(name: string): FieldRef;
@@ -875,6 +877,14 @@ function extraBuiltin(ctx: ExprCtx, e: Extract<IrExpr, { kind: "call" }>): CExpr
     const nv = tmp("nv");
     return {
       code: `(&({ let ${ps} = ${list}; let ${nv}: Option<i128> = ${nullOpt}; ${ps}.iter().enumerate().map(|(${oi}, __p)| match __p { Some(__pid) => yr::int::sub(__r.place_pos(*__pid)?, ${origCode}), None => ${nv}.ok_or_else(|| yr::YaffleError::derive("null element in offsets() without null value")) }).collect::<yr::Result<Vec<i128>>>()? }))`,
+      t: { k: "ref", shape: { k: "array", elem: I128 } }
+    };
+  }
+  if (n === "elementSizes") {
+    // the sizes of the elements read or written so far (inside the array's own elements)
+    if (!ctx.elementSizes) throw new BackendError("elementSizes() outside its array");
+    return {
+      code: `(&${ctx.elementSizes(fieldArg(e.args[0], n))})`,
       t: { k: "ref", shape: { k: "array", elem: I128 } }
     };
   }

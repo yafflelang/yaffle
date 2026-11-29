@@ -507,6 +507,13 @@ Built-ins beyond the obvious:
 - **`lengths(arr)`** is the element count of each element of an array of arrays (pointer targets
   are transparent), as an array: the derivation of `u16[lens[$index]] *lists[9] : u64`, where
   `$index` inside the element type is the index in `lists`.
+- **`elementSizes(arr)`**, inside the element type of array field `arr` (where `arr` is the
+  elements read or written so far), is the number of bytes each of those elements occupies where
+  it was read (its span) or written (its written size), as an array of integers: no re-encoding.
+  The frontend lowers `sizeof` of such an element to it (`sizeof(cs[$index - 1])` becomes
+  `elementSizes(cs)[$index - 1]`, `map(cs[0..$index], c => sizeof(c))` becomes
+  `elementSizes(cs)[0..$index]`); backends record each element's size as they read or write the
+  array. Inline elements only (no `elementPlacement`).
 - **`sizeof(expr)` / `bytesof(expr)` / `encode(expr)`** generalize beyond field and `this`
   references: when `argType` is set on the `call` node, the expression is serialized directly under
   `argType` (returning encoded bytes for `encode`/`bytesof`, or byte length for `sizeof`).

@@ -230,6 +230,28 @@ export function fieldRefs(e: IrExpr): Set<string> {
   return out;
 }
 
+/** `elementSizes(field)`. */
+export function isElementSizesOf(x: IrExpr, field: string): boolean {
+  return (
+    x.kind === "call" &&
+    x.callee.kind === "builtin" &&
+    x.callee.name === "elementSizes" &&
+    x.args[0]?.kind === "field" &&
+    x.args[0].name === field
+  );
+}
+
+/**
+ * True if the type of array field `field` uses `elementSizes(field)` (only its own element type
+ * and length can): its reader and writer record the size of each element.
+ */
+export function usesElementSizes(t: IrType, field: string | undefined): boolean {
+  if (field === undefined) return false;
+  let found = false;
+  visitType(t, { expr: e => void (found ||= isElementSizesOf(e, field)) });
+  return found;
+}
+
 // ── visitors ─────────────────────────────────────────────────────────────────
 
 /** Callbacks for `visit*`: `expr` sees children before parents, `type` sees parents first. */

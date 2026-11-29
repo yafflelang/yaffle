@@ -27,7 +27,7 @@ import {
   usesIndex,
   valueTypeOf
 } from "./analysis.ts";
-import { boundStructLayers, flatFields, windowSizes } from "../../ir/walk.ts";
+import { boundStructLayers, flatFields, usesElementSizes, windowSizes } from "../../ir/walk.ts";
 import { Code, ident, str } from "./code.ts";
 import { codecKey, Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
@@ -41,7 +41,7 @@ export interface RCtx extends EmitCtx {
   /** Code of `$count`. */
   count: string;
   /** Enclosing array local when scanning/reading self-referencing slices (`arr[0..$index]`). */
-  selfArray?: { name: string; local: string } | undefined;
+  selfArray?: { name: string; local: string; sizes?: string | undefined } | undefined;
   /** Byte ranges of `this` to zero when evaluating `@verify` for `zeroSelf`. */
   zeroRanges?: string | undefined;
   /** The field being read (for deferred pointer assignments). */
@@ -254,6 +254,11 @@ export class ReadEmitter extends Emitter<RCtx> {
     };
     return {
       ...this.commonExprCtx(ctx),
+      elementSizes: name => {
+        if (ctx.selfArray?.name !== name || !ctx.selfArray.sizes)
+          throw new Error(`elementSizes(${name}) outside its array`);
+        return ctx.selfArray.sizes;
+      },
       field: (name, type) => {
         if (ctx.selfArray?.name === name) return this.x.typed(ctx.selfArray.local, type);
         return this.fieldRef(ctx.s, name, type);
@@ -714,6 +719,9 @@ export class ReadEmitter extends Emitter<RCtx> {
       body.line(`var ${ra} = __n.ReaderAt(${v.start}, ${v.b}, ${v.e});`);
       body.line(`var ${a} = new List<${elemCs}>((int)Math.Min(${n}, 4096));`);
       body.line(`long ${ci} = -1;`);
+      // `elementSizes(arr)` in the elements: each element's fixed size
+      const sizes = !ctx.selfArray && usesElementSizes(t, f.name) ? body.fresh("z") : undefined;
+      if (sizes) body.line(`var ${sizes} = new List<System.Int128>();`);
       if (setCount) body.line(`${ra}.ArrayCount = ${n};`);
       body.chain([
         [
@@ -731,9 +739,10 @@ export class ReadEmitter extends Emitter<RCtx> {
                 seg: [...(ctx.seg ?? []), i],
                 // the elements see the array as read so far (`arr[0..$index]`), not the view's
                 // field (loading it is this loader)
-                selfArray: ctx.selfArray ?? { name: f.name, local: a }
+                selfArray: ctx.selfArray ?? { name: f.name, local: a, sizes }
               });
               body.line(`${a}.Add(${el});`);
+              if (sizes) body.line(`${sizes}.Add((System.Int128)${elementSize});`);
             })
         ],
         [`catch (Rt.YaffleException __x) when (__x.Prefix("", ${ci}))`, () => body.line("throw;")]
@@ -1238,15 +1247,19 @@ export class ReadEmitter extends Emitter<RCtx> {
       c.line(`long ${countVar} = ${this.count(t.length.expr, ctx, es ?? 1)};`);
       countExpr = countVar;
     }
+    // `elementSizes(arr)` in the elements: the bytes of each element read so far
+    const sizes = !ctx.selfArray && usesElementSizes(t, ctx.field) ? c.fresh("z") : undefined;
+    if (sizes && t.elementPlacement) throw new Error("elementSizes() needs inline elements");
     const ectx: RCtx = {
       ...ctx,
       index: i,
       count: countExpr,
       depth: depth + 1,
       seg: ctx.scan ? [...(ctx.seg ?? []), i] : ctx.seg,
-      ...(ctx.field && !ctx.selfArray ? { selfArray: { name: ctx.field, local: a } } : {})
+      ...(ctx.field && !ctx.selfArray ? { selfArray: { name: ctx.field, local: a, sizes } } : {})
     };
     c.line(`var ${a} = new List<${elemType}>();`);
+    if (sizes) c.line(`var ${sizes} = new List<System.Int128>();`);
     const savedIndex = setIndex ? c.fresh("ix") : "";
     if (setIndex) c.line(`long ${savedIndex} = ${r}.Index;`);
     const savedCount = setCount && countVar ? c.fresh("cx") : "";
@@ -1257,7 +1270,15 @@ export class ReadEmitter extends Emitter<RCtx> {
     const loopBody = (read: () => string, post?: (el: string) => void): void => {
       c.line(`__i${depth} = ${i};`);
       if (setIndex) c.line(`${r}.Index = ${i};`);
-      const v = read();
+      const p = sizes ? c.fresh("p") : "";
+      if (sizes) c.line(`long ${p} = ${r}.Pos;`);
+      let v = read();
+      if (sizes) {
+        const e = c.fresh("el");
+        c.line(`var ${e} = ${v};`);
+        c.line(`${sizes}.Add((System.Int128)(${r}.Pos - ${p}));`);
+        v = e;
+      }
       if (post) post(v);
       else c.line(`${a}.Add(${v});`);
     };

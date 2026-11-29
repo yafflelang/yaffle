@@ -16,7 +16,7 @@ import type {
   IrStruct,
   IrType
 } from "../../ir/index.ts";
-import { boundStructLayers, windowSizes } from "../../ir/walk.ts";
+import { boundStructLayers, usesElementSizes, windowSizes } from "../../ir/walk.ts";
 import {
   alignEnds,
   arraySelfRefs,
@@ -63,7 +63,7 @@ export interface RCtx extends EmitCtx {
   /** Code of `$count`. */
   count?: string | undefined;
   /** Self-referencing array local (`arr[0..$index]` while reading `arr`). */
-  selfArray?: { name: string; local: string } | undefined;
+  selfArray?: { name: string; local: string; sizes?: string | undefined } | undefined;
   /** Zero ranges expression for `zeroSelf` checks reading `bytesof(this)` / `encode(this)`. */
   zeroRanges?: string | undefined;
   /** The struct value being read (codec reuse owner), "None" at the root. */
@@ -272,6 +272,11 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
       return f === "this" && ctx.zeroRanges ? `_rt.zero_ranges(${raw}, ${ctx.zeroRanges})` : raw;
     };
     return {
+      elementSizes: name => {
+        if (ctx.selfArray?.name !== name || !ctx.selfArray.sizes)
+          throw new Error(`elementSizes(${name}) outside its array`);
+        return ctx.selfArray.sizes;
+      },
       field: (name, type) => {
         if (ctx.selfArray?.name === name) return this.x.typed(ctx.selfArray.local, type);
         const decl = this.model.field(s, name, ctx.scope);
@@ -945,15 +950,19 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
       c.line(`${countVar} = ${this.count(len.expr, ctx, es ?? 1)}`);
       countExpr = countVar;
     }
+    // `elementSizes(arr)` in the elements: the bytes of each element read so far
+    const sizes = !ctx.selfArray && usesElementSizes(t, ctx.field) ? c.fresh("z") : undefined;
+    if (sizes && t.elementPlacement) throw new Error("elementSizes() needs inline elements");
     const ectx: RCtx = {
       ...ctx,
       index: i,
       count: countExpr,
       depth: depth + 1,
       seg: ctx.scan ? segPlus(ctx.seg, i) : ctx.seg,
-      ...(ctx.field && !ctx.selfArray ? { selfArray: { name: ctx.field, local: a } } : {})
+      ...(ctx.field && !ctx.selfArray ? { selfArray: { name: ctx.field, local: a, sizes } } : {})
     };
     c.line(`${a}: list[_t.Any] = []`);
+    if (sizes) c.line(`${sizes}: list[int] = []`);
     const savedIndex = setIndex ? c.fresh("ix") : "";
     if (setIndex) c.line(`${savedIndex} = ${r}.index`);
     const savedCount = setCount ? c.fresh("cx") : "";
@@ -965,7 +974,15 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
     const element = (read: () => string, post?: (el: string) => void): void => {
       c.line(`${slot} = ${i}`);
       if (setIndex) c.line(`${r}.index = ${i}`);
-      const v = read();
+      const p = sizes ? c.fresh("p") : "";
+      if (sizes) c.line(`${p} = ${r}.pos`);
+      let v = read();
+      if (sizes) {
+        const e = c.fresh("el");
+        c.line(`${e} = ${stripParens(v)}`);
+        c.line(`${sizes}.append(${r}.pos - ${p})`);
+        v = e;
+      }
       if (post) post(v);
       else c.line(`${a}.append(${stripParens(v)})`);
     };

@@ -38,7 +38,7 @@ import {
   type GoField
 } from "./model.ts";
 import { childSafe, needsDeepScan, scanFacts } from "./viewinfo.ts";
-import { boundStructLayers, someExpr, windowSizes } from "../../ir/walk.ts";
+import { boundStructLayers, someExpr, usesElementSizes, windowSizes } from "../../ir/walk.ts";
 
 interface RCtx extends EmitCtx {
   /** Reader variable. */
@@ -201,6 +201,11 @@ export class ReadEmitter extends Emitter<RCtx> {
     return {
       ...this.commonExprCtx(ctx),
       mode: "read",
+      elementSizes: name => {
+        if (ctx.selfArray?.name !== name || !ctx.selfArray.sizes)
+          throw new BackendError(`elementSizes(${name}) outside its array`);
+        return ctx.selfArray.sizes;
+      },
       field: (name, type) => {
         if (ctx.selfArray && ctx.selfArray.name === name) {
           return {
@@ -819,19 +824,31 @@ export class ReadEmitter extends Emitter<RCtx> {
         ? (valueTypeOf(this.model, t) as { kind: "array"; element: IrValueType }).element
         : valueTypeOf(this.model, t.element);
     const selfRef = ctx.field && !ctx.selfArray && arraySelfRefs(t, ctx.field);
+    // `elementSizes(arr)` in the elements: the bytes of each element read so far
+    const sizes = selfRef && usesElementSizes(t, ctx.field) ? c.fresh("z") : undefined;
+    if (sizes && t.elementPlacement) throw new BackendError("elementSizes() needs inline elements");
+    if (sizes) c.line(`${sizes} := []int64{}`);
     const ectx: RCtx = {
       ...ctx,
       index: i,
       count: countExpr,
       idx: [...ctx.idx, i],
       ...(selfRef
-        ? { selfArray: { name: ctx.field!, code: a, gt: `[]${elemGo}`, elem: elemVt } }
+        ? { selfArray: { name: ctx.field!, code: a, gt: `[]${elemGo}`, elem: elemVt, sizes } }
         : {})
     };
     const loopBody = (read: () => string, post?: (el: string) => void): void => {
       c.line(`${r}.SetIndex(${ix}, ${i})`);
       if (setIndex) c.line(`${r}.Index = ${i}`);
-      const v = read();
+      const p = sizes ? c.fresh("p") : "";
+      if (sizes) c.line(`${p} := ${r}.Pos`);
+      let v = read();
+      if (sizes) {
+        const e = c.fresh("el");
+        c.line(`${e} := ${v}`);
+        c.line(`${sizes} = append(${sizes}, int64(${r}.Pos-${p}))`);
+        v = e;
+      }
       if (post) post(v);
       else c.line(`${a} = append(${a}, ${v})`);
     };

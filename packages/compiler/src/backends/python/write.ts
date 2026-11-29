@@ -21,7 +21,13 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { blocksAround, boundStructLayers, flatFields, visitStruct } from "../../ir/walk.ts";
+import {
+  blocksAround,
+  boundStructLayers,
+  flatFields,
+  usesElementSizes,
+  visitStruct
+} from "../../ir/walk.ts";
 import {
   alignEnds,
   decodedSize,
@@ -72,7 +78,7 @@ export interface WCtx extends EmitCtx {
   /** Code of `$count` (the length of the innermost array being written). */
   count?: string | undefined;
   /** The array being written (its own elements read it: `arr[0..$index]`). */
-  selfArray?: { name: string; local: string } | undefined;
+  selfArray?: { name: string; local: string; sizes?: string | undefined } | undefined;
 }
 
 /**
@@ -499,6 +505,11 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
 
   protected sideCtx(ctx: WCtx): SideCtx {
     return {
+      elementSizes: name => {
+        if (ctx.selfArray?.name !== name || !ctx.selfArray.sizes)
+          throw new Error(`elementSizes(${name}) outside its array`);
+        return ctx.selfArray.sizes;
+      },
       field: (name, type) => {
         if (ctx.selfArray?.name === name) return this.x.typed(ctx.selfArray.local, type);
         return this.fieldRef(name, type, ctx);
@@ -1520,6 +1531,11 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       c.line(`${savedCount} = _w.count`);
       c.line(`_w.count = len(${a})`);
     }
+    // `elementSizes(arr)` in the elements: the bytes of each element written so far
+    const sizes =
+      !ctx.selfArray && usesElementSizes(t, ctx.fieldName || undefined) ? c.fresh("z") : undefined;
+    if (sizes && ep) throw new Error("elementSizes() needs inline elements");
+    if (sizes) c.line(`${sizes}: list[int] = []`);
     const ectx: WCtx = {
       ...ctx,
       index: i,
@@ -1527,7 +1543,9 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       depth: depth + 1,
       extent: undefined,
       // the elements see the array itself as written so far (`arr[0..$index]`)
-      ...(ctx.fieldName && !ctx.selfArray ? { selfArray: { name: ctx.fieldName, local: a } } : {})
+      ...(ctx.fieldName && !ctx.selfArray
+        ? { selfArray: { name: ctx.fieldName, local: a, sizes } }
+        : {})
     };
     const term = t.length.kind === "until" ? t.length.terminator : undefined;
     const termCode = term ? this.expr(term, ctx) : undefined;
@@ -1556,8 +1574,11 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       }
       if (ep) this.placeElement(t, ep, el, i, ctx, ectx, la);
       else {
+        const p = sizes ? c.fresh("p") : "";
+        if (sizes) c.line(`${p} = _w.offset`);
         const e = this.write(t.element, el, ectx);
         if (la) c.line(`${la}.push(${e ?? "None"})`);
+        if (sizes) c.line(`${sizes}.append(_w.offset - ${p})`);
       }
       if (pred) {
         // `until <predicate>`: only the last element may satisfy it (and it must). Checked after

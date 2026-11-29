@@ -78,6 +78,8 @@ function compType(...ranges: (Range | undefined)[]): Comp {
 /** Context in which an expression is compiled (read side or write side). */
 export interface ExprCtx {
   field(name: string, type: IrValueType): CExpr;
+  /** `elementSizes(field)` inside the array's own elements: the sizes so far (List<Int128>). */
+  elementSizes?(field: string): string;
   param(name: string, type: IrValueType): CExpr;
   it(type: IrValueType): CExpr;
   /** Write side: code testing whether the input gives a field (`given(field)`). */
@@ -716,6 +718,11 @@ export class ExprCompiler {
       }
       case "lengths":
         return { code: `Rt.Values.Lengths(${arg().code})`, kind: "other", cs: "List<long>" };
+      case "elementSizes": {
+        // the sizes of the elements read or written so far (inside the array's own elements)
+        if (!ctx.elementSizes) throw new Error("elementSizes() outside its array");
+        return { code: ctx.elementSizes(fieldArg()), kind: "other", cs: "List<System.Int128>" };
+      }
       case "offsets": {
         if (!ctx.offsets) throw new Error("offsets() is only known on write");
         const listExpr = ctx.offsets(fieldArg());
