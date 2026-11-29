@@ -107,8 +107,9 @@ export function markFillingWindows(program: IrProgram): void {
 
 /**
  * A rest string at the end of a field's `@size` window whose size is derived from the window's
- * content (`u8 n  P p @size(n)` with `P { char text[] }`): like a counted string whose length is
- * derived from it, it keeps every unit (NULs included), so the window is rebuilt byte-exact.
+ * content (`u8 n  P p @size(n)` with `P { char text[] }`, also through a codec: `char s[]
+ * @via(c) @size(n)`): like a counted string whose length is derived from it, it keeps every unit
+ * (NULs included), so the window is rebuilt byte-exact.
  * Marks such strings `exact`.
  */
 export function markExactWindowStrings(program: IrProgram): void {
@@ -170,8 +171,9 @@ export function markExactWindowStrings(program: IrProgram): void {
       const layers = f.type.layers;
       layers.forEach((l, i) => {
         if (l.kind !== "size" || !derivedFrom(s, l.size, f.name, i)) return;
-        // only the content inside this window (no inner window or codec in between)
-        if (layers.slice(0, i).some(boundsContent)) return;
+        // only the content inside this window: no inner window in between (a codec's output
+        // is the string's whole region, decoded from the whole window)
+        if (layers.slice(0, i).some(l => l.kind === "size" || l.kind === "padAfter")) return;
         chain = [];
         const str = restStringAtEnd((f.type as Extract<IrType, { kind: "layered" }>).inner);
         if (!str) return;

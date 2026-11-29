@@ -337,6 +337,17 @@ add(
   })
 );
 
+// a string behind a codec in a derived window keeps its NULs ("a\0b" is 345537 after xor 0x55)
+add(
+  parse(
+    "codec text in a derived window keeps NULs",
+    "CodecTextNul",
+    "03 345537",
+    { len: 3, value: "a\u0000b" },
+    { roundtrip: "value" }
+  )
+);
+
 export default area(
   "codecs",
   "@via codecs with arguments, layered @size, @streaming, async, chains, @ranged positions, failures, codec reuse.",

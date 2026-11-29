@@ -106,3 +106,6 @@ export struct EncodeOfCodecText {
   char d[] @via(xor(0x55)) @size(n)
   u8   t[encode(d)[0] - 0x30]
 }
+
+// A string behind a codec in a derived window keeps its NULs (A4).
+export struct CodecTextNul { u8 len  char value[] @via(xor(0x55)) @size(len) }
