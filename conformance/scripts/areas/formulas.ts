@@ -264,6 +264,31 @@ add(
   )
 );
 
+// a struct argument reading another struct's count or byte-array @size: the written value
+add(
+  parse("argument from a member's @size", "ArgOfSizedMember", "01 02 aabb 02", {
+    c: 1,
+    es: [{ n: 2, d: "aabb" }],
+    t: { t: 2 }
+  }),
+  ser(
+    "argument from a member's @size sees the written value",
+    "ArgOfSizedMember",
+    { es: [{ n: 2, d: "aabbcc" }], t: { t: 2 } },
+    "01 03 aabbcc 03"
+  ),
+  parse("argument from a member's count", "ArgOfCountedMember", "01 aa 02", {
+    f: { n: 1, d: "aa" },
+    t: { t: 2 }
+  }),
+  ser(
+    "argument from a member's count sees the written value",
+    "ArgOfCountedMember",
+    { f: { n: 1, d: "aabbcc" }, t: { t: 2 } },
+    "03 aabbcc 04"
+  )
+);
+
 // placed computed fields (H3)
 const placedCrc = w()
   .u8(3)

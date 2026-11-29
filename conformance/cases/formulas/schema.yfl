@@ -125,6 +125,14 @@ export struct NormalizedMembers { u8 t = sum(map(cs, c => c.n))  Norm cs[2] }
 // … and a formula another struct computes (`= sizeof(d)`).
 struct SizedBy { u8 c = sizeof(d)  u8 n  u8 d[n] }
 export struct FormulaOfMember { SizedBy l  u8 copy = l.c }
+// A struct argument reading another struct's length field: a count, or the @size of a byte array
+// that fills its window, is read as the array's length (equal on read), so the write sees the
+// written value.
+struct ArgSizedM { u8 n  u8 d[] @size(n) }
+struct ArgCountedM { u8 n  u8 d[n] }
+struct ArgTakerM(u8 v) { u8 t = v }
+export struct ArgOfSizedMember { u8 c  ArgSizedM es[c]  ArgTakerM(es[0].n) t }
+export struct ArgOfCountedMember { ArgCountedM f  ArgTakerM(f.n + 1) t }
 
 // Computed fields placed with `at` whose formula needs content or sizes written later: they are
 // reserved where they go and filled in after layout.

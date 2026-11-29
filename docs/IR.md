@@ -239,6 +239,12 @@ input gives is used as is, and checked by the expressions that read it as before
   `sizeof(d)` without layers, as its length), so the formula sees the derived value, not a stale
   input. A normalizing formula of a required input (`u8 n = k == 1 ? 5 : it`) is substituted the
   same way, `it` being the member (`c.n` becomes `c.k == 1 ? 5 : c.n`).
+- Struct arguments are shared by the reader and the writer, so a member access in one is
+  substituted only where both read the same value by construction: a count (`u8 n  u8 d[n]`, or
+  `E es[n]`) and the `@size` of a byte array that reads to its window's end (`u8 n  u8 d[] @size(n)`)
+  are read as the array's length (`T(es[0].n)` becomes `T(es[0].d.length)`, converted to the
+  field's type). Any other derived or computed field of another struct is read from the input as
+  it is (a stale value after an edit must be corrected by the caller).
 - A field rebuilt by a `from` stream of its struct (`u8 d[n] @hidden  In x from d`) is read from
   another struct's value as `written(p.d)`: the bytes the writer wrote for it. The frontend wraps
   such member accesses; a `derive` using `written` is computed once everything is written (like

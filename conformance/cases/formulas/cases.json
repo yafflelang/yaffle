@@ -363,6 +363,30 @@
       "bytes": "03 03 aabbcc 03"
     },
     {
+      "name": "argument from a member's @size",
+      "root": "ArgOfSizedMember",
+      "bytes": "01 02 aabb 02",
+      "json": { "c": 1, "es": [{ "n": 2, "d": "aabb" }], "t": { "t": 2 } }
+    },
+    {
+      "name": "argument from a member's @size sees the written value",
+      "root": "ArgOfSizedMember",
+      "input": { "es": [{ "n": 2, "d": "aabbcc" }], "t": { "t": 2 } },
+      "bytes": "01 03 aabbcc 03"
+    },
+    {
+      "name": "argument from a member's count",
+      "root": "ArgOfCountedMember",
+      "bytes": "01 aa 02",
+      "json": { "f": { "n": 1, "d": "aa" }, "t": { "t": 2 } }
+    },
+    {
+      "name": "argument from a member's count sees the written value",
+      "root": "ArgOfCountedMember",
+      "input": { "f": { "n": 1, "d": "aabbcc" }, "t": { "t": 2 } },
+      "bytes": "03 aabbcc 04"
+    },
+    {
       "name": "a placed crc32",
       "root": "PlacedCrc",
       "bytes": "0305068f43cdd5",

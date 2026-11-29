@@ -409,6 +409,28 @@ export struct S @base {
     expect(b).not.toHaveProperty("preEncode");
   });
 
+  it("a struct argument reads another struct's count or byte-array @size as the length", () => {
+    const arg = (src: string, root: string, name: string): string => {
+      const t = field(struct(ok(src), root), name).type;
+      if (t.kind !== "struct") throw new Error("not a struct type");
+      return printIrExpr(t.args[t.args.length - 1]!);
+    };
+    const T = "struct T(u8 v) { u8 t = v }\n";
+    expect(
+      arg(T + "struct E { u8 n  u8 d[] @size(n) }\nexport struct R { E e  T(e.n) t }", "R", "t")
+    ).toContain("e.d.length");
+    expect(
+      arg(T + "struct F { u8 n  u8 d[n] }\nexport struct R { F f  T(f.n + 1) t }", "R", "t")
+    ).toContain("f.d.length");
+    // not equal by construction on read: kept
+    expect(
+      arg(T + "struct G { u8 n  u8 d[n * 2] }\nexport struct R { G g  T(g.n) t }", "R", "t")
+    ).toBe("g.n");
+    expect(
+      arg(T + "struct H { u8 n  u16 d[] @size(n) }\nexport struct R { H h  T(h.n) t }", "R", "t")
+    ).toBe("h.n");
+  });
+
   it("@verify checks a computed field on read (decision 7, B15)", () => {
     const p = ok("export struct S { u8 n  u32 c = crc32(bytesof(d)) @verify  u8 d[n] }");
     expect(field(struct(p, "S"), "c").checks).toMatchObject([
