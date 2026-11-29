@@ -815,7 +815,7 @@ export class ReadEmitter extends Emitter<RCtx> {
       countExpr = countVar;
       const capHint =
         es !== undefined && es > 0 && !t.elementPlacement
-          ? `min(${countVar}, (${r}.End-${r}.Pos)/${es})`
+          ? `max(0, min(${countVar}, (${r}.End-${r}.Pos)/${es}))`
           : `min(${countVar}, 1024)`;
       c.line(`${a} := make([]${elemGo}, 0, ${capHint})`);
     } else c.line(`${a} := []${elemGo}{}`);

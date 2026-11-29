@@ -107,7 +107,8 @@ public final class ViewScan {
         new ListView<>(
             root, space, node, pathOf(fr), start, count, size, elem, encoder, r.base, r.end,
             r.strict);
-    if (start + total > r.end) {
+    // (an empty array may sit anywhere, past the end too)
+    if (total > 0 && start + total > r.end) {
       // Too short: read the elements up to the one that crosses the end, in order, so the error
       // is the one parsing raises (an earlier element's check, or EOF inside that element).
       long whole = Math.max(0, (r.end - start) / size);

@@ -243,6 +243,10 @@ func (e *engine) placeFixed(p *Placeable) {
 		e.reserved = append(e.reserved, lrange{start, end, p.Name})
 	}
 	p.Block.Pos = start
+	// an empty target at a given offset doesn't extend the region (any stored offset is accepted)
+	if end == start {
+		p.Block.kept = true
+	}
 }
 
 func (e *engine) findPos(p *Placeable, cs []congr, from int) int {
@@ -284,7 +288,7 @@ func (e *engine) placeBlock(p *Placeable, layers []LayoutLayer) {
 	}
 	if p.placed() {
 		// Reaching a fixed placement moves the running position past it.
-		if p.Opts.HasFixed {
+		if p.Opts.HasFixed && !p.Block.kept {
 			e.cursor = max(e.cursor, p.Block.Pos+p.Block.Size)
 		}
 		return

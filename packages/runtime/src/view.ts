@@ -947,7 +947,8 @@ export function lazyArray<T = unknown>(
   const path = pathIn(c, seg());
   // Over a stream whose size is not known yet, the elements check their bounds when read
   // (resolving the size here would decode every piece up to the array's end).
-  if (r.rawEnd !== UNKNOWN_END && !r.covers(start + total)) {
+  // (an empty array may sit anywhere, past the end too)
+  if (total > 0 && r.rawEnd !== UNKNOWN_END && !r.covers(start + total)) {
     const k = Math.max(0, Math.min(count - 1, Math.floor((r.end - start) / size)));
     readElementNow(c, path, r, start + k * size, k, elem);
     r.fail("EOF", `need ${total} bytes for ${count} elements`);

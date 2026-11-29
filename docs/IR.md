@@ -408,7 +408,8 @@ implements. The other runtimes port it, and the language service's layout simula
 3. **`this` comes first** in a unit unless an item names it.
 4. **Leftovers** (placeables no item placed) follow the items in default order.
 5. **Empty targets** (empty arrays and strings) are placed at the current position after alignment,
-   and a writer accepts any stored offset for them.
+   and a writer accepts any stored offset for them: one at a given offset stays there and takes no
+   room, past the end too (it neither extends the region nor moves the running position).
 6. **Fixed placements** go exactly where their offset says. When layout reaches one, the running
    position moves to its end if that is further on.
 

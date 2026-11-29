@@ -106,6 +106,9 @@ class Engine:
                     )
             self.reserved.append(_Range(start, end, p.name))
         p.block.pos = start
+        # an empty target at a given offset doesn't extend the region (any stored offset is accepted)
+        if end == start:
+            p.block.kept = True
 
     def find_pos(
         self, p: Placeable, align: int, start: int, congr: Sequence[tuple[int, int]] = ()
@@ -164,7 +167,7 @@ class Engine:
             self.on_place(p, layers)
         if p.block.pos >= 0:
             # Reaching a fixed placement moves the running position past it.
-            if p.fixed is not None:
+            if p.fixed is not None and not p.block.kept:
                 self.cursor = max(self.cursor, p.block.pos + len(p.block.data))
             return
         align, congr = self.requirement(p, layers)

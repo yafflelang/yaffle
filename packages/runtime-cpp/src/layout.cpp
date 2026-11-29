@@ -113,6 +113,8 @@ class Engine {
       reserved.push_back(Range{start, stop, p->name});
     }
     p->block->pos = start;
+    // an empty target at a given offset doesn't extend the region (any stored offset is accepted)
+    if (stop == start) p->block->kept = true;
   }
 
   std::int64_t satisfy(const Placeable* p, std::int64_t align, std::int64_t from) {
@@ -179,7 +181,7 @@ class Engine {
     }
     if (p->placed()) {
       // Reaching a fixed placement moves the running position past it.
-      if (p->fixed) cursor = std::max(cursor, p->block->pos + p->block->size());
+      if (p->fixed && !p->block->kept) cursor = std::max(cursor, p->block->pos + p->block->size());
       return;
     }
     Requirement req = requirement(p, layers);

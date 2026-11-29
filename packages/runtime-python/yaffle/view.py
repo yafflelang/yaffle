@@ -712,7 +712,8 @@ def lazy_array(
     c = _current()
     start = r.pos
     total = count * size
-    if start + total > r.end:
+    # (an empty array may sit anywhere, past the end too)
+    if total > 0 and start + total > r.end:
         # Reads the elements in order, so the error names the element (and field) that crosses
         # the end, as in parse mode.
         saved = r.index

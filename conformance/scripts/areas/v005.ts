@@ -551,4 +551,34 @@ add(
   parse("trailer as a length", "TrailerLen", "07 aabb 02", { a: 7, k: 2, v: "aabb" })
 );
 
+// an empty `at` array at a given offset past the end: kept, and it takes no room
+add(
+  parse(
+    "empty target past the end",
+    "EmptyAtPastEnd",
+    "00 10",
+    { n: 0, ofs: 16, d: "" },
+    { roundtrip: "value" }
+  ),
+  parse("empty target past the end, json round trip", "EmptyAtPastEnd", "00 10", {
+    n: 0,
+    ofs: 16,
+    d: ""
+  }),
+  parse(
+    "empty nested target past the end",
+    "EmptyAtNested",
+    "00 10",
+    { e: { n: 0, ofs: 16, d: "" } },
+    { roundtrip: "value" }
+  ),
+  parse(
+    "empty struct array past the end",
+    "EmptyStructsAtPastEnd",
+    "00 10",
+    { n: 0, ofs: 16, d: [] },
+    { roundtrip: "value" }
+  )
+);
+
 export default area("v005", "Yaffle 0.0.5 features and edge cases.", cases);

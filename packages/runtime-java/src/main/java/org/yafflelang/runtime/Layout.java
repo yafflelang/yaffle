@@ -107,6 +107,8 @@ public final class Layout {
         reserved.add(new Range(start, end, p.name));
       }
       p.block.pos = (int) start;
+      // an empty target at a given offset doesn't extend the region (any stored offset is accepted)
+      if (end == start) p.block.kept = true;
     }
 
     /** Smallest position ≥ from satisfying alignment and constraint, not overlapping fixed ranges. */
@@ -161,7 +163,8 @@ public final class Layout {
       }
       if (hook != null) hook.before(p, layers);
       if (p.placed()) {
-        if (p.fixed != null) cursor = Math.max(cursor, (long) p.block.pos + p.block.size);
+        if (p.fixed != null && !p.block.kept)
+          cursor = Math.max(cursor, (long) p.block.pos + p.block.size);
         return;
       }
       long align = p.block.align;

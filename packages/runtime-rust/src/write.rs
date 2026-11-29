@@ -1229,6 +1229,10 @@ impl<'a> Writer<'a> {
 
     fn write_unit_into(&self, uid: UnitId, region: &mut [u8]) -> Result<()> {
         let u = &self.units[uid];
+        // an empty unit may sit past the end (an empty target at a given offset)
+        if u.buf.is_empty() && u.pads.is_empty() {
+            return Ok(());
+        }
         let mut dst = u.start.unwrap_or(0) as usize;
         let mut src = 0usize;
         for (k, p) in u.pads.iter().enumerate() {
@@ -1698,7 +1702,7 @@ impl<'a> Writer<'a> {
             if self.places[p].opts.fixed.is_some() && !self.places[p].external {
                 lay.reached.insert(p);
                 let u = &self.units[self.places[p].unit];
-                if let Some(start) = u.start {
+                if let Some(start) = u.start.filter(|_| u.size > 0) {
                     lay.cursor = lay.cursor.max(start + u.size);
                 }
             }
@@ -1930,8 +1934,11 @@ impl Layout {
     }
     /// Places a fixed or sticky placement.
     fn reserve(&mut self, p: PlaceId, pos: u64, size: u64) {
-        self.ranges.push((pos, pos + size));
-        self.reserved.push((pos, pos + size));
+        // an empty target may sit anywhere (a given offset past the end too): it takes no room
+        if size > 0 {
+            self.ranges.push((pos, pos + size));
+            self.reserved.push((pos, pos + size));
+        }
         self.placed.insert(p);
     }
     /// The end of the last placed range.

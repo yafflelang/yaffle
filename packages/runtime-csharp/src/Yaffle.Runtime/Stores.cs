@@ -64,6 +64,8 @@ public sealed class ArrayStore : ByteStore
 
     public override ArraySegment<byte> Get(int offset, int length)
     {
+        // no bytes may be read anywhere (an empty target past the end)
+        if (length == 0 && offset >= 0) return ArraySegment<byte>.Empty;
         CheckRange(offset, length);
         return new ArraySegment<byte>(data, offset, length);
     }
@@ -124,8 +126,9 @@ public abstract class BlockCacheStore : ByteStore
 
     public override ArraySegment<byte> Get(int offset, int length)
     {
+        // no bytes may be read anywhere (an empty target past the end)
+        if (length == 0 && offset >= 0) return ArraySegment<byte>.Empty;
         CheckRange(offset, length);
-        if (length == 0) return ArraySegment<byte>.Empty;
         foreach (var (at, data) in Large)
             if (offset >= at && offset + length <= at + data.Length) return new ArraySegment<byte>(data, offset - at, length);
         if (length > LargeRead) return GetLarge(offset, length);

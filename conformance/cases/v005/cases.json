@@ -610,6 +610,33 @@
       "root": "TrailerLen",
       "bytes": "07 aabb 02",
       "json": { "a": 7, "k": 2, "v": "aabb" }
+    },
+    {
+      "name": "empty target past the end",
+      "root": "EmptyAtPastEnd",
+      "roundtrip": "value",
+      "bytes": "00 10",
+      "json": { "n": 0, "ofs": 16, "d": "" }
+    },
+    {
+      "name": "empty target past the end, json round trip",
+      "root": "EmptyAtPastEnd",
+      "bytes": "00 10",
+      "json": { "n": 0, "ofs": 16, "d": "" }
+    },
+    {
+      "name": "empty nested target past the end",
+      "root": "EmptyAtNested",
+      "roundtrip": "value",
+      "bytes": "00 10",
+      "json": { "e": { "n": 0, "ofs": 16, "d": "" } }
+    },
+    {
+      "name": "empty struct array past the end",
+      "root": "EmptyStructsAtPastEnd",
+      "roundtrip": "value",
+      "bytes": "00 10",
+      "json": { "n": 0, "ofs": 16, "d": [] }
     }
   ]
 }

@@ -154,6 +154,8 @@ public static class LayoutEngine
                 Reserved.Add(new Range(start, end, p.Name));
             }
             p.Block.Pos = start;
+            // an empty target at a given offset doesn't extend the region (any stored offset is accepted)
+            if (end == start) p.Block.Kept = true;
         }
 
         public bool Overlaps(long pos, long size) => Reserved.Any(r => pos < r.End && r.Start < pos + size);
@@ -226,7 +228,7 @@ public static class LayoutEngine
             if (p.Placed)
             {
                 // Reaching a fixed placement moves the running position past it.
-                if (p.Fixed is not null) Cursor = Math.Max(Cursor, p.Block.Pos + p.Block.Size);
+                if (p.Fixed is not null && !p.Block.Kept) Cursor = Math.Max(Cursor, p.Block.Pos + p.Block.Size);
                 return;
             }
             long cursor = Cursor;

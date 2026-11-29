@@ -315,3 +315,14 @@ export struct BaseEscalate {
   InnerBase sub
   PoolItem  target
 }
+
+// An empty `at` array may sit anywhere: a given offset past the end is kept, and takes no room.
+export struct EmptyAtPastEnd { u8 n  u8 ofs ?= offsetof(d)  u8 d[n] at ofs }
+struct EmptyAtElem { u8 v }
+struct EmptyAtInner(u8 base) { u8 n  u8 ofs  u8 d[n] at base + ofs }
+export struct EmptyAtNested { EmptyAtInner(0) e }
+export struct EmptyStructsAtPastEnd @base {
+  u8          n
+  u8          ofs ?= offsetof(d)
+  EmptyAtElem d[n] at ofs
+}

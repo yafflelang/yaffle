@@ -118,6 +118,8 @@ class Engine {
       this.reserved.push({ start, end, name: p.name });
     }
     p.block.pos = start;
+    // an empty target at a given offset doesn't extend the region (any stored offset is accepted)
+    if (end === start) p.block.kept = true;
   }
 
   /** Smallest position ≥ cursor satisfying alignment and constraint and not overlapping fixed ranges. */
@@ -188,7 +190,8 @@ class Engine {
     }
     if (p.placed) {
       // Reaching a fixed placement moves the running position past it.
-      if (p.fixed !== undefined) this.cursor = Math.max(this.cursor, p.block.pos + p.block.size);
+      if (p.fixed !== undefined && !p.block.kept)
+        this.cursor = Math.max(this.cursor, p.block.pos + p.block.size);
       return;
     }
     const req = this.requirement(p, layers);
