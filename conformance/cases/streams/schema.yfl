@@ -109,7 +109,7 @@ struct ScBlk { u8 data[2] @hidden }
 struct ScIn(u8 k) { u8 tag where it == k  u8 v }
 struct Scattered(u8 k, u8 blockNumbers[]) {
   ScBlk     blocks[blockNumbers.length] at blockNumbers[$index] * 2
-  ScIn(k)   c @size(2) from blocks[*].data @split(every: 2)
+  ScIn(k)   c from blocks[*].data @size(2) @split(every: 2)
 }
 export struct ScatteredTwice {
   u8            n
@@ -130,7 +130,7 @@ export struct ScatteredSameArgs {
 struct ScBlkW { u8 data[2] }
 struct ScatteredAt(u8 k, u8 ofs) {
   ScBlkW    blocks[1] at ofs
-  ScIn(k)   c @size(2) from blocks[*].data @split(every: 2)
+  ScIn(k)   c from blocks[*].data @size(2) @split(every: 2)
 }
 export struct ScatteredAtTwice {
   u8                n
