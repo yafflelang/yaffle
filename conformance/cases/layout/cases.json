@@ -460,6 +460,51 @@
       }
     },
     {
+      "name": "@ref in a union value to a union value",
+      "root": "RefUnionToUnion",
+      "bytes": "07 00 00",
+      "json": {
+        "a": { "type": "RefLeaf", "value": { "v": 7, "n": 0 } },
+        "u": { "type": "RefHolder", "value": { "t": { "$ref": "/a/value" } } }
+      }
+    },
+    {
+      "name": "@ref in a union value to a union value in a struct",
+      "root": "RefUnionToNested",
+      "bytes": "07 00 00",
+      "json": {
+        "w": { "a": { "type": "RefLeaf", "value": { "v": 7, "n": 0 } } },
+        "u": { "type": "RefHolder", "value": { "t": { "$ref": "/w/a/value" } } }
+      }
+    },
+    {
+      "name": "@ref in a union value to a union value two structs down",
+      "root": "RefUnionToDeep",
+      "bytes": "07 00 00",
+      "json": {
+        "ww": { "h": { "a": { "type": "RefLeaf", "value": { "v": 7, "n": 0 } } } },
+        "u": { "type": "RefHolder", "value": { "t": { "$ref": "/ww/h/a/value" } } }
+      }
+    },
+    {
+      "name": "@ref in a union value to a later union value in a struct",
+      "root": "RefUnionToLaterNested",
+      "bytes": "01 07 00",
+      "json": {
+        "u": { "type": "RefHolder", "value": { "t": { "v": 7, "n": 0 } } },
+        "w": { "a": { "type": "RefLeaf", "value": { "$ref": "/u/value/t" } } }
+      }
+    },
+    {
+      "name": "@ref to a union value in a struct",
+      "root": "RefToNestedUnion",
+      "bytes": "07 00 00",
+      "json": {
+        "w": { "a": { "type": "RefLeaf", "value": { "v": 7, "n": 0 } } },
+        "p": { "t": { "$ref": "/w/a/value" } }
+      }
+    },
+    {
       "name": "offset where a block ends",
       "root": "AfterBlock",
       "bytes": "02 03 aabbcc 1122",

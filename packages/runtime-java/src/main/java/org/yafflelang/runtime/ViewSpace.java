@@ -115,6 +115,9 @@ final class ViewSpace {
     r.end = end;
     r.maxEnd = pos;
     r.onInline = (v, addr) -> root.inlines.put(inlineKey(addr, v.getClass()), v);
+    // targets read eagerly (inside union values): a pointer to them read elsewhere shares them
+    r.onTarget = (v, addr) -> root.inlines.putIfAbsent(inlineKey(addr, v.getClass()), v);
+    r.shared = (addr, cls) -> root.inlines.get(inlineKey(addr, cls));
     return r;
   }
 }

@@ -93,6 +93,10 @@ class Reader {
   /// struct targets share through the views' kids).
   std::unordered_map<std::string, std::pair<std::shared_ptr<void>, std::int64_t>>* doc_targets = nullptr;
   int doc_space = 0;
+  /// Views: struct values read eagerly by any reader of the document (inline values of union
+  /// values, targets), by "space:addr:key", so a `@ref` pointer read inside a union value, and
+  /// the same inline value read again, are that value.
+  std::unordered_map<std::string, std::shared_ptr<void>>* doc_inlines = nullptr;
 
   void note_slot(const void* owner, const char* field, std::int64_t addr, std::int64_t size) {
     if (origins) origins->slots[std::make_pair(owner, std::string(field))] = Origins::Range{addr, size};
@@ -281,6 +285,19 @@ class Reader {
       auto p = std::static_pointer_cast<T>(it->second.obj);
       return it->second.in_progress ? non_owning(p) : p;
     }
+    std::string ik;
+    if constexpr (!is_union_value<T>::value) {
+      if (doc_inlines) {
+        ik = std::to_string(doc_space) + ":" + k;
+        auto d = ref ? doc_inlines->find(ik) : doc_inlines->end();
+        if (d != doc_inlines->end()) {
+          // views: the value another reader of the document read there
+          ident_[k] = IdentEntry{d->second, addr, false};
+          last_target_end = addr;
+          return std::static_pointer_cast<T>(d->second);
+        }
+      }
+    }
     check_addr(addr);
     auto obj = std::make_shared<T>();
     ident_[k] = IdentEntry{obj, addr, true};
@@ -311,6 +328,7 @@ class Reader {
       if (!ref && pos > max_end) max_end = pos;
       if (origins) origins->objects[obj.get()] = Origins::Range{addr, pos - addr};
       if (!dk.empty()) (*doc_targets)[dk] = {obj, pos};
+      if (!ik.empty()) doc_inlines->emplace(ik, obj);
     }
     return obj;
   }
@@ -378,7 +396,12 @@ class Reader {
       obj = std::static_pointer_cast<T>(it->second.obj);
       it->second.in_progress = true;
     } else {
-      obj = std::make_shared<T>();
+      // views: a value another reader of the document read here (a pointer before the value)
+      if (doc_inlines) {
+        auto d = doc_inlines->find(std::to_string(doc_space) + ":" + k);
+        if (d != doc_inlines->end()) obj = std::static_pointer_cast<T>(d->second);
+      }
+      if (!obj) obj = std::make_shared<T>();
       ident_[k] = IdentEntry{obj, pos, true};
     }
     try {

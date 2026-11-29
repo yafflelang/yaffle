@@ -45,6 +45,7 @@ Reader Doc::reader(const Loc& l) {
   r.max_end = l.pos;
   r.doc_targets = &targets;
   r.doc_space = l.space;
+  r.doc_inlines = &inlines;
   r.on_inline = [this, space = l.space](std::shared_ptr<void> v, std::int64_t addr, const std::string& key) {
     inlines.emplace(std::to_string(space) + ":" + std::to_string(addr) + ":" + key, std::move(v));
   };

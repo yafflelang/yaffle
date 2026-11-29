@@ -544,16 +544,33 @@ export class Reader {
 
   /**
    * Views: called with every target read eagerly (inside union values, which views read whole),
-   * so a commit keeps those targets where they were.
+   * so a commit keeps those targets where they were, and a pointer read elsewhere gets them.
    */
-  onTarget: ((value: unknown, addr: number, size: number) => void) | undefined;
+  onTarget: ((value: unknown, addr: number, size: number, key: string) => void) | undefined;
+
+  /**
+   * Views: the value another reader of the view read at this address under this type key (a
+   * union value's inline struct, a target, a struct view) and its size, so a `@ref` pointer read
+   * inside a union value is that value. `fill`: only a plain object a read may fill again.
+   */
+  shared: ((addr: number, key: string, fill: boolean) => [unknown, number] | undefined) | undefined;
+
+  /** A `@ref` target another reader of the view read (see `shared`), now known here too. */
+  private sharedRef(k: string, addr: number, key: string): boolean {
+    const hit = this.shared?.(addr, key, false);
+    if (!hit) return false;
+    this.ident.set(k, hit[0]);
+    this.identEnd.set(k, addr + hit[1]);
+    return true;
+  }
 
   /** Records where the target under key `k` ended. */
   private targetRead(k: string, ref = false): void {
-    const addr = Number(k.slice(0, k.indexOf(":")));
+    const sep = k.indexOf(":");
+    const addr = Number(k.slice(0, sep));
     const v = this.ident.get(k);
     if (this.onTarget && typeof v === "object" && v !== null)
-      this.onTarget(v, addr, this.pos - addr);
+      this.onTarget(v, addr, this.pos - addr, k.slice(sep + 1));
     this.identEnd.set(k, this.pos);
     this.lastTargetEnd = this.pos;
     if (!ref) this.reached();
@@ -569,7 +586,7 @@ export class Reader {
    */
   target<T>(addr: number, key: string, read: () => T, ref = false): T {
     const k = `${addr}:${key}`;
-    if (this.ident.has(k)) return this.known(k, addr, ref);
+    if (this.ident.has(k) || (ref && this.sharedRef(k, addr, key))) return this.known(k, addr, ref);
     const savedMax = this.maxEnd;
     const saved = this.enterValueTarget(k, addr);
     try {
@@ -588,7 +605,7 @@ export class Reader {
 
   async targetAsync<T>(addr: number, key: string, read: () => Promise<T>, ref = false): Promise<T> {
     const k = `${addr}:${key}`;
-    if (this.ident.has(k)) return this.known(k, addr, ref);
+    if (this.ident.has(k) || (ref && this.sharedRef(k, addr, key))) return this.known(k, addr, ref);
     const savedMax = this.maxEnd;
     const saved = this.enterValueTarget(k, addr);
     try {
@@ -618,7 +635,8 @@ export class Reader {
    */
   targetStruct<T>(addr: number, key: string, read: () => T, ref = false): T {
     const k = `${addr}:${key}`;
-    if (this.ident.get(k) !== undefined) return this.known(k, addr, ref);
+    if (this.ident.get(k) !== undefined || (ref && this.sharedRef(k, addr, key)))
+      return this.known(k, addr, ref);
     const savedMax = this.maxEnd;
     const saved = this.enterStructTarget(k, addr);
     try {
@@ -642,7 +660,8 @@ export class Reader {
     ref = false
   ): Promise<T> {
     const k = `${addr}:${key}`;
-    if (this.ident.get(k) !== undefined) return this.known(k, addr, ref);
+    if (this.ident.get(k) !== undefined || (ref && this.sharedRef(k, addr, key)))
+      return this.known(k, addr, ref);
     const savedMax = this.maxEnd;
     const saved = this.enterStructTarget(k, addr);
     try {
@@ -743,7 +762,8 @@ export class Reader {
     const k = `${this.pos}:${key}`;
     let obj = this.ident.get(k) as object | undefined;
     if (!obj) {
-      obj = {};
+      // views: a target another reader read here first (a pointer before the value)
+      obj = (this.shared?.(this.pos, key, true)?.[0] as object | undefined) ?? {};
       this.ident.set(k, obj);
     }
     return obj;

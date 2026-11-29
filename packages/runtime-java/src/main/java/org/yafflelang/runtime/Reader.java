@@ -523,6 +523,7 @@ public final class Reader {
 
   /** Bookkeeping after a target at {@code a} was read: its end, the base's extent, its origin. */
   private void readTarget(Key k, int a, Object v, boolean ref) {
+    if (onTarget != null && v != null) onTarget.accept(v, a);
     identEnd.put(k, pos);
     lastTargetEnd = pos;
     if (!ref && pos > maxEnd) maxEnd = pos;
@@ -584,8 +585,17 @@ public final class Reader {
     Key k = key(addr, key);
     if (ident.get(k) != null) return known(k, ref);
     int a = checkAddr(addr);
+    Object made = make.get();
+    if (ref && shared != null) {
+      // views: the value another reader of the view read there
+      Object hit = shared.apply(a, made.getClass());
+      if (hit != null) {
+        ident.put(k, hit);
+        return known(k, ref);
+      }
+    }
     int saveMax = maxEnd;
-    ident.put(k, make.get());
+    ident.put(k, made);
     identEnd.put(k, a);
     int savePos = pos;
     int saveIndex = index;
@@ -622,10 +632,30 @@ public final class Reader {
   /** Inline values (value, address) read by the union variant being read. */
   private List<Object[]> unionInlines;
 
+  /**
+   * Views: called with every target read eagerly (inside union values), so a pointer to the same
+   * address and type read elsewhere shares it.
+   */
+  java.util.function.ObjIntConsumer<Object> onTarget;
+
+  /**
+   * Views: the value another reader of the view read at an address with this class (an inline
+   * value or a target read inside a union value), so a {@code @ref} pointer read inside a union
+   * value, and the same inline value read again, are that value.
+   */
+  java.util.function.BiFunction<Integer, Class<?>, Object> shared;
+
   /** An inline struct of a type pointers can target: one object per (address, type). */
   public <T> T inline(String key, Supplier<?> make, Supplier<T> read) {
     int start = pos;
-    into = ident.computeIfAbsent(new Key(pos, key), k -> make.get());
+    into =
+        ident.computeIfAbsent(
+            new Key(pos, key),
+            k -> {
+              Object made = make.get();
+              Object hit = shared != null ? shared.apply(k.addr(), made.getClass()) : null;
+              return hit != null ? hit : made;
+            });
     try {
       T v = read.get();
       if (onInline != null && unionInlines != null && v != null) {

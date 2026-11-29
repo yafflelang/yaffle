@@ -69,6 +69,10 @@ type Reader struct {
 	// gets that value. unionInlines collects them while a variant is read.
 	onInline     func(v any, addr int, key string)
 	unionInlines *[]inlineRead
+	// shared: views give the struct value another read of the document got at an address under a
+	// type key (inline values read inside union values), so a `@ref` pointer read inside a union
+	// value, and the same inline value read again, are that value.
+	shared func(addr int, key string) any
 }
 
 type inlineRead struct {
@@ -568,6 +572,12 @@ func targetStruct[T any](r *Reader, addr int, key string, ref bool, read func() 
 	if v, ok := r.cachedTarget(k, ref); ok {
 		return v.(*T)
 	}
+	if ref && r.shared != nil {
+		if p, ok := r.shared(addr, key).(*T); ok && p != nil {
+			r.ident[k] = p
+			return p
+		}
+	}
 	obj := new(T)
 	r.ident[k], r.identEnd[k] = obj, addr
 	r.into = obj
@@ -667,10 +677,13 @@ func Inline[T any](r *Reader, key string, read func() *T) *T {
 	r.identMaps()
 	k := identKey{r.Pos, key}
 	obj, _ := r.ident[k].(*T)
+	if obj == nil && r.shared != nil {
+		obj, _ = r.shared(r.Pos, key).(*T)
+	}
 	if obj == nil {
 		obj = new(T)
-		r.ident[k] = obj
 	}
+	r.ident[k] = obj
 	r.into = obj
 	defer func() { r.into = nil }()
 	v := read()

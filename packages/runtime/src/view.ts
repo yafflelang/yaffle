@@ -203,26 +203,70 @@ export class Space {
     this.root.version++;
   }
 
-  reader(pos: number, base: number, end: number, strict: boolean): Reader {
+  /**
+   * A reader of this space. `share`: values read eagerly are the values pointers elsewhere in
+   * the view get (off for measuring a base region, which reads its targets afresh).
+   */
+  reader(pos: number, base: number, end: number, strict: boolean, share = true): Reader {
     const r = new Reader(this.store, { strict });
     r.pos = pos;
     r.base = base;
     r.end = end;
     r.maxEnd = pos;
     if (this.decoded) r.copy = true;
-    // targets read eagerly (in union values): where they are, for commits
-    r.onTarget = (v, addr, size) => {
+    // targets read eagerly (in union values): where they are, for commits; and a pointer to the
+    // same address and type read elsewhere is that value
+    r.onTarget = (v, addr, size, key) => {
       if (!this.root.origins.has(v as object))
         this.root.origins.set(v as object, { pos: addr, size, space: this });
+      if (share) this.shareTarget(v, addr, size, key);
     };
     // inline values read eagerly: a pointer to the same address and type is that value
-    r.onInline = (v, addr, size, key) => {
-      const k = `${this.id}:${addr}:${key}:${this.version}`;
-      if (this.root.targets.has(k)) return;
-      this.root.targets.set(k, v);
-      this.root.targetSizes.set(k, size);
+    r.onInline = (v, addr, size, key) => this.shareTarget(v, addr, size, key);
+    // a `@ref` pointer read eagerly (in a union value) to a value read elsewhere is that value
+    if (!share) return r;
+    r.shared = (addr, key, fill) => {
+      const k = `${this.id}:${addr}:${key}`;
+      const t = this.root.targets.get(`${k}:${this.version}`);
+      if (t !== undefined) {
+        if (fill && (typeof t !== "object" || t === null || nodeOf(t))) return undefined;
+        return [t, this.root.targetSizes.get(`${k}:${this.version}`) ?? 0];
+      }
+      // a struct view of that type there (an inline field of another struct)
+      const n = fill ? undefined : this.nodeAt(addr, k);
+      if (!n) return undefined;
+      n.ensureScanned();
+      return [n.view, n.extentEnd - n.pos];
     };
     return r;
+  }
+
+  /**
+   * The struct view under node key `k` at `addr`, scanning the fixed-size structs around `addr`
+   * not scanned yet (their fields are views made when they are scanned).
+   */
+  private nodeAt(addr: number, k: string): StructNode | undefined {
+    for (;;) {
+      const hit = this.root.nodes.get(k);
+      if (hit) return hit.space === this ? hit : undefined;
+      let more = false;
+      for (const n of [...this.root.nodes.values()]) {
+        const size = n.info.staticSize;
+        if (n.space !== this || n.scanned || size === undefined) continue;
+        if (addr < n.pos || addr >= n.pos + size) continue;
+        n.ensureScanned();
+        more = true;
+      }
+      if (!more) return undefined;
+    }
+  }
+
+  /** A value read eagerly at `addr`: the value pointers to that address and type get. */
+  private shareTarget(v: unknown, addr: number, size: number, key: string): void {
+    const k = `${this.id}:${addr}:${key}:${this.version}`;
+    if (this.root.targets.has(k)) return;
+    this.root.targets.set(k, v);
+    this.root.targetSizes.set(k, size);
   }
 }
 
@@ -336,8 +380,13 @@ export class StructNode {
     return this.ctx.path;
   }
 
+  /** Scanned for the current version of its bytes. */
+  get scanned(): boolean {
+    return this.values !== undefined && this.version === this.space.version;
+  }
+
   ensureScanned(): void {
-    if (this.values && this.version === this.space.version) return;
+    if (this.scanned) return;
     const r = this.space.reader(this.pos, this.ctx.base, this.ctx.end, this.ctx.strict);
     r.index = this.ctx.index;
     let res: Scanned;
@@ -374,7 +423,7 @@ export class StructNode {
     const measure = this.info.measure;
     if (!this.info.base || !measure) return this.extentEnd;
     if (this.measuredVersion !== this.space.version) {
-      const r = this.space.reader(this.pos, this.ctx.base, this.ctx.end, this.ctx.strict);
+      const r = this.space.reader(this.pos, this.ctx.base, this.ctx.end, this.ctx.strict, false);
       r.index = this.ctx.index;
       try {
         measure(r, ...this.args);

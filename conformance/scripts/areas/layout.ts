@@ -438,6 +438,38 @@ add(
   })
 );
 
+// a @ref pointer inside a union value to a union value: shared (the leaf 07 00 at 0, the pointer
+// 00 after it; or the pointer 01 first and the leaf after it)
+const refLeaf = { type: "RefLeaf", value: { v: 7, n: 0 } };
+const refTo = (p: string) => ({ type: "RefHolder", value: { t: { $ref: p } } });
+add(
+  parse("@ref in a union value to a union value", "RefUnionToUnion", "07 00 00", {
+    a: refLeaf,
+    u: refTo("/a/value")
+  }),
+  parse("@ref in a union value to a union value in a struct", "RefUnionToNested", "07 00 00", {
+    w: { a: refLeaf },
+    u: refTo("/w/a/value")
+  }),
+  parse("@ref in a union value to a union value two structs down", "RefUnionToDeep", "07 00 00", {
+    ww: { h: { a: refLeaf } },
+    u: refTo("/ww/h/a/value")
+  }),
+  parse(
+    "@ref in a union value to a later union value in a struct",
+    "RefUnionToLaterNested",
+    "01 07 00",
+    {
+      u: { type: "RefHolder", value: { t: { v: 7, n: 0 } } },
+      w: { a: { type: "RefLeaf", value: { $ref: "/u/value/t" } } }
+    }
+  ),
+  parse("@ref to a union value in a struct", "RefToNestedUnion", "07 00 00", {
+    w: { a: refLeaf },
+    p: { t: { $ref: "/w/a/value" } }
+  })
+);
+
 // An offset made of layout-derived fields: the target is laid out where the offset says, also in
 // a length; a layout that disagrees is a DERIVE error.
 add(

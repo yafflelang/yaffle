@@ -133,7 +133,10 @@ class Space:
         """All of the original bytes."""
         return bytes(self.orig)
 
-    def reader(self, pos: int, base: int, end: int, strict: bool) -> Reader:
+    def reader(self, pos: int, base: int, end: int, strict: bool, share: bool = True) -> Reader:
+        """A reader of this space. ``share``: values read eagerly are the values pointers
+        elsewhere in the view get (off for measuring a base region, which reads its targets
+        afresh)."""
         r = StoreReader(self.store, strict) if self.store is not None else Reader(self.data, strict)
         r.pos = pos
         r.base = base
@@ -148,7 +151,49 @@ class Space:
             self.root.target_ends.setdefault(k, addr + size)
 
         r.on_inline = on_inline
+        if not share:
+            return r
+        # targets read eagerly (in union values) too
+        r.on_target = on_inline
+
+        # a `@ref` pointer read eagerly (in a union value) to a value read elsewhere is that value
+        def shared(addr: int, key: Any, fill: bool) -> tuple[Any, int] | None:
+            k = (self.id, addr, key, self.version)
+            t = self.root.targets.get(k, _MISSING)
+            if t is not _MISSING:
+                if fill and (t is None or isinstance(t, (int, float, str, bool, bytes, list, StructView))):
+                    return None
+                return t, self.root.target_ends.get(k, addr) - addr
+            n = None if fill else self.node_at(addr, key)
+            if n is None:
+                return None
+            n.ensure_scanned()
+            return n.view, n.extent_end - n.pos
+
+        r.shared = shared
         return r
+
+    def node_at(self, addr: int, key: Any) -> StructNode | None:
+        """The struct view of type ``key`` at ``addr``, scanning the fixed-size structs around
+        ``addr`` not scanned yet (their fields are views made when they are scanned)."""
+        if not isinstance(key, tuple) or not key or not isinstance(key[0], str):
+            return None
+        nk = (self.id, addr, key[0], tuple(a if isinstance(a, (int, str, float, bool)) else "o" for a in key[1:]))
+        while True:
+            hit = self.root.nodes.get(nk)
+            if hit is not None:
+                return hit if hit.space is self else None
+            more = False
+            for n in list(self.root.nodes.values()):
+                size = n.info.static_size
+                if n.space is not self or size is None or not n.pos <= addr < n.pos + size:
+                    continue
+                if n.values is not None and n.version == self.version:
+                    continue
+                n.ensure_scanned()
+                more = True
+            if not more:
+                return None
 
 
 # ── generated metadata ─────────────────────────────────────────────────────────
@@ -300,7 +345,7 @@ class StructNode:
         if not self.info.base or measure is None:
             return self.extent_end
         if self.measured_version != self.space.version:
-            r = self.space.reader(self.pos, self.ctx.base, self.ctx.end, self.ctx.strict)
+            r = self.space.reader(self.pos, self.ctx.base, self.ctx.end, self.ctx.strict, False)
             r.index = self.ctx.index
             try:
                 measure(r, *self.args)

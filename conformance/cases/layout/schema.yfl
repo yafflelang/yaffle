@@ -163,6 +163,16 @@ export struct RefIntoUnion @base { RefUnion a  RefHolder p }
 export struct RefIntoLaterUnion @base { RefHolder p  RefUnion a }
 struct AtHolder { u8 pos  RefLeaf t at pos }
 export struct AtIntoUnion @base { RefUnion a  AtHolder q }
+// a `@ref` pointer that is itself inside a union value (views read it whole, apart from the
+// struct holding the target's union): shared too, also two levels down and in either order
+union RefHolderUnion { RefHolder }
+struct RefUnionHolder { RefUnion a }
+struct RefUnionHolder2 { RefUnionHolder h }
+export struct RefUnionToUnion @base { RefUnion a  RefHolderUnion u }
+export struct RefUnionToNested @base { RefUnionHolder w  RefHolderUnion u }
+export struct RefUnionToDeep @base { RefUnionHolder2 ww  RefHolderUnion u }
+export struct RefUnionToLaterNested @base { RefHolderUnion u  RefUnionHolder w }
+export struct RefToNestedUnion @base { RefUnionHolder w  RefHolder p }
 
 // Two `at` targets of a union type at one address: one union value, the second a `$ref` to the
 // first (to the union field, not to its variant's value).

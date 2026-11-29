@@ -69,6 +69,8 @@ class Reader:
         "outer",
         "on_inline",
         "union_inlines",
+        "on_target",
+        "shared",
         "frozen",
     )
 
@@ -104,6 +106,14 @@ class Reader:
         #: later gets it. ``union_inlines`` collects them while a variant is read.
         self.on_inline: Callable[[Any, int, int, Any], None] | None = None
         self.union_inlines: list[tuple[Any, int, int, Any]] | None = None
+        #: Views: called with every target read eagerly (inside union values) and its key, so a
+        #: pointer to that address and type read elsewhere gets it.
+        self.on_target: Callable[[Any, int, int, Any], None] | None = None
+        #: Views: the value another reader of the view read at an address under a type key (a
+        #: union value's inline struct, a target, a struct view) and its size, so a ``@ref``
+        #: pointer read inside a union value is that value. With ``fill``, only a plain object
+        #: a read may fill again.
+        self.shared: Callable[[int, Any, builtins.bool], tuple[Any, int] | None] | None = None
 
     def _derived(self, data: Any, at: int) -> Reader:
         """A reader over a fresh byte space read for this one (a stream, a codec's output)."""
@@ -462,6 +472,8 @@ class Reader:
 
     def _read_end(self, k: Any, ref: builtins.bool = False) -> None:
         """Records where the target at ``k`` ended."""
+        if self.on_target is not None:
+            self.on_target(self.ident.get(k), k[0], self.pos - k[0], k[1])
         self.ident_end[k] = self.pos
         self.last_target_end = self.pos
         if not ref and self.pos > self.max_end:
@@ -535,7 +547,7 @@ class Reader:
         self, addr: int, key: Any, read: Callable[[], T], cls: Any, ref: builtins.bool = False
     ) -> T:
         """A struct target: its object is registered before its contents are read."""
-        if self.ident.get((addr, key)) is not None:
+        if self.ident.get((addr, key)) is not None or (ref and self._shared_ref(addr, key)):
             v: T = self._known((addr, key), addr, ref)
             return v
         save_max = self.max_end
@@ -562,7 +574,7 @@ class Reader:
         cls: Any,
         ref: builtins.bool = False,
     ) -> T:
-        if self.ident.get((addr, key)) is not None:
+        if self.ident.get((addr, key)) is not None or (ref and self._shared_ref(addr, key)):
             v: T = self._known((addr, key), addr, ref)
             return v
         save_max = self.max_end
@@ -581,12 +593,23 @@ class Reader:
             if ref:
                 self.max_end = save_max
 
+    def _shared_ref(self, addr: int, key: Any) -> builtins.bool:
+        """A ``@ref`` target another reader of the view read (see ``shared``), now known here."""
+        hit = self.shared(addr, key, False) if self.shared is not None else None
+        if hit is None:
+            return False
+        self.ident[(addr, key)] = hit[0]
+        self.ident_end[(addr, key)] = addr + hit[1]
+        return True
+
     def _inline_object(self, key: Any, cls: Any) -> None:
         """The object of an inline struct of a type pointers can target: one per (address, type)."""
         k = (self.pos, key)
         obj = self.ident.get(k)
         if obj is None:
-            obj = self.ident[k] = cls.__new__(cls)
+            # views: a target another reader read here first (a pointer before the value)
+            hit = self.shared(self.pos, key, True) if self.shared is not None else None
+            obj = self.ident[k] = hit[0] if hit is not None and isinstance(hit[0], cls) else cls.__new__(cls)
         self.into = obj
 
     def inline(self, key: Any, read: Callable[[], T], cls: Any) -> T:

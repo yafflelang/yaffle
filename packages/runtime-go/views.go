@@ -182,6 +182,7 @@ func (s *Node) scanStruct(shallow bool) (*scanState, any, error) {
 				d.inlines[k] = v
 			}
 		}
+		r.shared = func(addr int, key string) any { return d.inlines[targetKey{addr, key}] }
 	}
 	var obj any
 	err := Catch(r.PS, func() { obj = s.scan(r) })
