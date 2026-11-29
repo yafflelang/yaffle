@@ -115,45 +115,50 @@ export function markFillingWindows(program: IrProgram): void {
 export function markExactWindowStrings(program: IrProgram): void {
   const byId = new Map(program.structs.map(s => [s.id, s]));
   const seen = new Set<string>();
-  // structs on the way to the string: it is marked only if every use of them is such a window
-  let chain: string[] = [];
+  // with the structs on the way to it (`chain`): a string is marked only if every use of them is
+  // such a window
+  type Found = { str: IrStringType; chain: string[] };
 
-  /** The rest string that ends the content of `t` (through struct last members), if any. */
-  const restStringAtEnd = (t: IrType): IrStringType | undefined => {
+  /**
+   * The rest strings that end the content of `t` (through struct last members, and every variant
+   * of a union, which reads to the window's end as its variant struct does).
+   */
+  const restStringsAtEnd = (t: IrType, chain: string[]): Found[] => {
     switch (t.kind) {
       case "string":
-        return t.length.kind === "rest" ? t : undefined;
+        return t.length.kind === "rest" ? [{ str: t, chain }] : [];
       case "transform":
-        return restStringAtEnd(t.inner);
+        return restStringsAtEnd(t.inner, chain);
       case "layered":
-        return t.layers.some(boundsContent) ? undefined : restStringAtEnd(t.inner);
+        return t.layers.some(boundsContent) ? [] : restStringsAtEnd(t.inner, chain);
+      case "union":
+        return t.variants.flatMap(v => restStringsAtEnd(v.type, chain));
       case "struct": {
         const s = byId.get(t.struct);
-        if (!s || seen.has(s.id) || s.layers.some(boundsContent)) return undefined;
+        if (!s || seen.has(s.id) || s.layers.some(boundsContent)) return [];
         seen.add(s.id);
-        chain.push(s.id);
         try {
-          return lastMember(s.members);
+          return lastMember(s.members, [...chain, s.id]);
         } finally {
           seen.delete(s.id);
         }
       }
       default:
-        return undefined;
+        return [];
     }
   };
-  const lastMember = (members: readonly IrMember[]): IrStringType | undefined => {
+  const lastMember = (members: readonly IrMember[], chain: string[]): Found[] => {
     for (let i = members.length - 1; i >= 0; i--) {
       const m = members[i]!;
       if (m.kind === "field") {
         if (m.placement || m.from || m.virtual) continue;
-        return restStringAtEnd(m.type);
+        return restStringsAtEnd(m.type, chain);
       }
       if (m.kind === "block" && !m.condition && !m.layers.some(boundsContent))
-        return lastMember(m.members);
-      return undefined;
+        return lastMember(m.members, chain);
+      return [];
     }
-    return undefined;
+    return [];
   };
 
   const uses = new Map<string, number>();
@@ -163,7 +168,7 @@ export function markExactWindowStrings(program: IrProgram): void {
         if (t.kind === "struct") uses.set(t.struct, (uses.get(t.struct) ?? 0) + 1);
       }
     });
-  const found: { str: IrStringType; chain: string[] }[] = [];
+  const found: Found[] = [];
   const reached = new Map<string, number>();
   for (const s of program.structs) {
     for (const f of flatFields(s.members)) {
@@ -174,11 +179,11 @@ export function markExactWindowStrings(program: IrProgram): void {
         // only the content inside this window: no inner window in between (a codec's output
         // is the string's whole region, decoded from the whole window)
         if (layers.slice(0, i).some(l => l.kind === "size" || l.kind === "padAfter")) return;
-        chain = [];
-        const str = restStringAtEnd((f.type as Extract<IrType, { kind: "layered" }>).inner);
-        if (!str) return;
-        found.push({ str, chain });
-        for (const id of chain) reached.set(id, (reached.get(id) ?? 0) + 1);
+        const inner = (f.type as Extract<IrType, { kind: "layered" }>).inner;
+        for (const x of restStringsAtEnd(inner, [])) {
+          found.push(x);
+          for (const id of x.chain) reached.set(id, (reached.get(id) ?? 0) + 1);
+        }
       });
     }
   }

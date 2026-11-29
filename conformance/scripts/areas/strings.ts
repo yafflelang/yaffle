@@ -230,6 +230,36 @@ add(
   })
 );
 
+// a rest string ending a derived window inside a union value, and a length computed from the
+// string's own length, keep every unit (A4 variants)
+add(
+  parse("window text in a union value keeps NULs", "WindowUnionText", "03 610063 77", {
+    n: 3,
+    p: { type: "WinText", value: { text: "a\u0000c" } },
+    after: 0x77
+  }),
+  parse("window text in a union variant keeps NULs", "WindowUnionText2", "03 610063 77", {
+    n: 3,
+    p: { type: "WinText", value: { text: "a\u0000c" } },
+    after: 0x77
+  }),
+  parse("window bytes in a union variant", "WindowUnionText2", "03 ff0063 77", {
+    n: 3,
+    p: { type: "WinTagged", value: { tag: 0xff, rest: "0063" } },
+    after: 0x77
+  }),
+  parse("computed length keeps NULs", "FormulaLength", "01 0300 610062", {
+    c: true,
+    n: 3,
+    name: "a\u0000b"
+  }),
+  parse("computed length keeps NULs (char16)", "FormulaLength", "00 0600 610000006200", {
+    c: false,
+    n: 6,
+    name: "a\u0000b"
+  })
+);
+
 export default area(
   "strings",
   "Fixed char[n], str/str16/str32, char16/char32 arrays, length-prefixed text, utf8/latin1/ascii.",

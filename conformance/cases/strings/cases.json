@@ -504,6 +504,40 @@
       "roundtrip": false,
       "bytes": "02 6100 6200",
       "json": { "n": 2, "t": { "s": "a" }, "f": { "s": "b" } }
+    },
+    {
+      "name": "window text in a union value keeps NULs",
+      "root": "WindowUnionText",
+      "bytes": "03 610063 77",
+      "json": { "n": 3, "p": { "type": "WinText", "value": { "text": "a\u0000c" } }, "after": 119 }
+    },
+    {
+      "name": "window text in a union variant keeps NULs",
+      "root": "WindowUnionText2",
+      "bytes": "03 610063 77",
+      "json": { "n": 3, "p": { "type": "WinText", "value": { "text": "a\u0000c" } }, "after": 119 }
+    },
+    {
+      "name": "window bytes in a union variant",
+      "root": "WindowUnionText2",
+      "bytes": "03 ff0063 77",
+      "json": {
+        "n": 3,
+        "p": { "type": "WinTagged", "value": { "tag": 255, "rest": "0063" } },
+        "after": 119
+      }
+    },
+    {
+      "name": "computed length keeps NULs",
+      "root": "FormulaLength",
+      "bytes": "01 0300 610062",
+      "json": { "c": true, "n": 3, "name": "a\u0000b" }
+    },
+    {
+      "name": "computed length keeps NULs (char16)",
+      "root": "FormulaLength",
+      "bytes": "00 0600 610000006200",
+      "json": { "c": false, "n": 6, "name": "a\u0000b" }
     }
   ]
 }

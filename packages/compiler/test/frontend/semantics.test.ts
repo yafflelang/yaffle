@@ -295,6 +295,28 @@ export struct S @base {
     ).toBe(false);
   });
 
+  it("a string a computed length or a union's window reads back keeps every unit (A4)", () => {
+    const exact = (src: string, s: string, f: string): boolean =>
+      (field(struct(ok(src), s), f).type as Extract<IrType, { kind: "string" }>).exact === true;
+    // sys-vid 3: a computed length over the string's own length or size
+    const formula =
+      "export struct S { bool c  u16 n = c ? name.length : name.length * 2  if (c) { char name[n] } else { char16 name[n / 2] } }";
+    const p = struct(ok(formula), "S");
+    const names = (p.members.filter(m => m.kind === "block") as { members: IrField[] }[]).flatMap(
+      b => b.members
+    );
+    expect(names.every(f => (f.type as { exact?: boolean }).exact === true)).toBe(true);
+    expect(exact("export struct S { u8 n = sizeof(s)  char s[n] }", "S", "s")).toBe(true);
+    // a formula that doesn't read the string: the fixed-string rule
+    expect(exact("export struct S { u8 k  u8 n = k + 1  char s[n] }", "S", "s")).toBe(false);
+    // sys-vid 4: a rest string ending a union variant in a window derived from it
+    const union =
+      "struct T { char text[] }\nunion P { T }\nexport struct S { u8 n  P p @size(n)  u8 after }";
+    expect(exact(union, "T", "text")).toBe(true);
+    // the same struct also used outside such a window: the fixed-string rule
+    expect(exact(union + "\nexport struct F { T t @size(4) }", "T", "text")).toBe(false);
+  });
+
   it("a length used in one branch is an optional input (decision 3)", () => {
     const p = ok("export struct S { u8 n  u8 v  if (v > 0) { u8 d[n] } }");
     const n = field(struct(p, "S"), "n");

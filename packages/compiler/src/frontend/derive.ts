@@ -54,6 +54,42 @@ interface Source {
   use?: { st: IrStructType; param: string };
 }
 
+/** Measures of a string a computed length can read it back with (its length, size or bytes). */
+const STRING_MEASURES = new Set([
+  "len",
+  "encodedLength",
+  "sizeof",
+  "encodedSize",
+  "bytesof",
+  "encode"
+]);
+
+/**
+ * A computed length read back from the string it counts (`u16 n = c ? name.length : name.length *
+ * 2` with `char name[n]`): as when the length is derived, it is recovered from the string, so the
+ * string keeps every unit (NULs too).
+ */
+function markFormulaStrings(fields: FieldResult[], sources: Source[]): void {
+  for (const x of fields) {
+    const d = x.ir.derive;
+    if (!d || x.ir.deriveKind !== "formula") continue;
+    for (const src of sources) {
+      if (!src.string || src.kind !== "len" || !fieldRefs(src.expr).has(x.sym.name)) continue;
+      const name = src.field.name;
+      const measured = someExpr(
+        d,
+        e =>
+          e.kind === "call" &&
+          e.callee.kind === "builtin" &&
+          STRING_MEASURES.has(e.callee.name) &&
+          e.args[0]?.kind === "field" &&
+          e.args[0].name === name
+      );
+      if (measured) src.string.exact = true;
+    }
+  }
+}
+
 /** `u16[lens[$index]] *lists[9] : u64`: `lens` is derived as `lengths(lists)`. */
 interface Elementwise {
   field: FieldSym;
@@ -114,6 +150,7 @@ export function analyzeDerivations(
   deriveFromSources(result, sources, byName, fixedFields);
   deriveFromBranches(result, sources, fields, fixedFields);
   deriveElementwise(result, elementwise, byName, fixedFields);
+  markFormulaStrings(fields, sources);
   collectMemberFills(result, sources, elementwise, byName);
   markFixedPlacements(fields, result.ptrSlots, byName);
   if (ctx.report) {
