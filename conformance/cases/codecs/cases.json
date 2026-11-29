@@ -325,6 +325,41 @@
       "json": { "n": 2, "d": "0201", "t": "aabb" }
     },
     {
+      "name": "sizeof a codec field of an element by $index",
+      "root": "SizeofElemArg",
+      "bytes": "5501aa 5502bbcc 01 02",
+      "json": {
+        "blocks": [
+          { "key": 85, "n": 1, "data": "ff" },
+          { "key": 85, "n": 2, "data": "ee99" }
+        ],
+        "recs": [{ "s": 1 }, { "s": 2 }]
+      }
+    },
+    {
+      "name": "sizeof a codec field of a lambda element",
+      "root": "SizeofLambda",
+      "bytes": "5501aa 5502bbcc 01 02",
+      "json": {
+        "blocks": [
+          { "key": 85, "n": 1, "data": "ff" },
+          { "key": 85, "n": 2, "data": "ee99" }
+        ],
+        "s": "0102"
+      }
+    },
+    {
+      "name": "sizeof a codec field of a lambda element on write",
+      "root": "SizeofLambda",
+      "input": {
+        "blocks": [
+          { "key": 85, "n": 1, "data": "ff" },
+          { "key": 85, "n": 2, "data": "ee99" }
+        ]
+      },
+      "bytes": "5501aa 5502bbcc 01 02"
+    },
+    {
       "name": "codec text in a derived window keeps NULs",
       "root": "CodecTextNul",
       "roundtrip": "value",

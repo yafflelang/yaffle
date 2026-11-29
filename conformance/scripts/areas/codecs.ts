@@ -337,6 +337,35 @@ add(
   })
 );
 
+// sizeof() of a codec field whose arguments come from its element, through $index or a lambda
+{
+  const blocks = [
+    { key: 0x55, n: 1, data: "ff" },
+    { key: 0x55, n: 2, data: "ee99" }
+  ];
+  add(
+    parse(
+      "sizeof a codec field of an element by $index",
+      "SizeofElemArg",
+      "5501aa 5502bbcc 01 02",
+      {
+        blocks,
+        recs: [{ s: 1 }, { s: 2 }]
+      }
+    ),
+    parse("sizeof a codec field of a lambda element", "SizeofLambda", "5501aa 5502bbcc 01 02", {
+      blocks,
+      s: "0102"
+    }),
+    ser(
+      "sizeof a codec field of a lambda element on write",
+      "SizeofLambda",
+      { blocks },
+      "5501aa 5502bbcc 01 02"
+    )
+  );
+}
+
 // a string behind a codec in a derived window keeps its NULs ("a\0b" is 345537 after xor 0x55)
 add(
   parse(

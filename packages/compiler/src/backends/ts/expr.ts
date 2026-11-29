@@ -68,7 +68,8 @@ export interface ExprCtx {
   /** `peek<T>(delta)`: reads a value at `$offset + delta` without advancing. */
   peek?(targetType: IrType, offset: IrExpr): string;
   /** Generalized `sizeof`/`bytesof`/`encode` over a non-field expression. */
-  encodeExpr?: ((valCode: string, t: IrType, plain: boolean) => string) | undefined;
+  /** `scope`: the context of the call (its `$index`, `$count` and lambda parameters). */
+  encodeExpr?: ((valCode: string, t: IrType, plain: boolean, scope: ExprCtx) => string) | undefined;
   /** sizeof/offsetof/encodedSize/bytesof/encode of a field (field name). */
   sizeof(field: string): string;
   offsetof(field: string): string;
@@ -747,7 +748,7 @@ export class ExprCompiler {
           const val = this.compile(e.args[0]!, ctx);
           const conv = this.toType(val, e.args[0]!.type, valueTypeOf(this.model, e.argType));
           return {
-            code: `${ctx.encodeExpr(conv, e.argType, false)}.length`,
+            code: `${ctx.encodeExpr(conv, e.argType, false, ctx)}.length`,
             repr: "num",
             range: [0n, LEN_MAX]
           };
@@ -769,7 +770,7 @@ export class ExprCompiler {
           const val = this.compile(e.args[0]!, ctx);
           const conv = this.toType(val, e.args[0]!.type, valueTypeOf(this.model, e.argType));
           return {
-            code: ctx.encodeExpr(conv, e.argType, name === "encode"),
+            code: ctx.encodeExpr(conv, e.argType, name === "encode", ctx),
             repr: "bytes"
           };
         }

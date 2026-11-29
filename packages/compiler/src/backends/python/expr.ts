@@ -72,7 +72,8 @@ export interface ExprCtx {
   /** `peek<T>(delta)`: reads a value at `$offset + delta` without advancing. */
   peek?(targetType: IrType, offset: IrExpr): string;
   /** Generalized `sizeof`/`bytesof`/`encode` over a non-field expression. */
-  encodeExpr?: ((valCode: string, t: IrType, plain: boolean) => string) | undefined;
+  /** `scope`: the context of the call (its `$index`, `$count` and lambda parameters). */
+  encodeExpr?: ((valCode: string, t: IrType, plain: boolean, scope: ExprCtx) => string) | undefined;
   sizeof(field: string): string;
   offsetof(field: string): string;
   /** `offsets(items)`: the element placeables of an array placed element-wise (write side). */
@@ -214,6 +215,12 @@ export class ExprCompiler {
         )
         .join(" or ") || "False"
     );
+  }
+
+  /** The Python name of lambda parameter `name` where code is compiled now. */
+  lambdaName(name: string, ctx: ExprCtx): string {
+    const scoped = this.lambdaScope.get(name);
+    return scoped && scoped.length ? scoped[scoped.length - 1]! : ctx.lambda(name);
   }
 
   /** `x => body` as a Python lambda (a fresh parameter name per lambda). */
@@ -658,7 +665,7 @@ export class ExprCompiler {
           if (!ctx.encodeExpr) throw new Error("sizeof(expr) cannot encode this type here");
           const val = this.compile(e.args[0]!, ctx);
           const conv = this.to(val, valueTypeOf(this.model, e.argType));
-          return lengthOf(`len(${ctx.encodeExpr(stripParens(conv), e.argType, false)})`);
+          return lengthOf(`len(${ctx.encodeExpr(stripParens(conv), e.argType, false, ctx)})`);
         }
         return lengthOf(ctx.sizeof(fieldArg()));
       }
@@ -677,7 +684,7 @@ export class ExprCompiler {
           const val = this.compile(e.args[0]!, ctx);
           const conv = this.to(val, valueTypeOf(this.model, e.argType));
           return {
-            code: ctx.encodeExpr(stripParens(conv), e.argType, name === "encode"),
+            code: ctx.encodeExpr(stripParens(conv), e.argType, name === "encode", ctx),
             kind: "bytes"
           };
         }

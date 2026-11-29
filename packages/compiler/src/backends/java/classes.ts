@@ -79,8 +79,8 @@ export class ClassEmitter {
       field && (derived.has(field) || relayout.has(field))
         ? undefined
         : e.writer.elementEncoder(st, t, le);
-    e.reader.exprEncoder = (st, t, valCode, endian, le, plain) =>
-      e.writer.exprEncoder(st, t, valCode, endian, le, plain);
+    e.reader.exprEncoder = (st, t, valCode, endian, le, plain, scope) =>
+      e.writer.exprEncoder(st, t, valCode, endian, le, plain, scope);
     const methods = new Code();
     e.reader.emitStruct(methods, s);
     methods.line("");

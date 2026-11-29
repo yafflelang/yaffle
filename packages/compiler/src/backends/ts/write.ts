@@ -22,7 +22,13 @@ import type {
   IrType,
   IrValueType
 } from "../../ir/index.ts";
-import { boundStructLayers, flatFields, usesElementSizes, visitStruct } from "../../ir/walk.ts";
+import {
+  boundStructLayers,
+  flatFields,
+  usesElementSizes,
+  visitStruct,
+  visitType
+} from "../../ir/walk.ts";
 import { Code, group, ident, prop, slotKey, str, ungroup } from "./code.ts";
 import { ExprCompiler, formatInt, type CExpr, type ExprCtx } from "./expr.ts";
 import {
@@ -218,14 +224,28 @@ export class WriteEmitter {
     valCode: string,
     endian: string,
     le: string,
-    plain: boolean
+    plain: boolean,
+    /** The context of the call: the type's expressions see its `$index`, `$count` and lambdas. */
+    scope?: ExprCtx
   ): string {
     const saved = { code: this.code, st: this.st };
     this.st = freshState();
     const inner = new Code();
     this.code = inner;
     const target = plain ? stripLayers(t) : t;
-    const ctx: WCtx = { ...rootCtx(s, false, "", ""), endian, le };
+    const lambdas = new Map<string, string>();
+    if (scope)
+      visitType(target, {
+        expr: x => {
+          if (x.kind === "lambdaParam") lambdas.set(x.name, scope.lambda(x.name));
+        }
+      });
+    const ctx: WCtx = {
+      ...rootCtx(s, false, "", ""),
+      endian,
+      le,
+      ...(scope ? { index: scope.builtin("index"), count: scope.builtin("count"), lambdas } : {})
+    };
     try {
       this.write(target, "$val", ctx);
     } finally {
@@ -547,8 +567,8 @@ export class WriteEmitter {
         if (name === "count") return ctx.count;
         return ctx.index;
       },
-      encodeExpr: (valCode, t, plain) =>
-        this.exprEncoder(ctx.s, t, valCode, ctx.endian, ctx.le, plain),
+      encodeExpr: (valCode, t, plain, scope) =>
+        this.exprEncoder(ctx.s, t, valCode, ctx.endian, ctx.le, plain, scope),
       sizeof: f => `${this.extentVar(f)}.size`,
       offsetof: f => `${this.extentVar(f)}.pos`,
       encodedSize: (f, k) => `${this.extentVar(f)}.stage(${k})`,

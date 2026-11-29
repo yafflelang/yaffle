@@ -177,6 +177,11 @@ export class WriteGen {
    * type refers to, as values the reader has (it has no `v`).
    */
   private readValues = new Map<string, string>();
+  /**
+   * A standalone encoding (generalized `sizeof`/`bytesof`/`encode`): the `$index`, `$count`
+   * and lambda parameters of the expression that asked for it (`blocks[$index].key`).
+   */
+  callerScope: Pick<ExprCtx, "index" | "count" | "lambda" | "lambdaVals"> | undefined;
   private out: string[] = [];
   /** `zeroSelf` fields: zeroed (rank and up) when a formula of rank `rank` reads `bytesof(this)`. */
   private zeroFields: { name: string; rank: number }[];
@@ -402,10 +407,17 @@ export class WriteGen {
               return `__r.bytes_zeroed(${slot}, &[${zs.join(", ")}])?`;
             }
           : undefined,
-      encodeExpr: (val, argType, plain) =>
-        exprEncodeCode(this.m, this.sm, ctx, val, argType, plain, env.endian)
+      encodeExpr: (val, argType, plain, scope) =>
+        exprEncodeCode(this.m, this.sm, ctx, val, argType, plain, env.endian, scope)
     };
     if (it) ctx.it = it;
+    const cs = this.callerScope;
+    if (cs) {
+      ctx.index = cs.index;
+      if (cs.count) ctx.count = cs.count;
+      ctx.lambda = { ...cs.lambda, ...ctx.lambda };
+      ctx.lambdaVals = { ...cs.lambdaVals, ...ctx.lambdaVals };
+    }
     if (env.noWriter) {
       const no = (): never => {
         throw new BackendError(`${sm.name}: needs the writer`);
@@ -2396,7 +2408,9 @@ export function exprEncodeCode(
   val: CExpr,
   argType: IrType,
   plain: boolean,
-  endian: string
+  endian: string,
+  /** The context of the call (its `$index`, `$count` and lambda parameters); `ctx` if absent. */
+  scope?: ExprCtx
 ): string {
   let t = argType;
   while (plain && t.kind === "layered") t = t.inner;
@@ -2419,7 +2433,15 @@ export function exprEncodeCode(
       readValues.set(name, rv);
     }
   }
-  const code = new WriteGen(m, sm).standaloneTypeCode(t, v, endian, readValues);
+  const wg = new WriteGen(m, sm);
+  const sc = scope ?? ctx;
+  wg.callerScope = {
+    index: sc.index,
+    ...(sc.count ? { count: sc.count } : {}),
+    ...(sc.lambda ? { lambda: sc.lambda } : {}),
+    ...(sc.lambdaVals ? { lambdaVals: sc.lambdaVals } : {})
+  };
+  const code = wg.standaloneTypeCode(t, v, endian, readValues);
   return `(&{ ${pre}let ${v}: ${m.rustType(shape)} = ${toStored(ctx, val, shape)}; let __ar = yr::Arena::new(); let mut ${tw} = yr::Writer::with_arena(&__ar); ${tw}.begin_space(); { let w = &mut ${tw}; ${code.join(" ")} } ${tw}.end_base()? }[..])`;
 }
 

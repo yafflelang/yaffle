@@ -42,6 +42,7 @@ import { Code, ident, str } from "./code.ts";
 import { codecKey, Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import { encName, paren, stripParens, type CExpr, type ExprCtx } from "./expr.ts";
 import type { FieldRef, Frame } from "./model.ts";
+import { encoderScope, type EncoderScope } from "../backend.ts";
 
 interface WCtx extends EmitCtx {
   /** Code of `$count` (the length of the innermost array being written). */
@@ -332,17 +333,21 @@ export class WriteEmitter extends Emitter<WCtx> {
     valCode: string,
     endian: string,
     le: string,
-    plain: boolean
+    plain: boolean,
+    /** The context of the call: the type's expressions see its `$index`, `$count` and lambdas. */
+    scope?: ExprCtx
   ): string {
     const savedCode = this.code;
     const savedSt = this.st;
     const body = code.child();
     this.begin(body);
     const target = plain ? stripLayers(t) : t;
+    const sc: EncoderScope | undefined = scope && encoderScope(target, scope);
     let depth: number;
     try {
       this.write(target, "__ev", {
-        ...this.structCtx(s, { async: false, index: "-1L" }),
+        ...this.structCtx(s, { async: false, index: sc?.index ?? "-1L" }),
+        ...(sc ? { count: sc.count, lambdas: sc.lambdas } : {}),
         endian,
         le,
         slot: `${this.model.className(s.id)}#expr`
@@ -557,8 +562,8 @@ export class WriteEmitter extends Emitter<WCtx> {
         if (name === "count") return ctx.count;
         return ctx.index;
       },
-      encodeExpr: (valCode, t, plain) =>
-        this.exprEncoder(this.code, ctx.s, t, valCode, ctx.endian, ctx.le, plain),
+      encodeExpr: (valCode, t, plain, scope) =>
+        this.exprEncoder(this.code, ctx.s, t, valCode, ctx.endian, ctx.le, plain, scope),
       sizeof: f => `${this.extentVar(f)}.Size`,
       offsetof: f => `${this.extentVar(f)}.Pos`,
       offsets: f => offsetsVar(f),

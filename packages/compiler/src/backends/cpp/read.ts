@@ -113,7 +113,8 @@ export class ReadEmitter extends Emitter<RCtx> {
         endian: string,
         le: string,
         plain: boolean,
-        readValues: ReadonlyMap<string, string>
+        readValues: ReadonlyMap<string, string>,
+        scope?: ExprCtx
       ) => string)
     | undefined;
 
@@ -268,7 +269,7 @@ export class ReadEmitter extends Emitter<RCtx> {
         : raw;
     };
     const encodeExpr = this.exprEncoder
-      ? (valCode: string, t: IrType, plain: boolean): string => {
+      ? (valCode: string, t: IrType, plain: boolean, scope?: ExprCtx): string => {
           // the fields the type refers to (struct arguments, lengths): the values read
           const values = new Map<string, string>();
           visitType(t, {
@@ -280,7 +281,7 @@ export class ReadEmitter extends Emitter<RCtx> {
                 );
             }
           });
-          return this.exprEncoder!(ctx.s, t, valCode, ctx.endian, ctx.le, plain, values);
+          return this.exprEncoder!(ctx.s, t, valCode, ctx.endian, ctx.le, plain, values, scope);
         }
       : undefined;
     const out: ExprCtx = {

@@ -310,8 +310,8 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
         const call = `${r}.peek${ctx.async ? "_async" : ""}(${delta}, ${fn})`;
         return ctx.async ? `(await ${call})` : call;
       },
-      encodeExpr: (valCode, t, plain) =>
-        this.writer.exprEncoder(this.code, ctx.s, t, valCode, ctx.endian, ctx.le, plain),
+      encodeExpr: (valCode, t, plain, scope) =>
+        this.writer.exprEncoder(this.code, ctx.s, t, valCode, ctx.endian, ctx.le, plain, scope),
       sizeof: width,
       offsetof: f => `(${this.extent(f).start} - ${r}.base)`,
       encodedSize: width,

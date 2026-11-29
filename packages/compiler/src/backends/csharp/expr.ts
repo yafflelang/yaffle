@@ -90,7 +90,8 @@ export interface ExprCtx {
   /** `peek<T>(delta)` on read. */
   peek?(targetType: IrType, offset: IrExpr): string;
   /** Encodes an expression directly for `sizeof`/`bytesof`/`encode`. */
-  encodeExpr?(valCode: string, t: IrType, plain: boolean): string;
+  /** `scope`: the context of the call (its `$index`, `$count` and lambda parameters). */
+  encodeExpr?(valCode: string, t: IrType, plain: boolean, scope: ExprCtx): string;
   sizeof(field: string): string;
   offsetof(field: string): string;
   /** `offsets(items)`: the element offsets of an array placed element-wise (write side). */
@@ -758,7 +759,7 @@ export class ExprCompiler {
           if (!ctx.encodeExpr) throw new Error("sizeof(expr) cannot encode this type here");
           const val = this.compile(e.args[0]!, ctx);
           const conv = this.to(val, valueTypeOf(this.model, e.argType));
-          return length(`((long)${ctx.encodeExpr(conv, e.argType, false)}.Length)`);
+          return length(`((long)${ctx.encodeExpr(conv, e.argType, false, ctx)}.Length)`);
         }
         return length(ctx.sizeof(fieldArg()));
       }
@@ -776,7 +777,7 @@ export class ExprCompiler {
           const val = this.compile(e.args[0]!, ctx);
           const conv = this.to(val, valueTypeOf(this.model, e.argType));
           return {
-            code: ctx.encodeExpr(conv, e.argType, name === "encode"),
+            code: ctx.encodeExpr(conv, e.argType, name === "encode", ctx),
             kind: "bytes",
             cs: "byte[]"
           };

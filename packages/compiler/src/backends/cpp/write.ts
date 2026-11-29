@@ -58,6 +58,7 @@ import type { CExpr, ExprCtx } from "./expr.ts";
 import type { FieldRef, Frame } from "./model.ts";
 import { rootType } from "./read.ts";
 import { primCppType } from "./types.ts";
+import { encoderScope, type EncoderScope } from "../backend.ts";
 
 interface WCtx extends EmitCtx {
   /** The value is the raw (inner) value of a one-way transform (field level). */
@@ -443,8 +444,8 @@ export class WriteEmitter extends Emitter<WCtx> {
         if (name === "count") return ctx.count;
         return ctx.index;
       },
-      encodeExpr: (valCode, t, plain) =>
-        this.exprEncoder(ctx.s, t, valCode, ctx.endian, ctx.le, plain),
+      encodeExpr: (valCode, t, plain, scope) =>
+        this.exprEncoder(ctx.s, t, valCode, ctx.endian, ctx.le, plain, undefined, scope),
       sizeof: f => `${this.extentVar(f)}->size()`,
       offsetof: f => `${this.extentVar(f)}->pos()`,
       offsets: f => `*${offsetsVar(f)}`,
@@ -466,7 +467,9 @@ export class WriteEmitter extends Emitter<WCtx> {
     le: string,
     plain: boolean,
     /** Read side: the fields the type refers to, as the values read (there is no `self`). */
-    readValues?: ReadonlyMap<string, string>
+    readValues?: ReadonlyMap<string, string>,
+    /** The context of the call: the type's expressions see its `$index`, `$count` and lambdas. */
+    scope?: ExprCtx
   ): string {
     const saved = { code: this.code, st: this.st };
     const counter = (this.code ?? new Code()).child();
@@ -476,12 +479,14 @@ export class WriteEmitter extends Emitter<WCtx> {
     this.code = inner;
     const val = counter.fresh("ev");
     const target = plain ? stripLayers(t) : t;
+    const sc: EncoderScope | undefined = scope && encoderScope(target, scope);
     const ctx: WCtx = {
       s,
       endian,
       le,
-      index: "-1",
-      count: "-1",
+      index: sc?.index ?? "-1",
+      count: sc?.count ?? "-1",
+      ...(sc ? { lambdas: sc.lambdas } : {}),
       depth: 0,
       deferred: false,
       slot: "",

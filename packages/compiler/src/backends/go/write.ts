@@ -224,8 +224,10 @@ export class WriteEmitter extends Emitter<WCtx> {
     const inner = savedCode ? savedCode.child() : new Code();
     this.code = inner;
     const ev = inner.fresh("ev");
+    // the type's expressions see the call's `$index` and `$count` (`blocks[$index].key`)
     const ctx: WCtx = {
-      ...writeCtx(from.s, "-1", "", ""),
+      ...writeCtx(from.s, from.index, "", ""),
+      ...(from.count !== undefined ? { count: from.count } : {}),
       endian: from.endian,
       le: from.le,
       lambdas: from.lambdas,

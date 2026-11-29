@@ -73,7 +73,9 @@ export interface ExprCtx {
   /** Read modes: the raw bytes of the struct with `zeroSelf` fields zeroed. */
   zeroReadBytes?: ((raw: string) => string) | undefined;
   /** Generalized `sizeof`/`bytesof`/`encode` of an expression under `argType`. */
-  encodeExpr?: ((val: CExpr, argType: IrType, plain: boolean) => string) | undefined;
+  /** `scope`: the context of the call (its `$index`, `$count` and lambda parameters). */
+  encodeExpr?:
+    ((val: CExpr, argType: IrType, plain: boolean, scope: ExprCtx) => string) | undefined;
 }
 
 const I128: Shape = { k: "int", rust: "i128", bits: 128, signed: true };
@@ -573,7 +575,7 @@ function measureCall(ctx: ExprCtx, n: string, e: Extract<IrExpr, { kind: "call" 
   if (e.argType) {
     if (!ctx.encodeExpr) throw new BackendError(`${n}(expr) is not available here`);
     const val = compile(ctx, e.args[0]!);
-    const bytes = ctx.encodeExpr(val, e.argType, n === "encode");
+    const bytes = ctx.encodeExpr(val, e.argType, n === "encode", ctx);
     if (n === "sizeof") return int(`(${bytes}.len() as i128)`);
     return { code: bytes, t: { k: "bytes" } };
   }
@@ -589,7 +591,7 @@ function measureCall(ctx: ExprCtx, n: string, e: Extract<IrExpr, { kind: "call" 
     ft?.kind === "layered" &&
     ft.layers.some(l => l.kind === "via")
   )
-    return { code: ctx.encodeExpr(compile(ctx, a0!), ft, true), t: { k: "bytes" } };
+    return { code: ctx.encodeExpr(compile(ctx, a0!), ft, true, ctx), t: { k: "bytes" } };
   const f = fieldArg(args[0], n);
   const level: number | "all" =
     n === "encode" ? 0 : n === "encodedSize" ? Number(literalInt(args[1]) ?? 0) : "all";

@@ -82,7 +82,8 @@ export class ReadEmitter extends Emitter<RCtx> {
     valCode: string,
     endian: string,
     le: string,
-    plain: boolean
+    plain: boolean,
+    scope?: ExprCtx
   ) => string;
 
   private begin(code: Code, zeroFields: { name: string; rank: number }[] = []): void {
@@ -281,8 +282,8 @@ export class ReadEmitter extends Emitter<RCtx> {
       },
       ...(this.exprEncoder
         ? {
-            encodeExpr: (valCode: string, t: IrType, plain: boolean) =>
-              this.exprEncoder!(this.code, ctx.s, t, valCode, ctx.endian, ctx.le, plain)
+            encodeExpr: (valCode: string, t: IrType, plain: boolean, scope: ExprCtx) =>
+              this.exprEncoder!(this.code, ctx.s, t, valCode, ctx.endian, ctx.le, plain, scope)
           }
         : {}),
       sizeof: size,

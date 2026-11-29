@@ -282,8 +282,8 @@ export class ReadGen {
               return `yr::zero_ranges(${raw}, &[${ranges}])`;
             }
           : undefined,
-      encodeExpr: (val, argType, plain) => {
-        return exprEncodeCode(this.m, sm, ctx, val, argType, plain, env.endian);
+      encodeExpr: (val, argType, plain, scope) => {
+        return exprEncodeCode(this.m, sm, ctx, val, argType, plain, env.endian, scope);
       }
     };
     if (it) ctx.it = it;

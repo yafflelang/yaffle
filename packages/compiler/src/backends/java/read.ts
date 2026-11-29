@@ -94,7 +94,8 @@ export class ReadEmitter extends Emitter<RCtx> {
         valCode: string,
         endian: string,
         le: string,
-        plain: boolean
+        plain: boolean,
+        scope?: ExprCtx
       ) => string)
     | undefined;
 
@@ -275,7 +276,8 @@ export class ReadEmitter extends Emitter<RCtx> {
         return `${r}.<${this.model.javaType(targetType, true)}>peek(${off}, () -> ${body})`;
       },
       encodeExpr: this.exprEncoder
-        ? (valCode, t, plain) => this.exprEncoder!(ctx.s, t, valCode, ctx.endian, ctx.le, plain)
+        ? (valCode, t, plain, scope) =>
+            this.exprEncoder!(ctx.s, t, valCode, ctx.endian, ctx.le, plain, scope)
         : undefined,
       // `bytesof(this)` in a self-zeroing check: the expression compiler zeroes the ranges
       ...(ctx.zeroRanges ? { zeroRanges: ctx.zeroRanges } : {}),

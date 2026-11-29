@@ -75,7 +75,8 @@ export interface ExprCtx {
   /** `$offset`, `$end`, `$index`, `$count` (int64). */
   builtin(name: "offset" | "end" | "index" | "count"): string;
   peek?(targetType: IrType, offset: IrExpr): string;
-  encodeExpr?(valCode: string, t: IrType, plain: boolean): string;
+  /** `scope`: the context of the call (its `$index`, `$count` and lambda parameters). */
+  encodeExpr?(valCode: string, t: IrType, plain: boolean, scope: ExprCtx): string;
   sizeof(field: string): string;
   offsetof(field: string): string;
   /** `offsets(items)`: the element offsets of an array placed element-wise (write side). */
@@ -709,7 +710,7 @@ export class ExprCompiler {
           const val = this.compile(e.args[0]!, ctx);
           const conv = this.to(val, valueTypeOf(this.model, e.argType));
           return i64(
-            `static_cast<std::int64_t>(${ctx.encodeExpr(conv, e.argType, false)}.size())`,
+            `static_cast<std::int64_t>(${ctx.encodeExpr(conv, e.argType, false, ctx)}.size())`,
             len
           );
         }
@@ -730,7 +731,7 @@ export class ExprCompiler {
           const val = this.compile(e.args[0]!, ctx);
           const conv = this.to(val, valueTypeOf(this.model, e.argType));
           return {
-            code: ctx.encodeExpr(conv, e.argType, name === "encode"),
+            code: ctx.encodeExpr(conv, e.argType, name === "encode", ctx),
             repr: "bytes"
           };
         }

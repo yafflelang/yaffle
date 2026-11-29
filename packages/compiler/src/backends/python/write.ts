@@ -46,7 +46,7 @@ import {
 } from "./analysis.ts";
 import { pyBool, pyStr, pyTuple, paren, stripParens, type Code } from "./code.ts";
 import { Emitter, type EmitCtx, type EmitState, type SideCtx } from "./emitter.ts";
-import type { CExpr } from "./expr.ts";
+import type { CExpr, ExprCtx } from "./expr.ts";
 import {
   allMembers,
   inBranch,
@@ -59,6 +59,7 @@ import {
   type Frame
 } from "./model.ts";
 import { pathSlots, slotKey } from "./read.ts";
+import { encoderScope, type EncoderScope } from "../backend.ts";
 
 export interface WCtx extends EmitCtx {
   /** Extent variable of the field being written (stage sizes are recorded into it). */
@@ -358,7 +359,9 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     valCode: string,
     endian: string,
     le: string,
-    plain: boolean
+    plain: boolean,
+    /** The context of the call: the type's expressions see its `$index`, `$count` and lambdas. */
+    scope?: ExprCtx
   ): string {
     const savedCode = this.code;
     const savedSt = this.st;
@@ -366,23 +369,34 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     const body = code.child();
     this.code = body;
     const target = plain ? unlayer(t) : t;
+    const sc: EncoderScope | undefined =
+      scope && encoderScope(target, { ...scope, lambda: n => this.x.lambdaName(n, scope) });
+    // lambda parameters are the encoder's own (its def sits outside the lambda)
+    const extra = [...new Set(sc?.lambdas.values() ?? [])];
     let depth: number;
     try {
-      this.write(target, "_val", { ...this.rootCtx(s, false, ""), endian, le, owner: "None" });
+      this.write(target, "_val", {
+        ...this.rootCtx(s, false, ""),
+        endian,
+        le,
+        owner: "None",
+        ...(sc ? { index: sc.index, count: sc.count, lambdas: sc.lambdas } : {})
+      });
       depth = this.st.maxDepth;
     } finally {
       this.code = savedCode;
       this.st = savedSt;
     }
     const fn = code.fresh("ee");
-    code.block(`def ${fn}(_val: _t.Any) -> bytes`, () => {
+    const params = ["_val", ...extra].map(p => `${p}: _t.Any`).join(", ");
+    code.block(`def ${fn}(${params}) -> bytes`, () => {
       code.block(`def _body(_w: _rt.Writer) -> None`, () => {
         code.line(`_p: list[_t.Any] = ${pathSlots(depth)}`);
         code.append(body);
       });
       code.line(`return _rt.serialize_with(None, _body)`);
     });
-    return `${fn}(${stripParens(valCode)})`;
+    return `${fn}(${[stripParens(valCode), ...extra].join(", ")})`;
   }
 
   /** Required input fields of the unconditional part of a member list. */
@@ -522,8 +536,8 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
         if (name === "count") return ctx.count ?? "-1";
         return ctx.index;
       },
-      encodeExpr: (valCode, t, plain) =>
-        this.exprEncoder(this.code, ctx.s, t, valCode, ctx.endian, ctx.le, plain),
+      encodeExpr: (valCode, t, plain, scope) =>
+        this.exprEncoder(this.code, ctx.s, t, valCode, ctx.endian, ctx.le, plain, scope),
       sizeof: f => `${this.extentVar(f)}.size`,
       offsetof: f => `${this.extentVar(f)}.pos`,
       offsets: f => offsetsVar(f),

@@ -54,8 +54,8 @@ export function generateCpp(input: IrProgram, options: BackendOptions): CppOutpu
   const writer = new WriteEmitter(model, x, types, names);
   const json = new JsonEmitter(model, types, names, x);
   const viewer = new ViewEmitter(model, types, reader, writer);
-  reader.exprEncoder = (s, t, valCode, endian, le, plain, readValues) =>
-    writer.exprEncoder(s, t, valCode, endian, le, plain, readValues);
+  reader.exprEncoder = (s, t, valCode, endian, le, plain, readValues, scope) =>
+    writer.exprEncoder(s, t, valCode, endian, le, plain, readValues, scope);
   const api = new ApiEmitter({ model, types, names, x, reader, writer, json, views });
   const roots = new Set(program.roots.map(r => r.struct));
 

@@ -109,3 +109,10 @@ export struct EncodeOfCodecText {
 
 // A string behind a codec in a derived window keeps its NULs (A4).
 export struct CodecTextNul { u8 len  char value[] @via(xor(0x55)) @size(len) }
+
+// sizeof() of a field behind a codec whose arguments come from its own struct, reached through
+// `$index` (a struct argument) or a lambda parameter.
+struct KeyBlk { u8 key  u8 n  u8 data[] @via(xor(key)) @size(n) }
+struct KeyRec(u8 sz) { u8 s = sz }
+export struct SizeofElemArg { KeyBlk blocks[2]  KeyRec(sizeof(blocks[$index].data)) recs[2] }
+export struct SizeofLambda { KeyBlk blocks[2]  u8 s[2] = map(blocks, b => sizeof(b.data)) }

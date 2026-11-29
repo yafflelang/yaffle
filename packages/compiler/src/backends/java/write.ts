@@ -44,6 +44,7 @@ import { Code, ident, longLit, str, stripParens, wrap } from "./code.ts";
 import { codecKey, Emitter, inBranch, slotKey, type EmitCtx } from "./emitter.ts";
 import type { CExpr, ExprCtx } from "./expr.ts";
 import { isPrimitive, refInput, type FieldRef, type Frame } from "./model.ts";
+import { encoderScope, type EncoderScope } from "../backend.ts";
 
 interface WCtx extends EmitCtx {
   /** Inside a fixup closure: positions and sizes are final. */
@@ -139,7 +140,9 @@ export class WriteEmitter extends Emitter<WCtx> {
     valCode: string,
     endian: string,
     le: string,
-    plain: boolean
+    plain: boolean,
+    /** The context of the call: the type's expressions see its `$index`, `$count` and lambdas. */
+    scope?: ExprCtx
   ): string {
     const savedCode = this.code;
     const savedSt = this.st;
@@ -150,7 +153,13 @@ export class WriteEmitter extends Emitter<WCtx> {
     const vt = this.model.valueTypeOf(target);
     const jt = this.model.javaValueType(vt, false);
     const boxed = this.model.javaValueType(vt, true);
-    const ctx: WCtx = { ...this.rootCtx(s, ""), endian, le };
+    const sc: EncoderScope | undefined = scope && encoderScope(target, scope);
+    const ctx: WCtx = {
+      ...this.rootCtx(s, ""),
+      endian,
+      le,
+      ...(sc ? { index: sc.index, count: sc.count, lambdas: sc.lambdas } : {})
+    };
     const param = inner.fresh("$ev");
     const val = jt === boxed ? param : inner.fresh("$v");
     let maxDepth = 0;
@@ -524,8 +533,8 @@ export class WriteEmitter extends Emitter<WCtx> {
         if (name === "count") return ctx.count;
         return ctx.index;
       },
-      encodeExpr: (valCode, t, plain) =>
-        this.exprEncoder(ctx.s, t, valCode, ctx.endian, ctx.le, plain),
+      encodeExpr: (valCode, t, plain, scope) =>
+        this.exprEncoder(ctx.s, t, valCode, ctx.endian, ctx.le, plain, scope),
       sizeof: f => `${this.extentVar(f)}.size()`,
       offsetof: f => `(long) ${this.extentVar(f)}.pos()`,
       offsets: f => offsetsVar(f),
