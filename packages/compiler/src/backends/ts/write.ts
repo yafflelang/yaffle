@@ -307,7 +307,8 @@ export class WriteEmitter {
             } else out.line(`let $x_${ident(f)}!: $rt.Extent;`);
           }
           for (const f of this.st.offsetLists)
-            out.line(`const ${offsetsVar(f)}: $rt.Placeable[] = [];`);
+            // (null: an element of a `@nullable` pointer array left out)
+            out.line(`const ${offsetsVar(f)}: ($rt.Placeable | null)[] = [];`);
           out.line(`let $f = "";`);
           for (let i = 0; i < this.st.maxDepth; i++) out.line(`let $i${i} = -1;`);
           const idx = Array.from({ length: this.st.maxDepth }, (_, i) => `, $i${i}`).join("");

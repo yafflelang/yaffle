@@ -488,6 +488,18 @@
       "root": "AfterBlockMisplaced",
       "input": { "data": "aa", "tail": "bb" },
       "error": { "phase": "serialize", "code": "DERIVE", "path": ["tail"] }
+    },
+    {
+      "name": "nullable @ref pointer array",
+      "root": "NullableRefs",
+      "bytes": "0a 0b 02 01 00",
+      "json": { "pool": [{ "v": 10 }, { "v": 11 }], "n": 2, "list": [{ "$ref": "/pool/1" }, null] }
+    },
+    {
+      "name": "nullable @ref pointer array on write",
+      "root": "NullableRefs",
+      "input": { "pool": [{ "v": 1 }, { "v": 2 }], "list": [null, { "$ref": "/pool/1" }, null] },
+      "bytes": "01 02 03 00 01 00"
     }
   ]
 }

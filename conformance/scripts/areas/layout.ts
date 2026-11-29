@@ -475,6 +475,21 @@ add(
   )
 );
 
+// @nullable @ref pointer arrays: null elements are kept (views too), the rest point into the pool
+add(
+  parse("nullable @ref pointer array", "NullableRefs", "0a 0b 02 01 00", {
+    pool: [{ v: 10 }, { v: 11 }],
+    n: 2,
+    list: [{ $ref: "/pool/1" }, null]
+  }),
+  ser(
+    "nullable @ref pointer array on write",
+    "NullableRefs",
+    { pool: [{ v: 1 }, { v: 2 }], list: [null, { $ref: "/pool/1" }, null] },
+    "01 02 03 00 01 00"
+  )
+);
+
 export default area(
   "layout",
   "layout items, this, leftovers, pulling out, item alignment, constraints, @ref pools and a miniature container format.",

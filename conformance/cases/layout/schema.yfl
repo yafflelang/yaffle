@@ -190,3 +190,11 @@ export struct AfterBlockMisplaced @base {
   u8 tail[1] at ofs + size
   layout { tail, data }
 }
+
+// An array of `@nullable @ref` pointers into a pool: a null element stays null (offset 0).
+struct PoolItem8 { u8 v }
+export struct NullableRefs @base {
+  PoolItem8 pool[2]
+  u8        n
+  PoolItem8 *list[n] : u8 @nullable @ref
+}

@@ -1077,7 +1077,12 @@ export class ReadEmitter extends Emitter<RCtx> {
         c.chain([
           [
             `if (${parenthesized(isNull)})`,
-            () => c.line(`${el} = ${this.nullValue(t.element, shared, ep.emptyIsNull === true)};`)
+            () => {
+              c.line(`${el} = ${this.nullValue(t.element, shared, ep.emptyIsNull === true)};`);
+              // a view's element list keeps its null elements
+              if (ctx.scanMode && ctx.fieldIndex !== undefined && x.kind === "struct")
+                this.scanner.nullKid(ctx);
+            }
           ],
           ["else", follow]
         ]);
