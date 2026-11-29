@@ -1,8 +1,8 @@
 package yaffle
 
 import (
+	"fmt"
 	"reflect"
-	"strconv"
 )
 
 // Scans: what generated readers record while a view reads a struct. A shallow scan doesn't follow
@@ -61,15 +61,15 @@ type ObjRec struct {
 	Args      []any
 	Fields    map[string]*Span
 	Parent    *ObjRec
-	// Nth tells apart values of one type that start at one position (a struct whose fields are
-	// all placed elsewhere takes no room): the scan order among them.
-	Nth int
+	// ArgsKey is the struct's arguments (part of its identity with its position and type: two
+	// values of a struct whose fields are all placed elsewhere start at one position).
+	ArgsKey string
 }
 
 type recKey struct {
-	pos int
-	t   reflect.Type
-	nth int
+	pos  int
+	t    reflect.Type
+	args string
 }
 
 type slotKey struct {
@@ -130,12 +130,7 @@ func (s *scanState) enter(r *Reader, v any) {
 		rec.Parent = t.rec
 	}
 	s.frames = append(s.frames, &scanFrame{rec: rec})
-	k := recKey{rec.Start, rec.Type, 0}
-	for s.recs[k] != nil {
-		k.nth++
-	}
-	rec.Nth = k.nth
-	s.recs[k] = rec
+	s.recs[recKey{rec.Start, rec.Type, ""}] = rec
 	s.byObj[v] = rec
 }
 
@@ -271,6 +266,15 @@ func (r *Reader) NoteArgs(args ...any) {
 			}
 		}
 		t.rec.Args = args
+		if len(args) > 0 {
+			k := recKey{t.rec.Start, t.rec.Type, ""}
+			if r.sc.recs[k] == t.rec {
+				delete(r.sc.recs, k)
+			}
+			t.rec.ArgsKey = fmt.Sprint(args...)
+			k.args = t.rec.ArgsKey
+			r.sc.recs[k] = t.rec
+		}
 	}
 }
 
@@ -345,7 +349,7 @@ func (r *Reader) Defer(name string, read func() any) {
 	key := "\x00" + name
 	if t := r.sc.top(); t != nil {
 		// one value per struct value (several may start at one position)
-		key += "\x00" + t.rec.Type.String() + "#" + strconv.Itoa(t.rec.Nth)
+		key += "\x00" + t.rec.Type.String() + "(" + t.rec.ArgsKey + ")"
 	}
 	r.sc.target(r, r.Pos, key, read, read)
 	if sp := r.sc.span(); sp != nil && len(sp.recs) > 0 {
