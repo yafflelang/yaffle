@@ -797,26 +797,26 @@ export class ExprCompiler {
           const out = e.type.kind === "array" ? e.type.element : body.type;
           const R = this.model.goValueType(out);
           return {
-            code: `yaffle.Map(${arr.code}, func(${p} ${elemGo}) ${R} { return ${this.to(b, out, ctx, "element")} })`,
+            code: `yaffle.Map(${arr.code}, ${funcLit(`func(${p} ${elemGo}) ${R}`, this.to(b, out, ctx, "element"))})`,
             gt: `[]${R}`,
             kind: "other"
           };
         }
         case "filter":
           return {
-            code: `yaffle.Filter(${arr.code}, func(${p} ${elemGo}) bool { return ${stripParens(b.code)} })`,
+            code: `yaffle.Filter(${arr.code}, ${funcLit(`func(${p} ${elemGo}) bool`, stripParens(b.code))})`,
             gt: arr.gt,
             kind: arr.kind
           };
         case "indicesWhere":
           return {
-            code: `yaffle.IndicesWhere(${arr.code}, func(${p} ${elemGo}) bool { return ${stripParens(b.code)} })`,
+            code: `yaffle.IndicesWhere(${arr.code}, ${funcLit(`func(${p} ${elemGo}) bool`, stripParens(b.code))})`,
             gt: "[]int64",
             kind: "other"
           };
         case "findIndex":
           return intE(
-            `yaffle.FindIndex(${arr.code}, func(${p} ${elemGo}) bool { return ${stripParens(b.code)} })`,
+            `yaffle.FindIndex(${arr.code}, ${funcLit(`func(${p} ${elemGo}) bool`, stripParens(b.code))})`,
             "int64",
             [-1n, LEN_MAX]
           );
@@ -1158,4 +1158,13 @@ export function bytesLiteral(hex: string): string {
   const bytes: string[] = [];
   for (let i = 0; i < hex.length; i += 2) bytes.push(`0x${hex.slice(i, i + 2)}`);
   return `[]byte{${bytes.join(", ")}}`;
+}
+
+/**
+ * A function literal returning `ret`: on one line, or (gofmt breaks it) over several when `ret`
+ * spans lines (a value encoded by a closure).
+ */
+function funcLit(head: string, ret: string): string {
+  if (!ret.includes("\n")) return `${head} { return ${ret} }`;
+  return `${head} {\n\treturn ${ret.split("\n").join("\n\t")}\n}`;
 }
