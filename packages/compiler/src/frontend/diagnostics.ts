@@ -59,6 +59,10 @@ export const DIAGNOSTIC_CODES = {
   ],
   "index-unavailable": ["error", "$index is read on a path that isn't inside an array."],
   "self-reference": ["error", "A field's read-side expression refers to the field itself."],
+  "peek-on-write": [
+    "error",
+    "`peek` outside a `[while …]` condition, in an expression the writer evaluates too."
+  ],
   // ── types ──────────────────────────────────────────────────────────────────
   "type-mismatch": ["error", "An expression has the wrong type for where it is used."],
   "value-out-of-range": ["error", "A constant doesn't fit the type it is stored in."],

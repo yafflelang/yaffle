@@ -88,6 +88,10 @@ struct Table {
   expression as its terminator value.
 - **`while`** checks a boolean condition before reading each element. Combined with
   `peek<T>(byteOffset?)`, it performs non-consuming lookahead without advancing past a sentinel.
+  `peek` is only allowed in a `while` condition, which only the reader evaluates (the writer
+  writes the elements it is given). Every other expression (an `if` or `switch` condition, a
+  length, an offset, an argument, a check, a formula) is evaluated on write too, where there is
+  nothing to peek at, so `peek` there is a compile error (`peek-on-write`).
 - **Array self-prefix & `$count`:** inside an array element's type arguments, `$count` is the
   array's element count and `arr[0..$index]` slices the elements already decoded. There,
   `sizeof` of one of those elements is the bytes it occupies where it was read or written, not a
@@ -638,7 +642,7 @@ struct RawView {
 | `sizeof(this)`, `offsetof(this)`                                                          | the current struct; for a `@base` struct, its whole region (write side)   |
 | `bytesof(this)`, `encode(this)`                                                           | self-zeroing struct bytes (`this` field + later zeroSelf fields zeroed)   |
 | `x.length`, `x[a..b]`                                                                     | element/code-unit count, bytes/array slicing                              |
-| `peek<T>(delta?)`                                                                         | non-consuming lookahead at `$offset + delta` (default `0`)                |
+| `peek<T>(delta?)`                                                                         | lookahead at `$offset + delta` (default `0`), only in `while` (§2.2)      |
 | `x is Variant`                                                                            | union variant predicate                                                   |
 | `map`, `filter`, `indicesWhere`, `isSorted`, `findIndex`, `contains`, `flatten`, `concat` | collection helpers (§4.4)                                                 |
 | `$endian`, `$offset`, `$end`, `$index`, `$count`                                          | see §5.2                                                                  |

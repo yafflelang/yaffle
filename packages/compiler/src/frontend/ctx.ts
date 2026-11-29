@@ -114,6 +114,8 @@ export interface Ctx {
   lambdaSyms?: Map<string, LambdaParamSym>;
   /** "read": earlier fields only. "write": every field. "const": no fields at all. */
   side: "read" | "write" | "const";
+  /** In a `[while …]` condition, which only the reader evaluates: `peek` is allowed. */
+  peekable?: boolean;
   /** Read side: fields with order < position are visible. */
   position: number;
   frames: CondFrame[];

@@ -111,6 +111,10 @@ const CASES: Record<string, { bad: string; good: string; message?: string | RegE
     good: "export struct R { E e[4] }\nstruct E { u8 d[$index] }"
   },
   "self-reference": { bad: "struct S { u8 n[⟦n⟧] }", good: "struct S { u8 n  u8 d[n] }" },
+  "peek-on-write": {
+    bad: "struct S { u8 a  if (⟦peek<u8>()⟧ == 0xd0) { u8 rst } }",
+    good: "struct S { u8 a  u8 rs[while peek<u8>() == 0xd0] }"
+  },
   // types
   "type-mismatch": { bad: 'struct S { u8 d[⟦"x"⟧] }', good: "struct S { u8 d[4] }" },
   "value-out-of-range": { bad: "struct S { u8 a = ⟦300⟧ }", good: "struct S { u8 a = 255 }" },

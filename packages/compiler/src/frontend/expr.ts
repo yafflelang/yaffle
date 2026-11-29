@@ -427,6 +427,16 @@ function lowerExprInner(
         el.report(ctx, e.span, "not-constant", "`peek` isn't a constant.");
         return errorExpr();
       }
+      if (!ctx.peekable) {
+        // conditions, lengths, offsets, arguments, checks and formulas are evaluated on write too
+        el.report(
+          ctx,
+          e.span,
+          "peek-on-write",
+          "`peek` reads ahead in the input, so it is only allowed in a `[while …]` condition: the writer evaluates this expression too, and there is nothing to peek at when writing."
+        );
+        return errorExpr();
+      }
       const base = el.lowerBaseType(ctx, e.targetType);
       const ir =
         base && e.targetArrays.length ? el.applyArrays(ctx, base, e.targetArrays) : base?.ir;

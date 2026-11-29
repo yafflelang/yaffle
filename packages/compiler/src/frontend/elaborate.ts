@@ -1668,7 +1668,7 @@ export class Elaborator {
     if (a.mode === "rest" || !a.expr) return { kind: "rest" };
     const expr = a.expr;
     if (a.mode === "while") {
-      const wctx: Ctx = { ...ctx, insideArray: true, insideCountedArray: false };
+      const wctx: Ctx = { ...ctx, insideArray: true, insideCountedArray: false, peekable: true };
       const p = lowerExpr(this, wctx, expr, BOOL);
       if (!isError(p) && p.type.kind !== "bool") {
         this.report(ctx, expr.span, "type-mismatch", "A `while` condition must be bool.");

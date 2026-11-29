@@ -377,6 +377,34 @@ describe("chains and non-consuming terminators", () => {
       length: { kind: "while", condition: { kind: "binary", op: "!=", left: { kind: "peek" } } }
     });
   });
+  it("peek only in a while condition: the writer evaluates every other expression", () => {
+    const msg = "only allowed in a `[while …]` condition";
+    // img-net 5: a branch chosen by lookahead (JPEG's restart marker) fails on write
+    expectDiag(
+      "struct Iv { u8 data[until it == 0xff]  if (⟦peek<u8>()⟧ == 0xd0) { u8 rst = 0xd0 } }\nexport struct R { Iv ivs[2] }",
+      "peek-on-write",
+      msg
+    );
+    expectDiag("export struct S { switch (⟦peek<u8>()⟧) { case 1: u8 a } }", "peek-on-write", msg);
+    expectDiag("export struct S { u8 d[⟦peek<u8>(1)⟧] }", "peek-on-write", msg);
+    expectDiag("export struct S { u8 a = ⟦peek<u8>(1)⟧  u8 b }", "peek-on-write", msg);
+    expectDiag("export struct S { u8 a where it != ⟦peek<u8>()⟧  u8 b }", "peek-on-write", msg);
+    expectDiag("export struct S { u8 xs[until ⟦peek<u8>()⟧ == 0]  u8 z }", "peek-on-write", msg);
+    expectDiag(
+      "struct T(u8 n) { u8 d[n] }\nexport struct S { T(⟦peek<u8>()⟧) t }",
+      "peek-on-write",
+      msg
+    );
+    expectDiag(
+      "export struct S { let p = ⟦peek<u8>()⟧  u8 xs[while p != 0]  u8 z }",
+      "peek-on-write",
+      msg
+    );
+    expectNoDiag(
+      "struct E { u8 v }\nexport struct S { E es[while $offset < $end && peek<u8>(1) != 2]  char t[while peek<u8>() != 0x20]  u8 z }",
+      "peek-on-write"
+    );
+  });
   it("predicates must be bool", () => {
     expectDiag(
       "struct B { u8 x }\nexport struct S { B bs[until ⟦it.x⟧] }",
