@@ -434,6 +434,25 @@ public sealed class Reader
         return Outside(addr);
     }
 
+    /// <summary>
+    /// Views: the value another reader of the view read at an address under a target key (a union
+    /// value's inline struct, a target, a struct of the view), so a <c>@ref</c> pointer read inside
+    /// a union value is that value.
+    /// </summary>
+    internal Func<int, string, object?>? Shared;
+
+    /// <summary>A <c>@ref</c> target another reader of the view read, now known here too.</summary>
+    private bool SharedRef<T>(long address, string key, out T value) where T : class
+    {
+        value = null!;
+        if (Shared is null || address < 0 || address > int.MaxValue) return false;
+        if (Shared((int)address, key) is not T v) return false;
+        ident[((int)address, key)] = v;
+        LastTargetEnd = (int)address;
+        value = v;
+        return true;
+    }
+
     /// <summary>The value already read at (address, key); <paramref name="nonNull"/> ignores null entries.</summary>
     private bool Cached(long address, string key, bool nonNull, out object? hit, bool @ref = false)
     {
@@ -553,6 +572,7 @@ public sealed class Reader
     public T TargetStruct<T>(long address, string key, Func<T> read, bool @ref = false) where T : class, new()
     {
         if (Cached(address, key, true, out var hit, @ref)) return (T)hit!;
+        if (@ref && SharedRef<T>(address, key, out var shared)) return shared;
         int savedMax = MaxEnd;
         var j = EnterStruct<T>(address, key);
         try
@@ -579,6 +599,7 @@ public sealed class Reader
     public async ValueTask<T> TargetStructAsync<T>(long address, string key, Func<ValueTask<T>> read, bool @ref = false) where T : class, new()
     {
         if (Cached(address, key, true, out var hit, @ref)) return (T)hit!;
+        if (@ref && SharedRef<T>(address, key, out var shared)) return shared;
         int savedMax = MaxEnd;
         var j = EnterStruct<T>(address, key);
         try

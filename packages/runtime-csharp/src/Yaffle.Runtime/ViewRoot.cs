@@ -36,7 +36,21 @@ public sealed class ViewRoot
     {
         var space = new Space(store);
         space.OnInline = (v, addr, size, key) => Targets.TryAdd((space, addr, key), (v, size));
+        // a `@ref` pointer read inside a union value to a value read elsewhere (a union value's
+        // inline struct, a target, a struct of the view) is that value
+        space.Shared = (addr, key) =>
+            Targets.TryGetValue((space, addr, key), out var t) ? t.Value
+            : TryObject(space, addr, ChildKey(key), out var o, out _) ? o
+            : null;
         return space;
+    }
+
+    /// <summary>The key a struct of the view goes by (<c>L(Le,)</c>) for a target key (<c>L(Le)</c>).</summary>
+    private static string ChildKey(string key)
+    {
+        int p = key.IndexOf('(');
+        if (p < 0 || !key.EndsWith(')')) return key;
+        return p == key.Length - 2 ? key[..p] : key[..^1] + ",)";
     }
 
     /// <summary>The root value (scanned on first access, and again after a commit).</summary>

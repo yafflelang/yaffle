@@ -103,8 +103,11 @@ public sealed class Space(ByteStore store)
     /// <summary>Views: inline values read inside union values (a pointer to one shares it).</summary>
     internal Action<object, int, int, string>? OnInline;
 
+    /// <summary>Views: the value read elsewhere in the view at an address under a target key.</summary>
+    internal Func<int, string, object?>? Shared;
+
     public Reader ReaderAt(int pos, int @base, int end, bool strict) =>
-        new(Store, strict) { Pos = pos, Base = @base, End = end, MaxEnd = pos, OnInline = OnInline };
+        new(Store, strict) { Pos = pos, Base = @base, End = end, MaxEnd = pos, OnInline = OnInline, Shared = Shared };
 }
 
 /// <summary>The view bookkeeping of one scanned struct value.</summary>
