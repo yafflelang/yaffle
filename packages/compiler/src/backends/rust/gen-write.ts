@@ -2112,13 +2112,21 @@ export class WriteGen {
       // `u32 offsets[n] = offsets(items)`: n known now, the elements after layout
       const n = tmp("n");
       let count: string;
-      if (t.length.kind === "count")
-        count = `yr::int::len(${asInt(compile(ectx, t.length.expr))})?`;
-      else {
+      // `offsets(items)`: one element per element of `items`
+      const d = info.derive;
+      const a = d?.kind === "call" ? d.args[0] : undefined;
+      const src = a?.kind === "field" ? fieldAt(this.sm, a.name, scope) : undefined;
+      if (t.length.kind === "count") {
+        const isOffsets =
+          d?.kind === "call" && d.callee.kind === "builtin" && d.callee.name === "offsets";
+        if (src && isOffsets && this.m.isLateExpr(this.sm, t.length.expr, scope)) {
+          // a count known only after layout (`let n = bytesof(h)[2]` over a size the layout
+          // fills in) can't reserve the room now: checked against items' length after layout
+          count = `${fieldPlace(src, "v")}.len()`;
+          this.lengthCheck(t.length.expr, count, env);
+        } else count = `yr::int::len(${asInt(compile(ectx, t.length.expr))})?`;
+      } else {
         // `offsets(items)` with a `rest` or `until` length: one per element of `items`
-        const d = info.derive;
-        const a = d?.kind === "call" ? d.args[0] : undefined;
-        const src = a?.kind === "field" ? fieldAt(this.sm, a.name, scope) : undefined;
         if (!src || (t.length.kind !== "rest" && t.length.kind !== "until"))
           throw new BackendError(
             `${this.sm.name}.${info.name}: a layout-dependent array of this length is not supported`

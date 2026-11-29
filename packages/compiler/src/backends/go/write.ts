@@ -1202,14 +1202,29 @@ export class WriteEmitter extends Emitter<WCtx> {
       });
       return body.toString();
     };
-    // the length of an array derived as `offsets(items)` (rest or until): that of items
-    const offsetsLen = (lctx: WCtx): string => {
+    // the array an `offsets(items)` value measures: items
+    const offsetsArr = (lctx: WCtx): string => {
       const src = offsetsSource(derive);
       const sf = src !== undefined ? this.model.field(ctx.s, src, ctx.scope ?? []) : undefined;
       const st = sf?.field?.type;
       if (!src || !st)
         throw new BackendError("cannot write a deferred array whose length is not known");
-      return `len(${this.fieldRef(src, valueTypeOf(this.model, st), lctx).code})`;
+      return this.fieldRef(src, valueTypeOf(this.model, st), lctx).code;
+    };
+    // the length of an array derived as `offsets(items)` (rest or until): that of items
+    const offsetsLen = (lctx: WCtx): string => `len(${offsetsArr(lctx)})`;
+    // a count known only after layout (`let n = bytesof(h)[2]` over a size the layout fills in)
+    // can't reserve the room now: `offsets(items)` has one element per element of items, and the
+    // count is checked against that after layout
+    const countLen = (e: IrExpr, lctx: WCtx): string => {
+      if (
+        offsetsSource(derive) === undefined ||
+        this.deriveClass(ctx.s, e, [], ctx.scope) === "value"
+      )
+        return this.len(e, lctx);
+      const arr = offsetsArr(lctx);
+      this.lengthCheck(e, lctx, arr);
+      return `len(${arr})`;
     };
     const leaf = (tt: IrType, raw: string, lctx: WCtx): string | null => {
       const c = this.code;
@@ -1267,7 +1282,7 @@ export class WriteEmitter extends Emitter<WCtx> {
           const el = stripLayers(tt.element);
           const n = c.fresh("n");
           c.line(
-            `${n} := ${tt.length.kind === "count" ? this.len(tt.length.expr, lctx) : offsetsLen(lctx)}`
+            `${n} := ${tt.length.kind === "count" ? countLen(tt.length.expr, lctx) : offsetsLen(lctx)}`
           );
           const get = c.fresh("dv");
           const k = c.fresh("k");
@@ -1319,7 +1334,7 @@ export class WriteEmitter extends Emitter<WCtx> {
             )
               break;
             const n =
-              tt.length.kind === "count" ? this.len(tt.length.expr, lctx) : offsetsLen(lctx);
+              tt.length.kind === "count" ? countLen(tt.length.expr, lctx) : offsetsLen(lctx);
             c.line(`w.DeferBytes(${n}, ${phase}, ${compute(raw, "[]byte")})`);
             if (tt.length.kind === "until")
               c.line(`w.U8(${this.byteOf(this.expr(tt.length.terminator, lctx))})`);

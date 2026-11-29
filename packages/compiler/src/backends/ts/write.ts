@@ -1354,10 +1354,10 @@ export class WriteEmitter {
             break;
           }
           const n = c.fresh("$n");
+          const m = raw.match(/^\$rt\.offsets\(\$o_([A-Za-z0-9_$]+)/);
           if (tt.length.kind === "count") {
-            c.line(`const ${n} = ${this.len(tt.length.expr, lctx)};`);
+            c.line(`const ${n} = ${this.offsetsCount(tt.length.expr, m?.[1], lctx)};`);
           } else {
-            const m = raw.match(/^\$rt\.offsets\(\$o_([A-Za-z0-9_$]+)/);
             if (m) c.line(`const ${n} = $rt.arrayValue(${prop("$v", m[1]!)}).length;`);
             else c.line(`const ${n} = ${raw}.length;`);
           }
@@ -1405,10 +1405,10 @@ export class WriteEmitter {
             this.model.staticSize(tt) === undefined
           ) {
             let nExpr: string;
+            const m = raw.match(/^\$rt\.toBytes\(\$rt\.offsets\(\$o_([A-Za-z0-9_$]+)/);
             if (tt.length.kind === "count") {
-              nExpr = this.len(tt.length.expr, lctx);
+              nExpr = this.offsetsCount(tt.length.expr, m?.[1], lctx);
             } else {
-              const m = raw.match(/^\$rt\.toBytes\(\$rt\.offsets\(\$o_([A-Za-z0-9_$]+)/);
               nExpr = m ? `$rt.arrayValue(${prop("$v", m[1]!)}).length` : `${raw}.length`;
             }
             c.line(`$w.deferBytes(${nExpr}, ${compute(raw)}, ${phase});`);
@@ -1639,6 +1639,20 @@ export class WriteEmitter {
     const defer = ctx.inCodec ? "$w.deferCheckLate" : "$w.deferCheck";
     this.code.line(`${defer}(() => $rt.checkLength($rt.arrayValue(${value}).length, ${n}));`);
     return undefined;
+  }
+
+  /**
+   * The element count of an array computed after layout (`u8 offs[n] = offsets(items)`). A count
+   * known only after layout (`let n = bytesof(h)[2]` over a size the layout fills in) can't
+   * reserve the room now: an `offsets(items)` array has one element per element of `items`, and
+   * the count is checked against that after layout.
+   */
+  offsetsCount(count: IrExpr, items: string | undefined, ctx: WCtx): string {
+    if (items === undefined || this.deriveClass(ctx.s, count, [], ctx.scope) === "value")
+      return this.len(count, ctx);
+    const arr = prop("$v", items);
+    this.lengthCheck(count, ctx, arr);
+    return `$rt.arrayValue(${arr}).length`;
   }
 
   /**

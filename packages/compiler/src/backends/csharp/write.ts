@@ -1294,6 +1294,16 @@ export class WriteEmitter extends Emitter<WCtx> {
       const items = this.fieldRef(name, valueTypeOf(this.model, arr.type), lctx).code;
       return `(long)Rt.Check.Array(${items}).Count`;
     };
+    // a count known only after layout (`let n = bytesof(h)[2]` over a size the layout fills in)
+    // can't reserve the room now: `offsets(items)` has one element per element of items, and the
+    // count is checked against that after layout
+    const countLen = (e: IrExpr, lctx: WCtx): string => {
+      if (offsetsArg(derive) === undefined || this.deriveClass(ctx.s, e, [], ctx.scope) === "value")
+        return this.len(e, lctx);
+      const n = offsetsCount(lctx);
+      this.lengthCheck(e, lctx, n);
+      return n;
+    };
     const compute = (raw: string, out: (it: string) => string, withChecks: boolean): string => {
       const body = new Code();
       body.line("() =>");
@@ -1377,7 +1387,7 @@ export class WriteEmitter extends Emitter<WCtx> {
           if (len.kind !== "count" && len.kind !== "rest" && len.kind !== "until") break;
           const n = c.fresh("n");
           c.line(
-            `long ${n} = ${len.kind === "count" ? this.len(len.expr, lctx) : offsetsCount(lctx)};`
+            `long ${n} = ${len.kind === "count" ? countLen(len.expr, lctx) : offsetsCount(lctx)};`
           );
           const get = c.fresh("dv");
           const k = c.fresh("k");
@@ -1404,7 +1414,7 @@ export class WriteEmitter extends Emitter<WCtx> {
             (len.kind === "count" || len.kind === "rest" || len.kind === "until") &&
             this.model.staticSize(tt) === undefined
           ) {
-            const n = len.kind === "count" ? this.len(len.expr, lctx) : offsetsCount(lctx);
+            const n = len.kind === "count" ? countLen(len.expr, lctx) : offsetsCount(lctx);
             c.line(`__w.DeferBytes(${n}, ${fn(it => it)}, ${phase});`);
             if (len.kind === "until")
               c.line(`__w.Int(Rt.Prim.U8, ${this.num(len.terminator, lctx)}, true);`);

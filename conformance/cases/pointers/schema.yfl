@@ -146,6 +146,12 @@ export struct ElemOffsets { u8 n  u8 offsets[n]  OfsItem items[n] at offsets[$in
 export struct ElemOffsets32 { u8 n  u32 offsets[n]  u8 pad  OfsItem items[n] at offsets[$index] }
 // read by another formula: the offsets stay a required input
 export struct ElemOffsetsRead { u8 n  u8 offsets[n]  OfsItem items[n] at offsets[$index]  u8 first = n > 0 ? offsets[0] : 0 }
+// the count is known only after layout (the bytes of a header whose size the writer fills in): the
+// offsets left out are as many as the items, and the count is checked after layout
+struct OfsPair { u8 a  u8 n }
+struct OfsHead { u8 size  OfsPair v @size(size) }
+export struct ElemOffsetsLateCount @base { OfsHead h  let n = bytesof(h)[2]  u8 offs[n]  OfsItem items[n] at offs[$index] }
+export struct ElemOffsetsLateCount16 @base { OfsHead h  let n = encode(h)[2]  u16 offs[n]  OfsItem items[n] at offs[$index] }
 
 // Targets past the @size window they are read in are read up to the end of the byte space (the
 // writer lays them out after the base's inline bytes); targets inside the window keep its end.

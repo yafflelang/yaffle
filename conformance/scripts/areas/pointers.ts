@@ -609,6 +609,40 @@ add(
   )
 );
 
+// the count comes from the bytes of a header whose @size field the writer fills in: h is 02 0302
+// (3 bytes), the offsets follow at 3, the items at 5 and 7 (u16 offsets: at 7 and 9)
+const lateHead = { v: { a: 3, n: 2 } };
+add(
+  parse(
+    "element offsets with a count known after layout",
+    "ElemOffsetsLateCount",
+    "020302 0507 01aa 01bb",
+    {
+      h: { size: 2, v: { a: 3, n: 2 } },
+      offs: "0507",
+      items: ofsItems
+    }
+  ),
+  ser(
+    "element offsets with a count known after layout, left out",
+    "ElemOffsetsLateCount",
+    { h: lateHead, items: [{ d: "aa" }, { d: "bb" }] },
+    "020302 0507 01aa 01bb"
+  ),
+  serr(
+    "element offsets with a count known after layout: too few items",
+    "ElemOffsetsLateCount",
+    { h: lateHead, items: [{ d: "aa" }] },
+    "DERIVE"
+  ),
+  ser(
+    "u16 element offsets with a count known after layout, left out",
+    "ElemOffsetsLateCount16",
+    { h: lateHead, items: [{ d: "aa" }, { d: "bb" }] },
+    "020302 0700 0900 01aa 01bb"
+  )
+);
+
 // H5: targets past the @size window they are read in leave it (up to the byte space's end)
 add(
   parseOnly("an `at` target past its @size window", "WindowAt", "02 0300 77", {

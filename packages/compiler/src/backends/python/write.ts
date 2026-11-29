@@ -1206,13 +1206,23 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
     derive?: IrExpr
   ): string | null {
     const vt = valueTypeOf(this.model, t);
-    // `x[] = offsets(items)` with a `rest`/`until` length: as many elements as `items` has
-    const offsetsCount = (): string => {
+    // the array an `offsets(items)` value measures: items
+    const offsetsArr = (): string => {
       const name = offsetsArg(derive);
       const arr = name !== undefined ? this.model.field(ctx.s, name, ctx.scope)?.field : undefined;
       if (!name || !arr) throw new Error("internal: a deferred length that is not offsets()");
-      const items = this.fieldRef(name, valueTypeOf(this.model, arr.type), ctx).code;
-      return `len(_rt.array_value(${stripParens(items)}))`;
+      return stripParens(this.fieldRef(name, valueTypeOf(this.model, arr.type), ctx).code);
+    };
+    // `x[] = offsets(items)` with a `rest`/`until` length: as many elements as `items` has
+    const offsetsCount = (): string => `len(_rt.array_value(${offsetsArr()}))`;
+    // a count known only after layout (`let n = bytesof(h)[2]` over a size the layout fills in)
+    // can't reserve the room now: `offsets(items)` has one element per element of items, and the
+    // count is checked against that after layout
+    const countLen = (e: IrExpr, lctx: WCtx): string => {
+      if (offsetsArg(derive) === undefined || this.deriveClass(ctx.s, e, [], ctx.scope) === "value")
+        return this.len(e, lctx);
+      this.lengthCheck(e, lctx, `_rt.array_value(${offsetsArr()})`);
+      return offsetsCount();
     };
     const compute = (raw: string): string =>
       this.closure(false, () => {
@@ -1275,7 +1285,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
           const len = tt.length;
           if (len.kind !== "count" && len.kind !== "rest" && len.kind !== "until") break;
           const n = c.fresh("n");
-          c.line(`${n} = ${len.kind === "count" ? this.len(len.expr, lctx) : offsetsCount()}`);
+          c.line(`${n} = ${len.kind === "count" ? countLen(len.expr, lctx) : offsetsCount()}`);
           const get = c.fresh("dv");
           const k = c.fresh("k");
           c.line(`${get} = _rt.memo(${compute(raw)})`);
@@ -1313,7 +1323,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
             (len.kind === "count" || len.kind === "rest" || len.kind === "until") &&
             this.model.staticSize(tt) === undefined
           ) {
-            const n = len.kind === "count" ? this.len(len.expr, lctx) : offsetsCount();
+            const n = len.kind === "count" ? countLen(len.expr, lctx) : offsetsCount();
             c.line(`_w.defer_bytes(${n}, ${compute(raw)}, ${phase})`);
             if (len.kind === "until") c.line(`_w.u8(${this.num(len.terminator, lctx)})`);
             return null;

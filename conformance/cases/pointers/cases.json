@@ -814,6 +814,37 @@
       "error": { "phase": "serialize", "code": "INPUT" }
     },
     {
+      "name": "element offsets with a count known after layout",
+      "root": "ElemOffsetsLateCount",
+      "bytes": "020302 0507 01aa 01bb",
+      "json": {
+        "h": { "size": 2, "v": { "a": 3, "n": 2 } },
+        "offs": "0507",
+        "items": [
+          { "len": 1, "d": "aa" },
+          { "len": 1, "d": "bb" }
+        ]
+      }
+    },
+    {
+      "name": "element offsets with a count known after layout, left out",
+      "root": "ElemOffsetsLateCount",
+      "input": { "h": { "v": { "a": 3, "n": 2 } }, "items": [{ "d": "aa" }, { "d": "bb" }] },
+      "bytes": "020302 0507 01aa 01bb"
+    },
+    {
+      "name": "element offsets with a count known after layout: too few items",
+      "root": "ElemOffsetsLateCount",
+      "input": { "h": { "v": { "a": 3, "n": 2 } }, "items": [{ "d": "aa" }] },
+      "error": { "phase": "serialize", "code": "DERIVE" }
+    },
+    {
+      "name": "u16 element offsets with a count known after layout, left out",
+      "root": "ElemOffsetsLateCount16",
+      "input": { "h": { "v": { "a": 3, "n": 2 } }, "items": [{ "d": "aa" }, { "d": "bb" }] },
+      "bytes": "020302 0700 0900 01aa 01bb"
+    },
+    {
       "name": "an `at` target past its @size window",
       "root": "WindowAt",
       "roundtrip": false,

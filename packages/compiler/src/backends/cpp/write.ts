@@ -1242,13 +1242,24 @@ export class WriteEmitter extends Emitter<WCtx> {
       });
       return body.toString();
     };
-    // `x[] = offsets(items)` with a `rest`/`until` length: as many elements as `items` has
-    const offsetsCount = (): string => {
+    // the array an `offsets(items)` value measures: items
+    const offsetsArr = (): string => {
       const name = offsetsArg(derive);
       if (name === undefined) throw new Error("internal: a deferred length that is not offsets()");
       const ref = this.model.field(ctx.s, name, ctx.scope ?? []);
       if (!ref) throw new Error(`unknown field ${name}`);
-      return `yaffle::size_of(${this.inputMember(ctx.s, this.model.slotOf(ctx.s, ref))})`;
+      return this.inputMember(ctx.s, this.model.slotOf(ctx.s, ref));
+    };
+    // `x[] = offsets(items)` with a `rest`/`until` length: as many elements as `items` has
+    const offsetsCount = (): string => `yaffle::size_of(${offsetsArr()})`;
+    // a count known only after layout (`let n = bytesof(h)[2]` over a size the layout fills in)
+    // can't reserve the room now: `offsets(items)` has one element per element of items, and the
+    // count is checked against that after layout
+    const countLen = (e: IrExpr, lctx: WCtx): string => {
+      if (offsetsArg(derive) === undefined || this.deriveClass(ctx.s, e, [], ctx.scope) === "value")
+        return this.len(e, lctx);
+      this.lengthCheck(e, lctx, offsetsArr());
+      return offsetsCount();
     };
     const leaf = (tt: IrType, raw: string, lctx: WCtx): string | null => {
       const c = this.code;
@@ -1315,7 +1326,7 @@ export class WriteEmitter extends Emitter<WCtx> {
             break;
           const n = c.fresh("n");
           c.line(
-            `const std::int64_t ${n} = ${tt.length.kind === "count" ? this.len(tt.length.expr, lctx) : offsetsCount()};`
+            `const std::int64_t ${n} = ${tt.length.kind === "count" ? countLen(tt.length.expr, lctx) : offsetsCount()};`
           );
           const get = c.fresh("dv");
           const k = c.fresh("k");
@@ -1358,7 +1369,7 @@ export class WriteEmitter extends Emitter<WCtx> {
               tt.length.kind === "until") &&
             this.model.staticSize(tt) === undefined
           ) {
-            const n = tt.length.kind === "count" ? this.len(tt.length.expr, lctx) : offsetsCount();
+            const n = tt.length.kind === "count" ? countLen(tt.length.expr, lctx) : offsetsCount();
             c.line(
               `w.defer_bytes(${n}, ${compute(raw, "yaffle::Bytes", v => `yaffle::Bytes(${v})`)}, ${phase});`
             );

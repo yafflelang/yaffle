@@ -389,7 +389,9 @@ An array placed element-wise (`elementPlacement`) has one placeable per owned el
 are fixed at their offsets, unless `elementPlacement.givenBy` is set (`T items[n] at offsets[$index]`),
 where `offsets` is `input: "optional"` with `derive: offsets(items)`: when the input gives `offsets`,
 each element goes exactly at its offset; otherwise the elements are laid out in order and `offsets`
-is derived afterwards. `elementPlacement.laidOut` marks an offset known only after layout, by the
+is derived afterwards. The derived `offsets` has one element per element of `items`: when the count
+is known only after layout (`let n = bytesof(h)[2]` over a header whose size the writer fills in),
+the writer reserves that many and checks the count after layout. `elementPlacement.laidOut` marks an offset known only after layout, by the
 rule above (a pointer array `Record *recs[n] : u64`, whose slots are `offsets(recs)`): the elements
 are laid out in order, and the same object placed twice is one target.
 
