@@ -1887,6 +1887,17 @@ export class WriteGen {
       case "bool":
         return this.emit(`w.bool(${p});`);
       case "string": {
+        if (t.length.kind === "count" && this.m.isLateExpr(this.sm, t.length.expr, env.scope)) {
+          // a count known only after the string is written (`u16 n = sizeof(name)  char name[n]`):
+          // the string is written as it is, and its code units checked against the count after layout
+          const so = tmp("so");
+          this.emit(
+            `let ${so} = w.mark().off;`,
+            `w.string(&${p}, ${encodingRust(t.encoding)}, ${endianCode(t.endian, env.endian)}, yr::StrLen::${t.exact ? "RestExact" : "Rest"}(0))?;`
+          );
+          this.lengthCheck(t.length.expr, `((w.mark().off - ${so}) / ${t.unit})`, env);
+          return;
+        }
         const len =
           t.length.kind === "count"
             ? `yr::StrLen::${t.exact ? "Exact" : "Count"}(yr::int::len(${asInt(compile(this.ctx(env, "eager"), t.length.expr))})?)`

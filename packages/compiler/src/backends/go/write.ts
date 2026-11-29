@@ -1411,6 +1411,21 @@ export class WriteEmitter extends Emitter<WCtx> {
           c.line(`w.StrUntilTerm(${value}, ${t.unit}, ${encConst(t.encoding)}, ${le}, ${term})`);
           return null;
         }
+        if (
+          t.length.kind === "count" &&
+          this.deriveClass(ctx.s, t.length.expr, [], ctx.scope) !== "value"
+        ) {
+          // a count known only after the string is written (`u16 n = sizeof(name)  char name[n]`):
+          // the string is written as it is, and its code units checked against the count after layout
+          const so = c.fresh("so");
+          c.line(`${so} := w.Offset()`);
+          if (t.exact) c.line(`w.StrRestExact(${value}, ${encConst(t.encoding)}, ${le})`);
+          else c.line(`w.Str(${value}, ${t.unit}, ${encConst(t.encoding)}, ${le}, 'r', 0)`);
+          const su = c.fresh("su");
+          c.line(`${su} := (w.Offset() - ${so}) / ${t.unit}`);
+          this.lengthCheck(t.length.expr, ctx, value, su);
+          return null;
+        }
         const mode = t.length.kind === "count" ? "'c'" : "'r'";
         const n = t.length.kind === "count" ? this.len(t.length.expr, ctx) : "0";
         if (t.exact && t.length.kind === "count")
@@ -1560,15 +1575,16 @@ export class WriteEmitter extends Emitter<WCtx> {
    * or positions (`u8 gap[tOfs - 0x19 - $offset]`), the check runs after layout instead and this
    * returns undefined.
    */
-  private lengthCheck(e: IrExpr, ctx: WCtx, value: string): string | undefined {
+  private lengthCheck(e: IrExpr, ctx: WCtx, value: string, actual?: string): string | undefined {
     if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const d = this.deferredCtx(ctx);
     const n = d.used(this.len(e, d.ctx));
+    const got = actual ?? `len(${value})`;
     // inside a codec region, the check may read sizes of the layers around it: run it last
     this.code.line(
       ctx.inCodec
-        ? `w.DeferCheckLate(func() { yaffle.CheckLength(len(${value}), ${n}) })`
-        : `w.DeferCheck(0, func() { yaffle.CheckLength(len(${value}), ${n}) })`
+        ? `w.DeferCheckLate(func() { yaffle.CheckLength(${got}, ${n}) })`
+        : `w.DeferCheck(0, func() { yaffle.CheckLength(${got}, ${n}) })`
     );
     return undefined;
   }

@@ -123,6 +123,11 @@ is computed from its own length or size (`u16 n = c ? name.length : name.length 
 as the last field of a union variant there, when every use of the structs around it is such a
 window).
 
+A length computed from the string's own size (`u16 n = sizeof(name)  char name[n]`) is known only
+once the string is written: the writer writes the string as it is (no NUL padding) and checks after
+layout that the length gives its code units (`DERIVE` otherwise, as for `char16 name[n]`, whose
+size is twice its units).
+
 ### 2.4 Constants and checks
 
 ```c

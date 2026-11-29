@@ -1386,9 +1386,23 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
           c.line(`_w.str(${v}, ${t.unit}, ${pyStr(t.encoding)}, ${le}, "until"${tail})`);
           return null;
         }
+        const exact = t.exact ? ", True" : "";
+        if (
+          t.length.kind === "count" &&
+          this.deriveClass(ctx.s, t.length.expr, [], ctx.scope) !== "value"
+        ) {
+          // a count known only after the string is written (`u16 n = sizeof(name)  char name[n]`):
+          // the string is written as it is, and its code units checked against the count after layout
+          const so = c.fresh("so");
+          c.line(`${so} = _w.offset`);
+          c.line(`_w.str(${v}, ${t.unit}, ${pyStr(t.encoding)}, ${le}, "rest", 0${exact})`);
+          const su = c.fresh("su");
+          c.line(`${su} = (_w.offset - ${so}) // ${t.unit}`);
+          this.lengthCheck(t.length.expr, ctx, value, su);
+          return null;
+        }
         const n =
           t.length.kind === "count" ? `, ${this.len(t.length.expr, ctx)}` : t.exact ? ", 0" : "";
-        const exact = t.exact ? ", True" : "";
         c.line(
           `_w.str(${v}, ${t.unit}, ${pyStr(t.encoding)}, ${le}, ${pyStr(t.length.kind)}${n}${exact})`
         );
@@ -1487,21 +1501,20 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
    * sizes or positions (`u8 gap[tOfs - 0x19 - $offset]`), the check runs after layout instead and
    * this returns undefined.
    */
-  private lengthCheck(e: IrExpr, ctx: WCtx, value: string): string | undefined {
+  private lengthCheck(e: IrExpr, ctx: WCtx, value: string, actual?: string): string | undefined {
     if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const n = this.len(e, this.deferredCtx(ctx));
+    const got = actual ?? `_rt.size_of(${stripParens(value)})`;
     // inside a codec region, the check may read sizes of the layers around it: run it last
     if (ctx.inCodec) {
       const chk = this.closure(false, () => {
-        this.code.line(`_rt.check_length(_rt.size_of(${stripParens(value)}), ${n})`);
+        this.code.line(`_rt.check_length(${got}, ${n})`);
         return null;
       });
       this.code.line(`_w.defer_check_late(${chk})`);
       return undefined;
     }
-    this.deferCheck(() =>
-      this.code.line(`_rt.check_length(_rt.size_of(${stripParens(value)}), ${n})`)
-    );
+    this.deferCheck(() => this.code.line(`_rt.check_length(${got}, ${n})`));
     return undefined;
   }
 

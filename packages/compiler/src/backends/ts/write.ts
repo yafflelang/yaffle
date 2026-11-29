@@ -1507,9 +1507,23 @@ export class WriteEmitter {
           );
           return null;
         }
+        const exact = t.exact ? ", true" : "";
+        if (
+          t.length.kind === "count" &&
+          this.deriveClass(ctx.s, t.length.expr, [], ctx.scope) !== "value"
+        ) {
+          // a count known only after the string is written (`u16 n = sizeof(name)  char name[n]`):
+          // the string is written as it is, and its code units checked against the count after layout
+          const so = c.fresh("$so");
+          c.line(`const ${so} = $w.offset;`);
+          c.line(`$w.str(${value}, ${t.unit}, ${str(t.encoding)}, ${le}, "rest", 0${exact});`);
+          const su = c.fresh("$su");
+          c.line(`const ${su} = ($w.offset - ${so}) / ${t.unit};`);
+          this.lengthCheck(t.length.expr, ctx, value, su);
+          return null;
+        }
         const n =
           t.length.kind === "count" ? `, ${this.len(t.length.expr, ctx)}` : t.exact ? ", 0" : "";
-        const exact = t.exact ? ", true" : "";
         c.line(`$w.str(${value}, ${t.unit}, ${str(t.encoding)}, ${le}, ${str(mode)}${n}${exact});`);
         return null;
       }
@@ -1632,12 +1646,13 @@ export class WriteEmitter {
    * sizes or positions (`u8 gap[tOfs - 0x19 - $offset]`), the check runs after layout instead and
    * this returns undefined.
    */
-  lengthCheck(e: IrExpr, ctx: WCtx, value: string): string | undefined {
+  lengthCheck(e: IrExpr, ctx: WCtx, value: string, actual?: string): string | undefined {
     if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const n = this.len(e, this.deferredCtx(ctx));
     // inside a codec region, the check may read sizes of the layers around it: run it last
     const defer = ctx.inCodec ? "$w.deferCheckLate" : "$w.deferCheck";
-    this.code.line(`${defer}(() => $rt.checkLength($rt.arrayValue(${value}).length, ${n}));`);
+    const got = actual ?? `$rt.arrayValue(${value}).length`;
+    this.code.line(`${defer}(() => $rt.checkLength(${got}, ${n}));`);
     return undefined;
   }
 

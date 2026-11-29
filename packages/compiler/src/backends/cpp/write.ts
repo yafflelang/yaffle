@@ -1445,7 +1445,19 @@ export class WriteEmitter extends Emitter<WCtx> {
       case "string": {
         const le = t.unit === 1 ? "true" : this.leOf(t.endian, ctx);
         const enc = `yaffle::Encoding::${t.encoding}`;
-        if (t.length.kind === "count") {
+        if (
+          t.length.kind === "count" &&
+          this.deriveClass(ctx.s, t.length.expr, [], ctx.scope) !== "value"
+        ) {
+          // a count known only after the string is written (`u16 n = sizeof(name)  char name[n]`):
+          // the string is written as it is, and its code units checked against the count after layout
+          const so = c.fresh("so");
+          c.line(`const std::int64_t ${so} = w.offset();`);
+          c.line(
+            `w.str(${value}, ${t.unit}, ${enc}, ${le}, yaffle::Writer::StrMode::Rest, 0${t.exact ? ", true" : ""});`
+          );
+          this.lengthCheck(t.length.expr, ctx, value, `(w.offset() - ${so}) / ${t.unit}`);
+        } else if (t.length.kind === "count") {
           c.line(
             `w.str(${value}, ${t.unit}, ${enc}, ${le}, yaffle::Writer::StrMode::Count, ${this.len(t.length.expr, ctx)}${t.exact ? ", true" : ""});`
           );
@@ -1591,10 +1603,10 @@ export class WriteEmitter extends Emitter<WCtx> {
    * The length a count expression gives, for checking the written value. When it depends on sizes
    * or positions, the check runs after layout instead and this returns undefined.
    */
-  lengthCheck(e: IrExpr, ctx: WCtx, value: string): string | undefined {
+  lengthCheck(e: IrExpr, ctx: WCtx, value: string, actual?: string): string | undefined {
     if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const sz = this.code.fresh("sz");
-    this.code.line(`const std::int64_t ${sz} = yaffle::size_of(${value});`);
+    this.code.line(`const std::int64_t ${sz} = ${actual ?? `yaffle::size_of(${value})`};`);
     const n = this.int(e, this.deferredCtx(ctx));
     // inside a codec region, the check may read sizes of the layers around it: run it last
     const defer = ctx.inCodec ? "w.defer_check_late" : "w.defer_check";

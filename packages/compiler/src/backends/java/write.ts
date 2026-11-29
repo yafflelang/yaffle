@@ -1496,7 +1496,19 @@ export class WriteEmitter extends Emitter<WCtx> {
       case "string": {
         const le = t.unit === 1 ? "true" : this.leOf(t.endian, ctx);
         const enc = `${this.use("Encoding")}.${t.encoding.toUpperCase()}`;
-        if (t.length.kind === "count") {
+        if (
+          t.length.kind === "count" &&
+          this.deriveClass(ctx.s, t.length.expr, [], ctx.scope) !== "value"
+        ) {
+          // a count known only after the string is written (`u16 n = sizeof(name)  char name[n]`):
+          // the string is written as it is, and its code units checked against the count after layout
+          const so = c.fresh("$so");
+          c.line(`final int ${so} = $w.offset();`);
+          c.line(`$w.strRest(${value}, ${t.unit}, ${enc}, ${le}${t.exact ? ", true" : ""});`);
+          const su = c.fresh("$su");
+          c.line(`final int ${su} = ($w.offset() - ${so}) / ${t.unit};`);
+          this.lengthCheck(t.length.expr, ctx, value, false, su);
+        } else if (t.length.kind === "count") {
           c.line(
             `$w.strFixed(${value}, ${t.unit}, ${enc}, ${le}, ${this.len(t.length.expr, ctx)}${t.exact ? ", true" : ""});`
           );
@@ -1627,10 +1639,16 @@ export class WriteEmitter extends Emitter<WCtx> {
    * sizes or positions (`u8 gap[tOfs - 0x19 - $offset]`), the check runs after layout instead and
    * this returns undefined.
    */
-  private lengthCheck(e: IrExpr, ctx: WCtx, value: string, bytes: boolean): string | undefined {
+  private lengthCheck(
+    e: IrExpr,
+    ctx: WCtx,
+    value: string,
+    bytes: boolean,
+    actual?: string
+  ): string | undefined {
     if (this.deriveClass(ctx.s, e, [], ctx.scope) === "value") return this.len(e, ctx);
     const n = this.len(e, this.deferredCtx(ctx));
-    const size = bytes ? `${value}.length` : `${value}.size()`;
+    const size = actual ?? (bytes ? `${value}.length` : `${value}.size()`);
     // inside a codec region, the check may read sizes of the layers around it: run it last
     this.code.line(
       ctx.inCodec

@@ -538,6 +538,60 @@
       "root": "FormulaLength",
       "bytes": "00 0600 610000006200",
       "json": { "c": false, "n": 6, "name": "a\u0000b" }
+    },
+    {
+      "name": "length from the string's size",
+      "root": "SizeofLength",
+      "bytes": "0200 6162",
+      "json": { "n": 2, "name": "ab" }
+    },
+    {
+      "name": "length from the string's size, on write",
+      "root": "SizeofLength",
+      "input": { "name": "abc" },
+      "bytes": "0300 616263"
+    },
+    {
+      "name": "length from the string's size keeps NULs",
+      "root": "SizeofLength",
+      "bytes": "0300 610062",
+      "json": { "n": 3, "name": "a\u0000b" }
+    },
+    {
+      "name": "half a length from a char16 string's size",
+      "root": "SizeofLength16",
+      "bytes": "0400 61006200",
+      "json": { "n": 4, "name": "ab" }
+    },
+    {
+      "name": "half a length from a char16 string's size, on write",
+      "root": "SizeofLength16",
+      "input": { "name": "abc" },
+      "bytes": "0600 610062006300"
+    },
+    {
+      "name": "a char16 string's size as its unit count",
+      "root": "SizeofUnits16",
+      "input": { "name": "ab" },
+      "error": { "phase": "serialize", "code": "DERIVE" }
+    },
+    {
+      "name": "lengths from the sizes of element strings",
+      "root": "SizeofItems",
+      "bytes": "02 02 6162 01 63",
+      "json": {
+        "c": 2,
+        "items": [
+          { "n": 2, "s": "ab" },
+          { "n": 1, "s": "c" }
+        ]
+      }
+    },
+    {
+      "name": "lengths from the sizes of element strings, on write",
+      "root": "SizeofItems",
+      "input": { "items": [{ "s": "xyz" }, { "s": "" }] },
+      "bytes": "02 03 78797a 00"
     }
   ]
 }

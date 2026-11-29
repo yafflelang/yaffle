@@ -1477,6 +1477,22 @@ export class WriteEmitter extends Emitter<WCtx> {
         const le = t.unit === 1 ? "true" : this.leOf(t.endian, ctx);
         if (t.length.kind !== "count" && t.length.kind !== "until" && t.length.kind !== "rest")
           throw new Error(`not implemented: ${t.length.kind} strings`);
+        if (
+          t.length.kind === "count" &&
+          this.deriveClass(ctx.s, t.length.expr, [], ctx.scope) !== "value"
+        ) {
+          // a count known only after the string is written (`u16 n = sizeof(name)  char name[n]`):
+          // the string is written as it is, and its code units checked against the count after layout
+          const so = c.fresh("so");
+          c.line(`int ${so} = __w.Offset;`);
+          c.line(
+            `__w.Str(${value}, ${t.unit}, Rt.TextEncoding.${encName(t.encoding)}, ${le}, Rt.StrMode.Rest${t.exact ? ", exact: true" : ""});`
+          );
+          const su = c.fresh("su");
+          c.line(`long ${su} = (__w.Offset - ${so}) / ${t.unit};`);
+          this.lengthCheck(t.length.expr, ctx, su);
+          return null;
+        }
         const mode = { count: "Count", until: "Until", rest: "Rest" }[t.length.kind];
         const n = t.length.kind === "count" ? `, ${this.len(t.length.expr, ctx)}` : "";
         // a custom terminator code unit (0 by default)

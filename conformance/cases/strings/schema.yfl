@@ -73,3 +73,12 @@ export struct FormulaLength {
   u16  n = c ? name.length : name.length * 2
   if (c) { char name[n] @encoding("latin1") } else { char16 name[n / 2] }
 }
+
+// A length computed from the size of the string it counts: the writer knows it only once the
+// string is written, so the string is written as it is and the count checked after layout.
+export struct SizeofLength { u16 n = sizeof(name)  char name[n] }
+export struct SizeofLength16 { u16 n = sizeof(name)  char16 name[n / 2] }
+// a size in bytes is not a count of UTF-16 units: DERIVE on write
+export struct SizeofUnits16 { u16 n = sizeof(name)  char16 name[n] }
+struct SizeofItem { u8 n = sizeof(s)  char s[n] }
+export struct SizeofItems { u8 c  SizeofItem items[c] }

@@ -260,6 +260,40 @@ add(
   })
 );
 
+// a length computed from the string's own size: written as it is, the count checked after it
+add(
+  parse("length from the string's size", "SizeofLength", "0200 6162", { n: 2, name: "ab" }),
+  ser("length from the string's size, on write", "SizeofLength", { name: "abc" }, "0300 616263"),
+  parse("length from the string's size keeps NULs", "SizeofLength", "0300 610062", {
+    n: 3,
+    name: "a\u0000b"
+  }),
+  parse("half a length from a char16 string's size", "SizeofLength16", "0400 61006200", {
+    n: 4,
+    name: "ab"
+  }),
+  ser(
+    "half a length from a char16 string's size, on write",
+    "SizeofLength16",
+    { name: "abc" },
+    "0600 610062006300"
+  ),
+  serr("a char16 string's size as its unit count", "SizeofUnits16", { name: "ab" }, "DERIVE"),
+  parse("lengths from the sizes of element strings", "SizeofItems", "02 02 6162 01 63", {
+    c: 2,
+    items: [
+      { n: 2, s: "ab" },
+      { n: 1, s: "c" }
+    ]
+  }),
+  ser(
+    "lengths from the sizes of element strings, on write",
+    "SizeofItems",
+    { items: [{ s: "xyz" }, { s: "" }] },
+    "02 03 78797a 00"
+  )
+);
+
 export default area(
   "strings",
   "Fixed char[n], str/str16/str32, char16/char32 arrays, length-prefixed text, utf8/latin1/ascii.",
