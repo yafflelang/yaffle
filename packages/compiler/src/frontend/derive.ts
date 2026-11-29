@@ -34,7 +34,7 @@ import { containsIt, fieldRefs, mapExpr, someExpr, visitStruct, walkExpr } from 
 import { evalIr, invertLinear, irEqual, linear } from "./invert.ts";
 import type { FieldResult, StructResult } from "./model.ts";
 import { printIrExpr } from "./printer.ts";
-import { widenLeft } from "./source.ts";
+import { widenLeft, type Span } from "./source.ts";
 import { exclusive, type CondFrame, type FieldSym } from "./symbols.ts";
 import { BIGINT, BOOL, STRING, coreType, isIntType, isIrField, valueTypeOf } from "./types.ts";
 
@@ -1044,6 +1044,31 @@ function reportLayoutCycles(
       );
       break;
     }
+  }
+  // A condition reading a position the layout decides (`u8 o  if (o > 1) { u8 x }  u8 s at o`):
+  // the writer evaluates it where the block is, before the layout it decides.
+  const conds = new Map<IrMember, { first: FieldResult; span: Span }>();
+  for (const f of fields) {
+    if (!isIrField(f.ir)) continue;
+    const frames = irFrames(result.ir.members, f.ir) ?? [];
+    frames.forEach((fr, i) => {
+      if (conds.has(fr.member)) return;
+      const ast = f.sym.frames.length === frames.length ? f.sym.frames[i]?.member : undefined;
+      const at = ast?.kind === "IfMember" ? ast.condition : ast?.discriminant;
+      conds.set(fr.member, { first: f, span: at?.span ?? f.sym.nameSpan });
+    });
+  }
+  for (const [m, { first, span }] of conds) {
+    const cond =
+      m.kind === "block" ? m.condition : m.kind === "switch" ? m.discriminant : undefined;
+    const later = cond && laterOffset(cond, first, new Set());
+    if (!later) continue;
+    el.report(
+      ctx,
+      span,
+      "layout-cycle",
+      `This condition reads the position of '${later}', which the layout decides after the condition has chosen what is written. Make the offset an input (\`@fixed\`).`
+    );
   }
   const laterMeasure = (
     e: IrExpr,

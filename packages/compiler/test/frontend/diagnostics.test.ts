@@ -657,6 +657,31 @@ describe("diagnostics: quick fixes and details", () => {
       "layout-cycle"
     );
   });
+  it("layout-cycle for a condition reading a position the layout decides", () => {
+    // sys-vid 1: the writer evaluates the condition before the layout places `s`
+    const d = expectDiag(
+      "struct S { u8 o  if (⟦o > 1⟧) { u8 x }  u8 s at o }",
+      "layout-cycle",
+      "position of 's'"
+    );
+    expect(d.message).toMatch(/@fixed/);
+    expectDiag(
+      "struct S { u8 o  switch (⟦o⟧) { case 1: u8 x  default: u16 y }  u8 s at o }",
+      "layout-cycle"
+    );
+    expectDiag("struct S { u8 o = offsetof(z)  if (⟦o == 2⟧) { u8 x }  u8 z }", "layout-cycle");
+    // an input offset (or one only in the other branch) is known when the condition is
+    expectNoDiag(
+      "struct S {\n  u8 o @fixed\n  if (o > 1) { u8 x }\n  u8 s at o\n}",
+      "layout-cycle"
+    );
+    expectNoDiag("struct S { u8 o  if (o == 5) { u8 x } else { u8 s at o } }", "layout-cycle");
+    // an earlier position is known
+    expectNoDiag(
+      "struct S { u8 a  u8 o = offsetof(a)  if (o == 0) { u8 x }  u8 z }",
+      "layout-cycle"
+    );
+  });
   it("no formula-mismatch for a string length counting its NUL padding (B13)", () => {
     expectNoDiag("struct S { u8 n = (s.length + 1) * 2  char16 s[n / 2] }", "formula-mismatch");
     expectNoDiag("struct S { u8 n = s.length + 1  char s[n] }", "formula-mismatch");

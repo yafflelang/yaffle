@@ -514,6 +514,10 @@ struct Asset @base {                      // offsets inside count from the start
   values; with the same size, one.
 - **`at` offsets that aren't derivable** stay inputs: the target goes exactly there, and overlaps
   are `OVERLAP` errors. Alternatively, compute it: `= offsetof(t) - base`.
+- **A condition can't read a derived position:** in `u8 o  if (o > 1) { u8 x }  u8 s at o`, the
+  writer evaluates the condition where the block is, but `o` is known only once the layout has
+  placed `s`, which depends on what the condition wrote. That is a compile error
+  (`layout-cycle`); make the offset an input (`u8 o @fixed`).
 - **An offset relative to a parameter** (`at base + start`, `base` an argument or a bound value)
   is optional in the input: given, the target goes exactly there (existing files
   keep their gaps); left out, `start` is derived and the target is laid out, no lower than `base`.
