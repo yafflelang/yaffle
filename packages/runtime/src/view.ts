@@ -1052,6 +1052,16 @@ export function lazyRest(r: Reader, reserveEnd = 0): Uint8Array {
   return lazy as unknown as Uint8Array;
 }
 
+/**
+ * Where a placed target read lazily by a scan ends (it is read now: a `@verify` or a measure of
+ * its bytes needs them); `fallback` for a value read in place.
+ */
+export function lazyTargetEnd(v: unknown, fallback: number): number {
+  if (!isLazy(v) || !v.target) return fallback;
+  force(v);
+  return v.target.addr + (v.target.size ?? 0);
+}
+
 /** A pointer or `at` target, read on access (identity per address and type key). */
 export function lazyTarget<T>(
   r: Reader,
@@ -1287,6 +1297,8 @@ export function streamOf(v: unknown): ByteStore {
  * reads), so mapping an offset to its piece reads headers only.
  */
 export function viewPieces(arr: unknown, field: string): PieceStore {
+  // an array placed with `at` is read lazily: its elements are needed now
+  arr = force(arr);
   const list = nodeOf(arr);
   const node = list instanceof ArrayNode ? list : undefined;
   const items = node ? undefined : Array.isArray(arr) ? (arr as unknown[]) : undefined;

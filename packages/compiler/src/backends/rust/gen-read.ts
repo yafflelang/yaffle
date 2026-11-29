@@ -692,9 +692,11 @@ export class ReadGen {
    * argument) is read now, as the reads after it need its value; other targets stay placeholders.
    */
   private scanReadsNow(f: IrField): boolean {
-    if (!this.readRefs.has(f.name)) return false;
     const t = effectiveLayers(this.m, f.type);
     if (t.layers.some(l => l.kind === "via")) return false;
+    // a `@verify` or a measure of its bytes (`crc32(es)`) needs the target read
+    if (this.measured.has(f.name)) return true;
+    if (!this.readRefs.has(f.name)) return false;
     const k = t.inner.kind === "transform" ? t.inner.inner.kind : t.inner.kind;
     return k === "prim" || k === "dynInt" || k === "bool" || k === "enum";
   }

@@ -282,6 +282,18 @@
       "root": "ListFrag",
       "input": { "sectors": "020104", "content": "0102030405060708090a0b0c" },
       "bytes": "03 020104 03 08090a 07 01020304050607 02 0b0c"
+    },
+    {
+      "name": "stream from a placed array",
+      "root": "StreamFromPlacedArray",
+      "bytes": "02 01 02aabb",
+      "json": { "ofs": 2, "n": 1, "blocks": [{ "n": 2, "data": "aabb" }], "content": "aabb" }
+    },
+    {
+      "name": "from a placed field",
+      "root": "FromPlacedField",
+      "bytes": "02 02 0102",
+      "json": { "ofs": 2, "n": 2, "raw": "0102", "inner": { "a": 1, "b": 2 } }
     }
   ]
 }

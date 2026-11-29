@@ -281,6 +281,26 @@ add(
   )
 );
 
+// a stream joined from the elements of an array placed whole with `at`
+add(
+  parse("stream from a placed array", "StreamFromPlacedArray", "02 01 02aabb", {
+    ofs: 2,
+    n: 1,
+    blocks: [{ n: 2, data: "aabb" }],
+    content: "aabb"
+  })
+);
+
+// a struct read from a bytes field placed with `at`
+add(
+  parse("from a placed field", "FromPlacedField", "02 02 0102", {
+    ofs: 2,
+    n: 2,
+    raw: "0102",
+    inner: { a: 1, b: 2 }
+  })
+);
+
 export default area(
   "streams",
   "`from` fields, joined pieces, split by input sizes, @split(fit) or @split(every: n), a miniature fragmented stream.",

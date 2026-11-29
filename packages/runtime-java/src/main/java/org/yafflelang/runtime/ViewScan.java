@@ -295,6 +295,8 @@ public final class ViewScan {
   }
 
   private static List<Object> elements(Object arr) {
+    // an array placed with `at` is read lazily: its elements are needed now
+    arr = Lazy.force(arr);
     if (arr instanceof ListView<?> lv) {
       List<Object> out = new ArrayList<>(lv.size());
       for (int i = 0; i < lv.size(); i++) out.add(lv.rawGet(i));

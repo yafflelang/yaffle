@@ -407,6 +407,25 @@ add(
   );
 }
 
+// @verify over an array of structs placed with `at`
+add(
+  parse(
+    "verified crc of a placed struct array",
+    "VerifiedPlacedArray",
+    w()
+      .u8(6)
+      .u8(2)
+      .u32(crc32([0xaa, 0xbb]))
+      .raw("aabb"),
+    {
+      ofs: 6,
+      n: 2,
+      dc: crc32([0xaa, 0xbb]),
+      es: [{ v: 0xaa }, { v: 0xbb }]
+    }
+  )
+);
+
 export default area(
   "formulas",
   "Computed fields: sizeof, offsetof, crc32, adler32, encode, min/max, extern fn, later fields, chosen formulas for non-derivable fields.",

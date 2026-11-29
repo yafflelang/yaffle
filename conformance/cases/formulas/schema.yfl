@@ -180,3 +180,12 @@ struct RawRest { u8 rest[] }
 union VerifiedOrRaw { VerifiedLater RawRest }
 export struct PickVerified { VerifiedOrRaw v }
 export struct VerifiedCond { u8 k  if (k == 1) { u8 a  u8 b  u8 s = a + b @verify } }
+
+// `@verify` over an array of structs placed with `at` (views read it lazily).
+struct VerElem { u8 v }
+export struct VerifiedPlacedArray {
+  u8      ofs
+  u8      n
+  u32     dc = crc32(es) @verify
+  VerElem es[n] at ofs
+}

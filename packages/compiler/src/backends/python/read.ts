@@ -473,7 +473,12 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
             `_rt.lazy_target(${ctx.r}, ${addr}, ${key}, ${lfn}, [${pyStr(fname)}])`
           );
           dc.line(`_R[${pyStr(attr)}] = (${addr}, ${addr})`);
-          if (ext) this.assignState(ext.end, size !== undefined ? `${addr} + ${size}` : addr);
+          if (ext) {
+            const tv = this.target(f, ctx.s);
+            const end =
+              size !== undefined ? `${addr} + ${size}` : `_rt.lazy_target_end(${tv}, ${addr})`;
+            this.assignState(ext.end, end);
+          }
         } else {
           const call = this.targetCall(f.type, addr, key, fctx, isRef);
           this.assignTarget(f, ctx.s, ctx.async ? `await ${call}` : call);

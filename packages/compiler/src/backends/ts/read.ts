@@ -540,7 +540,7 @@ export class ReadEmitter {
           if (ext) {
             const size = this.model.staticSize(f.type);
             pc.line(
-              `${ext.end} = ${size !== undefined ? `${addr} + ${size}` : `${pctx.r}.lastTargetEnd`};`
+              `${ext.end} = ${size !== undefined ? `${addr} + ${size}` : pctx.scan ? `$rt.lazyTargetEnd(${tgt}, ${pctx.r}.lastTargetEnd)` : `${pctx.r}.lastTargetEnd`};`
             );
           }
         };

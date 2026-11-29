@@ -525,6 +525,12 @@
       "root": "PickVerified",
       "bytes": "02992c8249aabb",
       "json": { "v": { "type": "RawRest", "value": { "rest": "02992c8249aabb" } } }
+    },
+    {
+      "name": "verified crc of a placed struct array",
+      "root": "VerifiedPlacedArray",
+      "bytes": "0602982c8249aabb",
+      "json": { "ofs": 6, "n": 2, "dc": 1233267864, "es": [{ "v": 170 }, { "v": 187 }] }
     }
   ]
 }

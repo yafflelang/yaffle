@@ -190,6 +190,16 @@ public sealed class ViewNode
     /// <summary>Records where a pointer or <c>at</c> field's target was.</summary>
     public void Target(int i, long addr) => TargetOrigin[i] = ((int)Math.Clamp(addr, -1, int.MaxValue), TargetOrigin[i].Size);
 
+    /// <summary>
+    /// Where field <paramref name="i"/>'s target ends once read (a <c>@verify</c> or a measure of its bytes
+    /// reads it during the scan); <paramref name="fallback"/> if its size isn't known.
+    /// </summary>
+    public int TargetEnd(int i, int fallback)
+    {
+        var (pos, size) = TargetOrigin[i];
+        return pos >= 0 && size >= 0 ? pos + size : fallback;
+    }
+
     /// <summary>A reader for deferred reads in this node's region.</summary>
     public Reader ReaderAt(int pos, int @base, int end) => Space.ReaderAt(pos, @base, end, Strict);
 

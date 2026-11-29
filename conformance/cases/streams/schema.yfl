@@ -92,3 +92,21 @@ export struct ListFrag {
   Sector pieces[count] at sectors[$index] * 4
   u8     content[] from pieces[*].data @split(fit)
 }
+
+// A stream joined from the elements of an array placed whole with `at`.
+struct AtBlk { u8 n  u8 data[n] }
+export struct StreamFromPlacedArray {
+  u8    ofs
+  u8    n
+  AtBlk blocks[n] at ofs
+  u8    content[] from blocks[*].data
+}
+
+// A struct read from a bytes field placed with `at`.
+struct FromIn { u8 a  u8 b }
+export struct FromPlacedField {
+  u8     ofs
+  u8     n
+  u8     raw[n] at ofs
+  FromIn inner from raw
+}

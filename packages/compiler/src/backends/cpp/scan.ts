@@ -147,6 +147,17 @@ export class ScanEmitter {
     } else follow();
     if (!lazy)
       rd.emitChecks(f.checks, fieldValueTypeOf(rd.model, f), dst, start, ctx, f.name, f.zeroSelf);
+    // placed bytes as a byte store (a stream `from` the field reads it)
+    if (!pl.nullWhen && !shared && stripLayers(f.type).kind === "bytes") {
+      if (lazy)
+        c.line(
+          `${fs}.store = [lz_ = ${fs}.lazy](yaffle::Doc&) -> yaffle::StorePtr { return std::make_shared<yaffle::LazyStore>([lz_]() -> std::shared_ptr<const yaffle::Bytes> { auto b_ = std::make_shared<yaffle::Bytes>(); lz_(b_.get()); return b_; }); };`
+        );
+      else
+        c.line(
+          `${fs}.store = [b_ = std::make_shared<const yaffle::Bytes>(${dst})](yaffle::Doc&) -> yaffle::StorePtr { return std::make_shared<yaffle::MemStore>(b_); };`
+        );
+    }
   }
 
   /** The struct values of a lazy `at` field's target at `addr`, for child views. */

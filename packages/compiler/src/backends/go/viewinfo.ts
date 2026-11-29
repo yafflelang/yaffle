@@ -144,6 +144,12 @@ export function needsDeepScan(model: Model, s: IrStruct): boolean {
     while (t.kind === "layered" || t.kind === "transform") t = t.inner;
     if (t.kind === "array" && t.length.kind === "untilPredicate") deep = true;
   }
+  // a stream joined from (or read from) a field placed with `at` reads its target
+  const placed = new Set(model.fields(s).flatMap(f => (f.field?.placement ? [f.name] : [])));
+  for (const f of model.fields(s)) {
+    const st = f.field?.from?.stream;
+    if (st && placed.has(st.kind === "each" ? st.array : st.field)) deep = true;
+  }
   forEachReadExpr(s, e => {
     const positions = new Set<IrExpr>();
     walkExpr(e, x => {

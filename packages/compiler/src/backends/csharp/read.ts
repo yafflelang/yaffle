@@ -458,7 +458,7 @@ export class ReadEmitter extends Emitter<RCtx> {
           if (ext) {
             const size = this.model.staticSize(f.type);
             pc.line(
-              `${ext.end} = ${size !== undefined ? `(int)${addr} + ${size}` : `${pctx.r}.LastTargetEnd`};`
+              `${ext.end} = ${size !== undefined ? `(int)${addr} + ${size}` : pctx.scan ? `${pctx.node!}.TargetEnd(${this.viewIndex(pctx.s, f.name)}, ${pctx.r}.LastTargetEnd)` : `${pctx.r}.LastTargetEnd`};`
             );
           }
         };

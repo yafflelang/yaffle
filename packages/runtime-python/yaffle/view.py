@@ -39,8 +39,8 @@ from .streams import slice_stream
 
 __all__ = [
     "FieldInfo", "RootSpec", "StructInfo", "Values", "array_of", "force", "lazy_array", "lazy_bytes",
-    "lazy_region", "lazy_rest", "lazy_stream", "lazy_target", "open_view", "placed_array", "plain",
-    "stream_each", "stream_field", "stream_slice", "view_child",
+    "lazy_region", "lazy_rest", "lazy_stream", "lazy_target", "lazy_target_end", "open_view",
+    "placed_array", "plain", "stream_each", "stream_field", "stream_slice", "view_child",
 ]  # fmt: skip
 
 # ── lazy values ────────────────────────────────────────────────────────────────
@@ -49,7 +49,7 @@ __all__ = [
 class Lazy:
     """A value computed on first access (and again after an in-place patch of its space)."""
 
-    __slots__ = ("f", "value", "done", "version", "space", "window")
+    __slots__ = ("f", "value", "done", "version", "space", "window", "target_end")
 
     def __init__(self, f: Callable[[], Any], space: Space) -> None:
         self.f = f
@@ -59,6 +59,8 @@ class Lazy:
         self.space = space
         #: Bytes values: ``() -> (space, start, length)`` without reading them (lazy streams).
         self.window: Callable[[], tuple[Space, int, int] | None] | None = None
+        #: Placed targets: `() -> end` reads the target and returns where it ends.
+        self.target_end: Callable[[], int] | None = None
 
     def get(self) -> Any:
         v = self.space.version
@@ -141,7 +143,9 @@ class Space:
         # inline values read eagerly (in union values): a pointer to the same address and type is
         # that value
         def on_inline(v: Any, addr: int, size: int, key: Any) -> None:
-            self.root.targets.setdefault((self.id, addr, key, self.version), v)
+            k = (self.id, addr, key, self.version)
+            self.root.targets.setdefault(k, v)
+            self.root.target_ends.setdefault(k, addr + size)
 
         r.on_inline = on_inline
         return r
@@ -826,9 +830,22 @@ def lazy_target(r: Reader, addr: int, key: Any, read: Callable[[Reader], Any], s
         if v is not None and not isinstance(v, (int, float, str, bool)):
             c.root.set_origin(v, addr, r2.pos - addr, c.space)
         c.root.targets[k] = v
+        c.root.target_ends[k] = r2.pos
         return v
 
-    return Lazy(get, c.space)
+    def ends_at() -> int:
+        lz.get()
+        return c.root.target_ends.get((c.space.id, addr, key, c.space.version), addr)
+
+    lz = Lazy(get, c.space)
+    lz.target_end = ends_at
+    return lz
+
+
+def lazy_target_end(v: Any, fallback: int) -> int:
+    """Where a placed target read lazily by a scan ends (it is read now: a ``@verify`` or a
+    measure of its bytes needs them); ``fallback`` for a value read in place."""
+    return v.target_end() if type(v) is Lazy and v.target_end is not None else fallback
 
 
 def lazy_region(
@@ -953,6 +970,7 @@ def stream_each(arr: Any, attr: str, name: str, length: Callable[[Any], int | No
     """``arr[*].field`` in a view: a :class:`PieceStore` that decodes only the pieces a read
     touches. ``length(element)`` gives a piece's decoded length from its size fields (None:
     learned by decoding it)."""
+    arr = force(arr)  # an array placed with `at` is read lazily: its elements are needed now
     els = list(arr) if not isinstance(arr, ArrayView) else None
 
     def elem(k: int) -> Any:
@@ -1032,6 +1050,8 @@ class ViewRoot:
         self.space = Space(self, data, store, writable)
         self.nodes: dict[Any, StructNode] = {}
         self.targets: dict[Any, Any] = {}
+        #: Where the targets in `targets` end.
+        self.target_ends: dict[Any, int] = {}
         self.regions: dict[Any, Space] = {}
         self.region_versions: dict[Any, int] = {}
         #: Outputs of async codecs, (space id, offset, slot) -> (decoded, consumed).
