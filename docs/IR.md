@@ -245,6 +245,9 @@ input gives is used as is, and checked by the expressions that read it as before
   are read as the array's length (`T(es[0].n)` becomes `T(es[0].d.length)`, converted to the
   field's type). Any other derived or computed field of another struct is read from the input as
   it is (a stale value after an edit must be corrected by the caller).
+- `sizeof` of a member of another struct's value encodes that value again (codecs included,
+  without reuse, §3.6); only elements of the array being read or written are measured where they
+  are (`elementSizes`).
 - A field rebuilt by a `from` stream of its struct (`u8 d[n] @hidden  In x from d`) is read from
   another struct's value as `written(p.d)`: the bytes the writer wrote for it. The frontend wraps
   such member accesses; a `derive` using `written` is computed once everything is written (like

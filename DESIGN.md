@@ -649,6 +649,16 @@ struct RawView {
 bytes), not its target. A target's size reaches its struct through derivation instead: a pointer
 to `Blob(n)` whose `u8 data[n]` measures it derives `n` from the target (`T(n) *p`).
 
+`sizeof` of a member of another struct's value (`sizeof(b.data)`, with `b` a struct argument,
+field or element) encodes that member's value again, as its declaration says (codec layers
+included): it is not the size of the bytes the member occupies in the file. The two differ
+when a codec doesn't re-encode its decoded value byte for byte, since a field's own write reuses the original encoded bytes (IR.md §3.6) and `sizeof` of the member doesn't: with
+`struct Blk { u8 n  u8 data[] @via(strip) @size(n) }` and `u8 s = sizeof(b.data)`, `n` keeps the
+reused bytes' size and `s` the re-encoding's. The exception is an element of the array being read
+or written, measured where it is (§2.2). The size of the bytes another struct's member occupies is
+planned for 0.0.6; until then, measure the field in its own struct (`u8 n` above, or a computed
+`= sizeof(data)` there) and read that.
+
 ## 8. Syntax details
 
 - **Line rules.** Members end at a line break, `;`, or where the next member starts
