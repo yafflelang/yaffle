@@ -42,6 +42,35 @@ add(
   )
 );
 
+// uleb128 sizes of content in a later block
+add(
+  parse("preEncode a later block", "PreEncodeSplitIf", "01 02 07 aabb", {
+    n: 1,
+    len: "2",
+    mid: 7,
+    data: "aabb"
+  }),
+  parse("preEncode a later block not taken", "PreEncodeSplitIf", "00 07", { n: 0, mid: 7 }),
+  ser(
+    "preEncode a later block on write",
+    "PreEncodeSplitIf",
+    { n: 1, mid: 7, data: bigPayload },
+    w().u8(1).raw(leb128(130)).u8(7).raw(bigPayload)
+  ),
+  parse("preEncode a nested block", "PreEncodeNestedIf", "01 02 01 aabb", {
+    n: 1,
+    len: "2",
+    k: 1,
+    data: "aabb"
+  }),
+  ser(
+    "preEncode a nested block on write",
+    "PreEncodeNestedIf",
+    { n: 1, k: 1, data: bigPayload },
+    w().u8(1).raw(leb128(130)).u8(1).raw(bigPayload)
+  )
+);
+
 // [while] + peek<T>(byteOffset?).
 add(
   parse("while peek stops before sentinel", "WhilePeek", "010a 020b 00 ff", {

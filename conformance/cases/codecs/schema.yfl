@@ -89,3 +89,11 @@ export struct HeapAfterCodec @base {
   u8       dir[] @via(xor(0x55)) @size(dirSize)
   HeapItem items[2] at 3 + dirSize + (offs[$index] & 0x7f)
 }
+
+// A computed uleb128 size of codec content in a later block (the later block is pre-encoded).
+export struct PreEncodeCodecIf {
+  u8 n
+  if (n == 1) { uleb128 len = sizeof(data) }
+  u8 pad
+  if (n == 1) { u8 data[] @via(xor(0x55)) @size(len) }
+}

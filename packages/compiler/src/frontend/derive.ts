@@ -1126,6 +1126,45 @@ function markPreEncodeTargets(
   };
   scanBlocks(result.ir.members);
 
+  // The block or switch whose member list holds each member (undefined: the struct's own list).
+  const parentOf = new Map<IrMember, IrBlock | IrSwitch | undefined>();
+  const scanParents = (ms: readonly IrMember[], parent: IrBlock | IrSwitch | undefined) => {
+    for (const m of ms) {
+      parentOf.set(m, parent);
+      if (m.kind === "block") {
+        scanParents(m.members, m);
+        if (m.else) scanParents(m.else, m);
+      } else if (m.kind === "switch") {
+        for (const c of m.cases) scanParents(c.members, m);
+        if (m.default) scanParents(m.default, m);
+      }
+    }
+  };
+  scanParents(result.ir.members, undefined);
+  /**
+   * What to pre-encode for target `t` of variable-width field `f`: `t` itself when it sits in a
+   * member list that holds `f` (or a block around `f`), else the outermost block around `t` that
+   * does (`if (c) { uleb128 n }  if (c) { u8 d[] @size(n) }` pre-encodes the second block).
+   * Writers pre-encode a list's marked members before writing any of them.
+   */
+  const hoisted = (f: IrField, t: IrField | IrBlock): IrField | IrBlock | IrSwitch => {
+    const around = new Set<IrMember | undefined>([undefined]);
+    for (let p = parentOf.get(f); p; p = parentOf.get(p)) around.add(p);
+    let a: IrMember = t;
+    while (!around.has(parentOf.get(a))) a = parentOf.get(a)!;
+    return a as IrField | IrBlock | IrSwitch;
+  };
+  const allFields = (ms: readonly IrMember[]): IrField[] =>
+    ms.flatMap(m =>
+      m.kind === "field"
+        ? [m]
+        : m.kind === "block"
+          ? [...allFields(m.members), ...allFields(m.else ?? [])]
+          : m.kind === "switch"
+            ? [...m.cases.flatMap(c => allFields(c.members)), ...allFields(m.default ?? [])]
+            : []
+    );
+
   const dependsOnOuterPosition = (e: IrExpr): boolean => {
     let hit = false;
     walkExpr(e, x => {
@@ -1179,14 +1218,16 @@ function markPreEncodeTargets(
     for (const t of targets) {
       if (!isIrField(t.ir)) continue;
       const b = sizeBlockByField.get(t.ir);
-      if (b && b.layers[0]?.kind === "size" && fieldRefs(b.layers[0].size).has(f.sym.name)) {
-        blockTargets.add(b);
-      } else {
-        fieldTargets.add(t.ir);
-      }
+      const target =
+        b && b.layers[0]?.kind === "size" && fieldRefs(b.layers[0].size).has(f.sym.name) ? b : t.ir;
+      // (a switch can't be pre-encoded: there, the target is pre-encoded in its case)
+      const h = hoisted(f.ir, target);
+      const pre = h.kind === "switch" ? target : h;
+      if (pre.kind === "block") blockTargets.add(pre);
+      else fieldTargets.add(pre);
     }
     for (const b of blockTargets) {
-      const bad = b.members.some(m => m.kind === "field" && fieldDependsOnOuterPos(m));
+      const bad = allFields([b]).some(fieldDependsOnOuterPos);
       if (bad) {
         el.report(
           ctx,

@@ -262,9 +262,12 @@ A derived field's final value can depend on positions that are only known after 
 The frontend rejects layout cycles, i.e. a derived value whose own _size_ depends on a position.
 Variable-size derived fields (such as `uleb128` holding `@size`) that measure a field or block mark
 that target `preEncode: true`: the writer pre-encodes it once before the variable-width field so its
-encoded size is known in time, and reuses those encoded bytes when emitting it. For `zeroSelf`
-fields measuring `bytesof(this)` / `encode(this)`, the field's own inline bytes (and later
-higher-rank `zeroSelf` fields) read as zeros during evaluation.
+encoded size is known in time, and reuses those encoded bytes when emitting it. Writers pre-encode
+the marked members of a member list before writing any of them, so when the target sits in a later
+block that doesn't hold the variable-width field (`if (c) { uleb128 n }  if (c) { u8 d[] @size(n) }`),
+the outermost such block is marked instead (a target inside a later `switch` is marked itself). For
+`zeroSelf` fields measuring `bytesof(this)` / `encode(this)`, the field's own inline bytes (and
+later higher-rank `zeroSelf` fields) read as zeros during evaluation.
 
 ### 3.3 Consistency
 

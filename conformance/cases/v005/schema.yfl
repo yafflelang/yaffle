@@ -22,6 +22,23 @@ export struct PreEncodeBlock {
   u8 tail
 }
 
+// The content in a later block than its uleb128 size (the later block is pre-encoded).
+export struct PreEncodeSplitIf {
+  u8 n
+  if (n == 1) { uleb128 len }
+  u8 mid
+  if (n == 1) { u8 data[] @size(len) }
+}
+
+export struct PreEncodeNestedIf {
+  u8 n
+  if (n != 0) {
+    uleb128 len
+    u8      k
+    if (k == 1) { u8 data[] @size(len) }
+  }
+}
+
 // [while <cond>] with peek<T>() and peek<T>(byteOffset).
 struct Row {
   u8 tag

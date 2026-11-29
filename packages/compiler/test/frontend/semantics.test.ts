@@ -348,6 +348,20 @@ export struct S @base {
     expect(printIrExpr(field(struct(q, "T"), "total").derive!)).toBe("r.d.length");
   });
 
+  it("a uleb128 size of content in a later block pre-encodes that block", () => {
+    const p = ok(
+      "export struct S { u8 n  if (n == 1) { uleb128 len }  u8 m  if (n == 1) { u8 d[] @size(len) } }"
+    );
+    const ms = struct(p, "S").members;
+    expect(ms[3]).toMatchObject({ kind: "block", preEncode: true });
+    expect(ms[3]!.kind === "block" && ms[3]!.members[0]).not.toHaveProperty("preEncode");
+    // in the size's own list, the field itself is pre-encoded
+    const q = ok("export struct T { u8 n  if (n == 1) { uleb128 len  u8 d[] @size(len) } }");
+    const b = struct(q, "T").members[1]!;
+    expect(b.kind === "block" && b.members[1]).toMatchObject({ preEncode: true });
+    expect(b).not.toHaveProperty("preEncode");
+  });
+
   it("@verify checks a computed field on read (decision 7, B15)", () => {
     const p = ok("export struct S { u8 n  u32 c = crc32(bytesof(d)) @verify  u8 d[n] }");
     expect(field(struct(p, "S"), "c").checks).toMatchObject([

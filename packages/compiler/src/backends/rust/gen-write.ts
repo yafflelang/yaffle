@@ -237,7 +237,9 @@ export class WriteGen {
    * (an INPUT error when it is left out).
    */
   private requiredIt(f: FieldInfo): ExprCtx["it"] {
-    if (f.input !== "optional" || f.shape.k !== "int") return undefined;
+    // (an extern integer type, `uleb128`, loads as its value)
+    const int = f.shape.k === "int" || (f.shape.k === "extern" && f.shape.value.k === "int");
+    if (f.input !== "optional" || !int) return undefined;
     const value = load("(*__x)", f.shape).code;
     const missing = `yr::YaffleError::input(${strLit(`missing required field ${f.name}`)})`;
     return {

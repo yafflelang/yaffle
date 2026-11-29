@@ -49,6 +49,44 @@
       "bytes": "8201ac02cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc05"
     },
     {
+      "name": "preEncode a later block",
+      "root": "PreEncodeSplitIf",
+      "bytes": "01 02 07 aabb",
+      "json": { "n": 1, "len": "2", "mid": 7, "data": "aabb" }
+    },
+    {
+      "name": "preEncode a later block not taken",
+      "root": "PreEncodeSplitIf",
+      "bytes": "00 07",
+      "json": { "n": 0, "mid": 7 }
+    },
+    {
+      "name": "preEncode a later block on write",
+      "root": "PreEncodeSplitIf",
+      "input": {
+        "n": 1,
+        "mid": 7,
+        "data": "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"
+      },
+      "bytes": "01820107abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"
+    },
+    {
+      "name": "preEncode a nested block",
+      "root": "PreEncodeNestedIf",
+      "bytes": "01 02 01 aabb",
+      "json": { "n": 1, "len": "2", "k": 1, "data": "aabb" }
+    },
+    {
+      "name": "preEncode a nested block on write",
+      "root": "PreEncodeNestedIf",
+      "input": {
+        "n": 1,
+        "k": 1,
+        "data": "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"
+      },
+      "bytes": "01820101abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"
+    },
+    {
       "name": "while peek stops before sentinel",
       "root": "WhilePeek",
       "bytes": "010a 020b 00 ff",

@@ -293,6 +293,18 @@
       "root": "HeapAfterCodec",
       "input": { "offs": "0100", "dir": "ffee", "items": [{ "v": 17 }, { "v": 34 }] },
       "bytes": "02 0100 aabb 22 11"
+    },
+    {
+      "name": "computed uleb128 size of a later block",
+      "root": "PreEncodeCodecIf",
+      "bytes": "01 02 ff ffee",
+      "json": { "n": 1, "len": "2", "pad": 255, "data": "aabb" }
+    },
+    {
+      "name": "computed uleb128 size of a later block on write",
+      "root": "PreEncodeCodecIf",
+      "input": { "n": 1, "pad": 255, "data": "aabb" },
+      "bytes": "01 02 ff ffee"
     }
   ]
 }

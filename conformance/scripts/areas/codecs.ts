@@ -302,6 +302,22 @@ add(
   )
 );
 
+// a computed uleb128 size of codec content in a later block
+add(
+  parse("computed uleb128 size of a later block", "PreEncodeCodecIf", "01 02 ff ffee", {
+    n: 1,
+    len: "2",
+    pad: 255,
+    data: "aabb"
+  }),
+  ser(
+    "computed uleb128 size of a later block on write",
+    "PreEncodeCodecIf",
+    { n: 1, pad: 255, data: "aabb" },
+    "01 02 ff ffee"
+  )
+);
+
 export default area(
   "codecs",
   "@via codecs with arguments, layered @size, @streaming, async, chains, @ranged positions, failures, codec reuse.",
