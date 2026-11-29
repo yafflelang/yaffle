@@ -674,7 +674,7 @@ export class WriteEmitter {
               const runInner = (_ictx: WCtx): string | null => {
                 const ps = c.fresh("$ps");
                 c.line(`const ${ps} = $w.offset;`);
-                c.line(`$w.raw(${pe.data});`);
+                c.line(`$w.raw(${pe.data}${pe.cond ? "!" : ""});`);
                 for (const ex of pe.innerExtents ?? [])
                   c.line(
                     `if (${ex}) $w.rebindExtent(${ex}, ${ps} + ${ex}.start, ${ps} + ${ex}.end);`
