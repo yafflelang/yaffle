@@ -346,6 +346,11 @@ export struct S @base {
     expect(printIrExpr(field(struct(p, "R"), "t").derive!)).toBe("c.k == 1 ? 5 : c.n");
     const q = ok("struct R1 { u8 n  u8 d[] @size(n) }\nexport struct T { u8 total = r.n  R1 r }");
     expect(printIrExpr(field(struct(q, "T"), "total").derive!)).toBe("r.d.length");
+    // a formula the schema writes, too
+    const f = ok(
+      "struct L { u8 c = sizeof(d)  u8 n  u8 d[n] }\nexport struct R { L l  u8 t = l.c }"
+    );
+    expect(printIrExpr(field(struct(f, "R"), "t").derive!)).toBe("l.d.length");
   });
 
   it("a uleb128 size of content in a later block pre-encodes that block", () => {

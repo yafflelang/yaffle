@@ -351,6 +351,18 @@
       "bytes": "08 0105 0003"
     },
     {
+      "name": "formula over a member's formula",
+      "root": "FormulaOfMember",
+      "bytes": "02 02 aabb 02",
+      "json": { "l": { "c": 2, "n": 2, "d": "aabb" }, "copy": 2 }
+    },
+    {
+      "name": "formula over a member's formula sees the written value",
+      "root": "FormulaOfMember",
+      "input": { "l": { "c": 2, "n": 2, "d": "aabbcc" }, "copy": 2 },
+      "bytes": "03 03 aabbcc 03"
+    },
+    {
       "name": "a placed crc32",
       "root": "PlacedCrc",
       "bytes": "0305068f43cdd5",

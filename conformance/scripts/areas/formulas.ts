@@ -251,6 +251,16 @@ add(
       ]
     },
     "08 0105 0003"
+  ),
+  parse("formula over a member's formula", "FormulaOfMember", "02 02 aabb 02", {
+    l: { c: 2, n: 2, d: "aabb" },
+    copy: 2
+  }),
+  ser(
+    "formula over a member's formula sees the written value",
+    "FormulaOfMember",
+    { l: { c: 2, n: 2, d: "aabbcc" }, copy: 2 },
+    "03 03 aabbcc 03"
   )
 );
 

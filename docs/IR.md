@@ -233,12 +233,12 @@ input gives is used as is, and checked by the expressions that read it as before
 - `sizeof` / `encodedSize` / `bytesof` / `encode` take the field's final encoding.
 - `offsetof` takes the field's final position (from the base).
 - `$index` is the element index, and params are as on read.
-- A `derive` never reads another struct's derived field through `member` when that field's own
-  `derive` is a plain value formula: the frontend substitutes it (`recs[n - 1].size` becomes
-  `recs[n - 1].data.length`; the plain size of a byte array, `encodedSize(d, 0)`, as its
-  length), so the formula sees the derived value, not a stale input. A normalizing formula of a
-  required input (`u8 n = k == 1 ? 5 : it`) is substituted the same way, `it` being the member
-  (`c.n` becomes `c.k == 1 ? 5 : c.n`).
+- A `derive` never reads another struct's derived or computed field through `member` when that
+  field's own `derive` is a plain value formula: the frontend substitutes it (`recs[n - 1].size`
+  becomes `recs[n - 1].data.length`; the plain size of a byte array, `encodedSize(d, 0)` or
+  `sizeof(d)` without layers, as its length), so the formula sees the derived value, not a stale
+  input. A normalizing formula of a required input (`u8 n = k == 1 ? 5 : it`) is substituted the
+  same way, `it` being the member (`c.n` becomes `c.k == 1 ? 5 : c.n`).
 - A field rebuilt by a `from` stream of its struct (`u8 d[n] @hidden  In x from d`) is read from
   another struct's value as `written(p.d)`: the bytes the writer wrote for it. The frontend wraps
   such member accesses; a `derive` using `written` is computed once everything is written (like

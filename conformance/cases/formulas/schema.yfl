@@ -122,6 +122,9 @@ struct SizedRec { u8 n  u8 d[] @size(n) }
 export struct WindowSizeOfMember { u8 total = r.n  SizedRec r }
 struct Norm { u8 k  u8 n = k == 1 ? 5 : it }
 export struct NormalizedMembers { u8 t = sum(map(cs, c => c.n))  Norm cs[2] }
+// … and a formula another struct computes (`= sizeof(d)`).
+struct SizedBy { u8 c = sizeof(d)  u8 n  u8 d[n] }
+export struct FormulaOfMember { SizedBy l  u8 copy = l.c }
 
 // Computed fields placed with `at` whose formula needs content or sizes written later: they are
 // reserved where they go and filled in after layout.

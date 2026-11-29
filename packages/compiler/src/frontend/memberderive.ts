@@ -2,10 +2,10 @@
  * Write-side formulas that read a derived field of another struct's value (`recs[n - 1].size`,
  * where `Rec.size` is derived from `data.length`) must see the value the writer derives, not the
  * one the input still holds after an edit. Such member accesses are replaced by the callee's
- * `derive` over the same object (`recs[n - 1].data.length`), when it is a plain value formula
- * (the plain size of a byte array, `encodedSize(d, 0)` of `u8 d[] @size(n)`, is its length). A
- * normalizing formula (`u8 n = k == 1 ? 5 : it`) stands in the same way, `it` being the input's
- * value of the member.
+ * `derive` over the same object (`recs[n - 1].data.length`), when it is a plain value formula,
+ * derived or written by the schema (the plain size of a byte array, `encodedSize(d, 0)` of
+ * `u8 d[] @size(n)` or `sizeof(d)` of `u8 d[n]`, is its length). A normalizing formula
+ * (`u8 n = k == 1 ? 5 : it`) stands in the same way, `it` being the input's value of the member.
  *
  * A field consumed by a `from` stream (`u8 d[n] @hidden  In x from d`) is rebuilt from the
  * stream's readers when its struct is written; the input has no (or a stale) value. A formula
@@ -58,20 +58,26 @@ export function inlineMemberDerives(program: IrProgram): void {
     const decls = fields.filter(f => f.name === name);
     if (decls.length !== 1) return undefined;
     const f = decls[0]!;
-    if (!f.derive || f.deriveKind !== (normalizing ? "formula" : "auto")) return undefined;
+    if (!f.derive) return undefined;
+    if (normalizing ? f.deriveKind !== "formula" : f.deriveKind === "constant") return undefined;
     if (f.input !== (normalizing ? "required" : "absent")) return undefined;
-    if (normalizing && !containsIt(f.derive)) return undefined;
-    // the plain size of a byte array is its length
+    if (normalizing !== containsIt(f.derive)) return undefined;
+    // the plain size of a byte array is its length: `encodedSize(d, 0)`, and `sizeof(d)` without
+    // layers
     const d = mapExpr(f.derive, e => {
-      if (e.kind !== "call" || e.callee.kind !== "builtin" || e.callee.name !== "encodedSize")
-        return e;
+      if (e.kind !== "call" || e.callee.kind !== "builtin" || e.argType) return e;
+      if (e.callee.name !== "encodedSize" && e.callee.name !== "sizeof") return e;
       const [a, k] = e.args;
       const t = a?.kind === "field" ? fields.find(g => g.name === a.name) : undefined;
       const ft = t?.kind === "field" ? t.type : undefined;
-      const inner = ft?.kind === "layered" ? ft.inner : ft;
-      if (!a || inner?.kind !== "bytes" || k?.kind !== "literal" || k.value.kind !== "int")
-        return e;
-      if (k.value.value !== "0") return e;
+      if (!a || ft === undefined) return e;
+      if (e.callee.name === "sizeof") {
+        if (ft.kind !== "bytes") return e;
+      } else {
+        const inner = ft.kind === "layered" ? ft.inner : ft;
+        if (inner.kind !== "bytes" || k?.kind !== "literal" || k.value.kind !== "int") return e;
+        if (k.value.value !== "0") return e;
+      }
       return { ...e, callee: { kind: "builtin", name: "len" }, args: [a] };
     });
     return valueFormula(d, normalizing) ? d : undefined;
