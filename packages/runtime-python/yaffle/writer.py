@@ -509,7 +509,8 @@ class Region:
         for f in self.fixups:
             if f.phase == 1:
                 run(f, self.escalate)
-        for f in sorted((f for f in self.fixups if f.phase >= 2), key=lambda f: (f.phase, -f.depth)):
+        # content formulas: innermost struct first (an outer one may cover its bytes), then by phase
+        for f in sorted((f for f in self.fixups if f.phase >= 2), key=lambda f: (-f.depth, f.phase)):
             run(f, self.escalate)
         return out
 

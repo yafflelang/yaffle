@@ -1551,6 +1551,12 @@ export class WriteGen {
             out.push(this.slotVar(a.name, "all"));
           if (n === "encode") out.push(this.slotVar(a.name, 0));
         }
+        // `bytesof(this)`: the struct's bytes (it waits for the formulas computed in them, except
+        // later self-zeroing ones: their phase is higher)
+        if (a?.kind === "this" && (n === "bytesof" || n === "encode")) {
+          const v = this.slotVars.get(n === "encode" ? "$this|0" : "$this|all");
+          if (v) out.push(v);
+        }
       } else if (x.kind === "field" && !seen.has(x.name)) {
         // every declaration the reference may mean (one per exclusive branch)
         for (const f of fieldsAt(this.sm, x.name, scope)) {

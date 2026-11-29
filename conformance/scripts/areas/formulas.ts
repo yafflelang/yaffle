@@ -436,6 +436,39 @@ add(
   )
 );
 
+// formulas over encoded bytes run after the ones whose bytes they cover
+{
+  const le32 = (n: number): string => w().u32(n).hex();
+  const dc = crc32([0xaa, 0xbb]);
+  const hc = crc32([...Buffer.from("00000000" + le32(dc) + "aabb", "hex")]);
+  const b = crc32([1, 2]);
+  const a = crc32([...Buffer.from(le32(b), "hex")]);
+  const inner = le32(a) + le32(b) + "0102";
+  const oc = crc32([...Buffer.from(inner, "hex")]);
+  add(
+    parse(
+      "self-zeroing checksum over a later checksum",
+      "SelfOverLater",
+      le32(hc) + le32(dc) + "aabb",
+      { hc, dc, es: [{ v: 0xaa }, { v: 0xbb }] },
+      { roundtrip: "value" }
+    ),
+    ser(
+      "self-zeroing checksum over a later checksum on write",
+      "SelfOverLater",
+      { es: [{ v: 0xaa }, { v: 0xbb }] },
+      le32(hc) + le32(dc) + "aabb"
+    ),
+    ser("checksum of a later checksum on write", "CrcOverLaterCrc", { h: { x: 1, y: 2 } }, inner),
+    ser(
+      "checksum over a struct whose checksums are ordered",
+      "OuterOverInner",
+      { r: { h: { x: 1, y: 2 } } },
+      le32(oc) + inner
+    )
+  );
+}
+
 export default area(
   "formulas",
   "Computed fields: sizeof, offsetof, crc32, adler32, encode, min/max, extern fn, later fields, chosen formulas for non-derivable fields.",

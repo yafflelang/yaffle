@@ -1050,8 +1050,13 @@ export class WriteEmitter {
     // Constants are correct by construction; their checks only matter on read.
     const checks = f.deriveKind === "constant" ? [] : f.checks.filter(ch => !ch.strictOnly);
     const vt = fieldValueTypeOf(this.model, f);
+    // content formulas in dependency order (`contentRank`)
     const phase =
-      f.zeroSelf !== undefined ? 2 + f.zeroSelf : cls === "content" ? 2 : cls === "ref" ? 1 : 0;
+      f.zeroSelf !== undefined || cls === "content"
+        ? 2 + (f.contentRank ?? f.zeroSelf ?? 0)
+        : cls === "ref"
+          ? 1
+          : 0;
     let v = value;
     if (!deferred && (checks.length || f.placement?.nullWhen || /[^A-Za-z0-9_$.]/.test(value))) {
       const tmp = c.fresh("$val");

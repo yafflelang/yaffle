@@ -268,6 +268,7 @@ class BodyLowerer {
     for (const p of this.pending) this.lowerWriteSide(p);
     this.lowerOrigins();
     this.markZeroSelf();
+    this.markContentOrder();
     // fields consumed by `from` streams are derived on write
     const consumers = new Map<string, FieldSym[]>();
     for (const fr of result.fields.values()) {
@@ -481,6 +482,89 @@ class BodyLowerer {
         continue;
       }
       fr.ir.zeroSelf = rank++;
+    }
+  }
+
+  /**
+   * Formulas over encoded bytes (`bytesof`, `encode`, `crc32` of a field or `this`) are computed
+   * after layout, in dependency order within the struct (`contentRank`): after every one whose
+   * bytes they cover (`bytesof(this)` covers all but the field itself and later self-zeroing
+   * ones) or whose value they read. A cycle is an error.
+   */
+  private markContentOrder(): void {
+    const fields = [...this.result.fields.values()]
+      .filter(fr => isIrField(fr.ir) && fr.ir.derive)
+      .sort((a, b) => a.sym.order - b.sym.order);
+    /** The fields (and `this`) whose encoded bytes `e` measures, and the fields it reads. */
+    const uses = (e: IrExpr): { bytes: Set<string>; values: Set<string> } => {
+      const bytes = new Set<string>();
+      const values = new Set<string>();
+      const measured = new Set<IrExpr>();
+      walkIrExpr(e, x => {
+        if (x.kind !== "call" || x.callee.kind !== "builtin" || x.argType) return;
+        const n = x.callee.name;
+        const a = x.args[0];
+        if (!a) return;
+        if (n === "bytesof" || n === "encode") {
+          if (a.kind === "this") bytes.add("this");
+          else if (a.kind === "field") bytes.add(a.name);
+          measured.add(a);
+        } else if (n === "sizeof" || n === "offsetof" || n === "encodedSize") measured.add(a);
+      });
+      walkIrExpr(e, x => {
+        if (x.kind === "field" && !measured.has(x)) values.add(x.name);
+      });
+      return { bytes, values };
+    };
+    const content = new Map<FieldResult, { bytes: Set<string>; values: Set<string> }>();
+    for (const fr of fields) {
+      const u = uses(fr.ir.derive!);
+      if (u.bytes.size) content.set(fr, u);
+    }
+    if (!content.size) return;
+    const deps = (x: FieldResult): FieldResult[] => {
+      const u = content.get(x)!;
+      const zx = (x.ir as IrField).zeroSelf;
+      return [...content.keys()].filter(y => {
+        if (y === x) return false;
+        if (u.bytes.has(y.sym.name) || u.values.has(y.sym.name)) return true;
+        if (!u.bytes.has("this")) return false;
+        // `bytesof(this)` reads later self-zeroing fields as zeros
+        const zy = (y.ir as IrField).zeroSelf;
+        return !(zx !== undefined && zy !== undefined && zy > zx);
+      });
+    };
+    const rank = new Map<FieldResult, number>();
+    const visiting = new Set<FieldResult>();
+    const visit = (x: FieldResult): number => {
+      const known = rank.get(x);
+      if (known !== undefined) return known;
+      if (visiting.has(x)) return -1;
+      visiting.add(x);
+      let r = 0;
+      for (const y of deps(x)) {
+        const ry = visit(y);
+        if (ry < 0) {
+          visiting.delete(x);
+          return -1;
+        }
+        r = Math.max(r, ry + 1);
+      }
+      visiting.delete(x);
+      rank.set(x, r);
+      return r;
+    };
+    for (const fr of content.keys()) {
+      const r = visit(fr);
+      if (r < 0) {
+        this.el.report(
+          this.ctx,
+          fr.sym.nameSpan,
+          "layout-cycle",
+          `'${fr.sym.name}' measures the bytes of a formula that measures its own; neither can be computed first.`
+        );
+        rank.set(fr, 0);
+      } else if (r > 0) (fr.ir as IrField).contentRank = r;
     }
   }
 

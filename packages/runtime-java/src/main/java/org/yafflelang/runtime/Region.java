@@ -144,12 +144,12 @@ public final class Region {
     for (Fixup f : fixups) if (f.phase() == 0) run(f, out, false);
     resolveRefs(out);
     for (Fixup f : fixups) if (f.phase() == 1) run(f, out, escalate);
-    // Content-dependent values and self-zeroing fixups, ascending phase then innermost first.
+    // Content-dependent values and self-zeroing fixups: innermost struct first (an outer one may
+    // cover its bytes), then ascending phase.
     List<Fixup> late = new ArrayList<>();
     for (Fixup f : fixups) if (f.phase() >= 2) late.add(f);
     late.sort(
-        Comparator.comparingInt(Fixup::phase)
-            .thenComparing((a, b) -> Integer.compare(b.depth(), a.depth())));
+        Comparator.<Fixup>comparingInt(f -> -f.depth()).thenComparingInt(Fixup::phase));
     for (Fixup f : late) run(f, out, escalate);
     return out;
   }

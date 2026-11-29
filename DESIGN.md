@@ -285,7 +285,11 @@ struct Node {
   or `encode(this)` inside a field's formula or `@verify` check zeros that field's own inline bytes
   (and any later self-zeroing fields in rank order) before computing the bytes.
 - A formula that measures sizes, positions or content is computed after layout, also for a field
-  placed with `at` (`u32 size at pos = sizeof(b)`). `sizeof(expr)`, `bytesof(expr)` and
+  placed with `at` (`u32 size at pos = sizeof(b)`). Formulas over encoded bytes (checksums,
+  `bytesof`, `encode`) are computed innermost struct first and, within a struct, after every
+  computed field whose bytes they cover or whose value they read: `u32 a = crc32(bytesof(b))`
+  before `u32 b = crc32(h)` computes `b` first, and `bytesof(this)` covers every other field but
+  later self-zeroing ones. Two formulas that each cover the other are an error. `sizeof(expr)`, `bytesof(expr)` and
   `encode(expr)` work on arbitrary expressions as well as fields and `this` (`sizeof(raw[1..3])`,
   `crc32(encode(raw[1..3]))`).
 - A formula that never agrees with the read side is an error, and one that agrees only for some

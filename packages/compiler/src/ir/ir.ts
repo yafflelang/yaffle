@@ -177,10 +177,18 @@ export interface IrField {
   bind?: string;
   /**
    * Set when the field's `@verify` check or `derive` evaluates `bytesof(this)`.
-   * When computing `bytesof(this)` for this field, its own inline bytes read as zero.
-   * The integer gives dependency order (>= 0) for write-side content fixups (phase = 2 + zeroSelf).
+   * When computing `bytesof(this)` for this field, its own inline bytes read as zero, and so do
+   * those of later self-zeroing fields (higher `zeroSelf`).
    */
   zeroSelf?: number;
+  /**
+   * Write side: the order (>= 0) of a formula over encoded bytes (`bytesof`, `encode`, `crc32` of
+   * a field or `this`) among the struct's own: it is computed after every one whose bytes it
+   * covers or whose value it reads (`u32 a = crc32(bytesof(b))  u32 b = crc32(h)`: `b` 0, `a` 1;
+   * `bytesof(this)` covers every field but itself and higher `zeroSelf` ones). Content fixups run
+   * innermost struct first, then in ascending `2 + contentRank` phase. Absent: 0.
+   */
+  contentRank?: number;
   /**
    * Set when an earlier variable-width field (such as a derived `extern type` length for `@size(len)`)
    * measures this field before its encoded length is known. The writer pre-encodes this field before

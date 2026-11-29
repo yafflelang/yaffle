@@ -192,3 +192,15 @@ export struct VerifiedPlacedArray {
   u32     dc = crc32(es) @verify
   VerElem es[n] at ofs
 }
+
+// Formulas over encoded bytes run after the ones whose bytes they cover (in one struct; inner
+// structs first): a self-zeroing checksum over a later checksum, a checksum of a later one.
+struct OrderElem { u8 v }
+export struct SelfOverLater {
+  u32       hc = crc32(bytesof(this)) @verify
+  u32       dc = crc32(es)
+  OrderElem es[2]
+}
+struct OrderPair { u8 x  u8 y }
+export struct CrcOverLaterCrc { u32 a = crc32(bytesof(b))  u32 b = crc32(h)  OrderPair h }
+export struct OuterOverInner { u32 oc = crc32(r)  CrcOverLaterCrc r }

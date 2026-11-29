@@ -517,9 +517,10 @@ export class Region {
     for (const f of this.fixups) if (f.phase === 0) run(f);
     this.resolveRefs(out);
     for (const f of this.fixups) if (f.phase === 1) run(f, this.escalate);
+    // content formulas: innermost struct first (an outer one may cover its bytes), then by phase
     for (const f of this.fixups
       .filter(x => x.phase >= 2)
-      .sort((a, b) => a.phase - b.phase || b.depth - a.depth)) {
+      .sort((a, b) => b.depth - a.depth || a.phase - b.phase)) {
       run(f, this.escalate);
     }
     return out;

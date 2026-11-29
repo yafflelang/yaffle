@@ -145,6 +145,7 @@ function membersText(ms: IrMember[], indent: string, out: string[]): void {
         if (m.derive) parts.push(`= ${ex(m.derive)} [${m.deriveKind}]`);
         if (m.input !== "required") parts.push(`input ${m.input}`);
         if (m.zeroSelf !== undefined) parts.push(`zeroSelf(${m.zeroSelf})`);
+        if (m.contentRank !== undefined) parts.push(`contentRank(${m.contentRank})`);
         if (m.preEncode) parts.push("preEncode");
         for (const f of m.memberFills ?? [])
           parts.push(`fills ${f.each ? "[*]." : ""}${f.member} = ${ex(f.value)}`);

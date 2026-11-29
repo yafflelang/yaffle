@@ -375,6 +375,26 @@ export struct S @base {
     );
   });
 
+  it("formulas over encoded bytes are ordered by the bytes they cover (dsk-doc 1)", () => {
+    const p = ok(
+      "struct E { u8 v }\n" +
+        "export struct S { u32 hc = crc32(bytesof(this))  u32 dc = crc32(es)  E es[2] }\n" +
+        "export struct T { u32 a = crc32(bytesof(b))  u32 b = crc32(es)  E es[2] }\n" +
+        "export struct U { u32 c1 = crc32(bytesof(this))  u32 c2 = crc32(bytesof(this)) }"
+    );
+    expect(field(struct(p, "S"), "hc").contentRank).toBe(1);
+    expect(field(struct(p, "S"), "dc").contentRank).toBeUndefined();
+    expect(field(struct(p, "T"), "a").contentRank).toBe(1);
+    // a later self-zeroing field reads as zeros: no cycle
+    expect(field(struct(p, "U"), "c1").contentRank).toBeUndefined();
+    expect(field(struct(p, "U"), "c2").contentRank).toBe(1);
+    expectDiag(
+      "struct E { u8 v }\nexport struct C { u32 a = crc32(bytesof(b))  u32 b = crc32(bytesof(a))  E e }",
+      "layout-cycle",
+      "neither can be computed first"
+    );
+  });
+
   it("a uleb128 size of content in a later block pre-encodes that block", () => {
     const p = ok(
       "export struct S { u8 n  if (n == 1) { uleb128 len }  u8 m  if (n == 1) { u8 d[] @size(len) } }"

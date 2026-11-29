@@ -190,8 +190,9 @@ const Bytes& Region::finish() {
   std::vector<Fixup*> late;
   for (auto& f : fixups)
     if (f.phase >= 2) late.push_back(&f);
+  // content formulas: innermost struct first (an outer one may cover its bytes), then by phase
   std::stable_sort(late.begin(), late.end(), [](const Fixup* a, const Fixup* b) {
-    return a->phase != b->phase ? a->phase < b->phase : a->depth > b->depth;
+    return a->depth != b->depth ? a->depth > b->depth : a->phase < b->phase;
   });
   for (Fixup* f : late) run(*f, escalate);
   return out;

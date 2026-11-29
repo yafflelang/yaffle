@@ -951,7 +951,11 @@ export class WriteEmitter extends Emitter<WCtx> {
     const deferred = cls !== "value";
     const checks = f.deriveKind === "constant" ? [] : f.checks.filter(ch => !ch.strictOnly);
     // self-zeroing checksums (`bytesof(this)`) are filled in order, after the other content
-    const phase = f.zeroSelf !== undefined ? 2 + f.zeroSelf : phaseOf(cls);
+    // content formulas in dependency order (`contentRank`)
+    const phase =
+      f.zeroSelf !== undefined || cls === "content"
+        ? 2 + (f.contentRank ?? f.zeroSelf ?? 0)
+        : phaseOf(cls);
     let v = value;
     if (
       !deferred &&

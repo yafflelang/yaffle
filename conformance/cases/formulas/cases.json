@@ -543,6 +543,31 @@
       "root": "VerifiedPlacedArray",
       "bytes": "0602982c8249aabb",
       "json": { "ofs": 6, "n": 2, "dc": 1233267864, "es": [{ "v": 170 }, { "v": 187 }] }
+    },
+    {
+      "name": "self-zeroing checksum over a later checksum",
+      "root": "SelfOverLater",
+      "roundtrip": "value",
+      "bytes": "c5c8ce26982c8249aabb",
+      "json": { "hc": 651086021, "dc": 1233267864, "es": [{ "v": 170 }, { "v": 187 }] }
+    },
+    {
+      "name": "self-zeroing checksum over a later checksum on write",
+      "root": "SelfOverLater",
+      "input": { "es": [{ "v": 170 }, { "v": 187 }] },
+      "bytes": "c5c8ce26982c8249aabb"
+    },
+    {
+      "name": "checksum of a later checksum on write",
+      "root": "CrcOverLaterCrc",
+      "input": { "h": { "x": 1, "y": 2 } },
+      "bytes": "66215e009242ccb60102"
+    },
+    {
+      "name": "checksum over a struct whose checksums are ordered",
+      "root": "OuterOverInner",
+      "input": { "r": { "h": { "x": 1, "y": 2 } } },
+      "bytes": "4554959266215e009242ccb60102"
     }
   ]
 }

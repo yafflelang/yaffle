@@ -554,11 +554,12 @@ func (r *Region) finish() []byte {
 			late = append(late, f)
 		}
 	}
+	// content formulas: innermost struct first (an outer one may cover its bytes), then by phase
 	slices.SortStableFunc(late, func(x, y *fixup) int {
-		if x.phase != y.phase {
-			return x.phase - y.phase
+		if x.depth != y.depth {
+			return y.depth - x.depth
 		}
-		return y.depth - x.depth
+		return x.phase - y.phase
 	})
 	for _, f := range late {
 		run(f, r.escalate)

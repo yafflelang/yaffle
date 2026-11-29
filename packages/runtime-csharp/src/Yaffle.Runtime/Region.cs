@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Linq;
 
 namespace Yaffle.Runtime;
 
@@ -589,8 +590,10 @@ public sealed class Region
         foreach (var f in Fixups) if (f.Phase == 0) RunFixup(f);
         ResolveRefs(out_);
         foreach (var f in Fixups) if (f.Phase == 1) RunFixup(f, Escalate);
-        var content = Fixups.FindAll(x => x.Phase >= 2);
-        content.Sort((a, b) => a.Phase != b.Phase ? a.Phase.CompareTo(b.Phase) : b.Depth.CompareTo(a.Depth));
+        // content formulas: innermost struct first (an outer one may cover its bytes), then by
+        // phase, in registration order (a stable sort)
+        var content = Fixups.FindAll(x => x.Phase >= 2)
+            .OrderByDescending(x => x.Depth).ThenBy(x => x.Phase).ToList();
         foreach (var f in content) RunFixup(f, Escalate);
         return out_;
     }

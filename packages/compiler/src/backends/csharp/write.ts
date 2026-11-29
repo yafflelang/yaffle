@@ -1055,7 +1055,11 @@ export class WriteEmitter extends Emitter<WCtx> {
     // Constants are correct by construction; their checks only matter on read.
     const checks = f.deriveKind === "constant" ? [] : f.checks.filter(ch => !ch.strictOnly);
     // fixup phase: a self-zeroing checksum (`zeroSelf`) after the content it covers
-    const phase = f.zeroSelf !== undefined ? 2 + f.zeroSelf : phaseOf(cls);
+    // content formulas in dependency order (`contentRank`)
+    const phase =
+      f.zeroSelf !== undefined || cls === "content"
+        ? 2 + (f.contentRank ?? f.zeroSelf ?? 0)
+        : phaseOf(cls);
     let v = value;
     if (!deferred && (checks.length || f.placement?.nullWhen || !/^[A-Za-z0-9_.]+$/.test(value))) {
       v = c.fresh("val");

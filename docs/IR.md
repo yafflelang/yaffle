@@ -258,7 +258,9 @@ A derived field's final value can depend on positions that are only known after 
 1. Encode bottom-up into nodes: inline bytes plus a list of fixups (position, width, endianness,
    closure computing the value from final sizes and positions) plus a list of placeable targets.
 2. Run layout (§4) to assign every target a position.
-3. Evaluate and patch the fixups.
+3. Evaluate and patch the fixups: offsets, then `@ref` pointers, then formulas over final bytes,
+   innermost struct first and, within a struct, in ascending `contentRank` (a formula after the
+   ones whose bytes it covers).
 4. Concatenate.
 
 The frontend rejects layout cycles, i.e. a derived value whose own _size_ depends on a position.
