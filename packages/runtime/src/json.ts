@@ -222,6 +222,74 @@ export function tryOr<T, U>(f: () => T, fallback: U): T | U {
   }
 }
 
+// ── fields declared in exclusive branches the values don't decide ───────────────
+
+/**
+ * A name declared with different types in exclusive branches whose conditions read more than the
+ * struct's values (a parameter): which declaration a value is, by declaration index.
+ */
+const decls = new WeakMap<object, Map<string, Map<number, unknown>>>();
+
+/** Records that a field's current value is declaration `decl`'s (a parse read it as that). */
+export function setDecl(owner: object, field: string, decl: number): void {
+  let m = decls.get(owner);
+  if (!m) decls.set(owner, (m = new Map()));
+  m.set(field, new Map([[decl, (owner as Record<string, unknown>)[field]]]));
+}
+
+/**
+ * The declaration a field's value was read or converted as: -1 if unknown (a value built by hand,
+ * or changed since).
+ */
+export function declOf(owner: object, field: string): number {
+  const m = decls.get(owner)?.get(field);
+  if (!m) return viewNode(owner)?.declOf?.(field) ?? -1;
+  const v = (owner as Record<string, unknown>)[field];
+  for (const [d, x] of m) if (Object.is(x, v)) return d;
+  return -1;
+}
+
+/**
+ * A field's value as declaration `decl` takes it on write: its conversion from JSON as that
+ * declaration (`declsFromJson`), else the value itself.
+ */
+export function declValue(owner: object, field: string, decl: number): unknown {
+  const v = (owner as Record<string, unknown>)[field];
+  const m = decls.get(owner)?.get(field);
+  if (!m || !m.has(decl) || ![...m.values()].some(x => Object.is(x, v))) return v;
+  return m.get(decl);
+}
+
+/**
+ * fromJson of such a field: every conversion that succeeds is kept, for the declarations it
+ * converts as (the writer takes its branch's, `declValue`); the field holds the first. The first
+ * error if none succeeds.
+ */
+export function declsFromJson(
+  owner: object,
+  field: string,
+  alts: readonly (readonly [readonly number[], () => unknown])[]
+): void {
+  const m = new Map<number, unknown>();
+  let first: unknown;
+  let err: unknown;
+  for (const [ds, conv] of alts) {
+    try {
+      const v = conv();
+      if (!m.size) first = v;
+      for (const d of ds) m.set(d, v);
+    } catch (e) {
+      if (!(e instanceof YaffleError)) throw e;
+      err ??= e;
+    }
+  }
+  if (!m.size) throw err;
+  (owner as Record<string, unknown>)[field] = first;
+  let o = decls.get(owner);
+  if (!o) decls.set(owner, (o = new Map()));
+  o.set(field, m);
+}
+
 // ── raw values of one-way transforms ──────────────────────────────────────────
 
 const raws = new WeakMap<object, Map<string, { raw: unknown; value: unknown }>>();
@@ -258,6 +326,7 @@ const NODE = Symbol.for("yaffle.node");
 interface NodeLike {
   fieldValue?(field: string): unknown;
   rawValue?(field: string): unknown;
+  declOf?(field: string): number;
 }
 
 function viewNode(owner: object): NodeLike | undefined {

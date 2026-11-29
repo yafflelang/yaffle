@@ -256,6 +256,18 @@ export class Model {
     return this.fields(s).filter(f => f.name === name && !exclusiveFrames(f.frames, scope));
   }
 
+  /**
+   * The index of `f` among the declarations of its name when they differ in type: a value
+   * remembers which one it was read or converted as (`_rt.set_decl`, `_rt.decls_from_json`), since
+   * the branch conditions may read more than the struct's values. Undefined otherwise.
+   */
+  declIndex(s: IrStruct, f: IrField): number | undefined {
+    const all = this.fields(s).filter(d => d.name === f.name && d.field);
+    if (new Set(all.map(d => this.typeKey(d.field!.type))).size < 2) return undefined;
+    const i = all.findIndex(d => d.field === f);
+    return i < 0 ? undefined : i;
+  }
+
   /** One entry per field name, at its first declaration, with every declaration of the name. */
   fieldsByName(s: IrStruct): { first: FieldRef; all: FieldRef[] }[] {
     const out = new Map<string, { first: FieldRef; all: FieldRef[] }>();

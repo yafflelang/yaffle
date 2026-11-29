@@ -63,3 +63,34 @@ export struct SameTypeAgain {
     case 3:  { u8 extra  u16 idx }
   }
 }
+
+// Declared in the branches of an `if` on a parameter: the struct's values don't tell which branch
+// was taken, so a value remembers the declaration it was read as, and fromJson converts the key
+// each way it can (the writer takes its branch's).
+struct SnA16 { u16 v }
+struct SnA64 { u64 v }
+struct SnParamStruct(bool wide) {
+  if (wide) { SnA64 x } else { SnA16 x }
+}
+export struct SameOnParam {
+  u8               wide
+  SnParamStruct(wide == 1) h
+}
+// arrays of structs with an offset (a u64 offset converted as a u16 one is not a valid one)
+struct SnB16 { u16 offset ?= offsetof(d)  u8 d[1] at offset }
+struct SnB64 { u64 offset ?= offsetof(d)  u8 d[1] at offset }
+struct SnParamArrays(bool wide) {
+  if (wide) { SnB64 archs[1] } else { SnB16 archs[1] }
+}
+export struct SameArraysOnParam {
+  u8                       wide
+  SnParamArrays(wide == 1) h
+}
+// plain integers
+struct SnParamInt(bool wide) {
+  if (wide) { u64 v } else { u16 v }
+}
+export struct SameIntOnParam {
+  u8                    wide
+  SnParamInt(wide == 1) h
+}

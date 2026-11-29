@@ -154,6 +154,8 @@ export class DeclEmitter {
           const init = !info.nullable && !info.valueType ? " = null!;" : "";
           code.line(`${access} ${info.type} ${info.member} { get; set; }${init}`);
         }
+        const alts = this.types.altsMember(s, f.name);
+        if (alts) code.line(`internal object?[]? ${alts} { get; set; }`);
         const oneWay = f.field && f.field.output ? this.types.oneWay(f.field) : undefined;
         if (oneWay) {
           const rawCs = this.types.nonNull(this.types.type(oneWay.inner));

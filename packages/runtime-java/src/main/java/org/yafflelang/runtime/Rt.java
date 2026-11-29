@@ -251,6 +251,56 @@ public final class Rt {
   }
 
   /**
+   * fromJson of a name declared with different types in branches its values don't decide: each
+   * conversion that succeeds, by declaration index ({@code decls[k]} are the declarations of
+   * {@code convs[k]}'s type; the writer takes its branch's, {@link #decl}). The first error if none
+   * succeeds.
+   */
+  public static Object[] decls(int n, int[][] decls, Supplier<?>... convs) {
+    final Object[] out = new Object[n];
+    YaffleException first = null;
+    boolean any = false;
+    for (int k = 0; k < convs.length; k++) {
+      final Object v;
+      try {
+        v = convs[k].get();
+      } catch (YaffleException e) {
+        if (first == null) first = e;
+        continue;
+      }
+      for (int d : decls[k]) out[d] = v;
+      any = true;
+    }
+    if (!any) throw first != null ? first : new YaffleException(ErrorCode.INPUT, "no value");
+    return out;
+  }
+
+  /** The field's value after {@link #decls}: the first conversion that succeeded. */
+  public static Object firstDecl(Object[] alts) {
+    for (Object o : alts) if (o != null) return o;
+    return null;
+  }
+
+  /**
+   * A field's value as declaration {@code decl} takes it on write: its conversion from JSON as
+   * that declaration ({@link #decls}) while the field still holds one of them, else the value.
+   */
+  public static Object decl(Object[] alts, Object v, int decl) {
+    if (alts == null || decl >= alts.length || alts[decl] == null) return v;
+    for (Object o : alts) if (o == v) return alts[decl];
+    return v;
+  }
+
+  /**
+   * True if every element of a list is a {@code c} (a field whose type differs between branches
+   * only by its element type; an empty list converts the same either way).
+   */
+  public static boolean elementsAre(List<?> l, Class<?> c) {
+    for (Object o : l) if (o != null && !c.isInstance(o)) return false;
+    return true;
+  }
+
+  /**
    * A field with different types in different branches, from JSON: the first type the JSON
    * converts to (the writer then converts it to its branch's type).
    */

@@ -247,6 +247,27 @@ export class JsonEmitter {
                       ...parts,
                       ["else", () => code.line(`__o.${info.member} = ${fallback};`)]
                     ]);
+                  } else if (info.base === "object" && this.types.altsMember(s, f.name)) {
+                    // Different types (one composite) in branches the values don't decide: each
+                    // conversion that succeeds, kept for the writer (it takes its branch's).
+                    const alts = this.types.altsMember(s, f.name)!;
+                    const all = this.model.fields(s).filter(d => d.name === f.name);
+                    const ts: FieldRef[] = [];
+                    for (const d of all) {
+                      const k = this.types.nonNull(this.types.type(d.field!.type));
+                      if (!ts.some(x => this.types.nonNull(this.types.type(x.field!.type)) === k))
+                        ts.push(d);
+                    }
+                    const groups = ts.map(x => {
+                      const k = this.types.nonNull(this.types.type(x.field!.type));
+                      return all.flatMap((d, i) =>
+                        this.types.nonNull(this.types.type(d.field!.type)) === k ? [i] : []
+                      );
+                    });
+                    code.line(
+                      `__o.${alts} = Rt.Values.Decls(${all.length}, new int[][] { ${groups.map(g => `new[] { ${g.join(", ")} }`).join(", ")} }, ${ts.map(x => `() => (object?)${fromField(x)}`).join(", ")});`
+                    );
+                    code.line(`__o.${info.member} = Rt.Values.FirstDecl(__o.${alts});`);
                   } else if (info.base === "object") {
                     code.line(`__o.${info.member} = Rt.Json.Any(${j});`);
                   } else if (oneWay) {

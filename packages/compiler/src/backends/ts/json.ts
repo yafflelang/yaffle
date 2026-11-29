@@ -155,9 +155,17 @@ export class JsonEmitter {
             code.line(`if (${v} !== undefined) ${indexProp("$o", f.name)} = ${convs[0]!};`);
             continue;
           }
+          // The declaration a parse read it as (or fromJson converted it as) first, else its shape.
+          const dk = g.all.some(d => d.field && this.model.declIndex(s, d.field) !== undefined)
+            ? `$d_${f.name.replace(/\W/g, "_")}`
+            : undefined;
+          if (dk) code.line(`const ${dk} = $rt.declOf($x, ${str(f.name)});`);
           const parts: [string, () => void][] = [];
           g.all.forEach(d => {
-            const test = this.shapeTest(d.field?.type ?? d.bit!.type, v) ?? "true";
+            const shape = this.shapeTest(d.field?.type ?? d.bit!.type, v) ?? "true";
+            const di = d.field && this.model.declIndex(s, d.field);
+            const test =
+              dk && di !== undefined ? `(${dk} === ${di} || (${dk} < 0 && ${shape}))` : shape;
             const assign = `${indexProp("$o", f.name)} = ${this.fieldToJson(d, true)};`;
             parts.push([
               `${parts.length ? "else if" : "if"} (${v} !== undefined && ${test})`,
@@ -230,6 +238,22 @@ export class JsonEmitter {
                 } else if (decls.length === 1) {
                   code.line(
                     `if (${j} !== undefined) ${prop("$o", fname)} = ${fieldFromJson(decls[0]!, j, path)};`
+                  );
+                } else if (
+                  all.every(f => f.field && this.model.declIndex(s, f.field) !== undefined)
+                ) {
+                  // Each conversion that succeeds, for the declarations of its type (the writer
+                  // takes its branch's).
+                  const alts = decls.map(d => {
+                    const ds = all
+                      .filter(
+                        f => this.model.typeKey(f.field!.type) === this.model.typeKey(d.field!.type)
+                      )
+                      .map(f => this.model.declIndex(s, f.field!)!);
+                    return `[[${ds.join(", ")}], () => ${fieldFromJson(d, j, path)}]`;
+                  });
+                  code.line(
+                    `if (${j} !== undefined) $rt.declsFromJson($o, ${str(fname)}, [${alts.join(", ")}]);`
                   );
                 } else {
                   const alts = decls.map(f => `() => ${fieldFromJson(f, j, path)}`);

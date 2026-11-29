@@ -588,8 +588,13 @@ export class WriteEmitter extends Emitter<WCtx> {
     let code = `__v.${info.member}`;
     if (f.field && this.types.oneWay(f.field) && ctx.raw) {
       code = `__v.${this.model.rawMember(s, name)}.GetValueOrDefault()`;
-    } else if (info.base === "object") code = `Rt.Values.As<${cs}>(${code})`;
-    else if (info.nullable) code = info.valueType ? `${code}.GetValueOrDefault()` : `${code}!`;
+    } else if (info.base === "object") {
+      // a name declared with different types: its conversion from JSON as this declaration
+      const di = f.field && this.types.declIndex(s, f.field);
+      const alts = this.types.altsMember(s, name);
+      if (di !== undefined && alts) code = `Rt.Values.Decl(__v.${alts}, ${code}, ${di})`;
+      code = `Rt.Values.As<${cs}>(${code})`;
+    } else if (info.nullable) code = info.valueType ? `${code}.GetValueOrDefault()` : `${code}!`;
     const c = this.x.typed(code, type);
     if (info.base !== "object" && info.base !== c.cs && c.kind !== "other") c.cs = info.base;
     return c;

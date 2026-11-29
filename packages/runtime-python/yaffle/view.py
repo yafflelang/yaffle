@@ -335,7 +335,7 @@ class StructNode:
             raise
 
     def raw_side(self, key: str) -> Any:
-        """A side-data map (``_yfl_raw``, ``_yfl_hidden``) of the scanned values."""
+        """A side-data map (``_yfl_raw``, ``_yfl_hidden``, ``_yfl_decl``) of the scanned values."""
         return self._src().get(key)
 
     def original_target(self, attr: str) -> tuple[int, int] | None:
@@ -521,7 +521,7 @@ class StructView:
 
     def __getattr__(self, name: str) -> Any:
         node = _struct_node(self)
-        if name == "_yfl_hidden" or name == "_yfl_raw":
+        if name == "_yfl_hidden" or name == "_yfl_raw" or name == "_yfl_decl":
             return node.raw_side(name)
         if name.startswith("_"):
             raise AttributeError(name)

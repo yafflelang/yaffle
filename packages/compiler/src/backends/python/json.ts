@@ -165,11 +165,22 @@ export class JsonEmitter {
             code.line(`if ${present(decls)}: _o[${key}] = ${convs[0]!}`);
             continue;
           }
-          // Declarations whose shape is testable first; the others in declaration order.
-          const tested = decls.map((d, i) => ({
-            test: this.shapeTest(typeOf(d), x),
-            conv: convs[i]!
-          }));
+          // The declaration a parse read it as (or fromJson converted it as) first, then
+          // declarations whose shape is testable; the others in declaration order.
+          const dis = decls.map(d => (d.field ? this.model.declIndex(s, d.field) : undefined));
+          const dk = dis.some(d => d !== undefined) ? code.fresh("dk") : undefined;
+          if (dk) code.line(`${dk} = _rt.decl_of(_v, ${pyStr(attr)})`);
+          const tested = decls.map((d, i) => {
+            const shape = this.shapeTest(typeOf(d), x);
+            const di = dis[i];
+            return {
+              test:
+                dk && di !== undefined
+                  ? `(${dk} == ${di} or (${dk} < 0 and ${shape ?? "True"}))`
+                  : shape,
+              conv: convs[i]!
+            };
+          });
           const order = [...tested.filter(a => a.test), ...tested.filter(a => !a.test)];
           code.block(`if ${present(decls)}`, () =>
             code.chain(
@@ -243,6 +254,19 @@ export class JsonEmitter {
             });
           } else if (ts.length === 1) {
             code.line(`if ${key} in _s: _o.${attr} = ${fieldFromJson(ts[0]!, j, path)}`);
+          } else if (decls.every(d => d.field && this.model.declIndex(s, d.field) !== undefined)) {
+            // Each conversion that succeeds, for the declarations of its type (the writer takes
+            // its branch's).
+            const alts = ts.map(d => {
+              const k = this.model.typeKey(typeOf(d));
+              const ds = decls
+                .filter(x => this.model.typeKey(typeOf(x)) === k)
+                .map(x => this.model.declIndex(s, x.field!)!);
+              return `([${ds.join(", ")}], lambda: ${fieldFromJson(d, j, path)})`;
+            });
+            code.line(
+              `if ${key} in _s: _rt.decls_from_json(_o, ${pyStr(attr)}, [${alts.join(", ")}])`
+            );
           } else {
             const alts = ts.map(d => `lambda: ${fieldFromJson(d, j, path)}`);
             code.line(`if ${key} in _s: _o.${attr} = _rt.first_of([${alts.join(", ")}])`);

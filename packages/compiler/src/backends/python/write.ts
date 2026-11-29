@@ -548,6 +548,15 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
   }
 
   /** A field reference in the write context: the input value, or the inlined derive. */
+  /**
+   * The input of a declaration of a name declared in several branches with different types: the
+   * value converted from JSON as this declaration (`_rt.decl_value`).
+   */
+  private declInput(s: IrStruct, f: IrField, attr: string): string {
+    const di = this.model.declIndex(s, f);
+    return di === undefined ? `_v.${attr}` : `_rt.decl_value(_v, ${pyStr(attr)}, ${di})`;
+  }
+
   private fieldRef(name: string, type: IrValueType, ctx: WCtx): CExpr {
     const override = this.st.overrides.get(name);
     if (override) return this.x.typed(override, type);
@@ -560,7 +569,9 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       ? `_rt.field_value(_v, ${pyStr(attr)})`
       : input === "optional"
         ? `getattr(_v, ${pyStr(attr)}, None)`
-        : `_v.${attr}`;
+        : f.field
+          ? this.declInput(ctx.s, f.field, attr)
+          : `_v.${attr}`;
     const inputCode = (): CExpr => this.x.typed(inputExpr, type);
     if (input === "required" && !hidden) {
       if (derive && usesIt(derive)) {
@@ -747,7 +758,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
           value =
             m.derive && usesIt(m.derive)
               ? this.x.to(this.fieldRef(m.name, vt, fctx), vt)
-              : `_v.${attr}`;
+              : this.declInput(ctx.s, m, attr);
         } else if (m.derive) value = this.x.to(this.fieldRef(m.name, vt, fctx), vt);
         else value = m.hidden ? `_rt.field_value(_v, ${pyStr(attr)})` : `_v.${attr}`;
         const checks = m.deriveKind === "constant" ? [] : m.checks.filter(ch => !ch.strictOnly);
@@ -845,7 +856,7 @@ export class WriteEmitter extends Emitter<WCtx, WriteState> {
       value =
         f.derive && usesIt(f.derive)
           ? this.x.to(this.fieldRef(f.name, vt, fctx), vt)
-          : `_v.${attr}`;
+          : this.declInput(ctx.s, f, attr);
       // A normalizing formula that measures sizes, positions or content is computed after layout.
       // (A value of variable size can't wait for layout: it is computed where it is written.)
       if (f.derive && usesIt(f.derive) && this.deferrable(f.type, f.derive, ctx))

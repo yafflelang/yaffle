@@ -16,6 +16,7 @@ from .errors import YaffleError, describe, fail
 
 __all__ = [
     "FromJsonCtx", "ToJsonCtx", "Variant", "big_from_json", "bool_from_json", "branch_taken",
+    "decl_of", "decl_value", "decls_from_json", "set_decl",
     "enum_from_json", "enum_of", "enum_to_json", "field_value", "first_of", "float_from_json",
     "float_to_json", "from_hex", "get_raw", "has_field", "int_from_json", "object_from_json",
     "ptr", "set_hidden", "set_raw", "string_from_json", "to_hex", "union_from_json",
@@ -312,6 +313,64 @@ def get_raw(owner: Any, field: str) -> Any:
     """The raw value remembered by :func:`set_raw` (None if the object did not come from a parse)."""
     m = _side(owner, "_yfl_raw")
     return None if m is None else m.get(field)
+
+
+# A name declared with different types in exclusive branches whose conditions read more than the
+# struct's values (a parameter): which declaration a value is, by declaration index.
+
+
+def set_decl(owner: Any, attr: str, decl: int) -> None:
+    """Records that a field's current value is declaration ``decl``'s (a parse read it as that)."""
+    owner.__dict__.setdefault("_yfl_decl", {})[attr] = {decl: owner.__dict__.get(attr)}
+
+
+def decl_of(owner: Any, attr: str) -> int:
+    """The declaration a field's value was read or converted as: -1 if unknown (a value built by
+    hand, or changed since)."""
+    m = _side(owner, "_yfl_decl")
+    e = None if m is None else m.get(attr)
+    if not e:
+        return -1
+    d = getattr(owner, "__dict__", None)
+    if d is None:  # a struct view: what its scan read
+        return next(iter(e)) if len(e) == 1 else -1
+    v = d.get(attr)
+    return next((k for k, x in e.items() if x is v), -1)
+
+
+def decl_value(owner: Any, attr: str, decl: int) -> Any:
+    """A field's value as declaration ``decl`` takes it on write: its conversion from JSON as that
+    declaration (:func:`decls_from_json`), else the value itself."""
+    v = getattr(owner, attr)
+    m = _side(owner, "_yfl_decl")
+    e = None if m is None else m.get(attr)
+    if e is None or decl not in e or not any(x is v for x in e.values()):
+        return v
+    return e[decl]
+
+
+def decls_from_json(owner: Any, attr: str, alts: list[tuple[list[int], Callable[[], Any]]]) -> None:
+    """fromJson of such a field: every conversion that succeeds is kept, for the declarations it
+    converts as (the writer takes its branch's); the field holds the first. The first error if
+    none succeeds."""
+    e: dict[int, Any] = {}
+    first: Any = None
+    err: YaffleError | None = None
+    for ds, conv in alts:
+        try:
+            v = conv()
+        except YaffleError as x:
+            err = err or x
+            continue
+        if not e:
+            first = v
+        for d in ds:
+            e[d] = v
+    if not e:
+        assert err is not None
+        raise err
+    setattr(owner, attr, first)
+    owner.__dict__.setdefault("_yfl_decl", {})[attr] = e
 
 
 def set_hidden(owner: Any, field: str, value: Any) -> None:

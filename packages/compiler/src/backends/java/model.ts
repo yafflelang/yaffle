@@ -95,6 +95,11 @@ export interface FieldInfo {
    * taken branch with a null value from an untaken branch (canonical JSON shows `null` vs. no key).
    */
   present?: string;
+  /**
+   * A field declared with different Java types in exclusive branches: the member keeping its
+   * conversion from JSON as each declaration (`Rt.decls`; the writer takes its branch's).
+   */
+  alts?: string;
 }
 
 /** A union type's Java interface and variant records. */
@@ -537,6 +542,8 @@ export class Model {
       if (!hidden && nullableValue && list.some(f => f.conditional)) {
         info.present = unique(`$has_${java.replace(/^\$/, "")}`);
       }
+      if (!hidden && type === this.lang("Object") && list.every(f => f.field))
+        info.alts = unique(`$alts_${java.replace(/^\$/, "")}`);
       const t = list[0]!.field && unlayer(list[0]!.field.type);
       if (t?.kind === "transform" && !t.write) {
         info.raw = { java: unique(`${java}Raw`), type: this.javaType(t.inner, boxedWanted) };
@@ -545,6 +552,15 @@ export class Model {
     }
     this.fieldInfoMemo.set(s.id, out);
     return out;
+  }
+
+  /** The index of `f` among the declarations of its name, when they keep conversions (`alts`). */
+  declIndex(s: IrStruct, f: IrField): number | undefined {
+    if (!this.fieldInfo(s, f.name).alts) return undefined;
+    const i = this.fields(s)
+      .filter(d => d.name === f.name)
+      .findIndex(d => d.field === f);
+    return i < 0 ? undefined : i;
   }
 
   fieldInfo(s: IrStruct, name: string): FieldInfo {

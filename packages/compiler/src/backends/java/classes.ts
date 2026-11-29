@@ -117,6 +117,10 @@ export class ClassEmitter {
           );
           body.line(`boolean ${fi.present};`);
         }
+        if (fi.alts) {
+          body.line(`/** {@code ${fi.name}} converted from JSON as each of its declarations. */`);
+          body.line(`Object[] ${fi.alts};`);
+        }
       }
       if (infos.length) body.line("");
       for (const l of cls.hoistedLines) body.line(l);
@@ -135,6 +139,7 @@ export class ClassEmitter {
           body.line(`$c.${fi.java} = this.${fi.java};`);
           if (fi.raw) body.line(`$c.${fi.raw.java} = this.${fi.raw.java};`);
           if (fi.present) body.line(`$c.${fi.present} = this.${fi.present};`);
+          if (fi.alts) body.line(`$c.${fi.alts} = this.${fi.alts};`);
         }
         body.line("return $c;");
       });

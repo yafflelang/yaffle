@@ -582,6 +582,15 @@ export class WriteEmitter {
     };
   }
 
+  /**
+   * The input of a declaration of a name declared in several branches: the value converted from
+   * JSON as this declaration when its type differs from the others' (`$rt.declValue`).
+   */
+  private declInput(s: IrStruct, f: IrField): string {
+    const di = this.model.declIndex(s, f);
+    return di === undefined ? prop("$v", f.name) : `$rt.declValue($v, ${str(f.name)}, ${di})`;
+  }
+
   private extentVar(f: string): string {
     if (!this.st.extents.has(f)) this.st.extents.add(f);
     return `$x_${ident(f)}`;
@@ -600,7 +609,7 @@ export class WriteEmitter {
       // a name declared in several branches has the union of their types in `$v`
       const code =
         f.field && this.model.fieldsNamed(ctx.s, name).length > 1
-          ? `(${prop("$v", name)} as ${this.types.fieldType(f.field, "in")})`
+          ? `(${this.declInput(ctx.s, f.field)} as ${this.types.fieldType(f.field, "in")})`
           : prop("$v", name);
       const c = this.x.typed(code, type);
       if (c.repr === "big") return { ...c, code: `$rt.big(${code})` };
@@ -837,7 +846,7 @@ export class WriteEmitter {
         const vt = valueTypeOf(this.model, m.type);
         const redeclared = this.model.fieldsNamed(ctx.s, m.name).length > 1;
         const inType = redeclared ? this.types.fieldType(m, "in") : undefined;
-        const own = inType ? `(${prop("$v", m.name)} as ${inType})` : prop("$v", m.name);
+        const own = inType ? `(${this.declInput(ctx.s, m)} as ${inType})` : prop("$v", m.name);
         let value = own;
         const override = this.st.overrides.get(m.name);
         if (override) value = override;
@@ -975,7 +984,7 @@ export class WriteEmitter {
     // A name declared in several branches has the union of their types in `$v`.
     const redeclared = this.model.fieldsNamed(ctx.s, f.name).length > 1;
     const inType = redeclared ? this.types.fieldType(f, "in") : undefined;
-    const own = inType ? `(${prop("$v", f.name)} as ${inType})` : prop("$v", f.name);
+    const own = inType ? `(${this.declInput(ctx.s, f)} as ${inType})` : prop("$v", f.name);
     if (override) value = override;
     else if (f.input === "required" && !f.hidden) {
       // `u8 flags = it | 0x80`: the input is normalized by the formula on write.

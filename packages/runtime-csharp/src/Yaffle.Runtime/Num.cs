@@ -390,6 +390,50 @@ public static class Values
     }
 
     /// <summary>
+    /// fromJson of a name declared with different types in branches its values don't decide: each
+    /// conversion that succeeds, by declaration index (<c>decls[k]</c> are the declarations of
+    /// <c>convs[k]</c>'s type; the writer takes its branch's, <see cref="Decl"/>). The first error
+    /// if none succeeds.
+    /// </summary>
+    public static object?[] Decls(int n, int[][] decls, params Func<object?>[] convs)
+    {
+        var o = new object?[n];
+        YaffleException? first = null;
+        bool any = false;
+        for (int k = 0; k < convs.Length; k++)
+        {
+            object? v;
+            try
+            {
+                v = convs[k]();
+            }
+            catch (YaffleException e)
+            {
+                first ??= e;
+                continue;
+            }
+            foreach (var d in decls[k]) o[d] = v;
+            any = true;
+        }
+        if (!any) throw first ?? new YaffleException(ErrorCode.INPUT, "no value");
+        return o;
+    }
+
+    /// <summary>The field's value after <see cref="Decls"/>: the first conversion that succeeded.</summary>
+    public static object? FirstDecl(object?[] alts) => Array.Find(alts, x => x is not null);
+
+    /// <summary>
+    /// A field's value as declaration <c>decl</c> takes it on write: its conversion from JSON as
+    /// that declaration (<see cref="Decls"/>) while the field still holds one of them, else the value.
+    /// </summary>
+    public static object? Decl(object?[]? alts, object? v, int decl)
+    {
+        if (alts is null || decl >= alts.Length || alts[decl] is null) return v;
+        foreach (var x in alts) if (ReferenceEquals(x, v)) return alts[decl];
+        return v;
+    }
+
+    /// <summary>
     /// An untyped field value (a field with different types in different branches) as the type
     /// the taken branch needs: the value itself, a converted number, or a converted JSON node.
     /// </summary>

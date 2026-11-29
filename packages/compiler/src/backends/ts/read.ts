@@ -426,9 +426,13 @@ export class ReadEmitter {
   emitMembers(ms: readonly IrMember[], ctx: RCtx): void {
     for (const m of ms) {
       switch (m.kind) {
-        case "field":
+        case "field": {
           this.emitField(m, ctx);
+          // which declaration of a name declared with different types this value is
+          const di = m.output && !m.hidden ? this.model.declIndex(ctx.s, m) : undefined;
+          if (di !== undefined) this.code.line(`$rt.setDecl($v, ${str(m.name)}, ${di});`);
           break;
+        }
         case "bits":
           this.emitBits(m, ctx);
           break;

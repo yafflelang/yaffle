@@ -550,6 +550,21 @@ export class WriteEmitter extends Emitter<WCtx> {
   }
 
   /** The input value of a field as a typed CExpr (boxed fields unboxed). */
+  /** An Object field's value as this branch's type (generic types by an unchecked `Rt.cast`). */
+  private fromObject(code: string, vt: IrValueType): string {
+    const jt = this.model.javaValueType(vt, true);
+    return jt.includes("<") ? this.cls.castFromObject(jt, code) : this.x.unbox(code, vt, true).code;
+  }
+
+  /** The input of declaration `f` of a field with different types: its conversion as `f`. */
+  private declInput(s: IrStruct, f: IrField, code: string): string {
+    const di = this.model.declIndex(s, f);
+    const fi = this.model.fieldInfo(s, f.name);
+    return di === undefined || !fi.alts
+      ? code
+      : `${this.use("Rt")}.decl($v.${fi.alts}, ${code}, ${di})`;
+  }
+
   private inputExpr(s: IrStruct, name: string, type: IrValueType): CExpr {
     const fi = this.model.fieldInfo(s, name);
     if (fi.raw) {
@@ -810,7 +825,7 @@ export class WriteEmitter extends Emitter<WCtx> {
         const fi = this.model.fieldInfo(ctx.s, m.name);
         let input = `$v.${fi.raw ? fi.raw.java : fi.java}`;
         if (!fi.raw && fi.type === this.model.lang("Object"))
-          input = this.x.unbox(input, vt, true).code;
+          input = this.fromObject(this.declInput(ctx.s, m, input), vt);
         let value: string;
         const override = this.st.overrides.get(m.name);
         if (override) value = override;
@@ -928,7 +943,7 @@ export class WriteEmitter extends Emitter<WCtx> {
       const code = `$v.${fi.raw ? fi.raw.java : fi.java}`;
       // A field with different types in different branches: this branch's type.
       if (!fi.raw && fi.type === this.model.lang("Object"))
-        return this.x.unbox(code, vt, true).code;
+        return this.fromObject(this.declInput(ctx.s, f, code), vt);
       return code;
     };
     const override = this.st.overrides.get(f.name);

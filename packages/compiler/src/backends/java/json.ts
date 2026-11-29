@@ -184,6 +184,14 @@ export class JsonEmitter {
               ? alts.reduceRight((rest, a) => {
                   const x = this.fresh("$bt");
                   const cls = a.java.replace(/<.*>$/, "");
+                  const at = unlayer(a.t);
+                  if (cls !== a.java && at.kind === "array") {
+                    // Lists that differ by their element type: the elements' class decides.
+                    const el = this.model.javaType(at.element, true).replace(/<.*>$/, "");
+                    const test = `${v} instanceof ${this.use("List")}<?> ${x} && ${this.use("Rt")}.elementsAre(${x}, ${el}.class)`;
+                    const typed = `${this.use("Rt")}.<${a.java}>cast(${x})`;
+                    return `${test} ? ${this.fieldToJson(f, a.t, typed, path)} : ${rest}`;
+                  }
                   return `${v} instanceof ${cls} ${x} ? ${this.fieldToJson(f, a.t, x, path)} : ${rest}`;
                 }, v)
               : this.fieldToJson(f, t, v, path);
@@ -228,11 +236,23 @@ export class JsonEmitter {
       }
       return inner;
     };
-    // Different Java types in different branches: the first type the JSON converts to.
+    // Different Java types in different branches: every type the JSON converts to, kept for the
+    // writer (it takes its branch's), the first one as the value.
+    const fi = this.model.fieldInfo(s, f.name);
+    const all = this.model.fields(s).filter(d => d.name === f.name);
     let conv =
-      alts.length > 1
-        ? `${this.use("Rt")}.firstOf(${alts.map(a => `() -> ${this.fromJson(a.t, j, path, true)}`).join(", ")})`
-        : fieldFromJson(f);
+      alts.length > 1 && fi.alts
+        ? `${this.use("Rt")}.firstDecl($o.${fi.alts} = ${this.use("Rt")}.decls(${all.length}, new int[][] {${alts
+            .map(
+              a =>
+                `{${all.flatMap((d, i) => (this.model.javaType(refType(d), true) === a.java ? [i] : [])).join(", ")}}`
+            )
+            .join(
+              ", "
+            )}}, ${alts.map(a => `() -> ${this.fromJson(a.t, j, path, true)}`).join(", ")}))`
+        : alts.length > 1
+          ? `${this.use("Rt")}.firstOf(${alts.map(a => `() -> ${this.fromJson(a.t, j, path, true)}`).join(", ")})`
+          : fieldFromJson(f);
     // A name declared in exclusive branches: converted as the branch the earlier fields select.
     const branches = this.branchDecls(s, f.name, "$o");
     if (branches && !this.model.fieldInfo(s, f.name).raw) {

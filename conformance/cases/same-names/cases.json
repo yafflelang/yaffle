@@ -139,6 +139,48 @@
       "root": "SameTypeAgain",
       "input": { "t": 3, "extra": 5, "idx": 4660 },
       "bytes": "03 05 3412"
+    },
+    {
+      "name": "struct on a parameter, second branch",
+      "root": "SameOnParam",
+      "bytes": "00 0300",
+      "json": { "wide": 0, "h": { "x": { "v": 3 } } }
+    },
+    {
+      "name": "struct on a parameter, first branch",
+      "root": "SameOnParam",
+      "bytes": "01 0300000000000000",
+      "json": { "wide": 1, "h": { "x": { "v": "3" } } }
+    },
+    {
+      "name": "struct on a parameter, on write",
+      "root": "SameOnParam",
+      "input": { "wide": 0, "h": { "x": { "v": 7 } } },
+      "bytes": "00 0700"
+    },
+    {
+      "name": "struct arrays on a parameter, second branch",
+      "root": "SameArraysOnParam",
+      "bytes": "00 0300 aa",
+      "json": { "wide": 0, "h": { "archs": [{ "offset": 3, "d": "aa" }] } }
+    },
+    {
+      "name": "struct arrays on a parameter, first branch",
+      "root": "SameArraysOnParam",
+      "bytes": "01 0900000000000000 aa",
+      "json": { "wide": 1, "h": { "archs": [{ "offset": "9", "d": "aa" }] } }
+    },
+    {
+      "name": "integers on a parameter, second branch",
+      "root": "SameIntOnParam",
+      "bytes": "00 0300",
+      "json": { "wide": 0, "h": { "v": 3 } }
+    },
+    {
+      "name": "integers on a parameter, first branch",
+      "root": "SameIntOnParam",
+      "bytes": "01 0300000000000000",
+      "json": { "wide": 1, "h": { "v": "3" } }
     }
   ]
 }

@@ -91,6 +91,37 @@ add(
   )
 );
 
+// declared in the branches of an `if` on a parameter (the values don't tell the branch)
+add(
+  parse("struct on a parameter, second branch", "SameOnParam", "00 0300", {
+    wide: 0,
+    h: { x: { v: 3 } }
+  }),
+  parse("struct on a parameter, first branch", "SameOnParam", "01 0300000000000000", {
+    wide: 1,
+    h: { x: { v: "3" } }
+  }),
+  ser("struct on a parameter, on write", "SameOnParam", { wide: 0, h: { x: { v: 7 } } }, "00 0700"),
+  parse("struct arrays on a parameter, second branch", "SameArraysOnParam", "00 0300 aa", {
+    wide: 0,
+    h: { archs: [{ offset: 3, d: "aa" }] }
+  }),
+  parse(
+    "struct arrays on a parameter, first branch",
+    "SameArraysOnParam",
+    "01 0900000000000000 aa",
+    { wide: 1, h: { archs: [{ offset: "9", d: "aa" }] } }
+  ),
+  parse("integers on a parameter, second branch", "SameIntOnParam", "00 0300", {
+    wide: 0,
+    h: { v: 3 }
+  }),
+  parse("integers on a parameter, first branch", "SameIntOnParam", "01 0300000000000000", {
+    wide: 1,
+    h: { v: "3" }
+  })
+);
+
 export default area(
   "same-names",
   "A field name declared again in exclusive branches: one key where the taken branch declares it, each declaration with its own type, formula and derivation.",

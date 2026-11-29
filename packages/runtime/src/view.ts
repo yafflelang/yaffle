@@ -31,7 +31,7 @@ import {
 } from "./source.ts";
 import { decode, rememberCodec, type Codec, type CodecCtx } from "./codec.ts";
 import { PieceStore, RangedStore } from "./lazy.ts";
-import { fieldValue, getRaw, hiddenValue } from "./json.ts";
+import { declOf, fieldValue, getRaw, hiddenValue } from "./json.ts";
 import type { LStruct, Writer } from "./writer.ts";
 import type { LayoutItem } from "./layout.ts";
 import { plan } from "./commit.ts";
@@ -459,6 +459,13 @@ export class StructNode {
   /** A field's value, `@hidden` fields included (`fieldValue` in json.ts asks views this). */
   fieldValue(name: string): unknown {
     return this.forceField(name, this.rawField(name));
+  }
+
+  /** The declaration a field declared in exclusive branches was read as (`declOf`), if unchanged. */
+  declOf(name: string): number {
+    this.ensureScanned();
+    if (this.materialized && this.materialized[name] !== this.values![name]) return -1;
+    return declOf(this.values!, name);
   }
 
   /** The raw value of a one-way transform field (canonical JSON shows it), if unchanged. */

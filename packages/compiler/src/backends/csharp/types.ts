@@ -140,6 +140,31 @@ export class Types {
   }
 
   /** C# declaration info of a struct field (or bitfield). */
+  /**
+   * The member keeping a field's conversion from JSON as each of its declarations, when they
+   * differ in type and one of them is a struct, array or union (a JSON node converts only to the
+   * others when written, `Rt.Values.As`); undefined otherwise.
+   */
+  altsMember(s: IrStruct, name: string): string | undefined {
+    const all = this.model.fields(s).filter(d => d.name === name);
+    if (all.length < 2 || all.some(d => !d.field?.output)) return undefined;
+    if (this.field(s, all[0]!).base !== "object") return undefined;
+    const composite = all.some(d =>
+      ["struct", "array", "union"].includes(stripLayers(d.field!.type).kind)
+    );
+    return composite ? `__Alts_${this.model.member(s, name)}` : undefined;
+  }
+
+  /** The index of `f` among the declarations of its name, when they keep conversions. */
+  declIndex(s: IrStruct, f: IrField): number | undefined {
+    if (!this.altsMember(s, f.name)) return undefined;
+    const i = this.model
+      .fields(s)
+      .filter(d => d.name === f.name)
+      .findIndex(d => d.field === f);
+    return i < 0 ? undefined : i;
+  }
+
   field(s: IrStruct, f: FieldRef): FieldInfo {
     const member = this.model.member(s, f.name);
     const decl = f.field ?? f.bit!;
