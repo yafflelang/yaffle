@@ -290,6 +290,42 @@
       "json": { "ofs": 2, "n": 1, "blocks": [{ "n": 2, "data": "aabb" }], "content": "aabb" }
     },
     {
+      "name": "scattered blocks, struct used twice",
+      "root": "ScatteredTwice",
+      "bytes": "02 02 03 00 01aa 02bb",
+      "json": {
+        "n": 2,
+        "b0": "02",
+        "b1": "03",
+        "s0": { "blocks": [{}], "c": { "tag": 1, "v": 170 } },
+        "s1": { "blocks": [{}], "c": { "tag": 2, "v": 187 } }
+      }
+    },
+    {
+      "name": "scattered blocks, same arguments",
+      "root": "ScatteredSameArgs",
+      "bytes": "02 02 03 00 01aa 01bb",
+      "json": {
+        "n": 2,
+        "b0": "02",
+        "b1": "03",
+        "s0": { "blocks": [{}], "c": { "tag": 1, "v": 170 } },
+        "s1": { "blocks": [{}], "c": { "tag": 1, "v": 187 } }
+      }
+    },
+    {
+      "name": "placed array, struct used twice",
+      "root": "ScatteredAtTwice",
+      "bytes": "02 04 06 00 01aa 02bb",
+      "json": {
+        "n": 2,
+        "o0": 4,
+        "o1": 6,
+        "s0": { "blocks": [{ "data": "01aa" }], "c": { "tag": 1, "v": 170 } },
+        "s1": { "blocks": [{ "data": "02bb" }], "c": { "tag": 2, "v": 187 } }
+      }
+    },
+    {
       "name": "from a placed field",
       "root": "FromPlacedField",
       "bytes": "02 02 0102",

@@ -61,6 +61,7 @@ type inPlace struct {
 type structEdit struct {
 	pos   int
 	typ   reflect.Type
+	nth   int
 	apply func(obj any)
 }
 
@@ -94,6 +95,7 @@ type Node struct {
 	inSpace bool
 	pos     int
 	typ     reflect.Type
+	nth     int
 	path    []any
 	// Scanning nodes: a function reading the struct, its read context, the last shallow scan and
 	// the last full read.
@@ -188,7 +190,7 @@ func (s *Node) scanStruct(shallow bool) (*scanState, any, error) {
 	}
 	if err == nil {
 		for _, e := range s.edits() {
-			if rec := r.sc.recs[recKey{e.pos, e.typ}]; rec != nil {
+			if rec := r.sc.recs[recKey{e.pos, e.typ, e.nth}]; rec != nil {
 				e.apply(rec.Obj)
 			}
 		}
@@ -231,7 +233,7 @@ func (n *Node) Rec() (*ObjRec, error) {
 		}
 		return s.sc.byObj[s.obj], nil
 	}
-	rec := s.sc.recs[recKey{n.pos, n.typ}]
+	rec := s.sc.recs[recKey{n.pos, n.typ, n.nth}]
 	if rec == nil {
 		return nil, newErr(INPUT, -1, "the view's value no longer exists")
 	}
@@ -313,7 +315,7 @@ func (n *Node) Child(obj any, path ...any) (*Node, error) {
 	if rec == nil {
 		return nil, newErr(INPUT, -1, "no view of this value (it is not in the document's bytes)")
 	}
-	return &Node{doc: n.doc, scanner: s, pos: rec.Start, typ: rec.Type, path: append(append([]any{}, n.path...), path...)}, nil
+	return &Node{doc: n.doc, scanner: s, pos: rec.Start, typ: rec.Type, nth: rec.Nth, path: append(append([]any{}, n.path...), path...)}, nil
 }
 
 // edits are the structural edits that apply to the node's records (none for nodes outside the
@@ -345,7 +347,7 @@ func Full[T any](n *Node) (*T, error) {
 	if n == n.scanner {
 		return obj.(*T), nil
 	}
-	rec := sc.recs[recKey{n.pos, n.typ}]
+	rec := sc.recs[recKey{n.pos, n.typ, n.nth}]
 	if rec == nil {
 		return nil, newErr(INPUT, -1, "the view's value no longer exists")
 	}
@@ -487,17 +489,17 @@ func (n *Node) Set(field string, enc func(obj any) []byte, apply func(obj any)) 
 		}
 	}
 	d := n.doc
-	pos, typ := n.pos, n.typ
+	pos, typ, nth := n.pos, n.typ, n.nth
 	if n == n.scanner {
 		if rec == nil {
 			return newErr(INPUT, -1, "this view's value can't be edited (it is not in the document's bytes)")
 		}
-		pos, typ = rec.Start, rec.Type
+		pos, typ, nth = rec.Start, rec.Type, rec.Nth
 	}
-	d.edits = append(d.edits, structEdit{pos: pos, typ: typ, apply: apply})
+	d.edits = append(d.edits, structEdit{pos: pos, typ: typ, nth: nth, apply: apply})
 	for _, s := range []*Node{d.root, n.scanner} {
 		if s.full != nil && s.fver == d.version && s.ferr == nil {
-			if r := s.full.recs[recKey{pos, typ}]; r != nil {
+			if r := s.full.recs[recKey{pos, typ, nth}]; r != nil {
 				apply(r.Obj)
 			}
 		}

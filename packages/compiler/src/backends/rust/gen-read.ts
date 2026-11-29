@@ -1083,7 +1083,9 @@ export class ReadGen {
   /** A `from` field's stream: its bytes as a region keyed by the field (views keep it). */
   private stream(f: IrField, env: Env): string {
     const tag = strLit(`${this.sm.ir.id}.${f.name}`);
-    return `${env.rv}.stream(yr::view::tag(${tag}), || -> yr::Result<Vec<u8>> { Ok(${this.streamBytes(f.from!.stream, env)}) })`;
+    // (and by the struct value: two values of a struct may start at one position)
+    const parts = this.sm.params.flatMap(p => identityPart(p, p.v) ?? []).join(", ");
+    return `${env.rv}.stream(yr::view::tag_of(yr::view::tag(${tag}), &[${parts}]), || -> yr::Result<Vec<u8>> { Ok(${this.streamBytes(f.from!.stream, env)}) })`;
   }
 
   private plain(t: IrType, env: Env): string {
@@ -1401,7 +1403,8 @@ function boxed(s: Shape, code: string): string {
 
 /**
  * A struct argument as a part of a target's identity (`Blob(1)` and `Blob(2)` at one address are
- * different values): integers, bools, enums and endianness. Other arguments are not compared.
+ * different values): integers, bools, enums, endianness, and arrays of integers (hashed). Other
+ * arguments are not compared.
  */
 export function identityPart(p: ParamModel, code: string): string | undefined {
   switch (p.shape.k) {
@@ -1412,6 +1415,13 @@ export function identityPart(p: ParamModel, code: string): string | undefined {
       return `((${code}).to_raw() as i128)`;
     case "endian":
       return `(matches!(${code}, yr::Endian::Be) as i128)`;
+    case "bytes":
+      return `yr::array_part(&(${code})[..])`;
+    case "array":
+      // arrays of integers (two values of a struct may start at one position, arrays apart)
+      return p.shape.elem.k === "int" || p.shape.elem.k === "bool"
+        ? `yr::array_part(&(${code})[..])`
+        : undefined;
     default:
       return undefined;
   }

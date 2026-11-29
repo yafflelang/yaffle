@@ -228,7 +228,9 @@ export class JsonEmitter {
     // fromJSON
     const fj = new Code();
     fj.block(`func fromJSON${name}(c *yaffle.FromJSON, j any, p string) *${name}`, () => {
-      fj.line("o := yaffle.JObject(j)");
+      // (a struct whose fields are all @hidden reads no key, but its JSON is still an object)
+      const keyed = this.model.goFieldsOf(s).some(g => !g.hidden);
+      fj.line(keyed ? "o := yaffle.JObject(j)" : "_ = yaffle.JObject(j)");
       fj.line(`v := &${name}{}`);
       fj.line("c.Register(p, v)");
       fj.line("fr := c.PS.Enter()");

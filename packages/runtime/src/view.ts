@@ -1275,7 +1275,8 @@ export function lazyStream<T>(
   seg: PathSegment[] = []
 ): T {
   const c = current();
-  const key = `${c.space.id}:${r.pos}:${slot}`;
+  // (two instances of a struct may start at one position: one whose fields are all placed)
+  const key = `${c.space.id}:${r.pos}:${JSON.stringify(c.path)}:${slot}`;
   const getSpace = (): Space => {
     const known = c.root.streams.get(key);
     if (known && (known.space.patches.length || known.parentPatches === c.space.patches.length))

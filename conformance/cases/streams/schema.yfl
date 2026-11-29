@@ -102,6 +102,44 @@ export struct StreamFromPlacedArray {
   u8    content[] from blocks[*].data
 }
 
+// One struct used twice, its stream joined from blocks placed with `at` (scattered blocks, as in a
+// PDB/MSF file): each value has no inline bytes, so both start at one position, but each reads
+// its own blocks.
+struct ScBlk { u8 data[2] @hidden }
+struct ScIn(u8 k) { u8 tag where it == k  u8 v }
+struct Scattered(u8 k, u8 blockNumbers[]) {
+  ScBlk     blocks[blockNumbers.length] at blockNumbers[$index] * 2
+  ScIn(k)   c @size(2) from blocks[*].data @split(every: 2)
+}
+export struct ScatteredTwice {
+  u8            n
+  u8            b0[1]
+  u8            b1[1]
+  Scattered(1, b0) s0
+  Scattered(2, b1) s1
+}
+// the same arguments but the block numbers
+export struct ScatteredSameArgs {
+  u8            n
+  u8            b0[1]
+  u8            b1[1]
+  Scattered(1, b0) s0
+  Scattered(1, b1) s1
+}
+// an array placed whole
+struct ScBlkW { u8 data[2] }
+struct ScatteredAt(u8 k, u8 ofs) {
+  ScBlkW    blocks[1] at ofs
+  ScIn(k)   c @size(2) from blocks[*].data @split(every: 2)
+}
+export struct ScatteredAtTwice {
+  u8                n
+  u8                o0
+  u8                o1
+  ScatteredAt(1, o0) s0
+  ScatteredAt(2, o1) s1
+}
+
 // A struct read from a bytes field placed with `at`.
 struct FromIn { u8 a  u8 b }
 export struct FromPlacedField {

@@ -24,7 +24,7 @@ pub use error::{ErrorCode, PathSeg, Result, ResultExt, YaffleError};
 pub use helpers::*;
 pub use json::{JsonIn, JsonOut, Value};
 pub use prim::Endian;
-pub use read::{ident_parts, Fill, RelSave, Reader, Shared, StrLen};
+pub use read::{array_part, ident_parts, Fill, RelSave, Reader, Shared, StrLen};
 pub use space::{FileSource, RangedFn, Source, Space};
 pub use strings::Encoding;
 pub use view::{FieldSpan, Grow, Loc, Patch, Scan, ViewCtx, ViewRoot, ViewState};

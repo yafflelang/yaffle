@@ -945,7 +945,8 @@ export class ViewGen {
         "}",
         "let __e2 = __els.clone();",
         `let __piece: Rc<dyn Fn(usize) -> yr::Result<Vec<u8>>> = Rc::new(move |__k: usize| __e2[__k].__get_${ck}().rf(${strLit(plan.carrier)}, __e2[__k].loc().start).ri(__k).rf(${strLit(plan.arr.name)}, 0));`,
-        `let __space = self.ctx.stream((__sp.region, __sp.start, yr::view::tag(${strLit(`${this.sm.ir.id}.${f.name}`)})), __sizes, __piece, || { let mut __all = Vec::new(); for (__k, __e) in __els.iter().enumerate() { __all.extend(__e.__get_${ck}().rf(${strLit(plan.carrier)}, __e.loc().start).ri(__k).rf(${strLit(plan.arr.name)}, 0)?); } Ok(__all) })?;`,
+        // (keyed by the struct value too: two values of a struct may start at one position)
+        `let __space = self.ctx.stream((__sp.region, __sp.start, yr::view::tag_of(yr::view::tag(${strLit(`${this.sm.ir.id}.${f.name}`)}), &[${this.sm.params.flatMap(p => identityPart(p, `self.args.${p.v}`) ?? []).join(", ")}])), __sizes, __piece, || { let mut __all = Vec::new(); for (__k, __e) in __els.iter().enumerate() { __all.extend(__e.__get_${ck}().rf(${strLit(plan.carrier)}, __e.loc().start).ri(__k).rf(${strLit(plan.arr.name)}, 0)?); } Ok(__all) })?;`,
         ...binds,
         ...this.readerAt("__sp.start"),
         ...this.paramBinds(),

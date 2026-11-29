@@ -291,6 +291,31 @@ add(
   })
 );
 
+// one struct used twice, each value reading its own placed blocks (both start at one position)
+add(
+  parse("scattered blocks, struct used twice", "ScatteredTwice", "02 02 03 00 01aa 02bb", {
+    n: 2,
+    b0: "02",
+    b1: "03",
+    s0: { blocks: [{}], c: { tag: 1, v: 0xaa } },
+    s1: { blocks: [{}], c: { tag: 2, v: 0xbb } }
+  }),
+  parse("scattered blocks, same arguments", "ScatteredSameArgs", "02 02 03 00 01aa 01bb", {
+    n: 2,
+    b0: "02",
+    b1: "03",
+    s0: { blocks: [{}], c: { tag: 1, v: 0xaa } },
+    s1: { blocks: [{}], c: { tag: 1, v: 0xbb } }
+  }),
+  parse("placed array, struct used twice", "ScatteredAtTwice", "02 04 06 00 01aa 02bb", {
+    n: 2,
+    o0: 4,
+    o1: 6,
+    s0: { blocks: [{ data: "01aa" }], c: { tag: 1, v: 0xaa } },
+    s1: { blocks: [{ data: "02bb" }], c: { tag: 2, v: 0xbb } }
+  })
+);
+
 // a struct read from a bytes field placed with `at`
 add(
   parse("from a placed field", "FromPlacedField", "02 02 0102", {

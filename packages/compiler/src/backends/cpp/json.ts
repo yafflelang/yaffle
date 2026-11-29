@@ -37,11 +37,11 @@ export class JsonEmitter {
   }
 
   private toPrototype(n: string): string {
-    return `static yaffle::Json to_json_${n}(const ${n}& v, [[maybe_unused]] yaffle::ToJsonCtx& c, [[maybe_unused]] const std::string& p)`;
+    return `static yaffle::Json to_json_${n}([[maybe_unused]] const ${n}& v, [[maybe_unused]] yaffle::ToJsonCtx& c, [[maybe_unused]] const std::string& p)`;
   }
 
   private fromPrototype(n: string): string {
-    return `static void from_json_${n}(const yaffle::Json& j, [[maybe_unused]] yaffle::FromJsonCtx& c, [[maybe_unused]] const std::string& p, ${n}& o)`;
+    return `static void from_json_${n}(const yaffle::Json& j, [[maybe_unused]] yaffle::FromJsonCtx& c, [[maybe_unused]] const std::string& p, [[maybe_unused]] ${n}& o)`;
   }
 
   /** `to_json_X`, `from_json_X` and `yaffle_struct_equal`. */
@@ -83,7 +83,7 @@ export class JsonEmitter {
     });
     out.line("");
     out.block(this.fromPrototype(n), () => {
-      out.line(`const yaffle::Json& s_ = yaffle::object_from_json(j);`);
+      out.line(`[[maybe_unused]] const yaffle::Json& s_ = yaffle::object_from_json(j);`);
       out.line(`yaffle::Frame fr;`);
       out.rethrow(() => {
         const done = new Set<string>();

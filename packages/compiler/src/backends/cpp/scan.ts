@@ -254,7 +254,8 @@ export class ScanEmitter {
     const c = this.r.code;
     const S = this.r.model.structName(ctx.s.id);
     const sp = c.fresh("sp");
-    const key = `std::to_string(sc.space) + ":" + std::to_string(${s0}) + ${str(`:${ctx.s.id}.${f.name}`)}`;
+    // (with the struct value's identity: two values of a struct may start at one position)
+    const key = `std::to_string(sc.space) + ":" + std::to_string(${s0}) + ":" + yaffle::self_of(sc).key + ${str(`:${ctx.s.id}.${f.name}`)}`;
     c.line(
       `const int ${sp} = sc.doc->space(${key}, ${ctx.r}.outer >= 0 ? ${ctx.r}.outer : ${s0}, [${capture}self_ = yaffle::self_of(sc)](yaffle::Doc& d_) -> yaffle::StorePtr { auto& ns_ = d_.scan<${S}>(self_, ${str(ctx.s.id)}, scan_entry_${S}); return ${store}; });`
     );

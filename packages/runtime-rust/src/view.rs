@@ -471,6 +471,19 @@ pub const fn tag(s: &str) -> u32 {
     h | 0x100
 }
 
+/// The tag of a stream of one struct value: `tag` mixed with the value's identity parts (two
+/// values of a struct may start at one position, when its fields are all placed elsewhere).
+pub fn tag_of(tag: u32, parts: &[i128]) -> u32 {
+    let mut h = tag;
+    for p in parts {
+        for b in p.to_le_bytes() {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x01000193);
+        }
+    }
+    h | 0x100
+}
+
 /// Encodes a value as if it started `prefix` bytes after its base (so alignment padding comes
 /// out right), and returns the bytes after the prefix.
 pub fn encode_at<'a>(prefix: usize, f: impl FnOnce(&mut Writer<'a>) -> Result<()>) -> Result<Vec<u8>> {

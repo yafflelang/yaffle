@@ -1,6 +1,9 @@
 package yaffle
 
-import "reflect"
+import (
+	"reflect"
+	"strconv"
+)
 
 // Scans: what generated readers record while a view reads a struct. A shallow scan doesn't follow
 // pointer and `at` targets, deferred `from` fields or lazy codec regions; it records where they
@@ -58,11 +61,15 @@ type ObjRec struct {
 	Args      []any
 	Fields    map[string]*Span
 	Parent    *ObjRec
+	// Nth tells apart values of one type that start at one position (a struct whose fields are
+	// all placed elsewhere takes no room): the scan order among them.
+	Nth int
 }
 
 type recKey struct {
 	pos int
 	t   reflect.Type
+	nth int
 }
 
 type slotKey struct {
@@ -123,7 +130,12 @@ func (s *scanState) enter(r *Reader, v any) {
 		rec.Parent = t.rec
 	}
 	s.frames = append(s.frames, &scanFrame{rec: rec})
-	s.recs[recKey{rec.Start, rec.Type}] = rec
+	k := recKey{rec.Start, rec.Type, 0}
+	for s.recs[k] != nil {
+		k.nth++
+	}
+	rec.Nth = k.nth
+	s.recs[k] = rec
 	s.byObj[v] = rec
 }
 
@@ -330,7 +342,12 @@ func (r *Reader) Defer(name string, read func() any) {
 	if r.sc == nil {
 		return
 	}
-	r.sc.target(r, r.Pos, "\x00"+name, read, read)
+	key := "\x00" + name
+	if t := r.sc.top(); t != nil {
+		// one value per struct value (several may start at one position)
+		key += "\x00" + t.rec.Type.String() + "#" + strconv.Itoa(t.rec.Nth)
+	}
+	r.sc.target(r, r.Pos, key, read, read)
 	if sp := r.sc.span(); sp != nil && len(sp.recs) > 0 {
 		sp.recs[len(sp.recs)-1].space = true
 	}

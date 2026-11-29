@@ -23,6 +23,7 @@ type matKey struct {
 	space *Node
 	pos   int
 	typ   reflect.Type
+	nth   int
 	args  string
 	// window: a target's own @size windows (the same struct in another window is another value)
 	window string
@@ -40,6 +41,7 @@ func (n *Node) matKey(typ reflect.Type, count int) matKey {
 	if rec, _ := n.Rec(); rec != nil {
 		k.pos = rec.Start
 		k.typ = rec.Type
+		k.nth = rec.Nth
 		if len(rec.Args) > 0 {
 			k.args = fmt.Sprint(rec.Args...)
 		}

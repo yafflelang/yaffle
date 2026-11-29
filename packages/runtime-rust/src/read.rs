@@ -190,6 +190,15 @@ pub struct RelSave {
 
 /// The identity parts of a struct value: its arguments' (`parts`), plus the end of the `@size`
 /// window of the target it is the value of (the same struct in another window is another value).
+/// The identity part of an array argument: a hash of its elements (two values of a struct may
+/// start at one position, with arrays apart).
+pub fn array_part<T: std::hash::Hash>(v: &[T]) -> i128 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish() as i128
+}
+
 pub fn ident_parts(parts: &[i128], window: Option<usize>) -> Vec<i128> {
     let mut v = parts.to_vec();
     if let Some(end) = window {

@@ -68,7 +68,15 @@ inline std::string key_part(const T& v) {
     return std::to_string(v);
   else if constexpr (std::is_enum_v<T>)
     return std::to_string(static_cast<long long>(v));
-  else
+  else if constexpr (requires { v.begin(); v.end(); }) {
+    // an array argument (two values of a struct may start at one position, with arrays apart)
+    std::string s = "[";
+    for (const auto& x : v) {
+      if (s.size() > 1) s += ",";
+      s += key_part(x);
+    }
+    return s + "]";
+  } else
     return "?";
 }
 
