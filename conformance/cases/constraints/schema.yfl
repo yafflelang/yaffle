@@ -2,6 +2,8 @@
 // `in /regex/` (whole-string match, portable subset) and `where` conditions.
 
 export struct Magic { u16 magic = 42  u8 v }
+// a constant left out of the JSON
+export struct HiddenConst { u8 a  u8 end = 0 @hidden }
 export struct Tag { char tag[4] = "ARCV"  u8 v }
 export struct Sig { u8 sig[4] = x"89504e47" }
 export struct NegConst { i8 a = -5  i32be b = -100000 }

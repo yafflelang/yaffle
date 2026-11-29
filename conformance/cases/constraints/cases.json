@@ -338,6 +338,13 @@
       "root": "Both",
       "input": { "v": 0 },
       "error": { "phase": "serialize", "code": "CHECK", "path": ["v"] }
+    },
+    { "name": "hidden constant", "root": "HiddenConst", "bytes": "07 00", "json": { "a": 7 } },
+    {
+      "name": "hidden constant that differs",
+      "root": "HiddenConst",
+      "bytes": "07 01",
+      "error": { "phase": "parse", "code": "CHECK", "path": ["end"] }
     }
   ]
 }

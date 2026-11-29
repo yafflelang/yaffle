@@ -210,7 +210,11 @@ export class ReadEmitter {
         if (usesCount(s)) out.line(`const $count = $r.arrayCount;`);
         for (const [fname, local] of this.st.hidden) {
           const f = this.model.field(s, fname)!.field!;
-          const ft = this.types.fieldType(f, "out");
+          // (a constant holds the value read until it is checked, not its literal type)
+          const ft = this.types.fieldType(
+            f.deriveKind === "constant" ? { ...f, deriveKind: "formula" } : f,
+            "out"
+          );
           out.line(`let ${local}!: ${ft};`);
         }
         if (this.st.needExtent.has("this")) this.extent("this");

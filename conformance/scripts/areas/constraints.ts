@@ -94,6 +94,12 @@ add(
   serr("in and where on write", "Both", { v: 0 }, "CHECK", ["v"])
 );
 
+// a @hidden constant: checked on read, written, and not in the JSON
+add(
+  parse("hidden constant", "HiddenConst", "07 00", { a: 7 }),
+  perr("hidden constant that differs", "HiddenConst", "07 01", "CHECK", ["end"])
+);
+
 export default area(
   "constraints",
   "Constants of every kind, `in` with sets/ranges/literals, `in /regex/`, `where`.",
