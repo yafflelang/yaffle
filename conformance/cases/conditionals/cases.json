@@ -590,6 +590,18 @@
       "root": "NestedOneBranchLen",
       "input": { "k": 1, "j": 1, "x": 5 },
       "error": { "phase": "serialize", "code": "INPUT", "path": ["n"] }
+    },
+    {
+      "name": "condition through a case field's array",
+      "root": "CaseMemberCond",
+      "bytes": "01 01 05 0a",
+      "json": { "h": { "t": 1, "e": { "n": 1, "cs": [{ "m": 5 }] } }, "x": 10 }
+    },
+    {
+      "name": "condition through a case field's array, false",
+      "root": "CaseMemberCond",
+      "bytes": "01 01 04",
+      "json": { "h": { "t": 1, "e": { "n": 1, "cs": [{ "m": 4 }] } } }
     }
   ]
 }

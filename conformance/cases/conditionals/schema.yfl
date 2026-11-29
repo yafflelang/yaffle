@@ -176,3 +176,9 @@ export struct NestedOneBranchLen {
     if (j == 1) { u8 x } else { u8 d[n] }
   }
 }
+
+// A condition reading an array element's member through a switch-case field of a nested struct.
+struct CaseElem { u8 m }
+struct CaseElems { u8 n  CaseElem cs[n] }
+struct CaseHolder { u8 t  switch (t) { case 1: CaseElems e  default: {} } }
+export struct CaseMemberCond { CaseHolder h  if (h.t == 1 && h.e.cs[0].m == 5) { u8 x } }

@@ -280,10 +280,11 @@ export class ExprCompiler {
         const i = this.compile(e.index, ctx);
         // an untyped object (a conditional field read through `as any`): name the element type
         const r = this.reprOf(e.type);
-        const targ =
-          o.code.includes(" as any)") && (r === "num" || r === "big" || r === "bool" || r === "str")
-            ? `<${{ num: "number", big: "bigint", bool: "boolean", str: "string" }[r]}>`
-            : "";
+        // (an element that is itself an object stays untyped)
+        const named = { num: "number", big: "bigint", bool: "boolean", str: "string" } as const;
+        const targ = o.code.includes(" as any)")
+          ? `<${r === "num" || r === "big" || r === "bool" || r === "str" ? named[r] : "any"}>`
+          : "";
         const at = `$rt.at${targ}(${o.code}, ${this.asLen(i, "index")})`;
         // a 64-bit element of an input array may be given as a number
         if (ctx.mode === "write" && this.reprOf(e.type) === "big")

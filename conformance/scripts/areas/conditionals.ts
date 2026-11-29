@@ -339,6 +339,17 @@ add(
   )
 );
 
+// a condition reading an array element through a switch-case field of a nested struct
+add(
+  parse("condition through a case field's array", "CaseMemberCond", "01 01 05 0a", {
+    h: { t: 1, e: { n: 1, cs: [{ m: 5 }] } },
+    x: 10
+  }),
+  parse("condition through a case field's array, false", "CaseMemberCond", "01 01 04", {
+    h: { t: 1, e: { n: 1, cs: [{ m: 4 }] } }
+  })
+);
+
 export default area(
   "conditionals",
   "if/else, if without else, nested ifs, switch (strings, integers, multi-value cases, default), unions.",
