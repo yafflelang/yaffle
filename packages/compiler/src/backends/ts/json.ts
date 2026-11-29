@@ -319,7 +319,8 @@ export class JsonEmitter {
           vr =>
             `case ${str(vr.name)}: return { type: ${str(vr.name)}, value: ${this.toJson(vr.type, `(${u}.value as ${this.types.type(vr.type, "out")})`, `$rt.ptr(${path}, "value")`)} };`
         );
-        return `((${u}: { type: string; value: unknown }) => { switch (${u}.type) { ${cases.join(" ")} default: return $rt.fail("INPUT", "unknown union variant"); } })(${v})`;
+        // a union value shared by two targets is a `$ref` too (to the union, not its variant)
+        return `($c.ref(${v}, ${path}) ?? ((${u}: { type: string; value: unknown }) => { switch (${u}.type) { ${cases.join(" ")} default: return $rt.fail("INPUT", "unknown union variant"); } })(${v}))`;
       }
       case "transform":
         return this.valueToJson(t.valueType, v, path);
@@ -399,7 +400,7 @@ export class JsonEmitter {
           vr =>
             `${propKey(vr.name)}: ($jj: unknown, $pp: string) => ${this.fromJson(vr.type, "$jj", "$pp")}`
         );
-        return `$rt.unionFromJson(${j}, { ${alts.join(", ")} }, ${path}) as ${this.types.type(t, "in")}`;
+        return `$c.obj(${j}, ${path}, ($ju, $pu) => $c.register($pu, $rt.unionFromJson($ju, { ${alts.join(", ")} }, $pu))) as ${this.types.type(t, "in")}`;
       }
       case "transform":
         if (!t.write) return this.fromJson(t.inner, j, path);

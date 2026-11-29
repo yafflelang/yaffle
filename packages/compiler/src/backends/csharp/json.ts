@@ -370,7 +370,8 @@ export class JsonEmitter {
           const cs = this.types.nonNull(this.types.valueType(vr.type));
           return `${str(vr.name)} => Rt.Json.Union(${str(vr.name)}, ${this.valueToJson(vr.type, `Rt.Check.Variant<${cs}>(${u})`, `${path}.Field("value")`)})`;
         });
-        return `(${v} is Rt.UnionValue ${u} ? ${u}.Type switch { ${cases.join(", ")}, _ => ${UNKNOWN_VARIANT} } : null)`;
+        // a union value shared by two targets is a `$ref` too (to the union, not its variant)
+        return `(${v} is Rt.UnionValue ${u} ? __c.Ref(${u}, ${path}) ?? ${u}.Type switch { ${cases.join(", ")}, _ => ${UNKNOWN_VARIANT} } : null)`;
       }
     }
   }
@@ -424,7 +425,9 @@ export class JsonEmitter {
     const jj = this.fresh("jj");
     const pp = this.fresh("pp");
     const cases = variants.map(v => `${str(v.name)} => (object?)${conv(v.type, jj, pp)}`);
-    return `Rt.Json.UnionFrom(${j}, ${path}, (${ty}, ${jj}, ${pp}) => ${ty} switch { ${cases.join(", ")}, _ => throw new Rt.YaffleException(Rt.ErrorCode.INPUT, $"unknown union variant {${ty}}") })`;
+    const uj = this.fresh("uj");
+    const up = this.fresh("up");
+    return `__c.Obj(${j}, ${path}, (${uj}, ${up}) => __c.Register(${up}, Rt.Json.UnionFrom(${uj}, ${up}, (${ty}, ${jj}, ${pp}) => ${ty} switch { ${cases.join(", ")}, _ => throw new Rt.YaffleException(Rt.ErrorCode.INPUT, $"unknown union variant {${ty}}") })))`;
   }
 
   /** A value of value type `t` from JSON node `j` (also root parameters in options). */

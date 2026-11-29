@@ -12,6 +12,12 @@
 
 namespace yaffle {
 
+/// A union value (`std::variant`): views share union targets document-wide.
+template <class T>
+struct is_union_value : std::false_type {};
+template <class... A>
+struct is_union_value<std::variant<A...>> : std::true_type {};
+
 /// Padding fill: a byte value, or a function of the byte's index within the padding run.
 struct Fill {
   int byte = 0;
@@ -82,6 +88,11 @@ class Reader {
   /// Views: called with every inline struct value pointers can target (a union value's, read
   /// eagerly), so a pointer to the same address and type shares it.
   std::function<void(std::shared_ptr<void>, std::int64_t addr, const std::string& key)> on_inline;
+  /// Views: union values read as targets, by "space:addr:key" with where they end, shared by
+  /// every reader of the document (two targets at one address are one value, as in a parse;
+  /// struct targets share through the views' kids).
+  std::unordered_map<std::string, std::pair<std::shared_ptr<void>, std::int64_t>>* doc_targets = nullptr;
+  int doc_space = 0;
 
   void note_slot(const void* owner, const char* field, std::int64_t addr, std::int64_t size) {
     if (origins) origins->slots[std::make_pair(owner, std::string(field))] = Origins::Range{addr, size};
@@ -251,6 +262,18 @@ class Reader {
   template <class T, class F>
   std::shared_ptr<T> target_obj(std::int64_t addr, const std::string& key, F&& read, bool ref = false) {
     std::string k = ident_key(addr, key);
+    std::string dk;
+    if constexpr (is_union_value<T>::value) {
+      if (doc_targets) {
+        dk = std::to_string(doc_space) + ":" + k;
+        auto d = doc_targets->find(dk);
+        if (d != doc_targets->end()) {
+          last_target_end = d->second.second;
+          if (!ref && d->second.second > max_end) max_end = d->second.second;
+          return std::static_pointer_cast<T>(d->second.first);
+        }
+      }
+    }
     auto it = ident_.find(k);
     if (it != ident_.end()) {
       last_target_end = it->second.end;
@@ -287,6 +310,7 @@ class Reader {
       last_target_end = pos;
       if (!ref && pos > max_end) max_end = pos;
       if (origins) origins->objects[obj.get()] = Origins::Range{addr, pos - addr};
+      if (!dk.empty()) (*doc_targets)[dk] = {obj, pos};
     }
     return obj;
   }

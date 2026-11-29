@@ -419,9 +419,17 @@ export class Model {
 
   // ── placeables ─────────────────────────────────────────────────────────────
 
-  /** True if a companion hidden pointer slot `_ptr_<name>` exists in `s`. */
+  /**
+   * True if the field's target is held like a pointer's (a shared object): a companion hidden
+   * pointer slot `_ptr_<name>` exists in `s`, or the field is a union value placed with `at`
+   * (two targets at one address share it, as a parse reads it; structs share by identity).
+   */
   hasPtrSlot(s: IrStruct, name: string, scope?: readonly Frame[]): boolean {
-    return this.field(s, `_ptr_${name}`, scope) !== undefined;
+    if (this.field(s, `_ptr_${name}`, scope) !== undefined) return true;
+    const f = this.field(s, name, scope)?.field;
+    let t = f?.type;
+    while (t?.kind === "layered") t = t.inner;
+    return !!f?.placement && t?.kind === "union";
   }
 
   /** True if writing a value of this type can create placeables in the enclosing base region. */

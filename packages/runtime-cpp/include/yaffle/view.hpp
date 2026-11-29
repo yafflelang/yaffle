@@ -130,6 +130,8 @@ class Doc {
   /// Inline struct values scans read eagerly (inside union values), by "space:pos:key": a
   /// pointer to one materializes as that value, as in a parse.
   std::unordered_map<std::string, std::shared_ptr<void>> inlines;
+  /// Union values read as targets (Reader::doc_targets), shared by every reader.
+  std::unordered_map<std::string, std::pair<std::shared_ptr<void>, std::int64_t>> targets;
   Origins origins;
   /// Size of the root's own bytes in the original (sticky layout).
   std::int64_t root_inline = 0;

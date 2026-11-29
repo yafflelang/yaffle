@@ -490,6 +490,25 @@
       "error": { "phase": "serialize", "code": "DERIVE", "path": ["tail"] }
     },
     {
+      "name": "union targets at one address",
+      "root": "SharedUnionTargets",
+      "bytes": "02 02 01 07",
+      "json": {
+        "es": [
+          { "ofs": 2, "u": { "type": "UrA", "value": { "t": 1, "v": 7 } } },
+          { "ofs": 2, "u": { "$ref": "/es/0/u" } }
+        ]
+      }
+    },
+    {
+      "name": "union targets at one address, on write",
+      "root": "SharedUnionTargets",
+      "input": {
+        "es": [{ "u": { "type": "UrB", "value": { "t": 2 } } }, { "u": { "$ref": "/es/0/u" } }]
+      },
+      "bytes": "02 02 02"
+    },
+    {
       "name": "nullable @ref pointer array",
       "root": "NullableRefs",
       "bytes": "0a 0b 02 01 00",

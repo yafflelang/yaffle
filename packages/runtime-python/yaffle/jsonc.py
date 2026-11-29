@@ -112,10 +112,12 @@ def ptr(path: str, seg: str | int) -> str:
 class ToJsonCtx:
     """State for ``to_json``: where each object was first written, for ``$ref``s."""
 
-    __slots__ = ("seen",)
+    __slots__ = ("seen", "_keep")
 
     def __init__(self) -> None:
         self.seen: dict[int, str] = {}
+        # the objects seen stay alive while converting (an id is only unique while its object lives)
+        self._keep: list[Any] = []
 
     def ref(self, v: Any, path: str) -> dict[str, str] | None:
         """The ``$ref`` to use if ``v`` was already written; otherwise records ``path``."""
@@ -127,6 +129,7 @@ class ToJsonCtx:
         if prev is not None:
             return {"$ref": prev}
         self.seen[id(v)] = path
+        self._keep.append(v)
         return None
 
     def ref_bytes(self, v: Any, path: str) -> dict[str, str] | None:
@@ -138,6 +141,7 @@ class ToJsonCtx:
         if prev is not None:
             return {"$ref": prev}
         self.seen[id(v)] = path
+        self._keep.append(v)
         return None
 
     def obj(self, v: Any, path: str, fn: Callable[[Any, ToJsonCtx, str], Any]) -> Any:

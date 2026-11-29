@@ -475,6 +475,22 @@ add(
   )
 );
 
+// a union value two targets share: the second is a $ref to the first union field
+add(
+  parse("union targets at one address", "SharedUnionTargets", "02 02 01 07", {
+    es: [
+      { ofs: 2, u: { type: "UrA", value: { t: 1, v: 7 } } },
+      { ofs: 2, u: { $ref: "/es/0/u" } }
+    ]
+  }),
+  ser(
+    "union targets at one address, on write",
+    "SharedUnionTargets",
+    { es: [{ u: { type: "UrB", value: { t: 2 } } }, { u: { $ref: "/es/0/u" } }] },
+    "02 02 02"
+  )
+);
+
 // @nullable @ref pointer arrays: null elements are kept (views too), the rest point into the pool
 add(
   parse("nullable @ref pointer array", "NullableRefs", "0a 0b 02 01 00", {

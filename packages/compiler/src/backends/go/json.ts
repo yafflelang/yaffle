@@ -405,8 +405,9 @@ export class JsonEmitter {
         const info = this.model.unionOf(t);
         c.chain([
           [`if ${v} == nil`, () => c.line("j.Null()")],
+          // a union value shared by two targets is a `$ref` too (to the union, not its variant)
           [
-            "else",
+            `else if !j.Ref(${v}, ${path})`,
             () => {
               c.line("j.BeginObject()");
               c.line(`j.Key("type")`);
@@ -635,8 +636,14 @@ export class JsonEmitter {
   emitUnionFromJSON(code: Code, go: string, t: Extract<IrType, { kind: "union" }>): void {
     const info = this.model.unionOf(t);
     code.block(`func fromJSON${go}(c *yaffle.FromJSON, j any, p string) *${go}`, () => {
+      // a `$ref` to a union value another target shares
+      code.block("if r, ok := c.Deref(j); ok", () => {
+        code.block(`if u, ok := r.(*${go}); ok`, () => code.line("return u"));
+        code.line(`yaffle.FailMsg(yaffle.INPUT, "the $ref is not a union value")`);
+      });
       code.line(`t, x := yaffle.JUnion(j${t.variants.map(v => `, ${goStr(v.name)}`).join("")})`);
       code.line(`u := &${go}{Type: t}`);
+      code.line("c.Register(p, u)");
       code.line("fr := c.PS.Enter()");
       code.line(`c.PS.Field(fr, "value")`);
       code.line("switch t {");

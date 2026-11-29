@@ -314,7 +314,8 @@ export class JsonEmitter {
     path: string
   ): string {
     const alts = variants.map((vr, i) => `${pyStr(vr.name)}: ${this.lambda(conv(i))}`);
-    return `_rt.union_to_json(${v}, {${alts.join(", ")}}, ${path})`;
+    // a union value shared by two targets is a `$ref` too (to the union, not its variant)
+    return `_c.obj(${v}, ${path}, lambda _u, _cu, _qu: _rt.union_to_json(_u, {${alts.join(", ")}}, _qu))`;
   }
 
   private toJson(t: IrType, v: string, path: string): string {
@@ -414,7 +415,7 @@ export class JsonEmitter {
     path: string
   ): string {
     const alts = variants.map((vr, i) => `${pyStr(vr.name)}: ${this.lambda(conv(i))}`);
-    return `_rt.union_from_json(${j}, {${alts.join(", ")}}, ${path})`;
+    return `_c.obj(${j}, ${path}, lambda _ju, _cu, _qu: _cu.register(_qu, _rt.union_from_json(_ju, {${alts.join(", ")}}, _qu)))`;
   }
 
   private fromJson(t: IrType, j: string, path: string): string {

@@ -455,7 +455,10 @@ export class Model {
     isPtr: boolean
   ): Shape {
     if (!placement) return this.shapeOfType(t, ctxName, true, isPtr);
-    const rc = isPtr || placement.ownership === "ref";
+    // A union value two targets share is one value (structs share by their identity).
+    let u = t;
+    while (u.kind === "layered") u = u.inner;
+    const rc = isPtr || placement.ownership === "ref" || u.kind === "union";
     const inner = this.shapeOfType(t, ctxName, !rc, false);
     const wrapped: Shape = rc ? { k: "rc", inner } : inner;
     return placement.nullWhen !== undefined && !placement.emptyIsNull
