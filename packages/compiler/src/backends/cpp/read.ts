@@ -267,7 +267,23 @@ export class ReadEmitter extends Emitter<RCtx> {
         ? `yaffle::zero_ranges(${raw}, ${ctx.zeroRanges})`
         : raw;
     };
-    return {
+    const encodeExpr = this.exprEncoder
+      ? (valCode: string, t: IrType, plain: boolean): string => {
+          // the fields the type refers to (struct arguments, lengths): the values read
+          const values = new Map<string, string>();
+          visitType(t, {
+            expr: e => {
+              if (e.kind === "field" && !values.has(e.name))
+                values.set(
+                  e.name,
+                  this.fieldValue(ctx.s, this.model.slotKey(ctx.s, e.name, ctx.scope))
+                );
+            }
+          });
+          return this.exprEncoder!(ctx.s, t, valCode, ctx.endian, ctx.le, plain, values);
+        }
+      : undefined;
+    const out: ExprCtx = {
       ...this.baseExprCtx(ctx),
       field: (name, type) =>
         // `arr[0..$index]` inside the array being read: the elements read so far
@@ -304,30 +320,23 @@ export class ReadEmitter extends Emitter<RCtx> {
         });
         return `${body.toString().trim()})`;
       },
-      ...(this.exprEncoder
-        ? {
-            encodeExpr: (valCode: string, t: IrType, plain: boolean) => {
-              // the fields the type refers to (struct arguments, lengths): the values read
-              const values = new Map<string, string>();
-              visitType(t, {
-                expr: e => {
-                  if (e.kind === "field" && !values.has(e.name))
-                    values.set(
-                      e.name,
-                      this.fieldValue(ctx.s, this.model.slotKey(ctx.s, e.name, ctx.scope))
-                    );
-                }
-              });
-              return this.exprEncoder!(ctx.s, t, valCode, ctx.endian, ctx.le, plain, values);
-            }
-          }
-        : {}),
+      ...(encodeExpr ? { encodeExpr } : {}),
       sizeof: span,
       offsetof: f => `(${this.extent(f).start} - ${r}.base)`,
       encodedSize: span,
       bytesof: bytes,
-      encode: bytes
+      encode: f => {
+        // a field behind a codec: its plain encoding (the value read, encoded without the
+        // field's layers), not its bytes on disk
+        const t = f === "this" ? undefined : this.model.field(ctx.s, f, ctx.scope)?.field?.type;
+        if (!encodeExpr || t?.kind !== "layered" || !t.layers.some(l => l.kind === "via"))
+          return bytes(f);
+        const vt = valueTypeOf(this.model, t);
+        const v = this.x.compile({ kind: "field", name: f, type: vt }, out);
+        return encodeExpr(this.x.to(v, vt), t, true);
+      }
     };
+    return out;
   }
 
   /** The start/end variables of a field's extent (registered on first use). */

@@ -54,7 +54,7 @@ import {
   type SwitchModel
 } from "./model.ts";
 import { sanitize, strLit } from "./names.ts";
-import { fieldRefs, windowSizes } from "../../ir/walk.ts";
+import { fieldRefs, walkExpr, windowSizes } from "../../ir/walk.ts";
 
 /** Short stable hash of a type key, for pointer identity keys. */
 export function typeHash(t: IrType): string {
@@ -136,10 +136,15 @@ export interface ReadGenOptions {
   wantScan?: boolean;
 }
 
+/** Builtins that measure their field argument's bytes on disk (not its value). */
+const MEASURED_ARGS = new Set(["sizeof", "offsetof", "bytesof", "encodedSize", "crc32", "adler32"]);
+
 export class ReadGen {
   private measured: Set<string>;
   /** Fields the struct's own reads use (lengths, arguments, conditions, checks). */
   private readRefs = new Set<string>();
+  /** Fields whose values (not only their bytes on disk) the struct's own reads use. */
+  private valueRefs = new Set<string>();
   private zeroFields: { name: string; rank: number }[] = [];
   private deferred: string[] = [];
   private verifyChecks: string[] = [];
@@ -158,6 +163,16 @@ export class ReadGen {
     const exprs = memberExprs(sm.ir.members, false);
     this.measured = new Set([...measuredFields(exprs).keys()]);
     for (const e of exprs) for (const n of fieldRefs(e)) this.readRefs.add(n);
+    for (const e of exprs) {
+      const measured = new Set<IrExpr>();
+      walkExpr(e, x => {
+        if (x.kind !== "call" || x.callee.kind !== "builtin" || x.callee.name === "encode") return;
+        if (MEASURED_ARGS.has(x.callee.name) && x.args[0]) measured.add(x.args[0]);
+      });
+      walkExpr(e, x => {
+        if (x.kind === "field" && !measured.has(x)) this.valueRefs.add(x.name);
+      });
+    }
     this.zeroFields = allFields(sm.ir.members)
       .filter(f => f.zeroSelf !== undefined)
       .map(f => ({ name: f.name, rank: f.zeroSelf! }));
@@ -1043,7 +1058,9 @@ export class ReadGen {
       }
       case "via": {
         const codec = this.m.extern(l.codec);
-        if (this.scan && codec.kind === "codec" && !codec.streaming) {
+        // (a field whose value the struct's reads use is decoded now)
+        const used = env.field !== undefined && this.valueRefs.has(env.field);
+        if (this.scan && codec.kind === "codec" && !codec.streaming && !used) {
           // Scans don't decode: the region is the window [pos, end), read on demand.
           return `{ ${rv}.need(0)?; ${rv}.pos = ${rv}.end; Default::default() }`;
         }

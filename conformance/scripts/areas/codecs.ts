@@ -318,6 +318,25 @@ add(
   )
 );
 
+// encode() of a field behind a codec, on read: its plain encoding (d decodes to 0201, "21")
+add(
+  parse("encode of a codec field on read", "EncodeOfCodecField", "02 5754 aabb", {
+    n: 2,
+    d: "0201",
+    t: "aabb"
+  }),
+  parse("encode of a codec text on read", "EncodeOfCodecText", "02 6764 aabb", {
+    n: 2,
+    d: "21",
+    t: "aabb"
+  }),
+  parse("value of a codec field read by a length", "ValueOfCodecField", "02 5754 aabb", {
+    n: 2,
+    d: "0201",
+    t: "aabb"
+  })
+);
+
 export default area(
   "codecs",
   "@via codecs with arguments, layered @size, @streaming, async, chains, @ranged positions, failures, codec reuse.",

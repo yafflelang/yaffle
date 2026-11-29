@@ -11,6 +11,7 @@ import {
   fieldAccess,
   fieldPlace,
   fieldsAt,
+  findField,
   literalInt,
   type Model,
   type Shape,
@@ -575,6 +576,18 @@ function measureCall(ctx: ExprCtx, n: string, e: Extract<IrExpr, { kind: "call" 
     return { code: bytes, t: { k: "bytes" } };
   }
   const args = e.args;
+  // read side: `encode(f)` of a field behind a codec is its plain encoding (the value read,
+  // encoded without the field's layers), not its bytes on disk
+  const a0 = args[0];
+  const ft = a0?.kind === "field" ? findField(ctx.sm.ir.members, a0.name)?.type : undefined;
+  if (
+    n === "encode" &&
+    (ctx.mode === "read" || ctx.mode === "json") &&
+    ctx.encodeExpr &&
+    ft?.kind === "layered" &&
+    ft.layers.some(l => l.kind === "via")
+  )
+    return { code: ctx.encodeExpr(compile(ctx, a0!), ft, true), t: { k: "bytes" } };
   const f = fieldArg(args[0], n);
   const level: number | "all" =
     n === "encode" ? 0 : n === "encodedSize" ? Number(literalInt(args[1]) ?? 0) : "all";

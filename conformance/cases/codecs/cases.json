@@ -305,6 +305,24 @@
       "root": "PreEncodeCodecIf",
       "input": { "n": 1, "pad": 255, "data": "aabb" },
       "bytes": "01 02 ff ffee"
+    },
+    {
+      "name": "encode of a codec field on read",
+      "root": "EncodeOfCodecField",
+      "bytes": "02 5754 aabb",
+      "json": { "n": 2, "d": "0201", "t": "aabb" }
+    },
+    {
+      "name": "encode of a codec text on read",
+      "root": "EncodeOfCodecText",
+      "bytes": "02 6764 aabb",
+      "json": { "n": 2, "d": "21", "t": "aabb" }
+    },
+    {
+      "name": "value of a codec field read by a length",
+      "root": "ValueOfCodecField",
+      "bytes": "02 5754 aabb",
+      "json": { "n": 2, "d": "0201", "t": "aabb" }
     }
   ]
 }

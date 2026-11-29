@@ -356,6 +356,8 @@ export class ReadEmitter {
         return f === "this" && ctx.zeroRanges ? `$rt.zeroRanges(${raw}, ${ctx.zeroRanges})` : raw;
       },
       encode: f => {
+        const plain = f === "this" ? undefined : this.plainEncoding(f, ctx);
+        if (plain !== undefined) return plain;
         const e = this.extent(f);
         const raw = `${ctx.r}.peekBytes(${e.start}, ${e.end})`;
         return f === "this" && ctx.zeroRanges ? `$rt.zeroRanges(${raw}, ${ctx.zeroRanges})` : raw;
@@ -364,6 +366,19 @@ export class ReadEmitter {
       hoist: (code, hint) => this.mod.hoist(code, hint),
       fieldType: name => this.model.field(s, name, ctx.scope)?.field?.type
     };
+  }
+
+  /**
+   * `encode(f)` of a field behind a codec: its plain encoding (the value read, encoded without
+   * the field's layers), not its bytes on disk.
+   */
+  private plainEncoding(f: string, ctx: RCtx): string | undefined {
+    const fld = this.model.field(ctx.s, f, ctx.scope)?.field;
+    const t = fld?.type;
+    if (!t || t.kind !== "layered" || !t.layers.some(l => l.kind === "via")) return undefined;
+    if (!this.exprEncoder) return undefined;
+    const v = this.expr({ kind: "field", name: f, type: valueTypeOf(this.model, t) }, ctx);
+    return this.exprEncoder(ctx.s, t, v.code, ctx.endian, ctx.le, true);
   }
 
   private extent(f: string): { start: string; end: string } {

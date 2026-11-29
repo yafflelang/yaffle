@@ -244,6 +244,8 @@ export class ReadEmitter extends Emitter<RCtx> {
           : raw;
       },
       encode: f => {
+        const plain = f === "this" ? undefined : this.plainEncoding(f, ctx);
+        if (plain !== undefined) return plain;
         const e = extent(f, true);
         const raw = `${r}.PeekBytes(${e.start}, ${e.end})`;
         return f === "this" && ctx.zeroRanges
@@ -251,6 +253,20 @@ export class ReadEmitter extends Emitter<RCtx> {
           : raw;
       }
     };
+  }
+
+  /**
+   * `encode(f)` of a field behind a codec: its plain encoding (the value read, encoded without
+   * the field's layers), not its bytes on disk.
+   */
+  private plainEncoding(f: string, ctx: RCtx): string | undefined {
+    const t = this.model.field(ctx.s, f, ctx.scope)?.field?.type;
+    if (!t || t.kind !== "layered" || !t.layers.some(l => l.kind === "via")) return undefined;
+    if (!this.exprEncoder) return undefined;
+    const vt = valueTypeOf(this.model, t);
+    const ex = this.exprCtx(ctx);
+    const v = this.x.compile({ kind: "field", name: f, type: vt }, ex);
+    return this.exprEncoder(this.x.to(v, vt, ex), t, true, ctx);
   }
 
   /** The locals of a field's extent (declared by emitStruct when used). */

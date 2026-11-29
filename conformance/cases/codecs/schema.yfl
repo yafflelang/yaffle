@@ -97,3 +97,12 @@ export struct PreEncodeCodecIf {
   u8 pad
   if (n == 1) { u8 data[] @via(xor(0x55)) @size(len) }
 }
+
+// encode() of a field behind a codec, on read: its plain encoding, not its bytes on disk.
+export struct EncodeOfCodecField { u8 n  u8 d[] @via(xor(0x55)) @size(n)  u8 t[encode(d)[0]] }
+export struct ValueOfCodecField { u8 n  u8 d[] @via(xor(0x55)) @size(n)  u8 t[d[0]] }
+export struct EncodeOfCodecText {
+  u8   n
+  char d[] @via(xor(0x55)) @size(n)
+  u8   t[encode(d)[0] - 0x30]
+}

@@ -311,8 +311,21 @@ export class ReadEmitter extends Emitter<RCtx, ReadState> {
       offsetof: f => `(${this.extent(f).start} - ${r}.base)`,
       encodedSize: width,
       bytesof: bytes,
-      encode: bytes
+      encode: f => (f === "this" ? undefined : this.plainEncoding(f, ctx)) ?? bytes(f)
     };
+  }
+
+  /**
+   * `encode(f)` of a field behind a codec: its plain encoding (the value read, encoded without
+   * the field's layers), not its bytes on disk.
+   */
+  private plainEncoding(f: string, ctx: RCtx): string | undefined {
+    const t = this.model.field(ctx.s, f, ctx.scope)?.field?.type;
+    if (!t || t.kind !== "layered" || !t.layers.some(l => l.kind === "via")) return undefined;
+    const vt = valueTypeOf(this.model, t);
+    const v = this.x.to(this.expr({ kind: "field", name: f, type: vt }, ctx), vt);
+    const { endian, le } = ctx;
+    return this.writer.exprEncoder(this.code, ctx.s, t, stripParens(v), endian, le, true);
   }
 
   private extent(f: string): { start: string; end: string } {

@@ -284,7 +284,16 @@ export class ReadEmitter extends Emitter<RCtx> {
       offsetof: f => `((long)(${this.extent(f).start} - ${r}.Base))`,
       encodedSize: size,
       bytesof: bytes,
-      encode: bytes
+      encode: f => {
+        // a field behind a codec: its plain encoding (the value read, encoded without the
+        // field's layers), not its bytes on disk
+        const t = f === "this" ? undefined : this.model.field(ctx.s, f, ctx.scope)?.field?.type;
+        if (!this.exprEncoder || t?.kind !== "layered" || !t.layers.some(l => l.kind === "via"))
+          return bytes(f);
+        const vt = valueTypeOf(this.model, t);
+        const v = this.x.to(this.fieldRef(ctx.s, f, vt), vt);
+        return this.exprEncoder(this.code, ctx.s, t, v, ctx.endian, ctx.le, true);
+      }
     };
   }
 

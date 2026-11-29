@@ -64,7 +64,9 @@ A read happens in a context with:
 
 `$offset` = `pos - base`, `$end` = `end - base`, `$index` = `index`, `$count` = enclosing array
 element count. **All offsets in expressions are relative to the base.** Absolute positions never
-appear in values.
+appear in values. On read, `sizeof(f)`, `offsetof(f)` and `bytesof(f)` of an earlier field
+measure its bytes as read; `encode(f)` of a field behind a codec is its plain encoding (the value
+read, encoded without the field's layers), not its bytes on disk.
 
 ### 2.2 Members in order
 
