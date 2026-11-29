@@ -54,20 +54,14 @@ interface Source {
   use?: { st: IrStructType; param: string };
 }
 
-/** Measures of a string a computed length can read it back with (its length, size or bytes). */
-const STRING_MEASURES = new Set([
-  "len",
-  "encodedLength",
-  "sizeof",
-  "encodedSize",
-  "bytesof",
-  "encode"
-]);
+/** Measures of a string's size a computed length can read it back with (in bytes). */
+const STRING_MEASURES = new Set(["len", "encodedLength", "sizeof", "encodedSize"]);
 
 /**
- * A computed length read back from the string it counts (`u16 n = c ? name.length : name.length *
- * 2` with `char name[n]`): as when the length is derived, it is recovered from the string, so the
- * string keeps every unit (NULs too).
+ * A computed length that reads the string it counts back exactly (`u16 n = c ? name.length :
+ * name.length * 2` with `char name[n]`, or `u8 n = sizeof(s)`): as when the length is derived,
+ * it is recovered from the string, so the string keeps every unit (NULs too). A formula that
+ * counts NUL padding or a terminator too (`name.length + 1`, B13) keeps the fixed-string rule.
  */
 function markFormulaStrings(fields: FieldResult[], sources: Source[]): void {
   for (const x of fields) {
@@ -75,19 +69,47 @@ function markFormulaStrings(fields: FieldResult[], sources: Source[]): void {
     if (!d || x.ir.deriveKind !== "formula") continue;
     for (const src of sources) {
       if (!src.string || src.kind !== "len" || !fieldRefs(src.expr).has(x.sym.name)) continue;
-      const name = src.field.name;
-      const measured = someExpr(
-        d,
-        e =>
-          e.kind === "call" &&
-          e.callee.kind === "builtin" &&
-          STRING_MEASURES.has(e.callee.name) &&
-          e.args[0]?.kind === "field" &&
-          e.args[0].name === name
-      );
-      if (measured) src.string.exact = true;
+      if (readsBackExactly(x, d, src)) src.string.exact = true;
     }
   }
+}
+
+/**
+ * Whether `formula`, with some choice of the arms of its conditionals, gives the count that reads
+ * a string of any size back whole, without padding: `src` measures the string.
+ */
+function readsBackExactly(x: FieldResult, formula: IrExpr, src: Source): boolean {
+  const name = src.field.name;
+  const unit = BigInt(src.string?.unit ?? 1);
+  let conds = 0;
+  walkExpr(formula, e => void (e.kind === "cond" && conds++));
+  if (conds > 4) return false;
+  const evalRead = (xv: bigint) =>
+    evalIr(src.expr, { field: n => (n === x.sym.name ? xv : undefined) });
+  for (let mask = 0; mask < 1 << conds; mask++) {
+    // conditionals are numbered in the order mapExpr rebuilds them (children first)
+    let i = 0;
+    const arm = mapExpr(formula, e =>
+      e.kind === "cond" ? ((mask >> i++) & 1 ? e.else : e.then) : e
+    );
+    const exact = SAMPLES.every(v => {
+      if (v % unit !== 0n) return true;
+      const xv = evalIr(arm, {
+        call: c =>
+          c.callee.kind === "builtin" &&
+          STRING_MEASURES.has(c.callee.name) &&
+          c.args[0]?.kind === "field" &&
+          c.args[0].name === name
+            ? v
+            : undefined
+      });
+      if (typeof xv !== "bigint") return false;
+      const ev = evalRead(xv);
+      return typeof ev === "bigint" && ev * unit === v;
+    });
+    if (exact) return true;
+  }
+  return false;
 }
 
 /** `u16[lens[$index]] *lists[9] : u64`: `lens` is derived as `lengths(lists)`. */

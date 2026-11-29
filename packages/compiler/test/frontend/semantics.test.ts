@@ -307,8 +307,14 @@ export struct S @base {
     );
     expect(names.every(f => (f.type as { exact?: boolean }).exact === true)).toBe(true);
     expect(exact("export struct S { u8 n = sizeof(s)  char s[n] }", "S", "s")).toBe(true);
-    // a formula that doesn't read the string: the fixed-string rule
+    // a formula that doesn't read the string, or counts its NUL terminator or padding too (B13):
+    // the fixed-string rule
     expect(exact("export struct S { u8 k  u8 n = k + 1  char s[n] }", "S", "s")).toBe(false);
+    const terminated = "export struct S { u16 n = s.length == 0 ? 0 : s.length + 1  char16 s[n] }";
+    expect(exact(terminated, "S", "s")).toBe(false);
+    expect(exact("export struct S { u32 n = (s.length + 3) / 4 * 4  char s[n] }", "S", "s")).toBe(
+      false
+    );
     // sys-vid 4: a rest string ending a union variant in a window derived from it
     const union =
       "struct T { char text[] }\nunion P { T }\nexport struct S { u8 n  P p @size(n)  u8 after }";
