@@ -657,6 +657,17 @@ describe("diagnostics: quick fixes and details", () => {
       "layout-cycle"
     );
   });
+  it("invalid-length for a string read [while …]", () => {
+    // sys-vid 5: readers read it to the end of the region
+    expectDiag(
+      "struct S { char v⟦[while peek<u8>() != 0x20]⟧  u8 sp  u8 tail[] }",
+      "invalid-length",
+      "can't be read `[while …]`"
+    );
+    expectDiag("struct S { char16 v⟦[while peek<u16>() != 0x20]⟧  u8 tail[] }", "invalid-length");
+    expectNoDiag("struct S { u8 v[while peek<u8>() != 0x20]  u8 sp  u8 tail[] }", "invalid-length");
+    expectNoDiag("struct S { char v[until 0x20]  u8 tail[] }", "invalid-length");
+  });
   it("layout-cycle for a condition reading a position the layout decides", () => {
     // sys-vid 1: the writer evaluates the condition before the layout places `s`
     const d = expectDiag(

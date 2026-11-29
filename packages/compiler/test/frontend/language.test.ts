@@ -401,7 +401,7 @@ describe("chains and non-consuming terminators", () => {
       msg
     );
     expectNoDiag(
-      "struct E { u8 v }\nexport struct S { E es[while $offset < $end && peek<u8>(1) != 2]  char t[while peek<u8>() != 0x20]  u8 z }",
+      "struct E { u8 v }\nexport struct S { E es[while $offset < $end && peek<u8>(1) != 2]  u8 t[while peek<u8>() != 0x20]  u8 z }",
       "peek-on-write"
     );
   });

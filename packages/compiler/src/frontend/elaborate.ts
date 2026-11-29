@@ -1668,6 +1668,14 @@ export class Elaborator {
     if (a.mode === "rest" || !a.expr) return { kind: "rest" };
     const expr = a.expr;
     if (a.mode === "while") {
+      // readers would read a string to the end of the region (sys-vid 5)
+      if (target === "string")
+        this.report(
+          ctx,
+          a.span,
+          "invalid-length",
+          "A string can't be read `[while …]`: read its code units as a byte array (`u8 v[while …]`), or end it with a delimiter code unit (`[until 0x20]`)."
+        );
       const wctx: Ctx = { ...ctx, insideArray: true, insideCountedArray: false, peekable: true };
       const p = lowerExpr(this, wctx, expr, BOOL);
       if (!isError(p) && p.type.kind !== "bool") {
@@ -1689,7 +1697,7 @@ export class Elaborator {
           ctx,
           a.span,
           "invalid-length",
-          "String `until` takes a code-unit delimiter, not a predicate (use `[while ...]` for a condition)."
+          "String `until` takes a code-unit delimiter, not a predicate (read a byte array, `u8 v[until …]`, for a condition)."
         );
         return { kind: "rest" };
       }
